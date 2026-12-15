@@ -8,8 +8,8 @@
   "launch_handler": {
     "client_mode": "focus-existing"
   },
-  "background_color": "#101114",
-  "theme_color": "#111214",
+  "background_color": "#0b0c14",
+  "theme_color": "#0b0c14",
   "icons": [
     {
       "src": "/assets/polter-icon-192.png",

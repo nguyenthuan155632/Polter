@@ -15,11 +15,13 @@ pub const MIN_HEIGHT: f64 = 400.0;
 pub const MAX_AUTO_HEIGHT: f64 = 620.0;
 /// Largest height the user can resize to.
 pub const MAX_MANUAL_HEIGHT: f64 = 680.0;
-/// Titlebar height (8 pt top padding + 36 pt bar).
+/// Height of the header band, which also holds the window buttons.
 pub const TITLEBAR_HEIGHT: f64 = 44.0;
-/// Size of the QR badge.
-pub const QR_BADGE_SIZE: f64 = 88.0;
-/// QR bitmap side in pixels (4x the badge).
+/// Side of the plate behind the QR code.
+pub const QR_BADGE_SIZE: f64 = 112.0;
+/// Margin between the plate's edge and the QR code.
+pub const QR_PLATE_INSET: f64 = 10.0;
+/// QR bitmap side in pixels.
 pub const QR_CANVAS_SIZE: f64 = 352.0;
 /// Minimum width of the Connect / Show / Wake pills.
 pub const ACTION_PILL_MIN_WIDTH: f64 = 88.0;

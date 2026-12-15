@@ -69,7 +69,7 @@ define_class!(
     // SAFETY: NSWindow has no subclassing requirements; no Drop.
     #[unsafe(super(NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    /// Main window that keeps the traffic lights centered in the 44-pt titlebar.
+    /// Main window that keeps the traffic lights on the center line of the 44-pt header band.
     pub struct HubWindow;
 
     impl HubWindow {
@@ -250,6 +250,7 @@ impl MainWindowController {
                 win.collectionBehavior() | NSWindowCollectionBehavior::FullScreenNone,
             );
             win.setMovableByWindowBackground(true);
+            win.setBackgroundColor(Some(&crate::palette::window()));
             win.setContentSize(NSSize::new(WINDOW_WIDTH, INITIAL_HEIGHT));
             win.setContentMinSize(NSSize::new(WINDOW_WIDTH, MIN_HEIGHT));
             win.setContentMaxSize(NSSize::new(WINDOW_WIDTH, MAX_MANUAL_HEIGHT));

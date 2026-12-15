@@ -10,10 +10,12 @@
 pub mod alert;
 pub mod components;
 pub mod controls;
+mod ghost_mark;
 pub mod language;
 pub mod layout;
 pub mod main_window;
 pub mod model;
+mod palette;
 pub mod share_cards;
 mod strings;
 pub mod ui_test_harness;

@@ -1,6 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" width="180" height="180">
-  <rect width="180" height="180" rx="40" fill="#111214"/>
-  <path d="M90 32c-28.7 0-48 21.5-48 50v62l13-10 12 10 12-10 11 10 11-10 12 10 12-10 13 10V82c0-28.5-19.3-50-48-50Z" fill="#f4f4f5"/>
-  <circle cx="74" cy="84" r="8" fill="#111214"/>
-  <circle cx="106" cy="84" r="8" fill="#111214"/>
+  <defs>
+    <radialGradient id="night" cx="50%" cy="36%" r="78%">
+      <stop offset="0" stop-color="#262a48"/>
+      <stop offset="0.55" stop-color="#141624"/>
+      <stop offset="1" stop-color="#0b0c14"/>
+    </radialGradient>
+    <linearGradient id="ghost" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f3f1ff"/>
+      <stop offset="0.5" stop-color="#c2b8ff"/>
+      <stop offset="1" stop-color="#9d8cff"/>
+    </linearGradient>
+  </defs>
+  <rect width="180" height="180" rx="40" fill="url(#night)"/>
+  <path d="M90 34c-27 0-46 20.500-46 48v56c0 5 5.500 7.500 9.300 4.200l6.200-5.400a6 6 0 0 1 7.900 0l6.700 5.800a6 6 0 0 0 7.900 0l4.100-3.600a6 6 0 0 1 7.800 0l4.100 3.600a6 6 0 0 0 7.900 0l6.700-5.800a6 6 0 0 1 7.900 0l6.200 5.400c3.800 3.300 9.300 0.800 9.300-4.200V82c0-27.500-19-48-46-48Z" fill="url(#ghost)"/>
+  <ellipse cx="75" cy="82" rx="7" ry="9" fill="#141624"/>
+  <ellipse cx="105" cy="82" rx="7" ry="9" fill="#141624"/>
 </svg>
