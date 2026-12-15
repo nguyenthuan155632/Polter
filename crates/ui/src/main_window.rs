@@ -1,5 +1,5 @@
-//! The hub view controller: titlebar tabs and status pill, share section, devices section and
-//! footer.
+//! The hub view controller: header band with the ghost mark, product name and status chip,
+//! permissions checklist, share section with its tabs, devices section and settings footer.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -8,26 +8,28 @@ use std::rc::{Rc, Weak as RcWeak};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSBorderType, NSButton, NSColor, NSControlSize, NSControlStateValueOff, NSControlStateValueOn,
-    NSImageView, NSLayoutConstraint, NSLayoutConstraintOrientation, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSScrollView, NSScrollerStyle, NSStackView, NSTextField, NSView,
-    NSViewController,
+    NSBorderType, NSButton, NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSImage,
+    NSImageSymbolConfiguration, NSImageView, NSLayoutConstraint, NSLayoutConstraintOrientation,
+    NSProgressIndicator, NSProgressIndicatorStyle, NSScrollView, NSScrollerStyle, NSStackView,
+    NSTextField, NSView, NSViewController,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSAttributedString, NSDictionary, NSPoint, NSRect, NSSize, NSString,
+    MainThreadMarker, NSArray, NSAttributedString, NSDictionary, NSNumber, NSPoint, NSRect, NSSize,
+    NSString,
 };
-use objc2_quartz_core::kCACornerCurveContinuous;
 
 use crate::components::{
     hub_theme, PeerRow, PeerRowActions, PeerRowState, PermissionsBanner, PinExt, ShareTabButton,
     StackAlignment, Weight, DEFAULT_LOW, REQUIRED,
 };
 use crate::controls::{ActionTarget, ModernButton, Style, ThemedView, Variant};
+use crate::ghost_mark::GhostMarkView;
 use crate::language::{AppLanguage, LanguageObserver};
 use crate::layout::{self, INITIAL_HEIGHT, TITLEBAR_HEIGHT, WINDOW_WIDTH};
 use crate::model::{
     is_simple_tailscale_prerequisite, AiCopyTarget, HubState, HubViewModel, ShareTab,
 };
+use crate::palette;
 use crate::share_cards::{
     configure_ai_copy_button, DirectCardCallbacks, DirectShareCard, TailscaleShareCard,
 };
@@ -50,7 +52,7 @@ pub fn troubleshooting_locale_prefix(code: &str) -> &'static str {
     }
 }
 
-/// Status pill text and whether the host is fully ready (green) for `state`.
+/// Status chip text and whether the host is fully ready (running) for `state`.
 pub fn status_text(state: &HubState, lang: &AppLanguage) -> (String, bool) {
     let permissions_ready = state.screen_recording && state.accessibility;
     let ts_active = state.remote_url.is_some() && state.network_error.is_none();
@@ -76,6 +78,63 @@ fn set_text(label: &NSTextField, text: &str) {
     label.setStringValue(&NSString::from_str(text));
 }
 
+/// Horizontal inset of the body, the header content and the footer.
+const SIDE_INSET: f64 = 20.0;
+/// Leading edge of the ghost mark, to the right of the window buttons.
+const BRAND_LEADING: f64 = 86.0;
+/// The header content sits on the line of the window buttons, slightly below the band's center.
+const HEADER_CENTER_OFFSET: f64 = layout::TRAFFIC_LIGHT_CENTER_FROM_TOP - TITLEBAR_HEIGHT / 2.0;
+/// Inner padding of the cards.
+const CARD_INSET: f64 = 18.0;
+/// Corner radius of the cards.
+const CARD_RADIUS: f64 = 16.0;
+
+/// Shows `text` as a section title: small capitals with wide tracking.
+fn set_section_title(label: &NSTextField, text: &str) {
+    let font = hub_theme::rounded_font(11.0, Weight::Semibold);
+    let color = palette::secondary();
+    let kern = NSNumber::new_f64(0.8);
+    // SAFETY: reading immutable AppKit constants.
+    let keys = unsafe {
+        [
+            objc2_app_kit::NSFontAttributeName,
+            objc2_app_kit::NSForegroundColorAttributeName,
+            objc2_app_kit::NSKernAttributeName,
+        ]
+    };
+    let values: [&AnyObject; 3] = [&font, &color, &kern];
+    let attrs = NSDictionary::from_slices(&keys, &values);
+    // SAFETY: the attributes are a font, a color and a number under their standard keys.
+    let title = unsafe {
+        NSAttributedString::new_with_attributes(&NSString::from_str(&text.to_uppercase()), &attrs)
+    };
+    label.setAttributedStringValue(&title);
+}
+
+/// Round check mark of a settings checkbox in its off or on state.
+fn checkbox_image(on: bool) -> Option<Retained<NSImage>> {
+    let name = if on {
+        "checkmark.circle.fill"
+    } else {
+        "circle"
+    };
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str(name),
+        None,
+    )?;
+    let colors = if on {
+        NSArray::from_retained_slice(&[palette::on_accent(), palette::accent()])
+    } else {
+        NSArray::from_retained_slice(&[palette::faint()])
+    };
+    let config =
+        NSImageSymbolConfiguration::configurationWithPointSize_weight(15.0, Weight::Medium.value())
+            .configurationByApplyingConfiguration(
+                &NSImageSymbolConfiguration::configurationWithPaletteColors(&colors),
+            );
+    image.imageWithSymbolConfiguration(&config)
+}
+
 fn make_checkbox(mtm: MainThreadMarker, target: &ActionTarget) -> Retained<NSButton> {
     // SAFETY: the target is retained by the view controller for the checkbox's lifetime and
     // implements the action selector.
@@ -88,6 +147,8 @@ fn make_checkbox(mtm: MainThreadMarker, target: &ActionTarget) -> Retained<NSBut
         )
     };
     cb.setTranslatesAutoresizingMaskIntoConstraints(false);
+    cb.setImage(checkbox_image(false).as_deref());
+    cb.setAlternateImage(checkbox_image(true).as_deref());
     cb.setContentHuggingPriority_forOrientation(
         REQUIRED,
         NSLayoutConstraintOrientation::Horizontal,
@@ -97,7 +158,7 @@ fn make_checkbox(mtm: MainThreadMarker, target: &ActionTarget) -> Retained<NSBut
 
 fn checkbox_title(text: &str) -> Retained<NSAttributedString> {
     let font = hub_theme::system_font(12.5, Weight::Regular, false);
-    let color = NSColor::secondaryLabelColor();
+    let color = palette::secondary();
     // SAFETY: reading immutable AppKit constants.
     let keys = unsafe {
         [
@@ -123,20 +184,21 @@ pub struct HubViewController {
 
     /// Root view.
     pub root_view: Retained<ThemedView>,
-    titlebar_tabs_container: Retained<ThemedView>,
+    share_tabs_track: Retained<ThemedView>,
     /// Tailscale tab segment.
     pub tailscale_tab_btn: ShareTabButton,
     /// LAN / VPN tab segment.
     pub direct_tab_btn: ShareTabButton,
     status_pill: Retained<ThemedView>,
     status_dot: Retained<ThemedView>,
-    /// Status pill label.
+    /// Status chip label.
     pub status_label: Retained<NSTextField>,
 
     document_view: Retained<ThemedView>,
 
+    share_section: Retained<NSStackView>,
     share_title_label: Retained<NSTextField>,
-    /// Permissions banner.
+    /// Permissions checklist.
     pub permissions_banner: PermissionsBanner,
     /// Share card container.
     pub share_card: Retained<ThemedView>,
@@ -196,48 +258,45 @@ impl HubViewController {
                 true,
                 Style::WindowBackground,
             );
-            let titlebar_tabs_container =
-                ThemedView::with_style(mtm, Style::fill(NSColor::labelColor(), 0.06));
+            let share_tabs_track = ThemedView::new(
+                mtm,
+                NSRect::ZERO,
+                false,
+                true,
+                false,
+                Style::fill(palette::raised(), 1.0),
+            );
             let status_pill = ThemedView::new(mtm, NSRect::ZERO, false, true, false, Style::None);
-            let status_dot = hub_theme::make_dot(mtm, 7.0, NSColor::systemGreenColor());
+            let status_dot = hub_theme::make_dot(mtm, 7.0, palette::mint());
             let status_label =
-                hub_theme::label(mtm, "", 12.0, Weight::Semibold, &NSColor::labelColor());
+                hub_theme::heading(mtm, "", 12.0, Weight::Semibold, &palette::text());
 
             let scroll_view = NSScrollView::new(mtm);
             let document_view = ThemedView::new(mtm, NSRect::ZERO, true, false, false, Style::None);
-            let body_stack = hub_theme::vstack(mtm, &[], StackAlignment::Width, 18.0);
+            let body_stack = hub_theme::vstack(mtm, &[], StackAlignment::Width, 22.0);
 
-            let share_title_label = hub_theme::label(
-                mtm,
-                "",
-                12.0,
-                Weight::Semibold,
-                &NSColor::secondaryLabelColor(),
-            );
-            let share_card = hub_theme::make_card(mtm, false, 14.0, true);
+            let share_section = hub_theme::vstack(mtm, &[], StackAlignment::Width, 10.0);
+            let share_title_label =
+                hub_theme::label(mtm, "", 11.0, Weight::Semibold, &palette::secondary());
+            let share_card = hub_theme::make_card(mtm, false, CARD_RADIUS, true);
             let tailscale_card =
                 TailscaleShareCard::new(mtm, &backend.local_device_type(), encoder.clone());
             let direct_card = DirectShareCard::new(mtm, encoder);
 
-            let devices_title_label = hub_theme::label(
-                mtm,
-                "",
-                12.0,
-                Weight::Semibold,
-                &NSColor::secondaryLabelColor(),
-            );
+            let devices_title_label =
+                hub_theme::label(mtm, "", 11.0, Weight::Semibold, &palette::secondary());
             let devices_spinner = NSProgressIndicator::new(mtm);
-            let empty_card = hub_theme::make_card(mtm, false, 14.0, false);
+            let empty_card = hub_theme::make_card(mtm, false, CARD_RADIUS, false);
             let empty_icon_view = NSImageView::new(mtm);
             let empty_title_label =
-                hub_theme::label(mtm, "", 14.0, Weight::Semibold, &NSColor::labelColor());
+                hub_theme::heading(mtm, "", 14.0, Weight::Semibold, &palette::text());
             let empty_subtitle_label = hub_theme::make_label(
                 mtm,
                 "",
                 12.5,
                 Weight::Regular,
                 false,
-                &NSColor::secondaryLabelColor(),
+                &palette::secondary(),
                 false,
             );
             let empty_ai_copy_button = ModernButton::new(
@@ -249,12 +308,12 @@ impl HubViewController {
                 None,
                 None,
             );
-            let peers_card = hub_theme::make_card(mtm, false, 14.0, true);
+            let peers_card = hub_theme::make_card(mtm, false, CARD_RADIUS, true);
             let peers_stack = hub_theme::vstack(mtm, &[], StackAlignment::Width, 0.0);
 
             let footer_bar = ThemedView::with_style(mtm, Style::FooterBar);
             let display_error_label =
-                hub_theme::label(mtm, "", 12.0, Weight::Regular, &NSColor::systemRedColor());
+                hub_theme::label(mtm, "", 12.0, Weight::Regular, &palette::coral());
 
             let weak = me.clone();
             let remote_target = ActionTarget::new(mtm, move |sender| {
@@ -317,13 +376,14 @@ impl HubViewController {
                 mtm,
                 on_desired_height: RefCell::new(on_desired_height),
                 root_view,
-                titlebar_tabs_container,
+                share_tabs_track,
                 tailscale_tab_btn,
                 direct_tab_btn,
                 status_pill,
                 status_dot,
                 status_label,
                 document_view,
+                share_section,
                 share_title_label,
                 permissions_banner,
                 share_card,
@@ -373,30 +433,25 @@ impl HubViewController {
                 }
             })));
 
-        // 1. Titlebar (44 pt total: 8 pt top padding + 36 pt bar)
-        let titlebar_container = NSView::new(mtm);
-        titlebar_container.setTranslatesAutoresizingMaskIntoConstraints(false);
-        let titlebar_bar = NSView::new(mtm);
-        titlebar_bar.setTranslatesAutoresizingMaskIntoConstraints(false);
-        titlebar_container.addSubview(&titlebar_bar);
-        root.addSubview(&titlebar_container);
-
-        if let Some(layer) = self.titlebar_tabs_container.layer() {
-            layer.setCornerRadius(8.0);
-            // SAFETY: reading an immutable QuartzCore constant.
-            layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
-        }
-        let tabs_stack = hub_theme::hstack(
+        // 1. Header band: ghost mark and product name after the window buttons, status chip at
+        // the trailing edge.
+        let header_band = ThemedView::with_style(mtm, Style::FooterBar);
+        root.addSubview(&header_band);
+        let ghost = GhostMarkView::new(mtm, 24.0);
+        let brand_label = hub_theme::heading(
             mtm,
-            &[
-                &self.tailscale_tab_btn.control,
-                &self.direct_tab_btn.control,
-            ],
-            StackAlignment::CenterY,
-            2.0,
+            polter_brand::APP_NAME,
+            16.0,
+            Weight::Bold,
+            &palette::text(),
         );
-        self.titlebar_tabs_container.addSubview(&tabs_stack);
-        tabs_stack.pin_edges_inset(&self.titlebar_tabs_container, 2.0);
+        brand_label.setContentCompressionResistancePriority_forOrientation(
+            REQUIRED,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        let brand_stack =
+            hub_theme::hstack(mtm, &[&ghost, &brand_label], StackAlignment::CenterY, 8.0);
+        header_band.addSubview(&brand_stack);
 
         let status_stack = hub_theme::hstack(
             mtm,
@@ -405,52 +460,55 @@ impl HubViewController {
             6.0,
         );
         self.status_pill.addSubview(&status_stack);
-        status_stack.pin_edges_hv(&self.status_pill, 10.0, 5.0);
+        status_stack.pin_edges_hv(&self.status_pill, 11.0, 5.0);
+        header_band.addSubview(&self.status_pill);
 
-        titlebar_bar.addSubview(&self.titlebar_tabs_container);
-        titlebar_bar.addSubview(&self.status_pill);
+        let header_divider = hub_theme::make_divider(mtm, 0.5, 0.0);
+        header_band.addSubview(&header_divider);
 
         let c = [
-            titlebar_container
+            header_band
                 .topAnchor()
                 .constraintEqualToAnchor(&root.topAnchor()),
-            titlebar_container
+            header_band
                 .leadingAnchor()
                 .constraintEqualToAnchor(&root.leadingAnchor()),
-            titlebar_container
+            header_band
                 .trailingAnchor()
                 .constraintEqualToAnchor(&root.trailingAnchor()),
-            titlebar_container
+            header_band
                 .heightAnchor()
                 .constraintEqualToConstant(TITLEBAR_HEIGHT),
-            titlebar_bar
-                .topAnchor()
-                .constraintEqualToAnchor_constant(&titlebar_container.topAnchor(), 6.0),
-            titlebar_bar
+            header_divider
                 .leadingAnchor()
-                .constraintEqualToAnchor(&titlebar_container.leadingAnchor()),
-            titlebar_bar
+                .constraintEqualToAnchor(&header_band.leadingAnchor()),
+            header_divider
                 .trailingAnchor()
-                .constraintEqualToAnchor(&titlebar_container.trailingAnchor()),
-            titlebar_bar.heightAnchor().constraintEqualToConstant(36.0),
-            self.titlebar_tabs_container
-                .centerXAnchor()
-                .constraintEqualToAnchor(&titlebar_bar.centerXAnchor()),
-            self.titlebar_tabs_container
-                .centerYAnchor()
-                .constraintEqualToAnchor(&titlebar_bar.centerYAnchor()),
-            self.status_pill
+                .constraintEqualToAnchor(&header_band.trailingAnchor()),
+            header_divider
+                .bottomAnchor()
+                .constraintEqualToAnchor(&header_band.bottomAnchor()),
+            brand_stack
                 .leadingAnchor()
-                .constraintGreaterThanOrEqualToAnchor_constant(
-                    &self.titlebar_tabs_container.trailingAnchor(),
-                    8.0,
+                .constraintEqualToAnchor_constant(&header_band.leadingAnchor(), BRAND_LEADING),
+            brand_stack
+                .centerYAnchor()
+                .constraintEqualToAnchor_constant(
+                    &header_band.centerYAnchor(),
+                    HEADER_CENTER_OFFSET,
                 ),
             self.status_pill
+                .leadingAnchor()
+                .constraintGreaterThanOrEqualToAnchor_constant(&brand_stack.trailingAnchor(), 10.0),
+            self.status_pill
                 .trailingAnchor()
-                .constraintEqualToAnchor_constant(&titlebar_bar.trailingAnchor(), -13.0),
+                .constraintEqualToAnchor_constant(&header_band.trailingAnchor(), -14.0),
             self.status_pill
                 .centerYAnchor()
-                .constraintEqualToAnchor(&titlebar_bar.centerYAnchor()),
+                .constraintEqualToAnchor_constant(
+                    &header_band.centerYAnchor(),
+                    HEADER_CENTER_OFFSET,
+                ),
         ];
         NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&c));
 
@@ -470,9 +528,40 @@ impl HubViewController {
             .widthAnchor()
             .constraintEqualToAnchor(&scroll_view.contentView().widthAnchor())
             .setActive(true);
-        body_stack.pin_edges(&self.document_view, 10.0, 18.0, 18.0, 18.0);
+        body_stack.pin_edges(&self.document_view, 18.0, SIDE_INSET, 22.0, SIDE_INSET);
 
-        // Share section
+        // Permissions checklist (shown until both permissions are granted)
+        body_stack.addArrangedSubview(&self.permissions_banner.view);
+
+        // Share section: title and tabs on one line, the card below
+        let tabs_stack = hub_theme::hstack(
+            mtm,
+            &[
+                &self.tailscale_tab_btn.control,
+                &self.direct_tab_btn.control,
+            ],
+            StackAlignment::CenterY,
+            2.0,
+        );
+        self.share_tabs_track.addSubview(&tabs_stack);
+        tabs_stack.pin_edges_inset(&self.share_tabs_track, 3.0);
+        self.share_title_label
+            .setContentCompressionResistancePriority_forOrientation(
+                DEFAULT_LOW,
+                NSLayoutConstraintOrientation::Horizontal,
+            );
+        let share_header_spacer = hub_theme::make_spacer(mtm, 8.0, 1.0);
+        let share_header = hub_theme::hstack(
+            mtm,
+            &[
+                &self.share_title_label,
+                &share_header_spacer,
+                &self.share_tabs_track,
+            ],
+            StackAlignment::CenterY,
+            8.0,
+        );
+
         let share_card_content = hub_theme::vstack(
             mtm,
             &[&self.tailscale_card.view, &self.direct_card.view],
@@ -480,18 +569,10 @@ impl HubViewController {
             0.0,
         );
         self.share_card.addSubview(&share_card_content);
-        share_card_content.pin_edges_inset(&self.share_card, 16.0);
-        let share_section = hub_theme::vstack(
-            mtm,
-            &[
-                &self.share_title_label,
-                &self.permissions_banner.view,
-                &self.share_card,
-            ],
-            StackAlignment::Width,
-            9.0,
-        );
-        body_stack.addArrangedSubview(&share_section);
+        share_card_content.pin_edges_inset(&self.share_card, CARD_INSET);
+        self.share_section.addArrangedSubview(&share_header);
+        self.share_section.addArrangedSubview(&self.share_card);
+        body_stack.addArrangedSubview(&self.share_section);
 
         // Devices section
         self.devices_spinner
@@ -520,8 +601,6 @@ impl HubViewController {
         self.empty_icon_view
             .setTranslatesAutoresizingMaskIntoConstraints(false);
         self.empty_icon_view
-            .setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-        self.empty_icon_view
             .setContentHuggingPriority_forOrientation(
                 REQUIRED,
                 NSLayoutConstraintOrientation::Horizontal,
@@ -531,7 +610,7 @@ impl HubViewController {
                 REQUIRED,
                 NSLayoutConstraintOrientation::Horizontal,
             );
-        self.empty_subtitle_label.setPreferredMaxLayoutWidth(380.0);
+        self.empty_subtitle_label.setPreferredMaxLayoutWidth(360.0);
         self.empty_ai_copy_button.set_hidden(true);
         let weak_model = Rc::downgrade(&self.model);
         self.empty_ai_copy_button
@@ -557,7 +636,7 @@ impl HubViewController {
             14.0,
         );
         self.empty_card.addSubview(&empty_row);
-        empty_row.pin_edges_inset(&self.empty_card, 16.0);
+        empty_row.pin_edges_inset(&self.empty_card, CARD_INSET);
 
         self.peers_card.addSubview(&self.peers_stack);
         self.peers_stack.pin_edges_inset(&self.peers_card, 0.0);
@@ -566,11 +645,11 @@ impl HubViewController {
             mtm,
             &[&devices_header, &self.empty_card, &self.peers_card],
             StackAlignment::Width,
-            9.0,
+            10.0,
         );
         body_stack.addArrangedSubview(&devices_section);
 
-        // 3. Footer Divider & Footer Bar
+        // 3. Settings footer
         let footer_divider = hub_theme::make_divider(mtm, 0.5, 0.0);
         root.addSubview(&footer_divider);
         root.addSubview(&self.footer_bar);
@@ -591,15 +670,15 @@ impl HubViewController {
                 &self.launch_at_login_checkbox,
             ],
             StackAlignment::CenterY,
-            12.0,
+            16.0,
         );
         self.footer_bar.addSubview(&footer_stack);
-        footer_stack.pin_edges_hv(&self.footer_bar, 18.0, 12.0);
+        footer_stack.pin_edges_hv(&self.footer_bar, SIDE_INSET, 12.0);
 
         let c = [
             scroll_view
                 .topAnchor()
-                .constraintEqualToAnchor(&titlebar_container.bottomAnchor()),
+                .constraintEqualToAnchor(&header_band.bottomAnchor()),
             scroll_view
                 .leadingAnchor()
                 .constraintEqualToAnchor(&root.leadingAnchor()),
@@ -721,27 +800,25 @@ impl HubViewController {
             .update(state.share_tab == ShareTab::Tailscale, ts_active);
         self.direct_tab_btn
             .update(state.share_tab == ShareTab::Direct, dn_active);
-        self.titlebar_tabs_container.setHidden(!permissions_ready);
 
         let (text, ready) = status_text(state, &lang);
         set_text(&self.status_label, &text);
         let status_color = if ready {
-            NSColor::systemGreenColor()
+            palette::mint()
+        } else if ts_active || dn_active {
+            palette::amber()
         } else {
-            NSColor::systemOrangeColor()
+            palette::secondary()
         };
-        self.status_label.setTextColor(Some(&*if ready {
-            NSColor::labelColor().colorWithAlphaComponent(0.75)
-        } else {
-            NSColor::systemOrangeColor()
-        }));
+        self.status_label.setTextColor(Some(&status_color));
         self.status_dot
             .set_style(Style::fill(status_color.clone(), 1.0));
-        self.status_pill.set_style(Style::fill(status_color, 0.11));
+        self.status_pill.set_style(Style::fill(status_color, 0.14));
 
-        // Share section
-        set_text(&self.share_title_label, &lang.t("share.title"));
+        // Permissions checklist and share section
+        set_section_title(&self.share_title_label, &lang.t("share.title"));
         self.permissions_banner.view.setHidden(permissions_ready);
+        self.share_section.setHidden(!permissions_ready);
         self.share_card.setHidden(!permissions_ready);
         if !permissions_ready {
             self.permissions_banner.update(state, &lang);
@@ -757,7 +834,7 @@ impl HubViewController {
         }
 
         // Devices section
-        set_text(&self.devices_title_label, &lang.t("devices.title"));
+        set_section_title(&self.devices_title_label, &lang.t("devices.title"));
         let show_spinner = state.discovering && state.peers.is_empty();
         self.devices_spinner.setHidden(!show_spinner);
         // SAFETY: no sender argument is required.
@@ -776,9 +853,11 @@ impl HubViewController {
                 self.clear_peer_rows_if_needed();
                 let show_ai = !is_simple_tailscale_prerequisite(error);
                 self.empty_icon_view.setImage(
-                    hub_theme::symbol_image("wifi.exclamationmark", 22.0, Weight::Regular)
+                    hub_theme::symbol_image("exclamationmark.triangle", 22.0, Weight::Regular)
                         .as_deref(),
                 );
+                self.empty_icon_view
+                    .setContentTintColor(Some(&palette::amber()));
                 set_text(&self.empty_title_label, &lang.t("devices.errorTitle"));
                 set_text(
                     &self.empty_subtitle_label,
@@ -802,9 +881,11 @@ impl HubViewController {
                 self.peers_card.setHidden(true);
                 self.clear_peer_rows_if_needed();
                 self.empty_icon_view.setImage(
-                    hub_theme::symbol_image("laptopcomputer.and.iphone", 22.0, Weight::Regular)
+                    hub_theme::symbol_image("binoculars|magnifyingglass", 22.0, Weight::Regular)
                         .as_deref(),
                 );
+                self.empty_icon_view
+                    .setContentTintColor(Some(&palette::accent()));
                 let title = if state.discovering {
                     lang.t("devices.looking")
                 } else {
@@ -891,7 +972,7 @@ impl HubViewController {
             for (index, peer) in state.peers.iter().enumerate() {
                 if index > 0 {
                     self.peers_stack
-                        .addArrangedSubview(&hub_theme::make_divider(self.mtm, 0.45, 62.0));
+                        .addArrangedSubview(&hub_theme::make_divider(self.mtm, 0.5, 66.0));
                 }
                 let exists = self.peer_rows_by_id.borrow().contains_key(&peer.id);
                 if !exists {

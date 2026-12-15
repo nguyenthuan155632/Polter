@@ -24,13 +24,14 @@ use objc2_quartz_core::{kCACornerCurveContinuous, CAGradientLayer, CATransaction
 
 use crate::components::{hub_theme, PinExt, Weight};
 use crate::layout;
+use crate::palette;
 
 /// Background style of a [`ThemedView`].
 #[derive(Clone, Debug)]
 pub enum Style {
     /// No background.
     None,
-    /// Window background (light: a slightly blue-tinted off-white).
+    /// Window background.
     WindowBackground,
     /// Solid color with separate light and dark alphas.
     Fill {
@@ -46,9 +47,9 @@ pub enum Style {
         /// Card has a shadow.
         has_shadow: bool,
     },
-    /// Orange-tinted warning banner.
+    /// Amber-tinted warning banner.
     WarningBanner,
-    /// Footer bar background.
+    /// Background of the header and footer bands.
     FooterBar,
 }
 
@@ -211,13 +212,11 @@ impl ThemedView {
             if let Some(layer) = self.layer() {
                 match &style {
                     Style::None => {}
-                    Style::WindowBackground | Style::FooterBar => {
-                        let c = if dark {
-                            NSColor::windowBackgroundColor()
-                        } else {
-                            hub_theme::light_window_bg()
-                        };
-                        layer.setBackgroundColor(Some(&cg(&c)));
+                    Style::WindowBackground => {
+                        layer.setBackgroundColor(Some(&cg(&palette::window())));
+                    }
+                    Style::FooterBar => {
+                        layer.setBackgroundColor(Some(&cg(&palette::band())));
                     }
                     Style::Fill {
                         color,
@@ -233,31 +232,24 @@ impl ThemedView {
                         layer.setBackgroundColor(Some(&cg(&c)));
                     }
                     Style::Card { has_shadow } => {
-                        let bg = if dark {
-                            with_alpha(&NSColor::whiteColor(), 0.055)
-                        } else {
-                            NSColor::controlBackgroundColor()
-                        };
-                        layer.setBackgroundColor(Some(&cg(&bg)));
-                        let border = if dark {
-                            with_alpha(&NSColor::whiteColor(), 0.11)
-                        } else {
-                            with_alpha(&NSColor::labelColor(), 0.07)
-                        };
-                        layer.setBorderColor(Some(&cg(&border)));
+                        layer.setBackgroundColor(Some(&cg(&palette::card())));
+                        layer.setBorderColor(Some(&cg(&palette::hairline())));
                         if *has_shadow {
-                            let shadow =
-                                with_alpha(&NSColor::blackColor(), if dark { 0.28 } else { 0.04 });
+                            let shadow = if dark {
+                                with_alpha(&NSColor::blackColor(), 0.32)
+                            } else {
+                                with_alpha(&palette::accent(), 0.10)
+                            };
                             layer.setShadowColor(Some(&cg(&shadow)));
                         }
                     }
                     Style::WarningBanner => {
-                        let orange = NSColor::systemOrangeColor();
+                        let amber = palette::amber();
                         layer.setBackgroundColor(Some(&cg(&with_alpha(
-                            &orange,
-                            if dark { 0.10 } else { 0.065 },
+                            &amber,
+                            if dark { 0.09 } else { 0.08 },
                         ))));
-                        layer.setBorderColor(Some(&cg(&with_alpha(&orange, 0.22))));
+                        layer.setBorderColor(Some(&cg(&with_alpha(&amber, 0.30))));
                         layer.setShadowOpacity(0.0);
                     }
                 }
@@ -272,7 +264,7 @@ impl ThemedView {
 /// What a [`CustomDrawView`] draws.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DrawContent {
-    /// Three signal bars, `active` of them lit (orange when relayed, else green).
+    /// Three signal bars, `active` of them lit (amber when relayed, else mint).
     SignalBars {
         /// Lit bars (0...3).
         active: usize,
@@ -301,8 +293,8 @@ define_class!(
         fn draw_rect(&self, _dirty: NSRect) {
             match self.ivars().content.get() {
                 DrawContent::SignalBars { active, is_relayed } => {
-                    let active_color = if is_relayed { NSColor::systemOrangeColor() } else { NSColor::systemGreenColor() };
-                    let inactive = with_alpha(&NSColor::labelColor(), 0.18);
+                    let active_color = if is_relayed { palette::amber() } else { palette::mint() };
+                    let inactive = palette::hairline();
                     for (idx, rect) in layout::signal_bar_rects().iter().enumerate() {
                         if idx < active { active_color.setFill() } else { inactive.setFill() }
                         let r = NSRect::new(NSPoint::new(rect.0, rect.1), NSSize::new(rect.2, rect.3));
@@ -316,7 +308,7 @@ define_class!(
                     let track = NSBezierPath::bezierPath();
                     track.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle(center, radius, 0.0, 360.0);
                     track.setLineWidth(2.0);
-                    with_alpha(&NSColor::labelColor(), 0.14).setStroke();
+                    palette::hairline().setStroke();
                     track.stroke();
                     let clamped = progress.clamp(0.04, 1.0);
                     let arc = NSBezierPath::bezierPath();
@@ -329,7 +321,7 @@ define_class!(
                     );
                     arc.setLineWidth(2.0);
                     arc.setLineCapStyle(NSLineCapStyle::Round);
-                    NSColor::controlAccentColor().setStroke();
+                    palette::accent().setStroke();
                     arc.stroke();
                 }
             }
@@ -379,11 +371,11 @@ pub enum Tone {
     Accent,
     /// Secondary label color.
     Muted,
-    /// Orange.
+    /// Amber.
     Warning,
-    /// Stronger orange background.
+    /// Stronger amber background.
     WarningStrong,
-    /// Green.
+    /// Mint.
     Success,
 }
 
@@ -391,10 +383,10 @@ impl Tone {
     /// Symbol tint.
     pub fn tint(self) -> Retained<NSColor> {
         match self {
-            Tone::Accent => NSColor::controlAccentColor(),
-            Tone::Muted => NSColor::secondaryLabelColor(),
-            Tone::Warning | Tone::WarningStrong => NSColor::systemOrangeColor(),
-            Tone::Success => NSColor::systemGreenColor(),
+            Tone::Accent => palette::accent(),
+            Tone::Muted => palette::secondary(),
+            Tone::Warning | Tone::WarningStrong => palette::amber(),
+            Tone::Success => palette::mint(),
         }
     }
 
@@ -402,18 +394,18 @@ impl Tone {
     pub fn bg_light_alpha(self) -> f64 {
         match self {
             Tone::Accent => 0.12,
-            Tone::Muted => 0.10,
-            Tone::Warning | Tone::Success => 0.11,
-            Tone::WarningStrong => 0.14,
+            Tone::Muted => 0.12,
+            Tone::Warning | Tone::Success => 0.13,
+            Tone::WarningStrong => 0.18,
         }
     }
 
     /// Background alpha in dark mode.
     pub fn bg_dark_alpha(self) -> f64 {
         match self {
-            Tone::Accent => 0.12,
-            Tone::Muted => 0.10,
-            Tone::Warning | Tone::Success => 0.18,
+            Tone::Accent => 0.16,
+            Tone::Muted => 0.12,
+            Tone::Warning | Tone::Success => 0.16,
             Tone::WarningStrong => 0.22,
         }
     }
@@ -481,11 +473,11 @@ impl IconBadge {
 pub enum Variant {
     /// Accent gradient.
     Primary,
-    /// Green gradient.
+    /// Mint gradient.
     Success,
     /// Neutral bordered.
     Secondary,
-    /// Square neutral icon button.
+    /// Round neutral icon button.
     Icon,
 }
 
@@ -903,9 +895,9 @@ impl HubActionControl {
             .and_then(|w| w.load())
         {
             label.setTextColor(Some(&*if hovering {
-                NSColor::labelColor()
+                palette::text()
             } else {
-                NSColor::secondaryLabelColor()
+                palette::secondary()
             }));
         }
         let fill = self.ivars().hover_fill.borrow().clone();
@@ -956,31 +948,28 @@ impl HubActionControl {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
 
-            let fg = if tinted {
-                NSColor::whiteColor()
+            let fg = if !tinted {
+                palette::text()
+            } else if enabled {
+                palette::on_accent()
             } else {
-                NSColor::labelColor()
+                palette::secondary()
             };
             parts.title_label.setTextColor(Some(&fg));
             parts.leading_icon.setContentTintColor(Some(&fg));
             parts.trailing_icon.setContentTintColor(Some(&fg));
 
             if !enabled && tinted {
-                let muted = if dark {
-                    with_alpha(&NSColor::whiteColor(), 0.28)
-                } else {
-                    with_alpha(&NSColor::labelColor(), 0.22)
-                };
                 parts.gradient.setHidden(true);
-                layer.setBackgroundColor(Some(&cg(&muted)));
-                layer.setBorderColor(Some(&cg(&with_alpha(&NSColor::whiteColor(), 0.14))));
+                layer.setBackgroundColor(Some(&cg(&palette::raised())));
+                layer.setBorderColor(Some(&cg(&palette::hairline())));
                 layer.setShadowOpacity(0.0);
                 self.setAlphaValue(1.0);
             } else if tinted {
                 let tint = if variant == Variant::Success {
-                    hub_theme::success_green()
+                    palette::mint()
                 } else {
-                    NSColor::controlAccentColor()
+                    palette::accent()
                 };
                 let (top, bottom) = layout::modern_gradient_alphas(pressed, hovering);
                 parts.gradient.setHidden(false);
@@ -994,55 +983,32 @@ impl HubActionControl {
                 // SAFETY: CAGradientLayer.colors expects an array of CGColorRef.
                 unsafe { parts.gradient.setColors(Some(&array)) };
                 layer.setBackgroundColor(Some(&cg(&NSColor::clearColor())));
-                layer.setBorderColor(Some(&cg(&with_alpha(&NSColor::whiteColor(), 0.18))));
+                layer.setBorderColor(Some(&cg(&NSColor::clearColor())));
                 layer.setShadowColor(Some(&cg(&with_alpha(
                     &tint,
-                    if hovering { 0.28 } else { 0.18 },
+                    match (dark, hovering) {
+                        (true, true) => 0.42,
+                        (true, false) => 0.28,
+                        (false, true) => 0.34,
+                        (false, false) => 0.22,
+                    },
                 ))));
-                layer.setShadowRadius(if parts.compact { 4.0 } else { 6.0 });
+                layer.setShadowRadius(if parts.compact { 5.0 } else { 8.0 });
                 layer.setShadowOffset(CGSize::new(0.0, -1.0));
                 layer.setShadowOpacity(1.0);
                 self.setAlphaValue(1.0);
             } else {
                 parts.gradient.setHidden(true);
-                if dark {
-                    let a = if pressed {
-                        0.14
-                    } else if hovering {
-                        0.11
-                    } else {
-                        0.08
-                    };
-                    layer.setBackgroundColor(Some(&cg(&with_alpha(&NSColor::whiteColor(), a))));
-                    layer.setBorderColor(Some(&cg(&with_alpha(
-                        &NSColor::whiteColor(),
-                        if hovering { 0.22 } else { 0.14 },
-                    ))));
+                let bg = if pressed {
+                    palette::raised_pressed()
+                } else if hovering {
+                    palette::raised_hover()
                 } else {
-                    let base = NSColor::controlBackgroundColor();
-                    let overlay = if pressed {
-                        0.09
-                    } else if hovering {
-                        0.05
-                    } else {
-                        0.0
-                    };
-                    let blended = if overlay > 0.0 {
-                        base.blendedColorWithFraction_ofColor(overlay, &NSColor::labelColor())
-                            .unwrap_or(base.clone())
-                    } else {
-                        base.clone()
-                    };
-                    layer.setBackgroundColor(Some(&cg(&blended)));
-                    layer.setBorderColor(Some(&cg(&with_alpha(
-                        &NSColor::labelColor(),
-                        if hovering { 0.16 } else { 0.10 },
-                    ))));
-                }
-                layer.setShadowColor(Some(&cg(&with_alpha(&NSColor::blackColor(), 0.04))));
-                layer.setShadowRadius(2.0);
-                layer.setShadowOffset(CGSize::new(0.0, -1.0));
-                layer.setShadowOpacity(1.0);
+                    palette::raised()
+                };
+                layer.setBackgroundColor(Some(&cg(&bg)));
+                layer.setBorderColor(Some(&cg(&palette::hairline())));
+                layer.setShadowOpacity(0.0);
                 self.setAlphaValue(if enabled { 1.0 } else { 0.45 });
             }
             CATransaction::commit();
@@ -1050,7 +1016,7 @@ impl HubActionControl {
     }
 }
 
-/// Rounded push button with gradient, icons and a loading spinner.
+/// Pill-shaped push button with gradient, icons and a loading spinner.
 #[derive(Clone)]
 pub struct ModernButton {
     /// The control.
@@ -1074,9 +1040,13 @@ impl ModernButton {
             if compact { 12.5 } else { 13.0 },
             Weight::Semibold,
             false,
-            &NSColor::whiteColor(),
+            &palette::on_accent(),
             true,
         );
+        title_label.setFont(Some(&hub_theme::rounded_font(
+            if compact { 12.5 } else { 13.0 },
+            Weight::Semibold,
+        )));
         let content_stack = NSStackView::new(mtm);
         let parts = ModernParts {
             variant: Cell::new(variant),
@@ -1107,17 +1077,14 @@ impl ModernButton {
         control.setWantsLayer(true);
         control.setTranslatesAutoresizingMaskIntoConstraints(false);
 
-        let radius = if compact { 8.0 } else { 9.0 };
+        let height = if compact { 28.0 } else { 34.0 };
+        let radius = height / 2.0;
         control.set_focus_ring_corner_radius(radius);
         if let Some(layer) = control.layer() {
             layer.setCornerRadius(radius);
-            // SAFETY: reading an immutable QuartzCore constant.
-            layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
             layer.setBorderWidth(1.0);
             layer.setMasksToBounds(false);
             gradient.setCornerRadius(radius);
-            // SAFETY: reading an immutable QuartzCore constant.
-            gradient.setCornerCurve(unsafe { kCACornerCurveContinuous });
             gradient.setStartPoint(CGPoint::new(0.5, 1.0));
             gradient.setEndPoint(CGPoint::new(0.5, 0.0));
             layer.insertSublayer_atIndex(&gradient, 0);
@@ -1159,7 +1126,6 @@ impl ModernButton {
         );
 
         let h_pad = layout::modern_h_pad(variant == Variant::Icon, compact);
-        let height = if compact { 28.0 } else { 34.0 };
         let hug_leading = content_stack
             .leadingAnchor()
             .constraintEqualToAnchor_constant(&control.leadingAnchor(), h_pad);
@@ -1192,7 +1158,7 @@ impl ModernButton {
                 .constraintEqualToAnchor(&control.centerYAnchor()),
         ];
         let mw = min_width.or(if variant == Variant::Icon {
-            Some(36.0)
+            Some(height)
         } else {
             None
         });
@@ -1304,7 +1270,7 @@ impl ModernButton {
         let font = p
             .title_label
             .font()
-            .unwrap_or_else(|| hub_theme::system_font(size, Weight::Semibold, false));
+            .unwrap_or_else(|| hub_theme::rounded_font(size, Weight::Semibold));
         let max_text = titles
             .iter()
             .map(|t| text_width(t, &font).ceil())

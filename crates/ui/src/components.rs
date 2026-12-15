@@ -14,7 +14,7 @@ use objc2_app_kit::{
     NSUserInterfaceLayoutOrientation, NSView,
 };
 use objc2_core_foundation::CGSize;
-use objc2_foundation::{MainThreadMarker, NSArray, NSEdgeInsets, NSObject, NSString};
+use objc2_foundation::{MainThreadMarker, NSArray, NSObject, NSString};
 use objc2_quartz_core::kCACornerCurveContinuous;
 
 use crate::controls::{
@@ -24,6 +24,7 @@ use crate::controls::{
 use crate::language::AppLanguage;
 use crate::layout::{self, ACTION_PILL_MIN_WIDTH};
 use crate::model::{DesktopPeer, HubState, WakeFeedback};
+use crate::palette;
 
 /// Font weight.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,14 +65,14 @@ pub const DEFAULT_HIGH: NSLayoutPriority = 750.0;
 pub mod hub_theme {
     use super::*;
 
-    /// Success green.
+    /// Color of success states (mint).
     pub fn success_green() -> Retained<NSColor> {
-        NSColor::colorWithSRGBRed_green_blue_alpha(0.11, 0.66, 0.33, 1.0)
+        palette::mint()
     }
 
     /// Light-mode window background.
     pub fn light_window_bg() -> Retained<NSColor> {
-        NSColor::colorWithSRGBRed_green_blue_alpha(250.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0, 1.0)
+        palette::rgb(0xf6f5ff)
     }
 
     /// True when `appearance` best matches Dark Aqua.
@@ -101,6 +102,35 @@ pub mod hub_theme {
         } else {
             objc2_app_kit::NSFont::systemFontOfSize_weight(size, weight.value())
         }
+    }
+
+    /// Rounded system font, used for the product name, headings and buttons.
+    pub fn rounded_font(size: f64, weight: Weight) -> Retained<objc2_app_kit::NSFont> {
+        let base = objc2_app_kit::NSFont::systemFontOfSize_weight(size, weight.value());
+        // SAFETY: reading an immutable AppKit constant.
+        let design = unsafe { objc2_app_kit::NSFontDescriptorSystemDesignRounded };
+        base.fontDescriptor()
+            .fontDescriptorWithDesign(design)
+            .and_then(|d| objc2_app_kit::NSFont::fontWithDescriptor_size(&d, size))
+            .unwrap_or(base)
+    }
+
+    /// System font with monospaced digits, used for ports and addresses.
+    pub fn digits_font(size: f64, weight: Weight) -> Retained<objc2_app_kit::NSFont> {
+        objc2_app_kit::NSFont::monospacedDigitSystemFontOfSize_weight(size, weight.value())
+    }
+
+    /// Single-line label in the rounded font.
+    pub fn heading(
+        mtm: MainThreadMarker,
+        text: &str,
+        size: f64,
+        weight: Weight,
+        color: &NSColor,
+    ) -> Retained<NSTextField> {
+        let label = label(mtm, text, size, weight, color);
+        label.setFont(Some(&rounded_font(size, weight)));
+        label
     }
 
     /// Non-editable label.
@@ -152,7 +182,8 @@ pub mod hub_theme {
         make_label(mtm, text, size, weight, false, color, true)
     }
 
-    /// SF Symbol image at a point size and weight.
+    /// SF Symbol image at a point size and weight. `name` may list alternatives separated by
+    /// `|`; the first one this system has is used.
     pub fn symbol_image(
         name: &str,
         size: f64,
@@ -162,10 +193,12 @@ pub mod hub_theme {
             size,
             weight.value(),
         );
-        let image = objc2_app_kit::NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            &NSString::from_str(name),
-            None,
-        )?;
+        let image = name.split('|').find_map(|candidate| {
+            objc2_app_kit::NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str(candidate),
+                None,
+            )
+        })?;
         image.imageWithSymbolConfiguration(&config)
     }
 
@@ -273,14 +306,8 @@ pub mod hub_theme {
 
     /// 1-pt divider, optionally inset from the leading edge.
     pub fn make_divider(mtm: MainThreadMarker, alpha: f64, leading_inset: f64) -> Retained<NSView> {
-        let line = ThemedView::with_style(
-            mtm,
-            Style::Fill {
-                color: NSColor::labelColor(),
-                light_alpha: alpha * 0.16,
-                dark_alpha: alpha * 0.18,
-            },
-        );
+        let alpha = (alpha * 2.0).clamp(0.0, 1.0);
+        let line = ThemedView::with_style(mtm, Style::fill(palette::hairline(), alpha));
         line.pin_size(None, Some(1.0));
         if leading_inset <= 0.0 {
             return Retained::into_super(line);
@@ -529,11 +556,25 @@ fn set_text(label: &NSTextField, text: &str) {
     label.setStringValue(&NSString::from_str(text));
 }
 
+/// Symbol of a desktop Mac.
+const DESKTOP_SYMBOL: &str = "display";
+/// Symbol of a portable Mac.
+const LAPTOP_SYMBOL: &str = "macbook|laptopcomputer";
+
+/// Symbol for a device type ("desktop", anything else is a laptop).
+pub(crate) fn device_symbol(device_type: &str) -> &'static str {
+    if device_type == "desktop" {
+        DESKTOP_SYMBOL
+    } else {
+        LAPTOP_SYMBOL
+    }
+}
+
 fn set_tooltip(view: &NSView, tip: Option<&str>) {
     view.setToolTip(tip.map(NSString::from_str).as_deref());
 }
 
-/// Segment of the titlebar tab control.
+/// Segment of the share tab control.
 #[derive(Clone)]
 pub struct ShareTabButton {
     /// The control.
@@ -546,14 +587,8 @@ impl ShareTabButton {
     /// Creates a tab segment.
     pub fn new(mtm: MainThreadMarker, title: &str, on_select: Rc<dyn Fn()>) -> ShareTabButton {
         let control = HubActionControl::new(mtm);
-        let dot = hub_theme::make_dot(mtm, 6.0, NSColor::systemGreenColor());
-        let label = hub_theme::label(
-            mtm,
-            title,
-            11.5,
-            Weight::Medium,
-            &NSColor::secondaryLabelColor(),
-        );
+        let dot = hub_theme::make_dot(mtm, 6.0, palette::mint());
+        let label = hub_theme::heading(mtm, title, 12.0, Weight::Medium, &palette::secondary());
         label.setContentHuggingPriority_forOrientation(
             REQUIRED,
             NSLayoutConstraintOrientation::Horizontal,
@@ -568,47 +603,22 @@ impl ShareTabButton {
         control.set_accessibility_role(unsafe { NSAccessibilityRadioButtonRole });
         control.set_accessibility_label_text(Some(title));
         control.set_accessibility_value_int(Some(0));
-        control.set_focus_ring_corner_radius(6.0);
-        if let Some(layer) = control.layer() {
-            layer.setCornerRadius(6.0);
-            // SAFETY: reading an immutable QuartzCore constant.
-            layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
-        }
+        control.set_pill(true);
         control.set_on_click(Some(on_select));
 
-        let stack = hub_theme::hstack(mtm, &[&dot, &label], StackAlignment::CenterY, 5.0);
+        let stack = hub_theme::hstack(mtm, &[&dot, &label], StackAlignment::CenterY, 6.0);
         control.addSubview(&stack);
-        stack.pin_edges_hv(&control, 9.0, 4.0);
+        stack.pin_edges_hv(&control, 12.0, 5.0);
 
         control.set_on_appearance(Some(Rc::new(
             |ctrl: &HubActionControl, dark: bool, _hover: bool| {
                 let Some(layer) = ctrl.layer() else { return };
-                if ctrl.accessibility_value_int() == Some(1) {
-                    let bg = if dark {
-                        with_alpha(&NSColor::whiteColor(), 0.14)
-                    } else {
-                        NSColor::controlBackgroundColor()
-                    };
-                    layer.setBackgroundColor(Some(&cg(&bg)));
-                    layer.setBorderWidth(if dark { 0.75 } else { 0.0 });
-                    let border = if dark {
-                        with_alpha(&NSColor::whiteColor(), 0.10)
-                    } else {
-                        NSColor::clearColor()
-                    };
-                    layer.setBorderColor(Some(&cg(&border)));
-                    layer.setShadowColor(Some(&cg(&with_alpha(
-                        &NSColor::blackColor(),
-                        if dark { 0.25 } else { 0.08 },
-                    ))));
-                    layer.setShadowRadius(1.5);
-                    layer.setShadowOffset(CGSize::new(0.0, -0.5));
-                    layer.setShadowOpacity(1.0);
+                let bg = if ctrl.accessibility_value_int() == Some(1) {
+                    with_alpha(&palette::accent(), if dark { 0.26 } else { 0.16 })
                 } else {
-                    layer.setBackgroundColor(Some(&cg(&NSColor::clearColor())));
-                    layer.setBorderWidth(0.0);
-                    layer.setShadowOpacity(0.0);
-                }
+                    NSColor::clearColor()
+                };
+                layer.setBackgroundColor(Some(&cg(&bg)));
             },
         )));
         ShareTabButton {
@@ -618,28 +628,27 @@ impl ShareTabButton {
         }
     }
 
-    /// Updates selection and the green "active" dot.
+    /// Updates selection and the mint "active" dot.
     pub fn update(&self, selected: bool, active: bool) {
         self.control
             .set_accessibility_value_int(Some(if selected { 1 } else { 0 }));
-        self.label.setFont(Some(&hub_theme::system_font(
-            11.5,
+        self.label.setFont(Some(&hub_theme::rounded_font(
+            12.0,
             if selected {
                 Weight::Semibold
             } else {
                 Weight::Medium
             },
-            false,
         )));
         self.label.setTextColor(Some(&*if selected {
-            NSColor::labelColor()
+            palette::text()
         } else {
-            NSColor::secondaryLabelColor()
+            palette::secondary()
         }));
         let dot_color = if active {
-            NSColor::systemGreenColor()
+            palette::mint()
         } else {
-            with_alpha(&NSColor::secondaryLabelColor(), 0.35)
+            palette::faint()
         };
         self.dot.set_style(Style::fill(dot_color, 1.0));
         self.control.refresh_appearance();
@@ -648,28 +657,29 @@ impl ShareTabButton {
 
 struct PermissionRow {
     view: Retained<NSView>,
-    icon_name: String,
-    badge: IconBadge,
+    state_icon: Retained<NSImageView>,
     title_label: Retained<NSTextField>,
     subtitle_label: Retained<NSTextField>,
-    granted_stack: Retained<NSStackView>,
     granted_text: Retained<NSTextField>,
     grant_button: ModernButton,
 }
 
 impl PermissionRow {
-    fn new(mtm: MainThreadMarker, icon: &str, on_grant: Rc<dyn Fn()>) -> PermissionRow {
-        let badge = IconBadge::new(mtm, 28.0, 8.0, icon, 12.5, Weight::Semibold, Tone::Warning);
-        let title_label = hub_theme::label(mtm, "", 13.0, Weight::Semibold, &NSColor::labelColor());
-        let subtitle_label = hub_theme::label(
-            mtm,
-            "",
-            11.5,
-            Weight::Regular,
-            &NSColor::secondaryLabelColor(),
+    fn new(mtm: MainThreadMarker, on_grant: Rc<dyn Fn()>) -> PermissionRow {
+        let state_icon =
+            hub_theme::make_symbol_view(mtm, "circle", 16.0, Weight::Medium, &palette::amber());
+        state_icon.setContentHuggingPriority_forOrientation(
+            REQUIRED,
+            NSLayoutConstraintOrientation::Horizontal,
         );
-        let granted_text =
-            hub_theme::label(mtm, "", 12.0, Weight::Medium, &NSColor::systemGreenColor());
+        state_icon.setContentCompressionResistancePriority_forOrientation(
+            REQUIRED,
+            NSLayoutConstraintOrientation::Horizontal,
+        );
+        let title_label = hub_theme::label(mtm, "", 13.0, Weight::Semibold, &palette::text());
+        let subtitle_label =
+            hub_theme::label(mtm, "", 11.5, Weight::Regular, &palette::secondary());
+        let granted_text = hub_theme::heading(mtm, "", 12.0, Weight::Semibold, &palette::mint());
         let grant_button = ModernButton::new(
             mtm,
             Variant::Primary,
@@ -679,13 +689,6 @@ impl PermissionRow {
             None,
             None,
         );
-        let granted_icon = hub_theme::make_symbol_view(
-            mtm,
-            "checkmark.circle.fill",
-            12.0,
-            Weight::Regular,
-            &NSColor::systemGreenColor(),
-        );
         granted_text.setContentHuggingPriority_forOrientation(
             REQUIRED,
             NSLayoutConstraintOrientation::Horizontal,
@@ -694,18 +697,6 @@ impl PermissionRow {
             REQUIRED,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        let granted_stack = hub_theme::hstack(
-            mtm,
-            &[&granted_icon, &granted_text],
-            StackAlignment::CenterY,
-            4.0,
-        );
-        granted_stack.setEdgeInsets(NSEdgeInsets {
-            top: 0.0,
-            left: 6.0,
-            bottom: 0.0,
-            right: 6.0,
-        });
 
         let view = NSView::new(mtm);
         view.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -723,30 +714,31 @@ impl PermissionRow {
             mtm,
             &[&title_label, &subtitle_label],
             StackAlignment::Leading,
-            1.5,
+            1.0,
         );
         let spacer = hub_theme::make_spacer(mtm, 8.0, 1.0);
         let row = hub_theme::hstack(
             mtm,
             &[
-                &badge.view,
+                &state_icon,
                 &text_stack,
                 &spacer,
-                &granted_stack,
+                &granted_text,
                 &grant_button.control,
             ],
             StackAlignment::CenterY,
-            11.0,
+            10.0,
         );
         view.addSubview(&row);
-        row.pin_edges_hv(&view, 11.0, 9.0);
+        row.pin_edges_hv(&view, 0.0, 9.0);
+        view.heightAnchor()
+            .constraintGreaterThanOrEqualToConstant(46.0)
+            .setActive(true);
         PermissionRow {
             view,
-            icon_name: icon.to_string(),
-            badge,
+            state_icon,
             title_label,
             subtitle_label,
-            granted_stack,
             granted_text,
             grant_button,
         }
@@ -761,23 +753,28 @@ impl PermissionRow {
         granted_label: &str,
         grant_label: &str,
     ) {
-        self.badge.configure(
-            if granted {
-                "checkmark"
-            } else {
-                &self.icon_name
-            },
-            if granted {
-                Tone::Success
-            } else {
-                Tone::Warning
-            },
+        self.state_icon.setImage(
+            hub_theme::symbol_image(
+                if granted {
+                    "checkmark.circle.fill"
+                } else {
+                    "circle"
+                },
+                16.0,
+                Weight::Medium,
+            )
+            .as_deref(),
         );
+        self.state_icon.setContentTintColor(Some(&*if granted {
+            palette::mint()
+        } else {
+            palette::amber()
+        }));
         set_text(&self.title_label, title);
         self.title_label.setTextColor(Some(&*if granted {
-            NSColor::secondaryLabelColor()
+            palette::secondary()
         } else {
-            NSColor::labelColor()
+            palette::text()
         }));
         set_text(&self.subtitle_label, subtitle);
         set_text(&self.granted_text, granted_label);
@@ -787,12 +784,12 @@ impl PermissionRow {
             Variant::Secondary
         });
         self.grant_button.configure(grant_label, None, None);
-        self.granted_stack.setHidden(!granted);
+        self.granted_text.setHidden(!granted);
         self.grant_button.set_hidden(granted);
     }
 }
 
-/// Card asking for Screen Recording and Accessibility.
+/// Checklist asking for Screen Recording and Accessibility.
 pub struct PermissionsBanner {
     /// The banner view.
     pub view: Retained<ThemedView>,
@@ -807,49 +804,47 @@ impl PermissionsBanner {
         mtm: MainThreadMarker,
         on_request_permission: Rc<dyn Fn(&str)>,
     ) -> PermissionsBanner {
-        let view = hub_theme::make_card(mtm, true, 14.0, false);
-        let header_title =
-            hub_theme::label(mtm, "", 13.5, Weight::Semibold, &NSColor::labelColor());
-        let header_badge = IconBadge::new(
+        let view = hub_theme::make_card(mtm, true, 16.0, false);
+        let header_title = hub_theme::heading(mtm, "", 14.0, Weight::Semibold, &palette::text());
+        let header_icon = hub_theme::make_symbol_view(
             mtm,
-            22.0,
-            6.5,
-            "hand.raised.fill",
-            11.0,
+            "lock.shield.fill",
+            15.0,
             Weight::Semibold,
-            Tone::WarningStrong,
+            &palette::amber(),
+        );
+        header_icon.setContentHuggingPriority_forOrientation(
+            REQUIRED,
+            NSLayoutConstraintOrientation::Horizontal,
         );
         let req = on_request_permission.clone();
-        let screen_row = PermissionRow::new(mtm, "record.circle", Rc::new(move || req("screen")));
+        let screen_row = PermissionRow::new(mtm, Rc::new(move || req("screen")));
         let req = on_request_permission;
-        let access_row =
-            PermissionRow::new(mtm, "cursorarrow.click.2", Rc::new(move || req("control")));
+        let access_row = PermissionRow::new(mtm, Rc::new(move || req("control")));
 
         let header_row = hub_theme::hstack(
             mtm,
-            &[&header_badge.view, &header_title],
+            &[&header_icon, &header_title],
             StackAlignment::CenterY,
             8.0,
         );
-        let inner_card = hub_theme::make_card(mtm, false, 11.0, false);
-        let divider = hub_theme::make_divider(mtm, 0.45, 48.0);
+        let header_divider = hub_theme::make_divider(mtm, 0.5, 0.0);
+        let divider = hub_theme::make_divider(mtm, 0.5, 26.0);
         let rows_stack = hub_theme::vstack(
             mtm,
             &[&screen_row.view, &divider, &access_row.view],
             StackAlignment::Width,
             0.0,
         );
-        inner_card.addSubview(&rows_stack);
-        rows_stack.pin_edges_inset(&inner_card, 0.0);
-
         let main_stack = hub_theme::vstack(
             mtm,
-            &[&header_row, &inner_card],
+            &[&header_row, &header_divider, &rows_stack],
             StackAlignment::Width,
-            11.0,
+            10.0,
         );
+        main_stack.setCustomSpacing_afterView(2.0, &header_divider);
         view.addSubview(&main_stack);
-        main_stack.pin_edges_inset(&view, 14.0);
+        main_stack.pin_edges(&view, 14.0, 18.0, 6.0, 18.0);
         PermissionsBanner {
             view,
             header_title,
@@ -885,7 +880,7 @@ impl PermissionsBanner {
 pub enum SubtitleMode {
     /// Dot + status text.
     Status,
-    /// Orange relay bars + "DERP" + help icon.
+    /// Amber relay bars + "DERP" + help icon.
     Relay,
     /// Signal bars + latency.
     Direct,
@@ -1033,9 +1028,9 @@ impl PeerRow {
         });
         let badge = IconBadge::new(
             mtm,
-            34.0,
-            9.0,
-            "laptopcomputer",
+            36.0,
+            18.0,
+            LAPTOP_SYMBOL,
             15.0,
             Weight::Medium,
             if peer.available {
@@ -1044,21 +1039,10 @@ impl PeerRow {
                 Tone::Muted
             },
         );
-        let name_label = hub_theme::label(
-            mtm,
-            &peer.name,
-            14.0,
-            Weight::Semibold,
-            &NSColor::labelColor(),
-        );
-        let status_dot = hub_theme::make_dot(mtm, 6.0, NSColor::systemBlueColor());
-        let status_label = hub_theme::label(
-            mtm,
-            "",
-            12.0,
-            Weight::Regular,
-            &NSColor::secondaryLabelColor(),
-        );
+        let name_label =
+            hub_theme::label(mtm, &peer.name, 14.0, Weight::Semibold, &palette::text());
+        let status_dot = hub_theme::make_dot(mtm, 6.0, palette::accent());
+        let status_label = hub_theme::label(mtm, "", 12.0, Weight::Regular, &palette::secondary());
         let status_subtitle_stack = hub_theme::hstack(
             mtm,
             &[&status_dot, &status_label],
@@ -1067,19 +1051,13 @@ impl PeerRow {
         );
 
         let relay_bars = make_signal_bars_view(mtm, true, peer.latency_ms);
-        let relay_label = hub_theme::label(
-            mtm,
-            "DERP",
-            12.0,
-            Weight::Regular,
-            &NSColor::systemOrangeColor(),
-        );
+        let relay_label = hub_theme::label(mtm, "DERP", 12.0, Weight::Regular, &palette::amber());
         let q_icon = hub_theme::make_symbol_view(
             mtm,
-            "questionmark.circle",
+            "info.circle",
             11.0,
             Weight::Medium,
-            &with_alpha(&NSColor::systemOrangeColor(), 0.85),
+            &palette::amber(),
         );
         q_icon.setContentHuggingPriority_forOrientation(
             REQUIRED,
@@ -1104,13 +1082,7 @@ impl PeerRow {
         relay_stack.pin_edges_inset(&relay_subtitle_button, 0.0);
 
         let direct_bars = make_signal_bars_view(mtm, false, peer.latency_ms);
-        let direct_label = hub_theme::label(
-            mtm,
-            "",
-            12.0,
-            Weight::Regular,
-            &NSColor::secondaryLabelColor(),
-        );
+        let direct_label = hub_theme::label(mtm, "", 12.0, Weight::Regular, &palette::secondary());
         let direct_subtitle_stack = hub_theme::hstack(
             mtm,
             &[&direct_bars, &direct_label],
@@ -1199,7 +1171,7 @@ impl PeerRow {
             12.0,
         );
         view.addSubview(&row);
-        row.pin_edges_hv(&view, 16.0, 10.0);
+        row.pin_edges_hv(&view, 18.0, 12.0);
 
         let this = PeerRow {
             view,
@@ -1239,11 +1211,7 @@ impl PeerRow {
         let sub = peer_subtitle(peer, rs.incoming, lang, SystemTime::now());
 
         self.badge.configure(
-            if peer.device_type.as_deref() == Some("desktop") {
-                "desktopcomputer"
-            } else {
-                "laptopcomputer"
-            },
+            device_symbol(peer.device_type.as_deref().unwrap_or("")),
             if peer.available {
                 Tone::Accent
             } else {
@@ -1261,17 +1229,15 @@ impl PeerRow {
         let mode;
         let mut status_tooltip: Option<String> = None;
         if rs.copied_url {
-            self.status_dot
-                .set_style(Style::fill(hub_theme::success_green(), 1.0));
-            self.status_label
-                .setTextColor(Some(&hub_theme::success_green()));
+            self.status_dot.set_style(Style::fill(palette::mint(), 1.0));
+            self.status_label.setTextColor(Some(&palette::mint()));
             set_text(&self.status_label, &lang.t("share.copied"));
             mode = SubtitleMode::Status;
         } else if let (false, Some(fb)) = (peer.available, &rs.wake_feedback) {
             let color = if fb.is_error {
-                NSColor::systemOrangeColor()
+                palette::amber()
             } else {
-                hub_theme::success_green()
+                palette::mint()
             };
             self.status_dot.set_style(Style::fill(color.clone(), 1.0));
             self.status_label.setTextColor(Some(&color));
@@ -1280,13 +1246,12 @@ impl PeerRow {
             mode = SubtitleMode::Status;
         } else if rs.incoming || !peer.available {
             let dot = if rs.incoming {
-                NSColor::systemBlueColor()
+                palette::accent()
             } else {
-                with_alpha(&NSColor::secondaryLabelColor(), 0.45)
+                palette::faint()
             };
             self.status_dot.set_style(Style::fill(dot, 1.0));
-            self.status_label
-                .setTextColor(Some(&NSColor::secondaryLabelColor()));
+            self.status_label.setTextColor(Some(&palette::secondary()));
             set_text(&self.status_label, &sub.base);
             mode = SubtitleMode::Status;
         } else if sub.is_relayed {
@@ -1304,9 +1269,9 @@ impl PeerRow {
                 is_relayed: false,
             });
             self.direct_label.setTextColor(Some(&*if sub.is_viewing {
-                hub_theme::success_green()
+                palette::mint()
             } else {
-                NSColor::secondaryLabelColor()
+                palette::secondary()
             }));
             set_text(&self.direct_label, &sub.base);
             mode = SubtitleMode::Direct;

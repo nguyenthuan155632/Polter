@@ -1,20 +1,32 @@
 //! Opens the hub window with sample data and a fake host.
 //!
 //! `cargo run --example preview [-- --lang ja] [-- --ui-smoke] [-- --ui-fuzz --seed N --steps N]`
+//!
+//! `cargo run --example preview -- --offscreen out.png [--light] [--direct] [--needs-permission]
+//! [--no-devices]`
+//! renders the window content to a PNG at 2x without putting a window on screen.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
 use objc2::rc::Retained;
-use objc2::MainThreadOnly;
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuItem};
-use objc2_foundation::{MainThreadMarker, NSString};
+use objc2::{AllocAnyThread, MainThreadOnly};
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceCustomization, NSApplication, NSApplicationActivationPolicy,
+    NSBackingStoreType, NSBitmapImageRep, NSMenu, NSMenuItem, NSWindow, NSWindowButton,
+    NSWindowStyleMask, NSWindowTitleVisibility,
+};
+use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+use polter_ui::layout::{
+    traffic_light_y, MAX_MANUAL_HEIGHT, MIN_HEIGHT, TRAFFIC_LIGHT_X, WINDOW_WIDTH,
+};
 use polter_ui::model::DEFAULT_DIRECT_PORT;
 use polter_ui::ui_test_harness::{self, make_ifaces, make_peers, UiTestHost};
 use polter_ui::{
     AppLanguage, DesktopPeer, DirectChange, DirectConfig, Done, HostSnapshot, HubBackend,
-    HubViewModel, LanInterface, MainScheduler, MainWindowController, QrMatrix, Scheduler,
+    HubViewController, HubViewModel, LanInterface, MainScheduler, MainWindowController, QrMatrix,
+    Scheduler, ShareTab,
 };
 
 struct FakeHost {
@@ -24,6 +36,7 @@ struct FakeHost {
     login: Cell<bool>,
     share_tab: RefCell<Option<String>>,
     controlled: Vec<String>,
+    permissions: bool,
 }
 
 impl FakeHost {
@@ -77,15 +90,15 @@ fn sample_matrix(text: &str) -> QrMatrix {
 impl HubBackend for FakeHost {
     fn snapshot(&self) -> HostSnapshot {
         HostSnapshot {
-            device_name: "Preview Mac".into(),
+            device_name: "Studio Mac".into(),
             remote_url: Some(format!(
-                "https://preview-mac.tail1234.ts.net:{}",
+                "https://studio-mac.example.ts.net:{}",
                 polter_brand::DEFAULT_PORT
             )),
             network_error: None,
             display_error: None,
-            screen_recording: true,
-            accessibility: true,
+            screen_recording: self.permissions,
+            accessibility: self.permissions,
             launch_at_login: self.login.get(),
             lock_screen_access: self.lock_screen.get(),
             connections: 1,
@@ -257,6 +270,163 @@ fn snapshot(controller: &MainWindowController, path: &str) {
     }
 }
 
+/// Sample devices of the offscreen rendering.
+fn offscreen_peers() -> Vec<DesktopPeer> {
+    vec![
+        DesktopPeer {
+            id: "o1".into(),
+            name: "Loft iMac".into(),
+            available: true,
+            latency_ms: Some(12),
+            network_path: Some("direct".into()),
+            device_type: Some("desktop".into()),
+            ..Default::default()
+        },
+        DesktopPeer {
+            id: "o2".into(),
+            name: "Travel MacBook".into(),
+            available: true,
+            latency_ms: Some(95),
+            network_path: Some("relay:fra".into()),
+            viewing: true,
+            device_type: Some("laptop".into()),
+            ..Default::default()
+        },
+        DesktopPeer {
+            id: "o3".into(),
+            name: "Garage Mini".into(),
+            available: false,
+            device_type: Some("desktop".into()),
+            lan: vec![LanInterface {
+                name: "en0".into(),
+                mac: "AA:BB:CC:DD:EE:FF".into(),
+                ip: "192.0.2.50".into(),
+                broadcast: "192.0.2.255".into(),
+                subnet: "192.0.2.0/24".into(),
+            }],
+            last_seen: std::time::SystemTime::now().checked_sub(Duration::from_secs(7200)),
+            ..Default::default()
+        },
+    ]
+}
+
+/// Renders the hub into a PNG at 2x through a window that is never ordered on screen.
+fn render_offscreen(mtm: MainThreadMarker, model: Rc<HubViewModel>, path: &str, args: &[String]) {
+    if !args.iter().any(|a| a == "--no-devices") {
+        model.set_peers(offscreen_peers());
+    }
+    if args.iter().any(|a| a == "--direct") {
+        model.set_share_tab(ShareTab::Direct);
+    }
+    let vc = HubViewController::new(mtm, model, None);
+    let style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable
+        | NSWindowStyleMask::FullSizeContentView;
+    let rect = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(WINDOW_WIDTH, MIN_HEIGHT),
+    );
+    // SAFETY: NSWindow's designated initializer; the window stays owned by this function and
+    // is never ordered in.
+    let win = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            rect,
+            style,
+            NSBackingStoreType::Buffered,
+            true,
+        )
+    };
+    // SAFETY: the window is released by its `Retained` owner only.
+    unsafe { win.setReleasedWhenClosed(false) };
+    // SAFETY: reading immutable AppKit constants.
+    let name = unsafe {
+        if args.iter().any(|a| a == "--light") {
+            objc2_app_kit::NSAppearanceNameAqua
+        } else {
+            objc2_app_kit::NSAppearanceNameDarkAqua
+        }
+    };
+    win.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
+    win.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    win.setTitlebarAppearsTransparent(true);
+    win.setContentViewController(Some(&vc.controller));
+    win.setContentSize(NSSize::new(WINDOW_WIDTH, MIN_HEIGHT));
+    let height = vc
+        .natural_content_height()
+        .ceil()
+        .clamp(MIN_HEIGHT, MAX_MANUAL_HEIGHT);
+    win.setContentSize(NSSize::new(WINDOW_WIDTH, height));
+    // SAFETY: no arguments, no return value.
+    let _: () = unsafe { objc2::msg_send![&*win, layoutIfNeeded] };
+    for (kind, x) in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ]
+    .into_iter()
+    .zip(TRAFFIC_LIGHT_X)
+    {
+        let Some(button) = win.standardWindowButton(kind) else {
+            continue;
+        };
+        // SAFETY: reading the superview of a live view on the main thread.
+        let Some(parent) = (unsafe { button.superview() }) else {
+            continue;
+        };
+        let y = traffic_light_y(
+            parent.isFlipped(),
+            parent.bounds().size.height,
+            button.frame().size.height,
+        );
+        button.setFrameOrigin(NSPoint::new(x, y));
+    }
+    let Some(content) = win.contentView() else {
+        return;
+    };
+    // SAFETY: the content view is attached to the window's frame view.
+    let Some(frame_view) = (unsafe { content.superview() }) else {
+        return;
+    };
+    let bounds = frame_view.bounds();
+    let (w, h) = (bounds.size.width, bounds.size.height);
+    // SAFETY: null planes let AppKit allocate the pixel buffer; the format is 8-bit RGBA.
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            (w * 2.0) as isize,
+            (h * 2.0) as isize,
+            8,
+            4,
+            true,
+            false,
+            objc2_app_kit::NSCalibratedRGBColorSpace,
+            0,
+            0,
+        )
+    };
+    let Some(rep) = rep else {
+        eprintln!("[preview] no bitmap");
+        return;
+    };
+    rep.setSize(NSSize::new(w, h));
+    frame_view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+    let props = objc2_foundation::NSDictionary::new();
+    // SAFETY: an empty property dictionary is valid for PNG output.
+    let data = unsafe {
+        rep.representationUsingType_properties(objc2_app_kit::NSBitmapImageFileType::PNG, &props)
+    };
+    match data {
+        Some(data) if data.writeToFile_atomically(&NSString::from_str(path), true) => {
+            eprintln!("[preview] wrote {path} ({w}x{h} pt)");
+        }
+        _ => eprintln!("[preview] could not write {path}"),
+    }
+}
+
 fn main() {
     let Some(mtm) = MainThreadMarker::new() else {
         eprintln!("preview must run on the main thread");
@@ -268,8 +438,16 @@ fn main() {
             AppLanguage::shared().set_override_code(Some(code));
         }
     }
+    let offscreen = args
+        .iter()
+        .position(|a| a == "--offscreen")
+        .and_then(|i| args.get(i + 1).cloned());
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    app.setActivationPolicy(if offscreen.is_some() {
+        NSApplicationActivationPolicy::Prohibited
+    } else {
+        NSApplicationActivationPolicy::Regular
+    });
 
     let scheduler = MainScheduler::new(mtm);
     let backend = Rc::new(FakeHost {
@@ -283,8 +461,13 @@ fn main() {
         login: Cell::new(true),
         share_tab: RefCell::new(None),
         controlled: vec!["p4".into()],
+        permissions: !args.iter().any(|a| a == "--needs-permission"),
     });
     let model = HubViewModel::new(backend, Rc::new(scheduler));
+    if let Some(path) = offscreen {
+        render_offscreen(mtm, model, &path, &args);
+        return;
+    }
     let controller = MainWindowController::new(mtm, model);
     let host = Rc::new(PreviewHost {
         mtm,
@@ -312,7 +495,7 @@ fn main() {
                         }
                     }
                     if tab {
-                        c.model.set_share_tab(polter_ui::ShareTab::Direct);
+                        c.model.set_share_tab(ShareTab::Direct);
                     }
                 }),
             );

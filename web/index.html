@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
     <meta name="color-scheme" content="dark" />
-    <meta name="theme-color" content="#09090b" />
+    <meta name="theme-color" content="#0b0c14" />
     <title>Polter</title>
     <link rel="manifest" href="/manifest.webmanifest" />
     <meta name="mobile-web-app-capable" content="yes" />
@@ -166,25 +166,28 @@
       </div>
       <button id="pad-keyboard-button" class="touch-ui-only" type="button" aria-label="Keyboard" data-i18n-aria="toolbar.keyboard" hidden>
         <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="1.5" y="3.5" width="13" height="9" rx="1.5" />
-          <path d="M4.25 6.5h.5M7 6.5h.5M9.75 6.5h.5M11.75 6.5h.5M5 9.5h6" />
+          <rect x="1.5" y="3.75" width="13" height="8.5" rx="2.5" />
+          <path d="M4.5 6.75h.01M6.85 6.75h.01M9.15 6.75h.01M11.5 6.75h.01M5.75 9.5h4.5" />
         </svg>
       </button>
       <div id="key-strip" class="touch-ui-only" role="toolbar" aria-label="Special keys" data-i18n-aria="keys.special" hidden></div>
       <div id="connect-overlay" role="status">
         <div class="connect-card">
           <div class="connect-brand">
-            <img src="/assets/polter-icon.svg" alt="" width="24" height="24" />
-            <span>Polter</span>
+            <img src="/assets/polter-icon.svg" alt="" width="64" height="64" />
+            <span class="connect-name">Polter</span>
+            <span class="connect-tagline" data-i18n="conn.tagline">Your desktop, from anywhere.</span>
           </div>
-          <div class="connect-badge" aria-hidden="true">
-            <div class="spinner"></div>
-            <svg class="connect-alert-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="10" cy="10" r="7.5" />
-              <path d="M10 6.5v4.2M10 13.5h.01" />
-            </svg>
+          <div class="connect-status">
+            <div class="connect-badge" aria-hidden="true">
+              <div class="spinner"></div>
+              <svg class="connect-alert-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10 3.25 17.25 16H2.75L10 3.25Z" />
+                <path d="M10 8.5v3.25M10 13.9h.01" />
+              </svg>
+            </div>
+            <div id="connect-title" data-i18n="conn.connecting">Connecting to your desktop…</div>
           </div>
-          <div id="connect-title" data-i18n="conn.connecting">Connecting to your desktop…</div>
           <div id="connect-detail" class="connect-sub" hidden></div>
           <form id="token-form" class="token-form" hidden>
             <input
@@ -211,70 +214,74 @@
         </div>
       </div>
       <nav id="control-bar" aria-label="Desktop controls" data-i18n-aria="toolbar.aria">
-        <button id="pin-button" class="icon-only" aria-pressed="false" aria-label="Pin toolbar" data-i18n-aria="toolbar.pin" title="Pin toolbar (keep visible)" data-i18n-title="toolbar.pinTitle">
-          <svg class="icon pin-glyph" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M5.5 2.75h5l-.75 4 1.75 2H4.5l1.75-2-.75-4Z" />
-            <path d="M8 8.75v4.5" />
+        <span class="bar-brand" aria-hidden="true">
+          <svg viewBox="0 0 16 16" fill="currentColor">
+            <path fill-rule="evenodd" d="M8 1.5c-3.1 0-5.25 2.35-5.25 5.5v6.1c0 .8.95 1.2 1.52.65l.5-.48a.9.9 0 0 1 1.24 0l.62.6a.9.9 0 0 0 1.24 0l.13-.12 .13.12a.9.9 0 0 0 1.24 0l.62-.6a.9.9 0 0 1 1.24 0l.5.48c.57.55 1.52.15 1.52-.65V7c0-3.15-2.15-5.5-5.25-5.5ZM6.2 6.1a.95 1.15 0 1 0 0 2.3.95 1.15 0 0 0 0-2.3Zm3.6 0a.95 1.15 0 1 0 0 2.3.95 1.15 0 0 0 0-2.3Z" />
           </svg>
-        </button>
+        </span>
+        <span class="bar-divider" aria-hidden="true"></span>
         <button id="display-button" aria-haspopup="dialog" aria-expanded="false">
           <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="1.75" y="2.5" width="12.5" height="8.5" rx="1.5" />
-            <path d="M5.5 13.75h5M8 11v2.75" />
+            <rect x="1.75" y="2.75" width="12.5" height="8" rx="2.25" />
+            <path d="M5.75 13.5c1.45-.6 3.05-.6 4.5 0" />
           </svg>
           <span class="bar-label" data-i18n="toolbar.display">Display</span>
           <span class="bar-dot" id="display-mismatch-dot" hidden aria-hidden="true"></span>
         </button>
         <button id="stream-button" aria-haspopup="dialog" aria-expanded="false">
           <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M2.5 4.5h7m2.5 0h1.5M2.5 11.5h1.5m2.5 0h7" />
-            <circle cx="10.75" cy="4.5" r="1.5" />
-            <circle cx="5.25" cy="11.5" r="1.5" />
+            <path d="M2.75 12.75v-2M6.25 12.75v-5M9.75 12.75v-7.5M13.25 12.75v-9.5" />
           </svg>
           <span class="bar-label" data-i18n="toolbar.stream">Stream</span>
         </button>
+        <span class="bar-divider" aria-hidden="true"></span>
         <button id="sound-button" aria-pressed="true">
           <svg class="icon icon-off" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M8 3.25 4.75 6H2.5v4h2.25L8 12.75V3.25Z" />
-            <path d="m11 6 3 4m0-4-3 4" />
+            <path d="M2.25 6.75v2.5a.5.5 0 0 0 .5.5H5l2.7 2.3a.5.5 0 0 0 .8-.4v-7.3a.5.5 0 0 0-.8-.4L5 6.25H2.75a.5.5 0 0 0-.5.5Z" />
+            <path d="m11 6.25 3.25 3.5m0-3.5L11 9.75" />
           </svg>
           <svg class="icon icon-on" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M8 3.25 4.75 6H2.5v4h2.25L8 12.75V3.25Z" />
-            <path d="M10.75 5.75a3.2 3.2 0 0 1 0 4.5M12.75 4a5.7 5.7 0 0 1 0 8" />
+            <path d="M2.25 6.75v2.5a.5.5 0 0 0 .5.5H5l2.7 2.3a.5.5 0 0 0 .8-.4v-7.3a.5.5 0 0 0-.8-.4L5 6.25H2.75a.5.5 0 0 0-.5.5Z" />
+            <path d="M11 6a2.9 2.9 0 0 1 0 4M12.9 4.1a5.6 5.6 0 0 1 0 7.8" />
           </svg>
           <span class="bar-label" data-i18n="toolbar.sound">Sound</span>
         </button>
         <button id="mouse-button" class="touch-ui-only" aria-pressed="false" aria-label="Toggle mouse buttons" data-i18n-aria="toolbar.mouseAria">
           <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="4" y="2" width="8" height="12" rx="4" />
-            <path d="M8 2v4.25" />
+            <rect x="4.25" y="1.75" width="7.5" height="12.5" rx="3.75" />
+            <path d="M8 4.5v2.25" />
           </svg>
           <span class="bar-label" data-i18n="toolbar.mouse">Mouse</span>
         </button>
         <button id="keyboard-button" class="touch-ui-only" aria-haspopup="dialog" aria-expanded="false">
           <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="1.5" y="3.5" width="13" height="9" rx="1.5" />
-            <path d="M4.25 6.5h.5m2.25 0h.5m2.25 0h.5m2 0h.5M4.25 9.5h7.5" />
+            <rect x="1.5" y="3.75" width="13" height="8.5" rx="2.5" />
+          <path d="M4.5 6.75h.01M6.85 6.75h.01M9.15 6.75h.01M11.5 6.75h.01M5.75 9.5h4.5" />
           </svg>
           <span class="bar-label" data-i18n="toolbar.keys">Keys</span>
         </button>
         <button id="update-button" class="icon-only" hidden aria-haspopup="dialog" aria-expanded="false" aria-label="Update host" data-i18n-aria="update.buttonAria" title="Update host" data-i18n-title="update.buttonAria">
           <svg class="icon update-glyph-idle" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="8" cy="8" r="6" />
-            <path d="M8 10.5V5.5M5.75 7.75 8 5.5l2.25 2.25" />
+            <path d="M8 2.25v7.5M4.75 6.75 8 10l3.25-3.25M3 13.25h10" />
           </svg>
           <svg class="icon update-glyph-progress" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <circle class="progress-ring-track" cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.6" />
-            <circle class="progress-ring-fill" cx="8" cy="8" r="6" stroke="#60a5fa" stroke-width="1.8" stroke-linecap="round" pathLength="100" />
+            <circle class="progress-ring-fill" cx="8" cy="8" r="6" stroke="#9d8cff" stroke-width="1.8" stroke-linecap="round" pathLength="100" />
           </svg>
         </button>
         <span class="bar-divider" aria-hidden="true"></span>
+        <button id="pin-button" class="icon-only" aria-pressed="false" aria-label="Pin toolbar" data-i18n-aria="toolbar.pin" title="Pin toolbar (keep visible)" data-i18n-title="toolbar.pinTitle">
+          <svg class="icon pin-glyph" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="8" cy="5.5" r="3.25" />
+            <path d="M8 8.75v5" />
+          </svg>
+        </button>
         <button id="fullscreen-button" aria-label="Toggle full screen" data-i18n-aria="toolbar.fullscreenAria">
           <svg class="icon icon-enter" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M2.5 5.75V2.5h3.25M10.25 2.5h3.25v3.25M13.5 10.25v3.25h-3.25M5.75 13.5H2.5v-3.25" />
+            <path d="M9.5 2.5h4v4M13.5 2.5 9.25 6.75M6.5 13.5h-4v-4M2.5 13.5l4.25-4.25" />
           </svg>
           <svg class="icon icon-exit" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M5.75 2.5v3.25H2.5M10.25 2.5v3.25h3.25M13.5 10.25h-3.25v3.25M2.5 10.25h3.25v3.25" />
+            <path d="M13.25 6.75h-4v-4M9.25 6.75l4.25-4.25M2.75 9.25h4v4M6.75 9.25 2.5 13.5" />
           </svg>
           <span class="bar-label" data-i18n="toolbar.fullscreen">Full screen</span>
         </button>
