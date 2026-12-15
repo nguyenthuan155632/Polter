@@ -120,17 +120,9 @@ remotely.
 
 ## How it works
 
-```text
- Browser (any device)                         Mac
-┌──────────────────────┐   HTTPS (signalling)  ┌──────────────────────────────┐
-│  web viewer          │ ────────────────────▶ │  HTTP server                 │
-│  <video> + input     │                       │  session manager             │
-│                      │ ◀═══════════════════▶ │  WebRTC engine               │
-└──────────────────────┘   WebRTC (DTLS-SRTP)  │  ScreenCaptureKit            │
-        video, audio  ◀──  data channel  ──▶   │  VideoToolbox · AudioToolbox │
-        input, clipboard                       │  input injection             │
-                                               └──────────────────────────────┘
-```
+<p align="center">
+  <img src="docs/how-it-works.svg" alt="A browser on any device connects to the Polter host on a Mac: HTTPS to start a session, WebRTC media for screen and sound, and a WebRTC data channel for input, clipboard and files" width="860" />
+</p>
 
 The viewer fetches a page from the host, exchanges an SDP offer and answer over HTTPS, and
 then talks to the Mac over a WebRTC connection: encrypted video and audio one way, input and
@@ -139,47 +131,6 @@ inside the Tailscale network, directly between the devices when a direct path ex
 
 The WebRTC stack is implemented in this repository rather than pulled in as a large dependency,
 which is what keeps the binary small.
-
-## Project layout
-
-| Path | Contents |
-| :--- | :--- |
-| `crates/app` | The `polter` binary: command line, HTTP API, host lifecycle |
-| `crates/ui` | The macOS window (AppKit) |
-| `crates/session`, `crates/rtc` | Session management and the WebRTC engine |
-| `crates/stun`, `sdp`, `dtls`, `srtp`, `rtp`, `sctp`, `bwe` | Protocol building blocks: ICE/STUN, SDP, DTLS 1.2, SRTP, RTP/RTCP, SCTP data channels, bandwidth estimation |
-| `crates/media`, `crates/audio` | Screen capture, video encoding, Opus audio |
-| `crates/input`, `crates/platform` | Pointer and keyboard injection, displays, system integration |
-| `crates/http`, `net`, `transfer`, `json`, `qr` | HTTP server, networking, file transfer, JSON, QR codes |
-| `web/` | The browser viewer: plain JavaScript modules, no build step |
-| `packaging/` | App bundle, icon and install scripts |
-
-## Development
-
-Each crate is a standalone Cargo project. From a crate's folder:
-
-```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-```
-
-The viewer's tests run on Node's built-in test runner:
-
-```sh
-cd web
-node --test tests/*.test.mjs
-```
-
-The viewer is embedded in the binary at build time, so rebuild the app after changing files in
-`web/`.
-
-### Keeping permissions across rebuilds
-
-macOS ties the Screen Recording and Accessibility grants to the app's code signature. An ad-hoc
-signature changes with every build, so the grants are lost each time. If a code signing identity
-named `Polter Local Signing` exists in your keychain, `packaging/build.sh` signs with it and the
-grants persist.
 
 ## Troubleshooting
 
