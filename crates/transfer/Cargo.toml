@@ -1,0 +1,73 @@
+[package]
+name = "polter-transfer"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "File transfer, clipboard sync, transfer pacing and native drag-and-drop for the macOS host"
+
+[dependencies]
+polter-brand = { path = "../brand" }
+polter-http = { path = "../http" }
+libc = "0.2"
+block2 = { version = "0.6", default-features = false, features = ["std"] }
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFCGTypes",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "NSArray",
+    "NSData",
+    "NSDate",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSFileManager",
+    "NSGeometry",
+    "NSObject",
+    "NSPathUtilities",
+    "NSString",
+    "NSThread",
+    "NSTimer",
+    "NSURL",
+    "NSUUID",
+    "NSValue",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "libc",
+    "NSColor",
+    "NSDragging",
+    "NSDraggingItem",
+    "NSDraggingSession",
+    "NSEvent",
+    "NSGraphics",
+    "NSImage",
+    "NSPanel",
+    "NSPasteboard",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGDirectDisplay",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGGeometry",
+    "CGRemoteOperation",
+    "CGWindow",
+] }
+objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = [
+    "std",
+    "UTType",
+    "UTCoreTypes",
+] }
+
+[workspace]

@@ -1,0 +1,13 @@
+[package]
+name = "polter-bwe"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Sans-IO transport-wide-cc feedback parser and trendline delay-based bandwidth estimator"
+
+[dependencies]
+
+[profile.test]
+opt-level = 2
+
+[workspace]

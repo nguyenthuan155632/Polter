@@ -1,0 +1,13 @@
+[package]
+name = "polter-dtls"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+
+[workspace]
+
+[dependencies]
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
+sha2 = { version = "0.11", default-features = false }
+hmac = "0.13"

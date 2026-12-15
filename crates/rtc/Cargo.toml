@@ -1,0 +1,17 @@
+[package]
+name = "polter-rtc"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "WebRTC host session engine: UDP I/O thread, ICE, DTLS-SRTP, pacing, NACK/RTX, data channel"
+
+[dependencies]
+polter-stun = { path = "../stun" }
+polter-sdp = { path = "../sdp" }
+polter-rtp = { path = "../rtp" }
+polter-srtp = { path = "../srtp" }
+polter-dtls = { path = "../dtls" }
+polter-bwe = { path = "../bwe" }
+polter-sctp = { path = "../sctp" }
+
+[workspace]

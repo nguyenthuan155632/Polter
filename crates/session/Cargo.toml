@@ -1,0 +1,23 @@
+[package]
+name = "polter-session"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Transport backend joining the WebRTC engine to video encoding, audio and the transfer pacer"
+
+[dependencies]
+polter-audio = { path = "../audio" }
+polter-brand = { path = "../brand" }
+polter-http = { path = "../http" }
+polter-media = { path = "../media" }
+polter-rtc = { path = "../rtc" }
+
+[dev-dependencies]
+polter-dtls = { path = "../dtls" }
+polter-sctp = { path = "../sctp" }
+polter-srtp = { path = "../srtp" }
+polter-stun = { path = "../stun" }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDictionary", "CFString"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+
+[workspace]

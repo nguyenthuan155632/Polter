@@ -1,0 +1,18 @@
+[package]
+name = "polter-ui"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Native AppKit main window, share cards, language tables and alerts of the macOS host"
+
+[dependencies]
+polter-brand = { path = "../brand" }
+objc2 = "0.6.5"
+block2 = "0.6.2"
+objc2-foundation = "0.3.2"
+objc2-app-kit = "0.3.2"
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-quartz-core = "0.3.2"
+
+[workspace]

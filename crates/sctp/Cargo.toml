@@ -1,0 +1,12 @@
+[package]
+name = "polter-sctp"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Sans-IO SCTP-over-DTLS association and DCEP data channels"
+
+[dependencies]
+hmac = { version = "0.13", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+
+[workspace]

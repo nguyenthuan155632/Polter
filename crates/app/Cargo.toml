@@ -1,0 +1,44 @@
+[package]
+name = "polter"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "The macOS host application: status item, hub window, HTTP API, web viewer and CLI"
+build = "build.rs"
+
+[lib]
+name = "polter_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "polter"
+path = "src/main.rs"
+
+[dependencies]
+polter-brand = { path = "../brand" }
+polter-json = { path = "../json" }
+polter-http = { path = "../http" }
+polter-net = { path = "../net" }
+polter-qr = { path = "../qr" }
+polter-input = { path = "../input" }
+polter-platform = { path = "../platform" }
+polter-transfer = { path = "../transfer" }
+polter-media = { path = "../media" }
+polter-session = { path = "../session" }
+polter-ui = { path = "../ui" }
+objc2 = "0.6.5"
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
+objc2-foundation = "0.3.2"
+objc2-app-kit = "0.3.2"
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

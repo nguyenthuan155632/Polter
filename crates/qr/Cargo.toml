@@ -1,0 +1,10 @@
+[package]
+name = "polter-qr"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Byte-mode QR code generator, versions 1 to 10"
+
+[dependencies]
+
+[workspace]

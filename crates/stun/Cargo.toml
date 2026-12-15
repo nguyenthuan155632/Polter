@@ -1,0 +1,13 @@
+[package]
+name = "polter-stun"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Sans-IO ICE/STUN Binding messages, packet demultiplexing and CRC32"
+
+[dependencies]
+hmac = { version = "0.13", default-features = false }
+sha1 = { version = "0.11", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+
+[workspace]

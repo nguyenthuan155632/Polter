@@ -1,0 +1,34 @@
+v=0
+o=- 4219847261 2 IN IP4 127.0.0.1
+s=-
+t=0 0
+a=group:BUNDLE 0
+a=extmap-allow-mixed
+a=msid-semantic: WMS desktop-video desktop-audio
+m=video 40123 UDP/TLS/RTP/SAVPF 108 109
+c=IN IP4 127.0.0.1
+a=rtcp:40123 IN IP4 127.0.0.1
+a=ice-ufrag:locufrag
+a=ice-pwd:localpassword123456789012
+a=ice-options:trickle
+a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99
+a=setup:passive
+a=mid:0
+a=sendonly
+a=msid:desktop-video screen
+a=rtcp-mux
+a=rtcp-rsize
+a=rtpmap:108 H265/90000
+a=rtcp-fb:108 nack pli
+a=rtcp-fb:108 nack
+a=rtcp-fb:108 transport-cc
+a=fmtp:108 level-id=153;profile-id=1;sprop-max-don-diff=0;tx-mode=SRST
+a=rtpmap:109 rtx/90000
+a=fmtp:109 apt=108
+a=ssrc-group:FID 286335522 858997828
+a=ssrc:286335522 cname:poltrtc
+a=ssrc:286335522 msid:desktop-video screen
+a=ssrc:858997828 cname:poltrtc
+a=ssrc:858997828 msid:desktop-video screen
+a=candidate:1 1 udp 2122260223 127.0.0.1 40123 typ host generation 0
+a=end-of-candidates

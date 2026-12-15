@@ -1,0 +1,81 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { attachTextSink } from '../src/input/soft-keyboard.js';
+
+function makeSink() {
+  const sink = new EventTarget();
+  sink.value = '';
+  sink.setSelectionRange = () => {};
+  sink.focus = () => {};
+  return sink;
+}
+
+function setup() {
+  const sent = [];
+  const textSink = makeSink();
+  const keyboard = attachTextSink({
+    stage: { focus() {} },
+    textSink,
+    state: { sticky: new Set() },
+    modifierFlags: () => 0,
+    deliver: (message) => sent.push(message.text),
+    tapKey: (code) => sent.push(`<${code}>`),
+  });
+  keyboard.open();
+  const type = (value, composing = false) => {
+    textSink.value = '​' + value;
+    const event = new Event('input');
+    event.isComposing = composing;
+    textSink.dispatchEvent(event);
+  };
+  return { sent, textSink, type };
+}
+
+test('an input method rewriting the word sends only the difference', () => {
+  const { sent, type } = setup();
+  type('c');
+  type('co');
+  type('có');
+  type('có ');
+  type('có v');
+  type('có ve');
+  type('có vẻ');
+  assert.deepEqual(sent, ['c', 'o', '<Backspace>', 'ó', ' ', 'v', 'e', '<Backspace>', 'ẻ']);
+});
+
+test('a word recommitted whole is not sent twice', () => {
+  const { sent, type } = setup();
+  type('do');
+  type('do ');
+  assert.deepEqual(sent, ['do', ' ']);
+});
+
+test('deleting in the field sends Backspace, and the emptied field gets its sentinel back', () => {
+  const { sent, textSink, type } = setup();
+  type('ab');
+  type('a');
+  type('');
+  assert.deepEqual(sent, ['ab', '<Backspace>', '<Backspace>']);
+  assert.equal(textSink.value, '​');
+});
+
+test('a long field is emptied at a word boundary and typing continues', () => {
+  const { sent, textSink, type } = setup();
+  const long = 'x'.repeat(50) + ' ';
+  type(long);
+  assert.equal(textSink.value, '​');
+  type('y');
+  assert.deepEqual(sent, [long, 'y']);
+});
+
+test('text is held back while a composition is in progress', () => {
+  const { sent, textSink, type } = setup();
+  type('la', true);
+  type('là', true);
+  assert.deepEqual(sent, []);
+  textSink.dispatchEvent(new Event('compositionend'));
+  return new Promise((resolve) => setTimeout(() => {
+    assert.deepEqual(sent, ['là']);
+    resolve();
+  }, 5));
+});

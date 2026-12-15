@@ -1,0 +1,10 @@
+[package]
+name = "polter-json"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Dependency-free JSON value, parser and serializer with Foundation-compatible output"
+
+[dependencies]
+
+[workspace]

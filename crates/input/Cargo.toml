@@ -1,0 +1,28 @@
+[package]
+name = "polter-input"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Remote input: data-channel input decoding, Quartz event injection and the privileged Lock Screen helper"
+
+[dependencies]
+polter-brand = { path = "../brand" }
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFCGTypes",
+    "CFData",
+    "CFDictionary",
+    "CFString",
+    "CFUUID",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGDirectDisplay",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGRemoteOperation",
+] }
+
+[workspace]

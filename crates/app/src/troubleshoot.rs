@@ -1,0 +1,156 @@
+//! Troubleshooting prompts copied for an AI assistant.
+
+/// Public troubleshooting guide; none is published, so prompts and CLI output omit it.
+pub const SKILL_URL: Option<&str> = None;
+
+/// Replaces the value of every `token=...` parameter (case-insensitive, word start) with
+/// `<redacted>`; the value ends at whitespace or one of ``&'"`,;)]``.
+pub fn redact(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut copied = 0;
+    while i + 6 <= bytes.len() {
+        let at_word_start = i == 0 || !is_word_char(text, i);
+        if at_word_start && bytes[i..i + 6].eq_ignore_ascii_case(b"token=") {
+            let start = i + 6;
+            let mut end = start;
+            for (off, c) in text[start..].char_indices() {
+                if c.is_whitespace() || "&'\"`,;)]".contains(c) {
+                    end = start + off;
+                    break;
+                }
+                end = start + off + c.len_utf8();
+            }
+            if end > start {
+                out.push_str(&text[copied..i]);
+                out.push_str("token=<redacted>");
+                copied = end;
+                i = end;
+                continue;
+            }
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Whether the character before byte `i` is a regex word character.
+fn is_word_char(text: &str, i: usize) -> bool {
+    text[..i]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// `macOS <version> (<arch>)`.
+pub fn platform_description() -> String {
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    };
+    format!("macOS {} ({arch})", crate::system::os_version_string())
+}
+
+/// Version in prompts: the bundle version, else "1.0.0".
+pub fn app_version() -> String {
+    crate::system::bundle_version().unwrap_or_else(|| "1.0.0".to_string())
+}
+
+/// The prompt, in Chinese for `zh-Hans` / `zh-Hant`, else English; tokens are redacted.
+pub fn build_prompt(
+    context: &str,
+    error: &str,
+    status: &str,
+    lang_code: &str,
+    platform: &str,
+    version: &str,
+) -> String {
+    let is_zh = lang_code == "zh-Hans" || lang_code == "zh-Hant";
+    let context = redact(context);
+    let error = redact(error);
+    let status = redact(status);
+    if is_zh {
+        let head = match SKILL_URL {
+            Some(url) => format!("参考 {url} 排查以下问题："),
+            None => "排查以下问题：".to_string(),
+        };
+        return format!(
+            "{head}\n平台: {platform}\n版本: {version}\n场景: {context}\n错误: {error}\n状态: {status}"
+        );
+    }
+    let head = match SKILL_URL {
+        Some(url) => format!("Troubleshoot this issue using {url}:"),
+        None => "Troubleshoot this issue:".to_string(),
+    };
+    format!(
+        "{head}\nPlatform: {platform}\nVersion: {version}\nContext: {context}\nError: {error}\nStatus: {status}"
+    )
+}
+
+/// True for prerequisite errors with a clear user action (install or log in to Tailscale,
+/// enable HTTPS in the admin console).
+pub fn is_simple_tailscale_prerequisite(error: &str) -> bool {
+    polter_ui::model::is_simple_tailscale_prerequisite(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Port of testAITroubleshootPromptFormatAndRedaction (no published guide URL).
+    #[test]
+    fn prompt_format_and_redaction() {
+        let zh = build_prompt(
+            "Direct Network",
+            "bind failed for http://192.168.1.2:7444/?token=secret123&foo=bar",
+            "token=anotherSecret port=7444",
+            "zh-Hans",
+            "macOS 15.4.0 (arm64)",
+            "1.2.3",
+        );
+        assert!(zh.starts_with("排查以下问题："));
+        assert!(zh.contains("平台: macOS 15.4.0 (arm64)"));
+        assert!(zh.contains("版本: 1.2.3"));
+        assert!(zh.contains("token=<redacted>&foo=bar"));
+        assert!(zh.contains("token=<redacted> port=7444"));
+        assert!(!zh.contains("secret123"));
+        assert!(!zh.contains("anotherSecret"));
+
+        let en = build_prompt(
+            "Tailscale host setup",
+            "exit code 127",
+            "offline",
+            "en",
+            "macOS 15.4.0 (arm64)",
+            "1.2.3",
+        );
+        assert!(en.starts_with("Troubleshoot this issue:"));
+        assert!(en.contains("Platform: macOS 15.4.0 (arm64)"));
+        assert!(en.contains("Version: 1.2.3"));
+        assert!(en.contains("Error: exit code 127"));
+    }
+
+    #[test]
+    fn redaction_matches_word_boundaries_and_case() {
+        assert_eq!(redact("TOKEN=abc def"), "token=<redacted> def");
+        assert_eq!(redact("mytoken=abc"), "mytoken=abc");
+        assert_eq!(redact("a token= b"), "a token= b");
+        assert_eq!(redact("(token=x)"), "(token=<redacted>)");
+        assert_eq!(redact("x.token=é1,y"), "x.token=<redacted>,y");
+    }
+
+    #[test]
+    fn prerequisite_errors() {
+        assert!(is_simple_tailscale_prerequisite(
+            "Connect Tailscale to continue."
+        ));
+        assert!(is_simple_tailscale_prerequisite("Connect to Tailscale."));
+        assert!(is_simple_tailscale_prerequisite(
+            polter_net::RECONNECTING_MESSAGE
+        ));
+        assert!(!is_simple_tailscale_prerequisite("other"));
+    }
+}

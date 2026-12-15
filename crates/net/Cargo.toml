@@ -1,0 +1,12 @@
+[package]
+name = "polter-net"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Tailscale access, direct network, peer discovery and Wake-on-LAN helpers"
+
+[dependencies]
+polter-brand = { path = "../brand" }
+polter-json = { path = "../json" }
+
+[workspace]
