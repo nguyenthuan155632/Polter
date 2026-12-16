@@ -6,8 +6,8 @@
 
 use crate::error::TransferError;
 use crate::json::push_string;
-use crate::paths::{self, MAX_CLIPBOARD_TEXT_BYTES};
-use crate::upload::{PlatformTransfer, ResolvedClipboardFile};
+use crate::paths::{self, CLIPBOARD_TEXT_LIMIT};
+use crate::upload::{PastedFile, PlatformTransfer};
 use block2::RcBlock;
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyObject, ProtocolObject};
@@ -34,7 +34,7 @@ pub const POLL_INTERVAL_SECONDS: f64 = 0.5;
 
 /// A host file offered to the viewer for download.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DownloadEntry {
+pub struct OutboundFile {
     /// Absolute path of the file.
     pub path: PathBuf,
     /// File name shown to the viewer.
@@ -45,7 +45,7 @@ pub struct DownloadEntry {
 
 #[derive(Default)]
 struct DownloadsState {
-    entries: HashMap<String, DownloadEntry>,
+    entries: HashMap<String, OutboundFile>,
     order: VecDeque<String>,
 }
 
@@ -55,13 +55,13 @@ pub struct DownloadRegistry(Arc<Mutex<DownloadsState>>);
 
 impl DownloadRegistry {
     /// Looks up a download token.
-    pub fn get(&self, token: &str) -> Option<DownloadEntry> {
+    pub fn get(&self, token: &str) -> Option<OutboundFile> {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.entries.get(token).cloned()
     }
 
     /// Stores an entry under `token`, keeping at most 8 tokens in FIFO order.
-    pub fn insert(&self, token: String, entry: DownloadEntry) {
+    pub fn insert(&self, token: String, entry: OutboundFile) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         while state.order.len() >= MAX_DOWNLOAD_TOKENS {
             if let Some(oldest) = state.order.pop_front() {
@@ -123,7 +123,7 @@ impl ClipboardEvent {
 
 /// Whether `html` holds an `<img`, `<svg`, `<picture`, `<canvas`, `<video` or `<object` tag
 /// or a `data:image/` URL (case-insensitive).
-pub fn html_contains_media(html: &str) -> bool {
+pub fn markup_embeds_media(html: &str) -> bool {
     const TAGS: [&str; 6] = ["img", "svg", "picture", "canvas", "video", "object"];
     let lower = html.to_ascii_lowercase();
     if lower.contains("data:image/") {
@@ -152,10 +152,10 @@ pub type ClipboardCallback = Box<dyn Fn(&str)>;
 struct Inner {
     transfer: PlatformTransfer,
     pasteboard: RefCell<Retained<NSPasteboard>>,
-    last_change_count: Cell<isize>,
+    seen_revision: Cell<isize>,
     timer: RefCell<Option<Retained<NSTimer>>>,
     downloads: DownloadRegistry,
-    on_clipboard_event: RefCell<Option<ClipboardCallback>>,
+    announce_change: RefCell<Option<ClipboardCallback>>,
 }
 
 /// Two-way clipboard sync on one pasteboard (the general one unless replaced).
@@ -190,10 +190,10 @@ impl ClipboardSync {
             inner: Rc::new(Inner {
                 transfer,
                 pasteboard: RefCell::new(pb),
-                last_change_count: Cell::new(count),
+                seen_revision: Cell::new(count),
                 timer: RefCell::new(None),
                 downloads: DownloadRegistry::default(),
-                on_clipboard_event: RefCell::new(None),
+                announce_change: RefCell::new(None),
             }),
         }
     }
@@ -207,12 +207,12 @@ impl ClipboardSync {
     pub fn set_pasteboard(&self, pb: Retained<NSPasteboard>) {
         let count = pb.changeCount();
         *self.inner.pasteboard.borrow_mut() = pb;
-        self.inner.last_change_count.set(count);
+        self.inner.seen_revision.set(count);
     }
 
     /// Sets the handler that receives clipboard event JSON.
     pub fn set_on_clipboard_event(&self, callback: Option<ClipboardCallback>) {
-        *self.inner.on_clipboard_event.borrow_mut() = callback;
+        *self.inner.announce_change.borrow_mut() = callback;
     }
 
     /// The download tokens, shareable with the HTTP threads.
@@ -221,23 +221,23 @@ impl ClipboardSync {
     }
 
     /// Looks up a download token.
-    pub fn download(&self, token: &str) -> Option<DownloadEntry> {
+    pub fn download(&self, token: &str) -> Option<OutboundFile> {
         self.inner.downloads.get(token)
     }
 
     /// Starts or stops polling the pasteboard every 0.5 s on the current run loop.
     pub fn set_watching(&self, active: bool) {
         if active {
-            self.inner.transfer.prune_old_clipboard_files();
+            self.inner.transfer.sweep_clipboard_files();
             if self.inner.timer.borrow().is_some() {
                 return;
             }
             let count = self.inner.pasteboard.borrow().changeCount();
-            self.inner.last_change_count.set(count);
+            self.inner.seen_revision.set(count);
             let weak: Weak<Inner> = Rc::downgrade(&self.inner);
             let block = RcBlock::new(move |_timer: std::ptr::NonNull<NSTimer>| {
                 if let Some(inner) = weak.upgrade() {
-                    inner.poll_pasteboard();
+                    inner.check_pasteboard();
                 }
             });
             // SAFETY: a scheduled timer fires on the run loop of the thread that scheduled it,
@@ -268,7 +268,7 @@ impl ClipboardSync {
             match pb.stringForType(string_type()) {
                 Some(s) => {
                     let text = s.to_string();
-                    if text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
+                    if text.len() <= CLIPBOARD_TEXT_LIMIT {
                         text
                     } else {
                         String::new()
@@ -280,7 +280,7 @@ impl ClipboardSync {
     }
 
     /// Replaces the pasteboard with plain text.
-    pub fn set_clipboard_text(&self, text: &str) -> Result<(), TransferError> {
+    pub fn put_text(&self, text: &str) -> Result<(), TransferError> {
         self.set_clipboard_content(Some(text), None)
     }
 
@@ -291,14 +291,14 @@ impl ClipboardSync {
         text: Option<&str>,
         html: Option<&str>,
     ) -> Result<(), TransferError> {
-        let text_bytes = text.map_or(0, str::len);
-        let html_bytes = html.map_or(0, str::len);
-        if text_bytes > MAX_CLIPBOARD_TEXT_BYTES
-            || html_bytes > MAX_CLIPBOARD_TEXT_BYTES
-            || text_bytes + html_bytes > MAX_CLIPBOARD_TEXT_BYTES
+        let plain_bytes = text.map_or(0, str::len);
+        let markup_bytes = html.map_or(0, str::len);
+        if plain_bytes > CLIPBOARD_TEXT_LIMIT
+            || markup_bytes > CLIPBOARD_TEXT_LIMIT
+            || plain_bytes + markup_bytes > CLIPBOARD_TEXT_LIMIT
         {
             return Err(TransferError::new(
-                "Clipboard content exceeds 2 MB limit.",
+                "Clipboard content is larger than 2 MB.",
                 413,
             ));
         }
@@ -319,14 +319,14 @@ impl ClipboardSync {
                 }
                 _ => {}
             }
-            self.inner.last_change_count.set(pb.changeCount());
+            self.inner.seen_revision.set(pb.changeCount());
         });
         Ok(())
     }
 
     /// Puts resolved staged files on the pasteboard as file URLs; a single image file is
     /// also written as an image so chat and design apps paste it inline.
-    pub fn write_clipboard_files(&self, items: &[ResolvedClipboardFile]) {
+    pub fn write_clipboard_files(&self, items: &[PastedFile]) {
         if items.is_empty() {
             return;
         }
@@ -337,7 +337,7 @@ impl ClipboardSync {
                 .iter()
                 .map(|i| NSURL::fileURLWithPath(&NSString::from_str(&i.path.to_string_lossy())))
                 .collect();
-            let single_image = if items.len() == 1 && items[0].is_regular_file {
+            let single_image = if items.len() == 1 && items[0].is_plain_file {
                 let path = &items[0].path;
                 let ext = match (path.parent(), path.file_name()) {
                     (Some(dir), Some(name)) => {
@@ -363,32 +363,32 @@ impl ClipboardSync {
                 }
             }
             pb.writeObjects(&NSArray::from_slice(&writers));
-            self.inner.last_change_count.set(pb.changeCount());
+            self.inner.seen_revision.set(pb.changeCount());
         });
     }
 
     /// Resolves staged file names and puts them on the pasteboard.
     pub fn set_clipboard_files(&self, filenames: &[String]) -> Result<(), TransferError> {
-        let items = self.inner.transfer.resolve_clipboard_files(filenames)?;
+        let items = self.inner.transfer.pasted_files(filenames)?;
         self.write_clipboard_files(&items);
         Ok(())
     }
 
     /// Checks the pasteboard for a change and emits at most one event.
-    pub fn poll_pasteboard(&self) {
-        self.inner.poll_pasteboard();
+    pub fn check_pasteboard(&self) {
+        self.inner.check_pasteboard();
     }
 }
 
 impl Inner {
     fn emit(&self, event: &ClipboardEvent) {
         let json = event.to_json();
-        if let Some(cb) = self.on_clipboard_event.borrow().as_ref() {
+        if let Some(cb) = self.announce_change.borrow().as_ref() {
             cb(&json);
         }
     }
 
-    fn poll_pasteboard(&self) {
+    fn check_pasteboard(&self) {
         let event = autoreleasepool(|_| self.detect_change());
         if let Some(event) = event {
             self.emit(&event);
@@ -398,10 +398,10 @@ impl Inner {
     fn detect_change(&self) -> Option<ClipboardEvent> {
         let pb = self.pasteboard.borrow().clone();
         let current = pb.changeCount();
-        if current == self.last_change_count.get() {
+        if current == self.seen_revision.get() {
             return None;
         }
-        self.last_change_count.set(current);
+        self.seen_revision.set(current);
 
         // A copied file URL first (Finder copy).
         if let Some(path) = first_file_url_path(&pb) {
@@ -410,7 +410,7 @@ impl Inner {
             if is_file && size > 0 {
                 let token = paths::new_uuid_string();
                 let name = paths::file_url_last_path_component(&path);
-                let entry = DownloadEntry {
+                let entry = OutboundFile {
                     path: PathBuf::from(&path),
                     name: name.clone(),
                     size,
@@ -434,21 +434,21 @@ impl Inner {
                 NSPasteboardTypeRTFD.to_string(),
             ]
         };
-        let has_image_or_attachment = types
+        let carries_media = types
             .iter()
             .any(|t| rich_types.contains(t) || conforms_to_image(t));
-        let html_has_media = !has_image_or_attachment
+        let markup_has_media = !carries_media
             && pb
                 .stringForType(html_type())
-                .is_some_and(|h| html_contains_media(&h.to_string()));
+                .is_some_and(|h| markup_embeds_media(&h.to_string()));
         let text = pb.stringForType(string_type()).map(|s| s.to_string());
-        let has_non_empty_text = text.as_deref().is_some_and(|t| !t.is_empty());
-        if has_image_or_attachment || html_has_media || (!types.is_empty() && !has_non_empty_text) {
+        let has_real_text = text.as_deref().is_some_and(|t| !t.is_empty());
+        if carries_media || markup_has_media || (!types.is_empty() && !has_real_text) {
             return Some(ClipboardEvent::Rich);
         }
 
         match text {
-            Some(t) if !t.is_empty() && t.len() <= MAX_CLIPBOARD_TEXT_BYTES => {
+            Some(t) if !t.is_empty() && t.len() <= CLIPBOARD_TEXT_LIMIT => {
                 if t.len() <= MAX_INLINE_EVENT_TEXT_BYTES {
                     Some(ClipboardEvent::Text(t))
                 } else {
@@ -505,272 +505,5 @@ pub fn release_pasteboard(pb: &NSPasteboard) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use objc2_foundation::NSData;
-    use std::cell::RefCell as StdRefCell;
-
-    struct Fixture {
-        sync: ClipboardSync,
-        pb: Retained<NSPasteboard>,
-        events: Rc<StdRefCell<Vec<String>>>,
-        dir: PathBuf,
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            release_pasteboard(&self.pb);
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    fn fixture() -> Fixture {
-        let dir = paths::temporary_directory()
-            .join(format!("polter-clip-test-{}", paths::new_uuid_string()));
-        let transfer = PlatformTransfer::with_clipboard_dir(dir.clone());
-        let pb = unique_pasteboard();
-        let sync = ClipboardSync::with_pasteboard(transfer, pb.clone());
-        let events = Rc::new(StdRefCell::new(Vec::new()));
-        let e = events.clone();
-        sync.set_on_clipboard_event(Some(Box::new(move |json| {
-            e.borrow_mut().push(json.to_string())
-        })));
-        Fixture {
-            sync,
-            pb,
-            events,
-            dir,
-        }
-    }
-
-    // Port of testPollEmitsClipboardRichForImagePasteboard.
-    #[test]
-    fn poll_emits_clipboard_rich_for_image_pasteboard() {
-        let f = fixture();
-        f.pb.clearContents();
-        let png = NSData::with_bytes(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-        // SAFETY: immutable AppKit constant.
-        assert!(f
-            .pb
-            .setData_forType(Some(&png), unsafe { NSPasteboardTypePNG }));
-        f.sync.poll_pasteboard();
-        assert_eq!(*f.events.borrow(), vec!["{\"type\":\"clipboard-rich\"}"]);
-    }
-
-    // Port of testPollEmitsClipboardRichForHtmlWithImageAndFallbackText.
-    #[test]
-    fn poll_emits_clipboard_rich_for_html_with_image_and_fallback_text() {
-        let f = fixture();
-        f.pb.clearContents();
-        let html = "hello<b>rich</b><img src=\"data:image/png;base64,iVBORw0KGgo=\">";
-        assert!(f
-            .pb
-            .setString_forType(&NSString::from_str(html), html_type()));
-        assert!(f
-            .pb
-            .setString_forType(&NSString::from_str("hellorich"), string_type()));
-        f.sync.poll_pasteboard();
-        let events = f.events.borrow();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0], "{\"type\":\"clipboard-rich\"}");
-        assert!(!events[0].contains("\"text\""));
-    }
-
-    // Port of testPollEmitsClipboardTextForPlainHtmlWithoutMedia.
-    #[test]
-    fn poll_emits_clipboard_text_for_plain_html_without_media() {
-        let f = fixture();
-        f.pb.clearContents();
-        assert!(f
-            .pb
-            .setString_forType(&NSString::from_str("<b>hello</b>"), html_type()));
-        assert!(f
-            .pb
-            .setString_forType(&NSString::from_str("hello"), string_type()));
-        f.sync.poll_pasteboard();
-        assert_eq!(
-            *f.events.borrow(),
-            vec!["{\"type\":\"clipboard-text\",\"text\":\"hello\"}"]
-        );
-    }
-
-    // Port of testSetClipboardContentPreservesHtmlAndTextViaController (pasteboard half).
-    #[test]
-    fn set_clipboard_content_preserves_html_and_text_without_event() {
-        let f = fixture();
-        let html = "hello<b>rich</b><img src=\"data:image/png;base64,iVBORw0KGgo=\">";
-        f.sync
-            .set_clipboard_content(Some("hellorich"), Some(html))
-            .unwrap();
-        assert_eq!(
-            f.pb.stringForType(html_type())
-                .map(|s| s.to_string())
-                .as_deref(),
-            Some(html)
-        );
-        assert_eq!(f.sync.clipboard_text(), "hellorich");
-        f.sync.poll_pasteboard();
-        assert!(f.events.borrow().is_empty());
-    }
-
-    #[test]
-    fn set_clipboard_content_limits_and_empty_text() {
-        let f = fixture();
-        let big = "x".repeat(MAX_CLIPBOARD_TEXT_BYTES + 1);
-        let err = f.sync.set_clipboard_content(Some(&big), None).unwrap_err();
-        assert_eq!(
-            err,
-            TransferError::new("Clipboard content exceeds 2 MB limit.", 413)
-        );
-        let half = "y".repeat(MAX_CLIPBOARD_TEXT_BYTES / 2 + 1);
-        assert_eq!(
-            f.sync
-                .set_clipboard_content(Some(&half), Some(&half))
-                .unwrap_err()
-                .status,
-            413
-        );
-        f.sync.set_clipboard_text("").unwrap();
-        let types: Vec<String> =
-            f.pb.types()
-                .map(|a| a.iter().map(|t| t.to_string()).collect())
-                .unwrap_or_default();
-        assert!(types.contains(&string_type().to_string()));
-        f.sync
-            .set_clipboard_content(Some(""), Some("<i>x</i>"))
-            .unwrap();
-        assert_eq!(f.sync.clipboard_text(), "");
-        assert!(f.pb.stringForType(html_type()).is_some());
-    }
-
-    #[test]
-    fn poll_reports_large_text_for_fetch_and_ignores_unchanged() {
-        let f = fixture();
-        f.pb.clearContents();
-        let text = "z".repeat(MAX_INLINE_EVENT_TEXT_BYTES + 1);
-        f.pb.setString_forType(&NSString::from_str(&text), string_type());
-        f.sync.poll_pasteboard();
-        f.sync.poll_pasteboard();
-        assert_eq!(
-            *f.events.borrow(),
-            vec!["{\"type\":\"clipboard-text\",\"fetch\":true}"]
-        );
-        assert_eq!(f.sync.clipboard_text(), text);
-    }
-
-    #[test]
-    fn poll_reports_copied_file_with_download_token() {
-        let f = fixture();
-        std::fs::create_dir_all(&f.dir).unwrap();
-        let file = f.dir.join("report.txt");
-        std::fs::write(&file, b"12345").unwrap();
-        f.pb.clearContents();
-        let url = NSURL::fileURLWithPath(&NSString::from_str(&file.to_string_lossy()));
-        f.pb.writeObjects(&NSArray::from_slice(&[
-            ProtocolObject::from_ref(&*url) as &ProtocolObject<dyn NSPasteboardWriting>
-        ]));
-        f.sync.poll_pasteboard();
-        let events = f.events.borrow();
-        assert_eq!(events.len(), 1);
-        assert!(events[0].starts_with(
-            "{\"type\":\"clipboard-file\",\"name\":\"report.txt\",\"size\":5,\"token\":\""
-        ));
-        let token = &events[0][events[0].len() - 38..events[0].len() - 2];
-        let entry = f.sync.download(token).unwrap();
-        assert_eq!(entry.name, "report.txt");
-        assert_eq!(entry.size, 5);
-        assert_eq!(f.sync.downloads().get(token), Some(entry));
-    }
-
-    #[test]
-    fn set_clipboard_files_writes_urls_and_inline_image() {
-        let f = fixture();
-        std::fs::create_dir_all(f.dir.join("t")).unwrap();
-        std::fs::write(f.dir.join("t/a.txt"), b"a").unwrap();
-        std::fs::write(f.dir.join("t/b.txt"), b"b").unwrap();
-        f.sync
-            .set_clipboard_files(&["t/a.txt".into(), "t/b.txt".into(), "../x".into()])
-            .unwrap();
-        let classes = NSArray::from_slice(&[NSURL::class()]);
-        // SAFETY: class array of NSURL, no options.
-        let objs = unsafe { f.pb.readObjectsForClasses_options(&classes, None) }.unwrap();
-        let names: Vec<String> = objs
-            .iter()
-            .filter_map(|o| {
-                o.downcast_ref::<NSURL>()
-                    .and_then(|u| u.lastPathComponent())
-            })
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(names, ["a.txt", "b.txt"]);
-        f.sync.poll_pasteboard();
-        assert!(f.events.borrow().is_empty());
-
-        // A single image that does not decode is written as a plain file URL.
-        std::fs::write(f.dir.join("t/broken.png"), b"not a png").unwrap();
-        f.sync
-            .set_clipboard_files(&["t/broken.png".into()])
-            .unwrap();
-        // SAFETY: immutable AppKit constant.
-        let png = f.pb.dataForType(unsafe { NSPasteboardTypePNG });
-        assert!(png.is_none());
-
-        assert_eq!(
-            f.sync.set_clipboard_files(&["missing".into()]).unwrap_err(),
-            TransferError::new("No valid clipboard files.", 400)
-        );
-    }
-
-    #[test]
-    fn html_media_detection() {
-        assert!(html_contains_media("<IMG src=x>"));
-        assert!(html_contains_media("<svg>"));
-        assert!(html_contains_media("<picture"));
-        assert!(html_contains_media("x<canvas id=1>"));
-        assert!(html_contains_media("<video/>"));
-        assert!(html_contains_media("<object data=x>"));
-        assert!(html_contains_media("url(DATA:IMAGE/png;base64,)"));
-        assert!(!html_contains_media("<b>hello</b>"));
-        assert!(!html_contains_media("<imgx>"));
-        assert!(!html_contains_media("<image>"));
-        assert!(!html_contains_media("< img>"));
-        assert!(!html_contains_media("<svg_x>"));
-        assert!(html_contains_media("<svg-x>"));
-    }
-
-    #[test]
-    fn download_registry_keeps_eight_newest() {
-        let reg = DownloadRegistry::default();
-        for i in 0..10 {
-            reg.insert(
-                format!("t{i}"),
-                DownloadEntry {
-                    path: PathBuf::from("/tmp/x"),
-                    name: format!("n{i}"),
-                    size: i,
-                },
-            );
-        }
-        assert!(reg.get("t0").is_none());
-        assert!(reg.get("t1").is_none());
-        assert_eq!(reg.get("t2").unwrap().name, "n2");
-        assert_eq!(reg.get("t9").unwrap().size, 9);
-    }
-
-    #[test]
-    fn event_json() {
-        assert_eq!(
-            ClipboardEvent::File {
-                name: "a/b \"c\".txt".into(),
-                size: 12,
-                token: "T".into()
-            }
-            .to_json(),
-            "{\"type\":\"clipboard-file\",\"name\":\"a\\/b \\\"c\\\".txt\",\"size\":12,\"token\":\"T\"}"
-        );
-        assert_eq!(
-            ClipboardEvent::Text("l1\nl2".into()).to_json(),
-            "{\"type\":\"clipboard-text\",\"text\":\"l1\\nl2\"}"
-        );
-    }
-}
+#[path = "clipboard_tests.rs"]
+mod tests;

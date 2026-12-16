@@ -1,11 +1,11 @@
 //! Unit tests of the QR encoder: matrix invariants, known matrices and size limits.
 
-use polter_qr::{encode, get_module, get_size, BUF_LEN, MAX_DATA_LEN, MAX_SIZE};
+use polter_qr::{encode, get_module, get_size, BUF_LEN, MAX_DATA_LEN, MAX_SIDE};
 
 fn verify_matrix_invariants(qr: &[u8; BUF_LEN], expected_size: i32) {
     let sz = get_size(qr);
     assert_eq!(sz, expected_size);
-    assert!(sz >= 21 && sz <= MAX_SIZE as i32 && (sz - 17) % 4 == 0);
+    assert!(sz >= 21 && sz <= MAX_SIDE as i32 && (sz - 17) % 4 == 0);
 
     // Three 7x7 finder patterns.
     let fx = [0, sz - 7, 0];
@@ -110,7 +110,7 @@ fn urls_and_utf8() {
         let mut qr = [0u8; BUF_LEN];
         assert!(encode(u, &mut qr));
         let sz = get_size(&qr);
-        assert!(sz >= 21 && sz <= MAX_SIZE as i32);
+        assert!(sz >= 21 && sz <= MAX_SIDE as i32);
         verify_matrix_invariants(&qr, sz);
     }
 }

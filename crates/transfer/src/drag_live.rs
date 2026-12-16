@@ -4,8 +4,8 @@
 
 use crate::cancel::CancelToken;
 use crate::drag::{
-    resolve_live_outcome, run_event_sequence, DragEventSink, DragGeometry, DropOutcome,
-    EventTimings, ExecutionResult, MouseEventKind,
+    judge_live_drag, play_events, DragEventSink, DragLayout, DropVerdict, EventTimings,
+    MouseEventKind, RunReport,
 };
 use dispatch2::{run_on_main, MainThreadBound};
 use objc2::rc::Retained;
@@ -38,12 +38,12 @@ pub(crate) fn preflight_post_event_access() -> bool {
 }
 
 /// Global bounds of a display.
-pub(crate) fn display_bounds(display_id: u32) -> CGRect {
+pub(crate) fn screen_rect(display_id: u32) -> CGRect {
     CGDisplayBounds(display_id)
 }
 
 /// Height of the main display.
-pub(crate) fn primary_display_height() -> f64 {
+pub(crate) fn main_screen_height() -> f64 {
     CGDisplayBounds(CGMainDisplayID()).size.height
 }
 
@@ -53,31 +53,31 @@ type LateHandler = Box<dyn FnOnce() + Send>;
 struct SessionInner {
     started: bool,
     ended: Option<usize>,
-    late_end_handlers: Vec<LateHandler>,
+    late_enders: Vec<LateHandler>,
 }
 
 /// Start/end state of one AppKit drag session, shared between the main thread (AppKit
 /// callbacks) and the thread running the event sequence.
 #[derive(Default)]
-pub(crate) struct SessionState {
+pub(crate) struct ViewerPhase {
     inner: Mutex<SessionInner>,
     cv: Condvar,
 }
 
-impl SessionState {
+impl ViewerPhase {
     fn lock(&self) -> MutexGuard<'_, SessionInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn has_started(&self) -> bool {
+    fn started_flag(&self) -> bool {
         self.lock().started
     }
 
-    fn has_ended(&self) -> bool {
+    fn ended_flag(&self) -> bool {
         self.lock().ended.is_some()
     }
 
-    fn mark_started(&self) {
+    fn flag_started(&self) {
         let mut s = self.lock();
         if s.started {
             return;
@@ -87,13 +87,13 @@ impl SessionState {
         self.cv.notify_all();
     }
 
-    fn mark_ended(&self, operation: usize) {
+    fn flag_ended(&self, operation: usize) {
         let mut s = self.lock();
         if s.ended.is_some() {
             return;
         }
         s.ended = Some(operation);
-        let handlers = std::mem::take(&mut s.late_end_handlers);
+        let handlers = std::mem::take(&mut s.late_enders);
         drop(s);
         self.cv.notify_all();
         for handler in handlers {
@@ -101,18 +101,18 @@ impl SessionState {
         }
     }
 
-    fn register_late_end_handler(&self, handler: LateHandler) {
+    fn add_late_ender(&self, handler: LateHandler) {
         let mut s = self.lock();
         if s.ended.is_some() {
             drop(s);
             handler();
         } else {
-            s.late_end_handlers.push(handler);
+            s.late_enders.push(handler);
         }
     }
 
-    fn wait_for_start(&self, timeout_seconds: f64) -> bool {
-        let timeout = Duration::from_secs_f64(timeout_seconds.max(0.01));
+    fn await_begin(&self, limit_secs: f64) -> bool {
+        let timeout = Duration::from_secs_f64(limit_secs.max(0.01));
         let guard = self.lock();
         let (guard, _) = match self.cv.wait_timeout_while(guard, timeout, |s| !s.started) {
             Ok(r) => r,
@@ -121,8 +121,8 @@ impl SessionState {
         guard.started
     }
 
-    fn wait_for_end(&self, timeout_seconds: f64) -> Option<usize> {
-        let timeout = Duration::from_secs_f64(timeout_seconds.max(0.01));
+    fn await_end(&self, limit_secs: f64) -> Option<usize> {
+        let timeout = Duration::from_secs_f64(limit_secs.max(0.01));
         let guard = self.lock();
         let (guard, _) = match self
             .cv
@@ -137,7 +137,7 @@ impl SessionState {
 
 struct SourceIvars {
     urls: Vec<Retained<NSURL>>,
-    state: RefCell<Option<Arc<SessionState>>>,
+    state: RefCell<Option<Arc<ViewerPhase>>>,
     started: Cell<bool>,
     ended: Cell<bool>,
 }
@@ -168,9 +168,9 @@ define_class!(
     #[thread_kind = MainThreadOnly]
     #[name = "TransferDragSourceView"]
     #[ivars = SourceIvars]
-    struct DragSourceView;
+    struct PickupView;
 
-    impl DragSourceView {
+    impl PickupView {
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
             true
@@ -182,9 +182,9 @@ define_class!(
         }
     }
 
-    unsafe impl NSObjectProtocol for DragSourceView {}
+    unsafe impl NSObjectProtocol for PickupView {}
 
-    unsafe impl NSDraggingSource for DragSourceView {
+    unsafe impl NSDraggingSource for PickupView {
         #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
         fn source_operation_mask(
             &self,
@@ -212,18 +212,18 @@ define_class!(
             self.ivars().ended.set(true);
             let state = self.ivars().state.borrow().clone();
             if let Some(state) = state {
-                state.mark_ended(operation.0);
+                state.flag_ended(operation.0);
             }
         }
     }
 );
 
-impl DragSourceView {
+impl PickupView {
     fn new(
         mtm: MainThreadMarker,
         frame: CGRect,
         urls: Vec<Retained<NSURL>>,
-        state: Arc<SessionState>,
+        state: Arc<ViewerPhase>,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(SourceIvars {
             urls,
@@ -235,7 +235,7 @@ impl DragSourceView {
         unsafe { msg_send![super(this), initWithFrame: frame] }
     }
 
-    fn clear_callbacks(&self) {
+    fn drop_hooks(&self) {
         *self.ivars().state.borrow_mut() = None;
     }
 
@@ -272,19 +272,15 @@ impl DragSourceView {
         }
         let state = self.ivars().state.borrow().clone();
         if let Some(state) = state {
-            state.mark_started();
+            state.flag_started();
         }
     }
 }
 
-type PanelHandle = MainThreadBound<(Retained<DragPanel>, Retained<DragSourceView>)>;
+type PanelHandle = MainThreadBound<(Retained<DragPanel>, Retained<PickupView>)>;
 
-fn create_panel(
-    geometry: &DragGeometry,
-    files: &[PathBuf],
-    state: Arc<SessionState>,
-) -> PanelHandle {
-    let frame = geometry.panel_frame_ns;
+fn create_panel(geometry: &DragLayout, files: &[PathBuf], state: Arc<ViewerPhase>) -> PanelHandle {
+    let frame = geometry.panel_rect_appkit;
     let paths: Vec<String> = files
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
@@ -314,17 +310,17 @@ fn create_panel(
             .map(|p| NSURL::fileURLWithPath(&NSString::from_str(p)))
             .collect();
         let view_frame = CGRect::new(CGPoint::new(0.0, 0.0), frame.size);
-        let view = DragSourceView::new(mtm, view_frame, urls, state);
+        let view = PickupView::new(mtm, view_frame, urls, state);
         panel.setContentView(Some(&view));
         panel.orderFrontRegardless();
         MainThreadBound::new((panel, view), mtm)
     })
 }
 
-fn teardown_panel(handle: PanelHandle) {
+fn dismiss_panel(handle: PanelHandle) {
     run_on_main(move |mtm| {
         let (panel, view) = handle.into_inner(mtm);
-        view.clear_callbacks();
+        view.drop_hooks();
         panel.setIgnoresMouseEvents(true);
         panel.orderOut(None);
         panel.close();
@@ -333,9 +329,9 @@ fn teardown_panel(handle: PanelHandle) {
 
 struct LiveSink {
     source: Option<CFRetained<CGEventSource>>,
-    fallback_release_up: CFRetained<CGEvent>,
-    state: Arc<SessionState>,
-    start_timeout: f64,
+    safety_release: CFRetained<CGEvent>,
+    state: Arc<ViewerPhase>,
+    begin_limit: f64,
     end_timeout: f64,
 }
 
@@ -349,7 +345,7 @@ fn cg_type(kind: MouseEventKind) -> CGEventType {
 }
 
 impl DragEventSink for LiveSink {
-    fn post_mouse_event(
+    fn send_mouse(
         &mut self,
         kind: MouseEventKind,
         point: CGPoint,
@@ -385,17 +381,14 @@ impl DragEventSink for LiveSink {
             return true;
         }
         if kind == MouseEventKind::LeftMouseUp {
-            CGEvent::set_location(Some(&self.fallback_release_up), point);
-            CGEvent::post(
-                CGEventTapLocation::HIDEventTap,
-                Some(&self.fallback_release_up),
-            );
+            CGEvent::set_location(Some(&self.safety_release), point);
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&self.safety_release));
             return true;
         }
         false
     }
 
-    fn post_cancel_key(&mut self) {
+    fn send_escape(&mut self) {
         for down in [true, false] {
             if let Some(e) = CGEvent::new_keyboard_event(self.source.as_deref(), KVK_ESCAPE, down) {
                 CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&e));
@@ -403,76 +396,72 @@ impl DragEventSink for LiveSink {
         }
     }
 
-    fn wait_for_session_start(&mut self) -> bool {
-        self.state.wait_for_start(self.start_timeout)
+    fn await_drag_start(&mut self) -> bool {
+        self.state.await_begin(self.begin_limit)
     }
 
-    fn wait_for_session_end(&mut self) -> Option<usize> {
-        self.state.wait_for_end(self.end_timeout)
+    fn await_drag_end(&mut self) -> Option<usize> {
+        self.state.await_end(self.end_timeout)
     }
 }
 
 /// Runs a real drag of `files` along `geometry`. Must not be called on the main thread,
 /// whose run loop has to deliver the AppKit drag callbacks meanwhile; there it rejects.
-pub(crate) fn run_live_drag(
+pub(crate) fn drive_live_drag(
     files: &[PathBuf],
-    geometry: &DragGeometry,
-    timeout_seconds: f64,
+    geometry: &DragLayout,
+    limit_secs: f64,
     cancel: &CancelToken,
-) -> ExecutionResult {
+) -> RunReport {
     if MainThreadMarker::new().is_some() {
-        return ExecutionResult::new(DropOutcome::Rejected);
+        return RunReport::new(DropVerdict::Rejected);
     }
-    let state = Arc::new(SessionState::default());
+    let state = Arc::new(ViewerPhase::default());
     let handle = create_panel(geometry, files, state.clone());
 
     let source = CGEventSource::new(CGEventSourceStateID::Private)
         .or_else(|| CGEventSource::new(CGEventSourceStateID::HIDSystemState));
-    let Some(fallback_release_up) = CGEvent::new_mouse_event(
+    let Some(safety_release) = CGEvent::new_mouse_event(
         source.as_deref(),
         CGEventType::LeftMouseUp,
-        geometry.start_cg,
+        geometry.origin_quartz,
         CGMouseButton::Left,
     ) else {
-        teardown_panel(handle);
-        return ExecutionResult::new(DropOutcome::Rejected);
+        dismiss_panel(handle);
+        return RunReport::new(DropVerdict::Rejected);
     };
-    CGEvent::set_integer_value_field(
-        Some(&fallback_release_up),
-        CGEventField::MouseEventClickState,
-        1,
-    );
+    CGEvent::set_integer_value_field(Some(&safety_release), CGEventField::MouseEventClickState, 1);
 
     let mut sink = LiveSink {
         source,
-        fallback_release_up,
+        safety_release,
         state: state.clone(),
-        start_timeout: 0.35_f64.min(0.1_f64.max(timeout_seconds)),
-        end_timeout: timeout_seconds,
+        begin_limit: 0.35_f64.min(0.1_f64.max(limit_secs)),
+        end_timeout: limit_secs,
     };
-    let outcome = run_event_sequence(geometry, &mut sink, EventTimings::default(), cancel);
+    let outcome = play_events(geometry, &mut sink, EventTimings::default(), cancel);
     drop(sink);
 
-    let started = state.has_started();
-    let ended = state.has_ended();
-    let effective = resolve_live_outcome(outcome, started, ended);
+    let started = state.started_flag();
+    let ended = state.ended_flag();
+    let effective = judge_live_drag(outcome, started, ended);
     if started && !ended {
         // Keep the panel alive (hidden, ignoring events) and hold the drag slot until
         // draggingSession:endedAtPoint:operation: actually fires.
         let st = state.clone();
-        return ExecutionResult::with_settle(
+        return RunReport::with_settle(
             effective,
             Box::new(move |on_settled| {
-                st.register_late_end_handler(Box::new(move || {
-                    teardown_panel(handle);
+                st.add_late_ender(Box::new(move || {
+                    dismiss_panel(handle);
                     on_settled();
                 }));
             }),
         );
     }
 
-    teardown_panel(handle);
-    ExecutionResult::new(effective)
+    dismiss_panel(handle);
+    RunReport::new(effective)
 }
 
 #[cfg(test)]
@@ -482,31 +471,31 @@ mod tests {
 
     #[test]
     fn session_state_waits_and_late_handlers() {
-        let s = Arc::new(SessionState::default());
-        assert!(!s.wait_for_start(0.0));
-        assert_eq!(s.wait_for_end(0.02), None);
+        let s = Arc::new(ViewerPhase::default());
+        assert!(!s.await_begin(0.0));
+        assert_eq!(s.await_end(0.02), None);
 
         let s2 = s.clone();
         let t = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            s2.mark_started();
-            s2.mark_started();
+            s2.flag_started();
+            s2.flag_started();
         });
-        assert!(s.wait_for_start(2.0));
+        assert!(s.await_begin(2.0));
         t.join().unwrap();
 
         let calls = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
-        s.register_late_end_handler(Box::new(move || {
+        s.add_late_ender(Box::new(move || {
             c.fetch_add(1, Ordering::SeqCst);
         }));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        s.mark_ended(1);
-        s.mark_ended(0);
+        s.flag_ended(1);
+        s.flag_ended(0);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(s.wait_for_end(0.01), Some(1));
+        assert_eq!(s.await_end(0.01), Some(1));
         let c = calls.clone();
-        s.register_late_end_handler(Box::new(move || {
+        s.add_late_ender(Box::new(move || {
             c.fetch_add(1, Ordering::SeqCst);
         }));
         assert_eq!(calls.load(Ordering::SeqCst), 2);

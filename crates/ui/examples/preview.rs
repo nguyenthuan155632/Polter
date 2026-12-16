@@ -19,22 +19,22 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 use polter_ui::layout::{
-    traffic_light_y, MAX_MANUAL_HEIGHT, MIN_HEIGHT, TRAFFIC_LIGHT_X, WINDOW_WIDTH,
+    traffic_light_y, HEIGHT_FLOOR, HOME_WIDTH, RESIZE_HEIGHT_CAP, TRAFFIC_LIGHT_X,
 };
-use polter_ui::model::DEFAULT_DIRECT_PORT;
-use polter_ui::ui_test_harness::{self, make_ifaces, make_peers, UiTestHost};
+use polter_ui::model::GATE_DEFAULT_PORT;
+use polter_ui::selftest::{self, sample_addresses, sample_machines, SelftestHost};
 use polter_ui::{
-    AppLanguage, DesktopPeer, DirectChange, DirectConfig, Done, HostSnapshot, HubBackend,
-    HubViewController, HubViewModel, LanInterface, MainScheduler, MainWindowController, QrMatrix,
-    Scheduler, ShareTab,
+    Done, GateChange, GateSettings, HomeBackend, HomeModel, HomeViewController,
+    HomeWindowController, HostSnapshot, Machine, MainScheduler, QrMatrix, Scheduler, ShareMode,
+    UiLanguage, WakeNic,
 };
 
 struct FakeHost {
     scheduler: MainScheduler,
-    direct: RefCell<DirectConfig>,
+    gate: RefCell<GateSettings>,
     lock_screen: Cell<bool>,
     login: Cell<bool>,
-    share_tab: RefCell<Option<String>>,
+    share_mode: RefCell<Option<String>>,
     controlled: Vec<String>,
     permissions: bool,
 }
@@ -87,105 +87,105 @@ fn sample_matrix(text: &str) -> QrMatrix {
     QrMatrix { size, modules }
 }
 
-impl HubBackend for FakeHost {
+impl HomeBackend for FakeHost {
     fn snapshot(&self) -> HostSnapshot {
         HostSnapshot {
-            device_name: "Studio Mac".into(),
-            remote_url: Some(format!(
+            mac_name: "Studio Mac".into(),
+            tailnet_link: Some(format!(
                 "https://studio-mac.example.ts.net:{}",
                 polter_brand::DEFAULT_PORT
             )),
-            network_error: None,
-            display_error: None,
-            screen_recording: self.permissions,
+            tailnet_problem: None,
+            screen_problem: None,
+            can_capture: self.permissions,
             accessibility: self.permissions,
-            launch_at_login: self.login.get(),
-            lock_screen_access: self.lock_screen.get(),
+            starts_at_login: self.login.get(),
+            unlock_helper: self.lock_screen.get(),
             connections: 1,
-            direct_config: self.direct.borrow().clone(),
-            direct_error: None,
-            direct_interfaces: make_ifaces(),
+            gate_settings: self.gate.borrow().clone(),
+            gate_problem: None,
+            gate_addresses: sample_addresses(),
         }
     }
     fn has_tailnet_access(&self) -> bool {
         true
     }
-    fn network_error(&self) -> Option<String> {
+    fn tailnet_problem(&self) -> Option<String> {
         None
     }
-    fn is_controlled_by(&self, peer_id: &str) -> bool {
-        self.controlled.iter().any(|p| p == peer_id)
+    fn is_controller(&self, machine_id: &str) -> bool {
+        self.controlled.iter().any(|p| p == machine_id)
     }
-    fn local_device_type(&self) -> String {
+    fn this_mac_kind(&self) -> String {
         "laptop".into()
     }
-    fn stored_share_tab(&self) -> Option<String> {
-        self.share_tab.borrow().clone()
+    fn stored_share_mode(&self) -> Option<String> {
+        self.share_mode.borrow().clone()
     }
-    fn store_share_tab(&self, tab: &str) {
-        *self.share_tab.borrow_mut() = Some(tab.to_string());
+    fn store_share_mode(&self, tab: &str) {
+        *self.share_mode.borrow_mut() = Some(tab.to_string());
     }
     fn sync_tailnet(&self, done: Done<()>) {
         self.later(150, move || done(()));
     }
-    fn discover_peers(
+    fn scan_machines(
         &self,
-        on_partial: Option<Box<dyn Fn(Vec<DesktopPeer>)>>,
-        done: Done<Result<Vec<DesktopPeer>, String>>,
+        early_results: Option<Box<dyn Fn(Vec<Machine>)>>,
+        done: Done<Result<Vec<Machine>, String>>,
     ) {
-        if let Some(partial) = on_partial {
-            self.later(200, move || partial(make_peers()[..2].to_vec()));
+        if let Some(partial) = early_results {
+            self.later(200, move || partial(sample_machines()[..2].to_vec()));
         }
-        self.later(500, move || done(Ok(make_peers())));
+        self.later(500, move || done(Ok(sample_machines())));
     }
-    fn peers_updated(&self, peers: &[DesktopPeer]) {
-        eprintln!("[preview] peers updated: {}", peers.len());
+    fn machines_changed(&self, machines: &[Machine]) {
+        eprintln!("[preview] peers updated: {}", machines.len());
     }
-    fn open_peer(&self, peer: &DesktopPeer) {
-        eprintln!("[preview] open peer {}", peer.name);
+    fn open_machine(&self, machine: &Machine) {
+        eprintln!("[preview] open peer {}", machine.name);
     }
-    fn probe_viewing(&self, _url: &str, done: Done<Option<bool>>) {
+    fn ask_viewing(&self, _url: &str, done: Done<Option<bool>>) {
         self.later(100, move || done(Some(true)));
     }
-    fn wake_peer(
+    fn wake_machine(
         &self,
-        _lan: &[LanInterface],
-        _online: &[DesktopPeer],
+        _lan: &[WakeNic],
+        _online: &[Machine],
         _local: &str,
         done: Done<Result<String, String>>,
     ) {
         self.later(800, move || done(Ok("Studio Mac".into())));
     }
-    fn update_direct(&self, change: DirectChange, done: Done<Result<(), String>>) {
+    fn change_gate(&self, change: GateChange, done: Done<Result<(), String>>) {
         {
-            let mut d = self.direct.borrow_mut();
+            let mut d = self.gate.borrow_mut();
             match change {
-                DirectChange::Enabled(on) => d.enabled = on,
-                DirectChange::RotateToken => d.token = "a1b2c3d4e5f60718293a4b5c6d7e8f90".into(),
-                DirectChange::Port(p) => d.port = p,
+                GateChange::Switch(on) => d.enabled = on,
+                GateChange::RenewToken => d.token = "a1b2c3d4e5f60718293a4b5c6d7e8f90".into(),
+                GateChange::Port(p) => d.port = p,
             }
         }
         self.later(300, move || done(Ok(())));
     }
-    fn request_permission(&self, kind: &str) {
+    fn ask_grant(&self, kind: &str) {
         eprintln!("[preview] request permission {kind}");
     }
-    fn set_launch_at_login(&self, enabled: bool, done: Done<Result<(), String>>) {
+    fn set_starts_at_login(&self, enabled: bool, done: Done<Result<(), String>>) {
         self.login.set(enabled);
         done(Ok(()));
     }
-    fn set_lock_screen_access(&self, enabled: bool, done: Done<Result<(), String>>) {
+    fn set_unlock_helper(&self, enabled: bool, done: Done<Result<(), String>>) {
         self.lock_screen.set(enabled);
         done(Ok(()));
     }
     fn copy_to_clipboard(&self, text: &str) {
         eprintln!("[preview] copy {text}");
     }
-    fn copy_troubleshooting_prompt(&self, context: &str, error: &str, status: &str) {
+    fn put_brief_on_clipboard(&self, context: &str, error: &str, status: &str) {
         eprintln!("[preview] AI prompt: {context} / {error} / {status}");
     }
-    fn open_troubleshooting(&self, language_code: &str) {
-        eprintln!("[preview] troubleshooting docs for {language_code}");
+    fn open_troubleshooting(&self, language_tag: &str) {
+        eprintln!("[preview] troubleshooting docs for {language_tag}");
     }
     fn qr_matrix(&self, text: &str) -> Option<QrMatrix> {
         Some(sample_matrix(text))
@@ -194,19 +194,19 @@ impl HubBackend for FakeHost {
 
 struct PreviewHost {
     mtm: MainThreadMarker,
-    controller: Rc<MainWindowController>,
+    controller: Rc<HomeWindowController>,
     menu: Retained<NSMenu>,
 }
 
-impl UiTestHost for PreviewHost {
-    fn main_window(&self) -> Option<Rc<MainWindowController>> {
+impl SelftestHost for PreviewHost {
+    fn home_window(&self) -> Option<Rc<HomeWindowController>> {
         Some(self.controller.clone())
     }
-    fn show_main_window(&self, refresh_peers: bool) {
-        self.controller.show(refresh_peers);
+    fn present_home(&self, rescan_machines: bool) {
+        self.controller.show(rescan_machines);
     }
     fn rebuild_status_menu(&self) -> Option<usize> {
-        let lang = AppLanguage::shared();
+        let lang = UiLanguage::shared();
         self.menu.removeAllItems();
         let titles = [
             lang.t_args("menu.connected", &[("count", "1")]),
@@ -237,7 +237,7 @@ impl UiTestHost for PreviewHost {
 }
 
 /// Writes the window content as PNG to `path`, then quits.
-fn snapshot(controller: &MainWindowController, path: &str) {
+fn snapshot(controller: &HomeWindowController, path: &str) {
     let Some(win) = controller.window() else {
         return;
     };
@@ -271,54 +271,54 @@ fn snapshot(controller: &MainWindowController, path: &str) {
 }
 
 /// Sample devices of the offscreen rendering.
-fn offscreen_peers() -> Vec<DesktopPeer> {
+fn offscreen_machines() -> Vec<Machine> {
     vec![
-        DesktopPeer {
+        Machine {
             id: "o1".into(),
             name: "Loft iMac".into(),
             available: true,
-            latency_ms: Some(12),
-            network_path: Some("direct".into()),
-            device_type: Some("desktop".into()),
+            ping_ms: Some(12),
+            path_kind: Some("direct".into()),
+            mac_kind: Some("desktop".into()),
             ..Default::default()
         },
-        DesktopPeer {
+        Machine {
             id: "o2".into(),
             name: "Travel MacBook".into(),
             available: true,
-            latency_ms: Some(95),
-            network_path: Some("relay:fra".into()),
+            ping_ms: Some(95),
+            path_kind: Some("relay:fra".into()),
             viewing: true,
-            device_type: Some("laptop".into()),
+            mac_kind: Some("laptop".into()),
             ..Default::default()
         },
-        DesktopPeer {
+        Machine {
             id: "o3".into(),
             name: "Garage Mini".into(),
             available: false,
-            device_type: Some("desktop".into()),
-            lan: vec![LanInterface {
+            mac_kind: Some("desktop".into()),
+            lan: vec![WakeNic {
                 name: "en0".into(),
                 mac: "AA:BB:CC:DD:EE:FF".into(),
                 ip: "192.0.2.50".into(),
                 broadcast: "192.0.2.255".into(),
                 subnet: "192.0.2.0/24".into(),
             }],
-            last_seen: std::time::SystemTime::now().checked_sub(Duration::from_secs(7200)),
+            seen_at: std::time::SystemTime::now().checked_sub(Duration::from_secs(7200)),
             ..Default::default()
         },
     ]
 }
 
 /// Renders the hub into a PNG at 2x through a window that is never ordered on screen.
-fn render_offscreen(mtm: MainThreadMarker, model: Rc<HubViewModel>, path: &str, args: &[String]) {
+fn render_offscreen(mtm: MainThreadMarker, model: Rc<HomeModel>, path: &str, args: &[String]) {
     if !args.iter().any(|a| a == "--no-devices") {
-        model.set_peers(offscreen_peers());
+        model.set_machines(offscreen_machines());
     }
     if args.iter().any(|a| a == "--direct") {
-        model.set_share_tab(ShareTab::Direct);
+        model.set_share_mode(ShareMode::Gate);
     }
-    let vc = HubViewController::new(mtm, model, None);
+    let vc = HomeViewController::new(mtm, model, None);
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
         | NSWindowStyleMask::Miniaturizable
@@ -326,7 +326,7 @@ fn render_offscreen(mtm: MainThreadMarker, model: Rc<HubViewModel>, path: &str, 
         | NSWindowStyleMask::FullSizeContentView;
     let rect = NSRect::new(
         NSPoint::new(0.0, 0.0),
-        NSSize::new(WINDOW_WIDTH, MIN_HEIGHT),
+        NSSize::new(HOME_WIDTH, HEIGHT_FLOOR),
     );
     // SAFETY: NSWindow's designated initializer; the window stays owned by this function and
     // is never ordered in.
@@ -353,12 +353,12 @@ fn render_offscreen(mtm: MainThreadMarker, model: Rc<HubViewModel>, path: &str, 
     win.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     win.setTitlebarAppearsTransparent(true);
     win.setContentViewController(Some(&vc.controller));
-    win.setContentSize(NSSize::new(WINDOW_WIDTH, MIN_HEIGHT));
+    win.setContentSize(NSSize::new(HOME_WIDTH, HEIGHT_FLOOR));
     let height = vc
-        .natural_content_height()
+        .ideal_height()
         .ceil()
-        .clamp(MIN_HEIGHT, MAX_MANUAL_HEIGHT);
-    win.setContentSize(NSSize::new(WINDOW_WIDTH, height));
+        .clamp(HEIGHT_FLOOR, RESIZE_HEIGHT_CAP);
+    win.setContentSize(NSSize::new(HOME_WIDTH, height));
     // SAFETY: no arguments, no return value.
     let _: () = unsafe { objc2::msg_send![&*win, layoutIfNeeded] };
     for (kind, x) in [
@@ -435,7 +435,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--lang") {
         if let Some(code) = args.get(i + 1) {
-            AppLanguage::shared().set_override_code(Some(code));
+            UiLanguage::shared().set_forced_code(Some(code));
         }
     }
     let offscreen = args
@@ -452,23 +452,23 @@ fn main() {
     let scheduler = MainScheduler::new(mtm);
     let backend = Rc::new(FakeHost {
         scheduler,
-        direct: RefCell::new(DirectConfig {
+        gate: RefCell::new(GateSettings {
             enabled: true,
-            port: DEFAULT_DIRECT_PORT,
+            port: GATE_DEFAULT_PORT,
             token: "0123456789abcdef0123456789abcdef".into(),
         }),
         lock_screen: Cell::new(false),
         login: Cell::new(true),
-        share_tab: RefCell::new(None),
+        share_mode: RefCell::new(None),
         controlled: vec!["p4".into()],
         permissions: !args.iter().any(|a| a == "--needs-permission"),
     });
-    let model = HubViewModel::new(backend, Rc::new(scheduler));
+    let model = HomeModel::new(backend, Rc::new(scheduler));
     if let Some(path) = offscreen {
         render_offscreen(mtm, model, &path, &args);
         return;
     }
-    let controller = MainWindowController::new(mtm, model);
+    let controller = HomeWindowController::new(mtm, model);
     let host = Rc::new(PreviewHost {
         mtm,
         controller: controller.clone(),
@@ -495,7 +495,7 @@ fn main() {
                         }
                     }
                     if tab {
-                        c.model.set_share_tab(ShareTab::Direct);
+                        c.model.set_share_mode(ShareMode::Gate);
                     }
                 }),
             );
@@ -506,11 +506,11 @@ fn main() {
             );
         }
     }
-    if ui_test_harness::is_enabled(&args) {
+    if selftest::is_enabled(&args) {
         let host = host.clone();
         scheduler.after(
             Duration::from_millis(0),
-            Box::new(move || ui_test_harness::run(host.mtm, &*host, &args)),
+            Box::new(move || selftest::run(host.mtm, &*host, &args)),
         );
     }
     app.run();

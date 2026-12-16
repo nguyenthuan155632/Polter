@@ -17,46 +17,46 @@ use objc2_foundation::{NSNumber, NSString};
 use polter_brand::APP_NAME;
 
 use crate::cg::{
-    display_is_in_mirror_set, display_uuid_string, online_displays, wait, CGDirectDisplayID,
+    connected_screens, display_is_in_mirror_set, display_uuid_string, wait, CGDirectDisplayID,
 };
-use crate::display_mode::PlatformDisplayMode;
+use crate::display_mode::ScreenMode;
 use crate::virtual_monitor::VirtualMonitor;
-use crate::PlatformError;
+use crate::SystemError;
 
 /// Stable id and settings key of the virtual display.
 pub const VIRTUAL_DISPLAY_KEY: &str = "virtual";
 
 /// Saved virtual display size (settings keys `width`, `height`, `hiDPI`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VirtualSpec {
+pub struct VirtualSize {
     /// Width in points.
     pub width: i64,
     /// Height in points.
     pub height: i64,
     /// Whether the display renders at 2x.
-    pub hi_dpi: bool,
+    pub retina: bool,
 }
 
 /// Display part of the settings file: keys `virtualDisplay`, `originalModes`, `appliedModes`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DisplaySettings {
     /// Virtual display to recreate at launch.
-    pub virtual_display: Option<VirtualSpec>,
+    pub virtual_size: Option<VirtualSize>,
     /// Mode of each display before the first "match screen", by stable id.
-    pub original_modes: Option<BTreeMap<String, PlatformDisplayMode>>,
+    pub modes_before: Option<BTreeMap<String, ScreenMode>>,
     /// Mode applied by "match screen" to each physical display, by stable id.
-    pub applied_modes: Option<BTreeMap<String, PlatformDisplayMode>>,
+    pub modes_set: Option<BTreeMap<String, ScreenMode>>,
 }
 
 /// Persistence of [`DisplaySettings`] in the shared settings file.
 pub trait DisplaySettingsStore {
     /// Reads the settings; `Ok(None)` when the settings file does not exist, an error (status
-    /// 400, "Invalid JSON object.") when it is not a JSON object. Entries that do not decode are
+    /// 400, "Expected a JSON object.") when it is not a JSON object. Entries that do not decode are
     /// dropped: an invalid `virtualDisplay` becomes `None`, invalid mode entries are skipped.
-    fn load(&mut self) -> Result<Option<DisplaySettings>, PlatformError>;
+    fn load(&mut self) -> Result<Option<DisplaySettings>, SystemError>;
     /// Writes the three keys into the settings file, keeping its other keys; a `None` field
     /// removes its key.
-    fn save(&mut self, settings: &DisplaySettings) -> Result<(), PlatformError>;
+    fn save(&mut self, settings: &DisplaySettings) -> Result<(), SystemError>;
 }
 
 /// In-memory store, for tests and for running without a settings file.
@@ -67,11 +67,11 @@ pub struct MemorySettingsStore {
 }
 
 impl DisplaySettingsStore for MemorySettingsStore {
-    fn load(&mut self) -> Result<Option<DisplaySettings>, PlatformError> {
+    fn load(&mut self) -> Result<Option<DisplaySettings>, SystemError> {
         Ok(self.saved.clone())
     }
 
-    fn save(&mut self, settings: &DisplaySettings) -> Result<(), PlatformError> {
+    fn save(&mut self, settings: &DisplaySettings) -> Result<(), SystemError> {
         self.saved = Some(settings.clone());
         Ok(())
     }
@@ -89,17 +89,17 @@ pub struct DisplayRow {
     /// `height` in points, as seen on screen.
     pub height: i64,
     /// `pixelWidth`.
-    pub pixel_width: i64,
+    pub native_width: i64,
     /// `pixelHeight`.
-    pub pixel_height: i64,
+    pub native_height: i64,
     /// `refreshRate` in Hz.
-    pub refresh_rate: f64,
+    pub hz: f64,
     /// `primary`: the main display.
     pub primary: bool,
     /// `isVirtual`.
-    pub is_virtual: bool,
+    pub synthetic: bool,
     /// `canRestore`: a saved original mode differs from the current one.
-    pub can_restore: bool,
+    pub restorable: bool,
     /// `modes`: `[width, height, scale]` entries; absent for the virtual display.
     pub modes: Option<Vec<[i64; 3]>>,
 }
@@ -108,11 +108,11 @@ pub struct DisplayRow {
 pub fn screen_display_ids(mtm: MainThreadMarker) -> Vec<CGDirectDisplayID> {
     NSScreen::screens(mtm)
         .iter()
-        .filter_map(|s| platform_display_id(&s))
+        .filter_map(|s| native_screen_id(&s))
         .collect()
 }
 
-fn platform_display_id(screen: &NSScreen) -> Option<CGDirectDisplayID> {
+fn native_screen_id(screen: &NSScreen) -> Option<CGDirectDisplayID> {
     let key = NSString::from_str("NSScreenNumber");
     let value = screen.deviceDescription().objectForKey(&key)?;
     let number: Retained<NSNumber> = value.downcast().ok()?;
@@ -120,9 +120,9 @@ fn platform_display_id(screen: &NSScreen) -> Option<CGDirectDisplayID> {
 }
 
 struct Prepared {
-    new_display: Option<VirtualMonitor>,
+    created_screen: Option<VirtualMonitor>,
     bounds: HashMap<CGDirectDisplayID, CGRect>,
-    saved_modes: HashMap<CGDirectDisplayID, CFRetained<CGDisplayMode>>,
+    stored_modes: HashMap<CGDirectDisplayID, CFRetained<CGDisplayMode>>,
     origin: CGPoint,
 }
 
@@ -134,7 +134,7 @@ fn current_mode_id(id: CGDirectDisplayID) -> Option<i32> {
     CGDisplayCopyDisplayMode(id).map(|m| mode_id(&m))
 }
 
-fn max_x(rect: &CGRect) -> f64 {
+fn high_x(rect: &CGRect) -> f64 {
     if rect.size.width < 0.0 {
         rect.origin.x
     } else {
@@ -143,22 +143,22 @@ fn max_x(rect: &CGRect) -> f64 {
 }
 
 /// Displays service: list rows, mode matching and restore, and the virtual display.
-pub struct PlatformDisplays<S: DisplaySettingsStore> {
+pub struct ScreenSet<S: DisplaySettingsStore> {
     mtm: MainThreadMarker,
     store: S,
     monitor: Option<VirtualMonitor>,
-    configuring_virtual: bool,
+    virtual_in_progress: bool,
     settings: DisplaySettings,
 }
 
-impl<S: DisplaySettingsStore> PlatformDisplays<S> {
-    /// Creates the service; settings are read only by [`Self::restore_virtual`].
+impl<S: DisplaySettingsStore> ScreenSet<S> {
+    /// Creates the service; settings are read only by [`Self::revive_virtual`].
     pub fn new(mtm: MainThreadMarker, store: S) -> Self {
         Self {
             mtm,
             store,
             monitor: None,
-            configuring_virtual: false,
+            virtual_in_progress: false,
             settings: DisplaySettings::default(),
         }
     }
@@ -169,66 +169,66 @@ impl<S: DisplaySettingsStore> PlatformDisplays<S> {
     }
 
     /// Display id of the virtual display, if one exists.
-    pub fn virtual_display_id(&self) -> Option<CGDirectDisplayID> {
+    pub fn virtual_screen_id(&self) -> Option<CGDirectDisplayID> {
         self.monitor.as_ref().map(VirtualMonitor::display_id)
     }
 
-    fn load_saved_virtual_spec(&mut self) -> Result<Option<VirtualSpec>, PlatformError> {
+    fn stored_virtual_spec(&mut self) -> Result<Option<VirtualSize>, SystemError> {
         match self.store.load()? {
             None => Ok(None),
             Some(settings) => {
                 self.settings = settings;
-                Ok(self.settings.virtual_display)
+                Ok(self.settings.virtual_size)
             }
         }
     }
 
     /// Loads the settings and recreates the saved virtual display, if any.
-    pub fn restore_virtual(&mut self) -> Result<(), PlatformError> {
-        if let Some(spec) = self.load_saved_virtual_spec()? {
+    pub fn revive_virtual(&mut self) -> Result<(), SystemError> {
+        if let Some(spec) = self.stored_virtual_spec()? {
             self.apply(spec)?;
         }
         Ok(())
     }
 
     /// Creates or resizes the virtual display and saves it for the next launch.
-    pub fn set_virtual(
+    pub fn ensure_virtual(
         &mut self,
         width: i64,
         height: i64,
-        hi_dpi: bool,
-    ) -> Result<(), PlatformError> {
-        let spec = VirtualSpec {
+        retina: bool,
+    ) -> Result<(), SystemError> {
+        let spec = VirtualSize {
             width,
             height,
-            hi_dpi,
+            retina,
         };
         self.apply(spec)?;
         let mut next = self.settings.clone();
-        next.virtual_display = Some(spec);
-        if let Some(m) = next.original_modes.as_mut() {
+        next.virtual_size = Some(spec);
+        if let Some(m) = next.modes_before.as_mut() {
             m.remove(VIRTUAL_DISPLAY_KEY);
         }
-        if let Some(m) = next.applied_modes.as_mut() {
+        if let Some(m) = next.modes_set.as_mut() {
             m.remove(VIRTUAL_DISPLAY_KEY);
         }
         self.save(next)
     }
 
     /// Removes the virtual display and forgets it.
-    pub fn remove_virtual(&mut self) -> Result<(), PlatformError> {
-        if self.configuring_virtual {
-            return Err(PlatformError::new(
-                "A virtual display change is in progress.",
+    pub fn drop_virtual(&mut self) -> Result<(), SystemError> {
+        if self.virtual_in_progress {
+            return Err(SystemError::new(
+                "The virtual display is still being changed.",
                 409,
             ));
         }
         let mut next = self.settings.clone();
-        next.virtual_display = None;
-        if let Some(m) = next.original_modes.as_mut() {
+        next.virtual_size = None;
+        if let Some(m) = next.modes_before.as_mut() {
             m.remove(VIRTUAL_DISPLAY_KEY);
         }
-        if let Some(m) = next.applied_modes.as_mut() {
+        if let Some(m) = next.modes_set.as_mut() {
             m.remove(VIRTUAL_DISPLAY_KEY);
         }
         self.save(next)?;
@@ -236,79 +236,80 @@ impl<S: DisplaySettingsStore> PlatformDisplays<S> {
         Ok(())
     }
 
-    fn prepare_virtual_apply(&self, spec: VirtualSpec) -> Result<Prepared, PlatformError> {
-        let limit: i64 = if spec.hi_dpi { 4096 } else { 8192 };
+    fn stage_virtual(&self, spec: VirtualSize) -> Result<Prepared, SystemError> {
+        let limit: i64 = if spec.retina { 4096 } else { 8192 };
         if !(1..=limit).contains(&spec.width) || !(1..=limit).contains(&spec.height) {
-            return Err(PlatformError::internal(format!(
+            return Err(SystemError::internal(format!(
                 "Display dimensions must be between 1 and {limit} pixels per side."
             )));
         }
-        if self.configuring_virtual {
-            return Err(PlatformError::new(
-                "A virtual display change is in progress.",
+        if self.virtual_in_progress {
+            return Err(SystemError::new(
+                "The virtual display is still being changed.",
                 409,
             ));
         }
-        let monitor_id = self.virtual_display_id();
+        let virtual_id = self.virtual_screen_id();
         let desktop: Vec<CGDirectDisplayID> = screen_display_ids(self.mtm)
             .into_iter()
-            .filter(|&id| Some(id) != monitor_id)
+            .filter(|&id| Some(id) != virtual_id)
             .collect();
         let mut bounds = HashMap::new();
-        let mut saved_modes = HashMap::new();
-        let mut right_edge: f64 = 0.0;
+        let mut stored_modes = HashMap::new();
+        let mut rightmost_x: f64 = 0.0;
         for pid in desktop {
             let rect = CGDisplayBounds(pid);
             bounds.insert(pid, rect);
-            if max_x(&rect) > right_edge {
-                right_edge = max_x(&rect);
+            if high_x(&rect) > rightmost_x {
+                rightmost_x = high_x(&rect);
             }
             if let Some(m) = CGDisplayCopyDisplayMode(pid) {
-                saved_modes.insert(pid, m);
+                stored_modes.insert(pid, m);
             }
         }
-        let origin = match monitor_id {
+        let origin = match virtual_id {
             Some(id) => CGDisplayBounds(id).origin,
-            None => CGPoint::new(right_edge, 0.0),
+            None => CGPoint::new(rightmost_x, 0.0),
         };
-        let unavailable = || {
-            PlatformError::internal("macOS could not activate the requested virtual display mode.")
-        };
-        let new_display = if self.monitor.is_some() {
+        let unavailable =
+            || SystemError::internal("macOS refused the requested virtual display mode.");
+        let created_screen = if self.monitor.is_some() {
             None
         } else {
             Some(VirtualMonitor::new(&format!("{APP_NAME} Display")).map_err(|_| unavailable())?)
         };
-        let display = new_display
+        let display = created_screen
             .as_ref()
             .or(self.monitor.as_ref())
             .ok_or_else(unavailable)?;
         let configured = display
-            .configure(spec.width as usize, spec.height as usize, spec.hi_dpi)
+            .configure(spec.width as usize, spec.height as usize, spec.retina)
             .unwrap_or(false);
         if !configured {
             return Err(unavailable());
         }
         Ok(Prepared {
-            new_display,
+            created_screen,
             bounds,
-            saved_modes,
+            stored_modes,
             origin,
         })
     }
 
-    fn extend_display(
+    fn extend_onto(
         &self,
         id: CGDirectDisplayID,
         origin: CGPoint,
         bounds: &HashMap<CGDirectDisplayID, CGRect>,
-    ) -> Result<(), PlatformError> {
+    ) -> Result<(), SystemError> {
         let mut config: CGDisplayConfigRef = std::ptr::null_mut();
         // SAFETY: `config` is a valid out pointer.
         if unsafe { CGBeginDisplayConfiguration(&mut config) } != CGError::Success {
-            return Err(PlatformError::internal("Cannot configure displays."));
+            return Err(SystemError::internal(
+                "Displays cannot be configured right now.",
+            ));
         }
-        for other in online_displays() {
+        for other in connected_screens() {
             if CGDisplayMirrorsDisplay(other) != id {
                 continue;
             }
@@ -335,15 +336,15 @@ impl<S: DisplaySettingsStore> PlatformDisplays<S> {
         if unsafe { CGCompleteDisplayConfiguration(config, CGConfigureOption::ForSession) }
             != CGError::Success
         {
-            return Err(PlatformError::internal(
-                "Could not extend the desktop onto the virtual display.",
+            return Err(SystemError::internal(
+                "The desktop could not be extended to the virtual display.",
             ));
         }
         Ok(())
     }
 
-    fn restore_saved_modes(saved_modes: &HashMap<CGDirectDisplayID, CFRetained<CGDisplayMode>>) {
-        for (&pid, saved) in saved_modes {
+    fn reapply_stored_modes(stored_modes: &HashMap<CGDirectDisplayID, CFRetained<CGDisplayMode>>) {
+        for (&pid, saved) in stored_modes {
             if let Some(current) = CGDisplayCopyDisplayMode(pid) {
                 if mode_id(&current) != mode_id(saved) {
                     // SAFETY: valid display mode, no options dictionary.
@@ -353,83 +354,81 @@ impl<S: DisplaySettingsStore> PlatformDisplays<S> {
         }
     }
 
-    fn apply(&mut self, spec: VirtualSpec) -> Result<(), PlatformError> {
-        let prepared = self.prepare_virtual_apply(spec)?;
-        self.configuring_virtual = true;
+    fn apply(&mut self, spec: VirtualSize) -> Result<(), SystemError> {
+        let prepared = self.stage_virtual(spec)?;
+        self.virtual_in_progress = true;
         let result = self.apply_prepared(spec, &prepared);
-        self.configuring_virtual = false;
+        self.virtual_in_progress = false;
         result?;
-        if let Some(display) = prepared.new_display {
+        if let Some(display) = prepared.created_screen {
             self.monitor = Some(display);
         }
         Ok(())
     }
 
-    fn apply_prepared(&self, spec: VirtualSpec, prepared: &Prepared) -> Result<(), PlatformError> {
+    fn apply_prepared(&self, spec: VirtualSize, prepared: &Prepared) -> Result<(), SystemError> {
         let display = prepared
-            .new_display
+            .created_screen
             .as_ref()
             .or(self.monitor.as_ref())
             .ok_or_else(|| {
-                PlatformError::internal(
-                    "macOS could not activate the requested virtual display mode.",
-                )
+                SystemError::internal("macOS refused the requested virtual display mode.")
             })?;
         let id = display.display_id();
-        let extend = || self.extend_display(id, prepared.origin, &prepared.bounds);
+        let extend = || self.extend_onto(id, prepared.origin, &prepared.bounds);
         extend()?;
-        let mut mode = Self::published_mode(spec, id)?;
+        let mut mode = Self::announced_mode(spec, id)?;
         if display_is_in_mirror_set(id) {
             extend()?;
         }
         if current_mode_id(id) != Some(mode_id(&mode)) {
-            let mut last_result = CGError::Success;
+            let mut latest_outcome = CGError::Success;
             for attempt in 0..5 {
                 if attempt > 0 {
                     wait(Duration::from_millis(100));
                     if display_is_in_mirror_set(id) {
                         extend()?;
                     }
-                    mode = Self::published_mode(spec, id)?;
+                    mode = Self::announced_mode(spec, id)?;
                     if current_mode_id(id) == Some(mode_id(&mode)) {
-                        last_result = CGError::Success;
+                        latest_outcome = CGError::Success;
                         break;
                     }
                 }
                 // SAFETY: valid display mode, no options dictionary.
-                last_result = unsafe { CGDisplaySetDisplayMode(id, Some(&mode), None) };
-                if last_result == CGError::Success {
+                latest_outcome = unsafe { CGDisplaySetDisplayMode(id, Some(&mode), None) };
+                if latest_outcome == CGError::Success {
                     break;
                 }
             }
-            if last_result != CGError::Success {
-                return Err(PlatformError::internal(format!(
+            if latest_outcome != CGError::Success {
+                return Err(SystemError::internal(format!(
                     "macOS could not activate virtual display mode {} ({}).",
                     mode_id(&mode),
-                    last_result.0
+                    latest_outcome.0
                 )));
             }
         }
         if display_is_in_mirror_set(id) {
             extend()?;
         }
-        Self::restore_saved_modes(&prepared.saved_modes);
+        Self::reapply_stored_modes(&prepared.stored_modes);
         Ok(())
     }
 
     /// Waits up to 3 seconds for macOS to publish the virtual display mode of `spec`.
-    fn published_mode(
-        spec: VirtualSpec,
+    fn announced_mode(
+        spec: VirtualSize,
         id: CGDirectDisplayID,
-    ) -> Result<CFRetained<CGDisplayMode>, PlatformError> {
-        let scale = if spec.hi_dpi { 2 } else { 1 };
+    ) -> Result<CFRetained<CGDisplayMode>, SystemError> {
+        let scale = if spec.retina { 2 } else { 1 };
         let lookup = || {
-            PlatformDisplayMode::available(id).into_iter().find(|m| {
-                let s = PlatformDisplayMode::from_cg(m);
+            ScreenMode::available(id).into_iter().find(|m| {
+                let s = ScreenMode::from_cg(m);
                 s.width == spec.width
                     && s.height == spec.height
-                    && s.pixel_width == spec.width * scale
-                    && s.pixel_height == spec.height * scale
+                    && s.native_width == spec.width * scale
+                    && s.native_height == spec.height * scale
             })
         };
         if let Some(mode) = lookup() {
@@ -445,14 +444,14 @@ impl<S: DisplaySettingsStore> PlatformDisplays<S> {
         if let Some(mode) = lookup() {
             return Ok(mode);
         }
-        let available: Vec<String> = PlatformDisplayMode::available(id)
+        let available: Vec<String> = ScreenMode::available(id)
             .iter()
             .map(|m| {
-                let s = PlatformDisplayMode::from_cg(m);
-                format!("{}×{}@{}", s.width, s.height, s.pixel_width)
+                let s = ScreenMode::from_cg(m);
+                format!("{}×{}@{}", s.width, s.height, s.native_width)
             })
             .collect();
-        Err(PlatformError::internal(format!(
+        Err(SystemError::internal(format!(
             "macOS did not publish {} × {} at {}×. Available modes: {}.",
             spec.width,
             spec.height,
@@ -461,14 +460,14 @@ impl<S: DisplaySettingsStore> PlatformDisplays<S> {
         )))
     }
 
-    fn save(&mut self, next: DisplaySettings) -> Result<(), PlatformError> {
+    fn save(&mut self, next: DisplaySettings) -> Result<(), SystemError> {
         self.store.save(&next)?;
         self.settings = next;
         Ok(())
     }
 
-    fn stable_id(&self, id: CGDirectDisplayID) -> Option<String> {
-        if Some(id) == self.virtual_display_id() {
+    fn persistent_key(&self, id: CGDirectDisplayID) -> Option<String> {
+        if Some(id) == self.virtual_screen_id() {
             return Some(VIRTUAL_DISPLAY_KEY.to_string());
         }
         display_uuid_string(id)
@@ -480,11 +479,11 @@ impl<S: DisplaySettingsStore> PlatformDisplays<S> {
             return Some(CGMainDisplayID());
         }
         if id == VIRTUAL_DISPLAY_KEY {
-            return self.virtual_display_id();
+            return self.virtual_screen_id();
         }
         screen_display_ids(self.mtm)
             .into_iter()
-            .find(|&d| self.stable_id(d).as_deref() == Some(id))
+            .find(|&d| self.persistent_key(d).as_deref() == Some(id))
     }
 
     /// "Match screen": switches a display to the viewer's size and density.
@@ -493,76 +492,72 @@ impl<S: DisplaySettingsStore> PlatformDisplays<S> {
         id: CGDirectDisplayID,
         width: i64,
         height: i64,
-        hi_dpi: bool,
-    ) -> Result<(), PlatformError> {
-        let (Some(key), Some(current)) = (self.stable_id(id), CGDisplayCopyDisplayMode(id)) else {
-            return Err(PlatformError::new("This display is unavailable.", 404));
+        retina: bool,
+    ) -> Result<(), SystemError> {
+        let (Some(key), Some(current)) = (self.persistent_key(id), CGDisplayCopyDisplayMode(id))
+        else {
+            return Err(SystemError::new("That display is not available.", 404));
         };
         if width <= 0 || height <= 0 {
-            return Err(PlatformError::new(
-                "The display size must be positive.",
+            return Err(SystemError::new(
+                "Width and height must be greater than zero.",
                 400,
             ));
         }
-        let snapshot = PlatformDisplayMode::from_cg(&current);
-        if Some(id) == self.virtual_display_id() {
-            let scale = if hi_dpi { 2 } else { 1 };
+        let snapshot = ScreenMode::from_cg(&current);
+        if Some(id) == self.virtual_screen_id() {
+            let scale = if retina { 2 } else { 1 };
             if (width, height) == (snapshot.width, snapshot.height)
-                && snapshot.pixel_width == snapshot.width * scale
-                && snapshot.pixel_height == snapshot.height * scale
+                && snapshot.native_width == snapshot.width * scale
+                && snapshot.native_height == snapshot.height * scale
             {
                 return Ok(());
             }
-            let spec = VirtualSpec {
+            let spec = VirtualSize {
                 width,
                 height,
-                hi_dpi,
+                retina,
             };
             self.apply(spec)?;
-            let mut next = self.recording_original(&snapshot, None, &key);
-            next.virtual_display = Some(spec);
+            let mut next = self.remember_original(&snapshot, None, &key);
+            next.virtual_size = Some(spec);
             return self.save(next);
         }
 
-        let Some(target) =
-            PlatformDisplayMode::matching_on_display(id, &current, width, height, hi_dpi)
+        let Some(target) = ScreenMode::matching_on_display(id, &current, width, height, retina)
         else {
-            return Err(PlatformError::new("Unsupported display mode", 422));
+            return Err(SystemError::new("No matching display mode", 422));
         };
         if mode_id(&target) == mode_id(&current) {
             return Ok(());
         }
         // The physical change lasts for the login session, including restarts.
-        let next = self.recording_original(
-            &snapshot,
-            Some(&PlatformDisplayMode::from_cg(&target)),
-            &key,
-        );
+        let next = self.remember_original(&snapshot, Some(&ScreenMode::from_cg(&target)), &key);
         self.save(next)?;
-        PlatformDisplayMode::set(&target, id)
+        ScreenMode::set(&target, id)
     }
 
-    fn recording_original(
+    fn remember_original(
         &self,
-        mode: &PlatformDisplayMode,
-        applied: Option<&PlatformDisplayMode>,
+        mode: &ScreenMode,
+        applied: Option<&ScreenMode>,
         key: &str,
     ) -> DisplaySettings {
         let mut next = self.settings.clone();
-        let mut originals = next.original_modes.take().unwrap_or_default();
+        let mut originals = next.modes_before.take().unwrap_or_default();
         originals.entry(key.to_string()).or_insert(*mode);
-        next.original_modes = Some(originals);
+        next.modes_before = Some(originals);
         if let Some(applied) = applied {
-            let mut applied_map = next.applied_modes.take().unwrap_or_default();
-            applied_map.insert(key.to_string(), *applied);
-            next.applied_modes = Some(applied_map);
+            let mut applied_by_screen = next.modes_set.take().unwrap_or_default();
+            applied_by_screen.insert(key.to_string(), *applied);
+            next.modes_set = Some(applied_by_screen);
         }
         next
     }
 
     /// Puts physical displays back to their original modes, unless the user changed them since.
-    pub fn restore_physical_modes(&mut self) {
-        let Some(originals) = self.settings.original_modes.as_ref() else {
+    pub fn revert_physical(&mut self) {
+        let Some(originals) = self.settings.modes_before.as_ref() else {
             return;
         };
         if originals.is_empty() {
@@ -575,78 +570,74 @@ impl<S: DisplaySettingsStore> PlatformDisplays<S> {
             .collect();
         for key in keys {
             if let Some(id) = self.resolve(&key) {
-                if Some(id) != self.virtual_display_id() {
-                    let _ = self.restore_mode(id, true);
+                if Some(id) != self.virtual_screen_id() {
+                    let _ = self.undo_mode(id, true);
                 }
             }
         }
     }
 
     /// Puts a display back to the mode it had before "match screen" and forgets the saved mode.
-    pub fn restore_mode(
+    pub fn undo_mode(
         &mut self,
         id: CGDirectDisplayID,
-        only_if_unchanged: bool,
-    ) -> Result<(), PlatformError> {
-        let (Some(key), Some(current)) = (self.stable_id(id), CGDisplayCopyDisplayMode(id)) else {
-            return Err(PlatformError::new("This display is unavailable.", 404));
+        unless_changed: bool,
+    ) -> Result<(), SystemError> {
+        let (Some(key), Some(current)) = (self.persistent_key(id), CGDisplayCopyDisplayMode(id))
+        else {
+            return Err(SystemError::new("That display is not available.", 404));
         };
         let Some(original) = self
             .settings
-            .original_modes
+            .modes_before
             .as_ref()
             .and_then(|m| m.get(&key))
             .copied()
         else {
             return Ok(());
         };
-        let snapshot = PlatformDisplayMode::from_cg(&current);
-        if only_if_unchanged {
-            if let Some(applied) = self
-                .settings
-                .applied_modes
-                .as_ref()
-                .and_then(|m| m.get(&key))
-            {
+        let snapshot = ScreenMode::from_cg(&current);
+        if unless_changed {
+            if let Some(applied) = self.settings.modes_set.as_ref().and_then(|m| m.get(&key)) {
                 if !applied.matches(&snapshot) {
                     let next = self.forgetting(&key);
                     return self.save(next);
                 }
             }
         }
-        let mut restored_virtual = None;
+        let mut revived_virtual = None;
         if !original.matches(&snapshot) {
-            if Some(id) == self.virtual_display_id() {
-                let spec = VirtualSpec {
+            if Some(id) == self.virtual_screen_id() {
+                let spec = VirtualSize {
                     width: original.width,
                     height: original.height,
-                    hi_dpi: original.pixel_width > original.width,
+                    retina: original.native_width > original.width,
                 };
                 self.apply(spec)?;
-                restored_virtual = Some(spec);
+                revived_virtual = Some(spec);
             } else {
-                let Some(target) = original.restored(&PlatformDisplayMode::available(id)) else {
-                    return Err(PlatformError::new(
-                        "This display no longer offers its original mode.",
+                let Some(target) = original.restored(&ScreenMode::available(id)) else {
+                    return Err(SystemError::new(
+                        "The display no longer offers its original mode.",
                         422,
                     ));
                 };
-                PlatformDisplayMode::set(&target, id)?;
+                ScreenMode::set(&target, id)?;
             }
         }
         let mut next = self.forgetting(&key);
-        if let Some(spec) = restored_virtual {
-            next.virtual_display = Some(spec);
+        if let Some(spec) = revived_virtual {
+            next.virtual_size = Some(spec);
         }
         self.save(next)
     }
 
     fn forgetting(&self, key: &str) -> DisplaySettings {
         let mut next = self.settings.clone();
-        if let Some(m) = next.original_modes.as_mut() {
+        if let Some(m) = next.modes_before.as_mut() {
             m.remove(key);
         }
-        if let Some(m) = next.applied_modes.as_mut() {
+        if let Some(m) = next.modes_set.as_mut() {
             m.remove(key);
         }
         next
@@ -654,21 +645,21 @@ impl<S: DisplaySettingsStore> PlatformDisplays<S> {
 
     /// Row of one display; `name` overrides the screen's localized name.
     pub fn row(&self, id: CGDirectDisplayID, name: Option<&str>) -> Option<DisplayRow> {
-        let key = self.stable_id(id)?;
+        let key = self.persistent_key(id)?;
         let mode = CGDisplayCopyDisplayMode(id)?;
-        let is_virtual = Some(id) == self.virtual_display_id();
+        let synthetic = Some(id) == self.virtual_screen_id();
         let name = match name {
             Some(n) => Some(n.to_string()),
             None => NSScreen::screens(self.mtm)
                 .iter()
-                .find(|s| platform_display_id(s) == Some(id))
+                .find(|s| native_screen_id(s) == Some(id))
                 .map(|s| s.localizedName().to_string()),
         };
-        let swap = PlatformDisplayMode::swaps_axes(id, &mode);
-        let m = PlatformDisplayMode::from_cg(&mode);
-        let can_restore = self
+        let swap = ScreenMode::is_quarter_turn(id, &mode);
+        let m = ScreenMode::from_cg(&mode);
+        let restorable = self
             .settings
-            .original_modes
+            .modes_before
             .as_ref()
             .and_then(|o| o.get(&key))
             .map(|o| !o.matches(&m))
@@ -676,7 +667,7 @@ impl<S: DisplaySettingsStore> PlatformDisplays<S> {
         Some(DisplayRow {
             id: key,
             name: name.unwrap_or_else(|| {
-                if is_virtual {
+                if synthetic {
                     format!("{APP_NAME} Display")
                 } else {
                     "Display".to_string()
@@ -684,16 +675,24 @@ impl<S: DisplaySettingsStore> PlatformDisplays<S> {
             }),
             width: if swap { m.height } else { m.width },
             height: if swap { m.width } else { m.height },
-            pixel_width: if swap { m.pixel_height } else { m.pixel_width },
-            pixel_height: if swap { m.pixel_width } else { m.pixel_height },
-            refresh_rate: m.refresh_rate,
+            native_width: if swap {
+                m.native_height
+            } else {
+                m.native_width
+            },
+            native_height: if swap {
+                m.native_width
+            } else {
+                m.native_height
+            },
+            hz: m.hz,
             primary: id == CGMainDisplayID(),
-            is_virtual,
-            can_restore,
-            modes: if is_virtual {
+            synthetic,
+            restorable,
+            modes: if synthetic {
                 None
             } else {
-                Some(PlatformDisplayMode::compatible_modes_on_display(id, &mode))
+                Some(ScreenMode::compatible_modes_on_display(id, &mode))
             },
         })
     }
@@ -703,12 +702,12 @@ impl<S: DisplaySettingsStore> PlatformDisplays<S> {
         let mut rows: Vec<DisplayRow> = NSScreen::screens(self.mtm)
             .iter()
             .filter_map(|screen| {
-                platform_display_id(&screen)
+                native_screen_id(&screen)
                     .and_then(|id| self.row(id, Some(&screen.localizedName().to_string())))
             })
             .collect();
-        if let Some(id) = self.virtual_display_id() {
-            if !rows.iter().any(|r| r.is_virtual) {
+        if let Some(id) = self.virtual_screen_id() {
+            if !rows.iter().any(|r| r.synthetic) {
                 if let Some(pending) = self.row(id, None) {
                     rows.push(pending);
                 }

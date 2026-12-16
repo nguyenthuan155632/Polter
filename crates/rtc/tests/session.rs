@@ -12,23 +12,23 @@ use polter_dtls::{Dtls, FeedResult};
 use polter_rtc::{RtcError, Session, SessionConfig};
 use polter_sctp::{Sctp, SctpConfig};
 use polter_srtp::Srtp;
-use polter_stun::{demux_packet, stun_build_binding_request, PktKind};
+use polter_stun::{write_binding_request, DatagramKind};
 
 fn with_rtc<R>(cb: &CbState, f: impl FnOnce(&Session) -> R) -> R {
     let g = cb.rtc_handle.lock().unwrap();
     f(g.as_ref().expect("session already destroyed"))
 }
 
-fn new_session(cb: &Arc<CbState>, tailscale_only: bool) -> u16 {
+fn new_session(cb: &Arc<CbState>, tailnet_only: bool) -> u16 {
     let cfg = SessionConfig {
         callbacks: Box::new(Recorder(Arc::clone(cb))),
-        max_bitrate_bps: 10_000_000,
+        highest_bps: 10_000_000,
         mtu: 1200,
-        tailscale_only,
+        tailnet_only,
         ..SessionConfig::default()
     };
     let rtc = Session::create(cfg).unwrap();
-    let port = rtc.local_port();
+    let port = rtc.near_port();
     assert!(port > 0);
     *cb.rtc_handle.lock().unwrap() = Some(rtc);
     port
@@ -76,7 +76,7 @@ fn run_session_scenario(destroy_inside_callback: bool) {
 
     let peer_ufrag = "peerufrg";
     let peer_pwd = "peerpassword123456789012";
-    let offer_sdp = format!(
+    let sdp = format!(
         "v=0\r\n\
          o=- 1001 2 IN IP4 127.0.0.1\r\n\
          s=-\r\n\
@@ -104,7 +104,7 @@ fn run_session_scenario(destroy_inside_callback: bool) {
     );
 
     let answer = with_rtc(&cb, |r| {
-        r.handle_offer(offer_sdp.as_bytes(), &["127.0.0.1"], 4096)
+        r.handle_offer(sdp.as_bytes(), &["127.0.0.1"], 4096)
     })
     .unwrap();
     let answer = String::from_utf8(answer).unwrap();
@@ -121,7 +121,7 @@ fn run_session_scenario(destroy_inside_callback: bool) {
     assert!(fid_vid_ssrc == srv_ssrc && fid_rtx_ssrc != 0 && fid_rtx_ssrc != srv_ssrc);
 
     // Step 1: ICE + DTLS.
-    let tx_id = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let txn = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
     let stats = || with_rtc(&cb, |r| r.get_stats());
     let peer_keys = establish_peer_ice_dtls(
         &stats,
@@ -134,7 +134,7 @@ fn run_session_scenario(destroy_inside_callback: bool) {
         &srv_fp,
         peer_ufrag,
         0x1122_3344_5566_7788,
-        &tx_id,
+        &txn,
     );
     assert_eq!(cb.disconnected_count.load(Ordering::SeqCst), 0);
 
@@ -146,36 +146,36 @@ fn run_session_scenario(destroy_inside_callback: bool) {
     let _ = rogue_sock.send_to(&[0x15u8; 64], server);
     drop(rogue_sock);
 
-    // Step 3: authenticated RTCP PLI -> on_request_keyframe.
+    // Step 3: authenticated RTCP PLI -> on_intra_wanted.
     let peer_srtp = Srtp::create(&srtp_keys(&peer_keys)).unwrap();
     let pli = protect_rtcp(&peer_srtp, &rtcp_fb(1, 206, 2, srv_ssrc, &[]));
     assert_eq!(peer_sock.send_to(&pli, server).unwrap(), pli.len());
 
-    let deadline = now_ms() + 2000;
-    while now_ms() < deadline && cb.keyframe_req_count.load(Ordering::SeqCst) == 0 {
+    let deadline = now_millis() + 2000;
+    while now_millis() < deadline && cb.keyframe_req_count.load(Ordering::SeqCst) == 0 {
         usleep(5000);
     }
     assert_eq!(cb.keyframe_req_count.load(Ordering::SeqCst), 1);
 
     let st = stats();
     assert!(st.connected);
-    assert_eq!(st.pli_count, 1);
+    assert_eq!(st.pli_seen, 1);
     assert_eq!(cb.disconnected_count.load(Ordering::SeqCst), 0);
 
     // An H.264 IDR frame reaches the peer and the stats count the sendto() calls.
     let avcc = idr_avcc(0xAB);
-    let sent_pkts = with_rtc(&cb, |r| {
+    let delivered = with_rtc(&cb, |r| {
         r.send_video_frame(&avcc, true, 90000, true, &SPS, &PPS)
     });
-    assert_eq!(sent_pkts, Ok(2));
+    assert_eq!(delivered, Ok(2));
 
     let mut rtp_received = 0;
     let mut first_orig_seq = 0u16;
-    let deadline = now_ms() + 2000;
-    while now_ms() < deadline && rtp_received < 2 {
+    let deadline = now_millis() + 2000;
+    while now_millis() < deadline && rtp_received < 2 {
         if poll_read(&peer_sock, 10) {
             for mut rx in recv_all(&peer_sock) {
-                if demux_packet(&rx) == PktKind::Rtp {
+                if DatagramKind::of(&rx) == DatagramKind::Rtp {
                     let rlen = peer_srtp.unprotect_rtp(&mut rx).unwrap();
                     assert!(rlen > 12);
                     if rtp_received == 0 {
@@ -187,17 +187,17 @@ fn run_session_scenario(destroy_inside_callback: bool) {
         }
     }
     assert_eq!(rtp_received, 2);
-    let deadline = now_ms() + 500;
+    let deadline = now_millis() + 500;
     let mut st;
     loop {
         st = stats();
-        if st.packets_sent >= 2 || now_ms() >= deadline {
+        if st.packet_count >= 2 || now_millis() >= deadline {
             break;
         }
         usleep(5000);
     }
     assert!(
-        st.packets_sent == 2 && st.bytes_sent > 0 && st.frames_sent == 1 && st.keyframes_sent == 1
+        st.packet_count == 2 && st.wire_bytes > 0 && st.frames_packed == 1 && st.intra_packed == 1
     );
 
     // Step 3b: generic NACK for the first packet -> RFC 4588 RTX retransmission.
@@ -207,24 +207,24 @@ fn run_session_scenario(destroy_inside_callback: bool) {
     assert_eq!(peer_sock.send_to(&nack, server).unwrap(), nack.len());
 
     let mut rtx_received = false;
-    let deadline = now_ms() + 2000;
-    while now_ms() < deadline && !rtx_received {
+    let deadline = now_millis() + 2000;
+    while now_millis() < deadline && !rtx_received {
         if poll_read(&peer_sock, 10) {
             for mut rx in recv_all(&peer_sock) {
-                if demux_packet(&rx) == PktKind::Rtp {
+                if DatagramKind::of(&rx) == DatagramKind::Rtp {
                     let rlen = peer_srtp.unprotect_rtp(&mut rx).unwrap();
                     assert!(rlen > 14);
                     let pt = rx[1] & 0x7F;
                     let pkt_ssrc = u32::from_be_bytes([rx[8], rx[9], rx[10], rx[11]]);
                     assert_eq!(pt, 105);
                     assert_eq!(pkt_ssrc, fid_rtx_ssrc);
-                    let mut hdr_len = 12usize;
+                    let mut preamble_len = 12usize;
                     if rx[0] & 0x10 != 0 {
                         let ext_words = u16::from_be_bytes([rx[14], rx[15]]);
-                        hdr_len += 4 + usize::from(ext_words) * 4;
+                        preamble_len += 4 + usize::from(ext_words) * 4;
                     }
-                    assert!(rlen >= hdr_len + 2);
-                    let osn = u16::from_be_bytes([rx[hdr_len], rx[hdr_len + 1]]);
+                    assert!(rlen >= preamble_len + 2);
+                    let osn = u16::from_be_bytes([rx[preamble_len], rx[preamble_len + 1]]);
                     assert_eq!(osn, first_orig_seq);
                     rtx_received = true;
                 }
@@ -232,24 +232,22 @@ fn run_session_scenario(destroy_inside_callback: bool) {
         }
     }
     assert!(rtx_received);
-    let deadline = now_ms() + 500;
+    let deadline = now_millis() + 500;
     loop {
         st = stats();
-        if st.retransmitted_packets_sent >= 1 || now_ms() >= deadline {
+        if st.repair_count >= 1 || now_millis() >= deadline {
             break;
         }
         usleep(5000);
     }
-    assert!(
-        st.nack_count >= 1 && st.retransmitted_packets_sent == 1 && st.retransmitted_bytes_sent > 0
-    );
+    assert!(st.nack_seen >= 1 && st.repair_count == 1 && st.repair_bytes > 0);
 
-    // Step 4: peer close_notify -> on_disconnected fires once, before local teardown.
+    // Step 4: peer close_notify -> on_link_down fires once, before local teardown.
     peer_dtls.send_close_notify().unwrap();
     flush_dtls(&mut peer_dtls, &peer_sock, server);
 
-    let deadline = now_ms() + 2000;
-    while now_ms() < deadline && cb.disconnected_count.load(Ordering::SeqCst) == 0 {
+    let deadline = now_millis() + 2000;
+    while now_millis() < deadline && cb.disconnected_count.load(Ordering::SeqCst) == 0 {
         usleep(5000);
     }
     assert_eq!(cb.disconnected_count.load(Ordering::SeqCst), 1);
@@ -261,8 +259,8 @@ fn run_session_scenario(destroy_inside_callback: bool) {
         assert_eq!(cb.disconnected_count.load(Ordering::SeqCst), 1);
     } else {
         // The callback destroyed the session; the deferred teardown must release the port.
-        let deadline = now_ms() + 2000;
-        while now_ms() < deadline && !cb.destroy_cb_done.load(Ordering::SeqCst) {
+        let deadline = now_millis() + 2000;
+        while now_millis() < deadline && !cb.destroy_cb_done.load(Ordering::SeqCst) {
             usleep(2000);
         }
         assert!(cb.destroy_cb_done.load(Ordering::SeqCst));
@@ -270,8 +268,8 @@ fn run_session_scenario(destroy_inside_callback: bool) {
         assert_eq!(cb.disconnected_count.load(Ordering::SeqCst), 1);
 
         let mut rebound = false;
-        let deadline = now_ms() + 2000;
-        while now_ms() < deadline {
+        let deadline = now_millis() + 2000;
+        while now_millis() < deadline {
             if UdpSocket::bind(("0.0.0.0", server_port)).is_ok() {
                 rebound = true;
                 break;
@@ -288,7 +286,7 @@ fn session_close_notify_then_destroy() {
     run_session_scenario(false);
 }
 
-/// Scenario 2: the session is destroyed from inside on_disconnected on the I/O thread.
+/// Scenario 2: the session is destroyed from inside on_link_down on the I/O thread.
 #[test]
 fn session_destroy_inside_disconnect_callback() {
     run_session_scenario(true);
@@ -305,15 +303,15 @@ fn feed_peer_sctp(
         return;
     }
     for rx in recv_all(sock) {
-        if demux_packet(&rx) != PktKind::Dtls {
+        if DatagramKind::of(&rx) != DatagramKind::Dtls {
             continue;
         }
-        let drc = peer_dtls.feed_packet(&rx, now_ms()).unwrap();
+        let drc = peer_dtls.feed_packet(&rx, now_millis()).unwrap();
         flush_dtls(peer_dtls, sock, server);
         if drc == FeedResult::AppData {
-            let mut sctp_buf = [0u8; 1600];
+            let mut record = [0u8; 1600];
             loop {
-                let rlen = peer_dtls.read_app_data(&mut sctp_buf).unwrap();
+                let rlen = peer_dtls.read_app_data(&mut record).unwrap();
                 if rlen == 0 {
                     break;
                 }
@@ -324,7 +322,7 @@ fn feed_peer_sctp(
                     msgs,
                 };
                 peer_sctp
-                    .feed_packet(&sctp_buf[..rlen], now_ms(), &mut pcb)
+                    .feed_packet(&record[..rlen], now_millis(), &mut pcb)
                     .unwrap();
             }
         }
@@ -364,26 +362,26 @@ fn audio_renegotiation_and_datachannel() {
          a=sctp-port:5000\r\n\
          a=max-message-size:262144\r\n"
     );
-    let offer_sdp = format!(
+    let sdp = format!(
         "v=0\r\no=- 2001 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\n{video_part}"
     );
 
-    let host_ips = ["127.0.0.1"];
+    let host_addresses = ["127.0.0.1"];
     let answer = with_rtc(&cb, |r| {
-        r.handle_offer(offer_sdp.as_bytes(), &host_ips, 4096)
+        r.handle_offer(sdp.as_bytes(), &host_addresses, 4096)
     })
     .unwrap();
     let answer = String::from_utf8(answer).unwrap();
     assert!(answer.contains("UDP/DTLS/SCTP webrtc-datachannel"));
     assert!(answer.contains("a=sctp-port:5000"));
     let stats = || with_rtc(&cb, |r| r.get_stats());
-    assert!(!stats().audio_enabled);
+    assert!(!stats().sends_audio);
 
     let srv_ufrag = parse_answer_field(&answer, "a=ice-ufrag:").unwrap();
     let srv_pwd = parse_answer_field(&answer, "a=ice-pwd:").unwrap();
     let srv_fp = parse_answer_field(&answer, "a=fingerprint:sha-256 ").unwrap();
 
-    let tx_id = [9u8, 8, 7, 6, 5, 4, 3, 2, 1, 10, 11, 12];
+    let txn = [9u8, 8, 7, 6, 5, 4, 3, 2, 1, 10, 11, 12];
     let peer_keys = establish_peer_ice_dtls(
         &stats,
         &cb,
@@ -395,15 +393,15 @@ fn audio_renegotiation_and_datachannel() {
         &srv_fp,
         peer_ufrag,
         0x2233_4455_6677_8899,
-        &tx_id,
+        &txn,
     );
     let peer_srtp = Srtp::create(&srtp_keys(&peer_keys)).unwrap();
 
     // Part A: SCTP-over-DTLS data channel handshake and one message each way.
     let scfg = SctpConfig {
-        local_port: 5000,
-        remote_port: 5000,
-        is_client: true,
+        near_port: 5000,
+        far_port: 5000,
+        is_initiator: true,
     };
     let mut peer_sctp = Sctp::create(&scfg, &mut |b: &mut [u8]| {
         polter_srtp::random_bytes(b).is_ok()
@@ -417,14 +415,14 @@ fn audio_renegotiation_and_datachannel() {
             server,
             msgs: &mut peer_msgs,
         };
-        peer_sctp.start(now_ms(), &mut pcb);
+        peer_sctp.start(now_millis(), &mut pcb);
     }
 
     let ping_msg = br#"{"type":"ping"}"#;
     let pong_msg = br#"{"type":"pong"}"#;
     let (mut dcep_sent, mut ping_sent, mut pong_sent) = (false, false, false);
-    let deadline = now_ms() + 5000;
-    while now_ms() < deadline
+    let deadline = now_millis() + 5000;
+    while now_millis() < deadline
         && !(cb.dc_msg_count.load(Ordering::SeqCst) >= 1 && !peer_msgs.is_empty())
     {
         feed_peer_sctp(
@@ -434,7 +432,7 @@ fn audio_renegotiation_and_datachannel() {
             server,
             &mut peer_msgs,
         );
-        let now = now_ms();
+        let now = now_millis();
         let mut pcb = PeerSctpCb {
             dtls: &mut peer_dtls,
             sock: &peer_sock,
@@ -449,7 +447,7 @@ fn audio_renegotiation_and_datachannel() {
             dcep_open[9] = 5;
             dcep_open[12..].copy_from_slice(b"input");
             peer_sctp
-                .send_message(0, 50, &dcep_open, now, &mut pcb)
+                .submit_message(0, 50, &dcep_open, now, &mut pcb)
                 .unwrap();
             dcep_sent = true;
         }
@@ -482,7 +480,7 @@ fn audio_renegotiation_and_datachannel() {
          a=fmtp:111 minptime=10;useinbandfec=1;stereo=1\r\n"
     );
     let answer = with_rtc(&cb, |r| {
-        r.renegotiate_offer(audio_offer_sdp.as_bytes(), &host_ips, 4096)
+        r.renegotiate_offer(audio_offer_sdp.as_bytes(), &host_addresses, 4096)
     })
     .unwrap();
     let answer = String::from_utf8(answer).unwrap();
@@ -491,8 +489,8 @@ fn audio_renegotiation_and_datachannel() {
     assert!(answer.contains("a=rtpmap:111 opus/48000/2"));
 
     let st = stats();
-    assert!(st.audio_enabled);
-    assert!(st.audio_stereo);
+    assert!(st.sends_audio);
+    assert!(st.stereo_audio);
 
     let opus_frame: [u8; 32] = [
         0xF8, 0xFF, 0xFE, 0x01, 0x02, 0x03, 0x04, 0x05, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70,
@@ -503,11 +501,11 @@ fn audio_renegotiation_and_datachannel() {
     with_rtc(&cb, |r| r.send_audio_packet(&opus_frame, 1920)).unwrap();
 
     let mut audio_pkts_received = 0;
-    let deadline = now_ms() + 2000;
-    while now_ms() < deadline && audio_pkts_received < 2 {
+    let deadline = now_millis() + 2000;
+    while now_millis() < deadline && audio_pkts_received < 2 {
         if poll_read(&peer_sock, 10) {
             for mut rx in recv_all(&peer_sock) {
-                if demux_packet(&rx) == PktKind::Rtp {
+                if DatagramKind::of(&rx) == DatagramKind::Rtp {
                     let rlen = peer_srtp.unprotect_rtp(&mut rx).unwrap();
                     assert_eq!(rlen, 12 + opus_frame.len());
                     let pt = rx[1] & 0x7F;
@@ -521,32 +519,32 @@ fn audio_renegotiation_and_datachannel() {
         }
     }
     assert_eq!(audio_pkts_received, 2);
-    let deadline = now_ms() + 500;
+    let deadline = now_millis() + 500;
     let mut st;
     loop {
         st = stats();
-        if st.audio_packets_sent >= 2 || now_ms() >= deadline {
+        if st.opus_count >= 2 || now_millis() >= deadline {
             break;
         }
         usleep(5000);
     }
-    assert!(st.audio_packets_sent == 2 && st.audio_bytes_sent > 0);
+    assert!(st.opus_count == 2 && st.opus_bytes > 0);
 
     // Part C: renegotiate back without audio: audio is disabled and packets are dropped.
     with_rtc(&cb, |r| {
-        r.renegotiate_offer(offer_sdp.as_bytes(), &host_ips, 4096)
+        r.renegotiate_offer(sdp.as_bytes(), &host_addresses, 4096)
     })
     .unwrap();
     let st = stats();
-    assert!(!st.audio_enabled);
-    assert!(!st.audio_stereo);
+    assert!(!st.sends_audio);
+    assert!(!st.stereo_audio);
 
     assert_eq!(
         with_rtc(&cb, |r| r.send_audio_packet(&opus_frame, 2880)),
         Ok(())
     );
     usleep(30000);
-    assert_eq!(stats().audio_packets_sent, 2);
+    assert_eq!(stats().opus_count, 2);
 
     let rtc = cb.rtc_handle.lock().unwrap().take().unwrap();
     rtc.destroy();
@@ -562,7 +560,7 @@ fn ipv6_loopback_session() {
     let mut peer_dtls = Dtls::create().unwrap();
     let peer_ufrag = "v6ufrag1";
     let peer_pwd = "v6password12345678901234";
-    let offer_sdp = format!(
+    let sdp = format!(
         "v=0\r\n\
          o=- 3001 2 IN IP6 ::1\r\n\
          s=-\r\n\
@@ -583,10 +581,7 @@ fn ipv6_loopback_session() {
         peer_dtls.fingerprint()
     );
 
-    let answer = with_rtc(&cb, |r| {
-        r.handle_offer(offer_sdp.as_bytes(), &["::1"], 4096)
-    })
-    .unwrap();
+    let answer = with_rtc(&cb, |r| r.handle_offer(sdp.as_bytes(), &["::1"], 4096)).unwrap();
     let answer = String::from_utf8(answer).unwrap();
     assert!(answer.contains("c=IN IP6 ::1\r\n"));
     assert!(answer.contains(" ::1 "));
@@ -598,16 +593,16 @@ fn ipv6_loopback_session() {
     let server = SocketAddr::from((Ipv6Addr::LOCALHOST, server_port));
     peer_dtls.start(false, &srv_fp).unwrap();
 
-    let tx_id = [
+    let txn = [
         0xA1u8, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC,
     ];
     let mut stun_req = [0u8; 256];
-    let slen = stun_build_binding_request(
+    let slen = write_binding_request(
         &srv_ufrag,
         peer_ufrag,
         &srv_pwd,
         0x3344_5566_7788_99AA,
-        &tx_id,
+        &txn,
         &mut stun_req,
     )
     .unwrap();
@@ -618,25 +613,25 @@ fn ipv6_loopback_session() {
     let mut peer_keys = None;
     let mut saw_ipv6_stun_resp = false;
     let mut dtls_kicked = false;
-    let deadline = now_ms() + 5000;
-    while now_ms() < deadline
+    let deadline = now_millis() + 5000;
+    while now_millis() < deadline
         && !(saw_ipv6_stun_resp
             && peer_keys.is_some()
             && cb.connected_count.load(Ordering::SeqCst) == 1)
     {
-        if stats().ice_connected && !dtls_kicked {
-            peer_dtls.tick(now_ms()).unwrap();
+        if stats().ice_ready && !dtls_kicked {
+            peer_dtls.tick(now_millis()).unwrap();
             flush_dtls(&mut peer_dtls, &peer_sock, server);
             dtls_kicked = true;
         }
         if poll_read(&peer_sock, 10) {
             for rx in recv_all(&peer_sock) {
-                let k = demux_packet(&rx);
-                if k == PktKind::Stun
+                let k = DatagramKind::of(&rx);
+                if k == DatagramKind::Stun
                     && rx.len() >= 44
                     && rx[0] == 0x01
                     && rx[1] == 0x01
-                    && rx[8..20] == tx_id
+                    && rx[8..20] == txn
                 {
                     // IPv6 XOR-MAPPED-ADDRESS (family 0x02) for [::1]:peer_port.
                     assert!(rx[20] == 0x00 && rx[21] == 0x20);
@@ -646,12 +641,12 @@ fn ipv6_loopback_session() {
                     assert_eq!(xport ^ 0x2112, peer_port);
                     let mut mask = [0u8; 16];
                     mask[..4].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
-                    mask[4..].copy_from_slice(&tx_id);
+                    mask[4..].copy_from_slice(&txn);
                     let dec: Vec<u8> = (0..16).map(|i| rx[28 + i] ^ mask[i]).collect();
                     assert_eq!(dec, Ipv6Addr::LOCALHOST.octets());
                     saw_ipv6_stun_resp = true;
-                } else if k == PktKind::Dtls && peer_keys.is_none() {
-                    let r = peer_dtls.feed_packet(&rx, now_ms()).unwrap();
+                } else if k == DatagramKind::Dtls && peer_keys.is_none() {
+                    let r = peer_dtls.feed_packet(&rx, now_millis()).unwrap();
                     flush_dtls(&mut peer_dtls, &peer_sock, server);
                     if let FeedResult::Connected(keys) = r {
                         peer_keys = Some(keys);
@@ -660,7 +655,7 @@ fn ipv6_loopback_session() {
             }
         }
         if dtls_kicked && peer_keys.is_none() {
-            peer_dtls.tick(now_ms()).unwrap();
+            peer_dtls.tick(now_millis()).unwrap();
             flush_dtls(&mut peer_dtls, &peer_sock, server);
         }
     }
@@ -679,11 +674,11 @@ fn ipv6_loopback_session() {
     );
 
     let mut rtp_received = 0;
-    let deadline = now_ms() + 2000;
-    while now_ms() < deadline && rtp_received < 2 {
+    let deadline = now_millis() + 2000;
+    while now_millis() < deadline && rtp_received < 2 {
         if poll_read(&peer_sock, 10) {
             for mut rx in recv_all(&peer_sock) {
-                if demux_packet(&rx) == PktKind::Rtp {
+                if DatagramKind::of(&rx) == DatagramKind::Rtp {
                     let rlen = peer_srtp.unprotect_rtp(&mut rx).unwrap();
                     assert!(rlen > 12);
                     rtp_received += 1;
@@ -703,11 +698,11 @@ fn tailscale_only_rejects_non_tailscale_peers() {
     let cb = Arc::new(CbState::default());
     let cfg = SessionConfig {
         callbacks: Box::new(Recorder(Arc::clone(&cb))),
-        tailscale_only: true,
+        tailnet_only: true,
         ..SessionConfig::default()
     };
     let rtc = Session::create(cfg).unwrap();
-    let server_port = rtc.local_port();
+    let server_port = rtc.near_port();
     assert!(server_port > 0);
 
     let (peer4_sock, peer4_port) = make_loopback_udp_sock();
@@ -716,7 +711,7 @@ fn tailscale_only_rejects_non_tailscale_peers() {
 
     let peer_ufrag = "lanufrag";
     let peer_pwd = "lanpassword1234567890123";
-    let offer_sdp = format!(
+    let sdp = format!(
         "v=0\r\n\
          o=- 4001 2 IN IP4 127.0.0.1\r\n\
          s=-\r\n\
@@ -741,11 +736,7 @@ fn tailscale_only_rejects_non_tailscale_peers() {
     );
 
     let answer = rtc
-        .handle_offer(
-            offer_sdp.as_bytes(),
-            &["100.64.0.1", "fd7a:115c:a1e0::1"],
-            4096,
-        )
+        .handle_offer(sdp.as_bytes(), &["100.64.0.1", "fd7a:115c:a1e0::1"], 4096)
         .unwrap();
     let answer = String::from_utf8(answer).unwrap();
     let srv_ufrag = parse_answer_field(&answer, "a=ice-ufrag:").unwrap();
@@ -762,10 +753,8 @@ fn tailscale_only_rejects_non_tailscale_peers() {
     let tx6 = [2u8, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24];
     let mut req4 = [0u8; 256];
     let mut req6 = [0u8; 256];
-    let len4 =
-        stun_build_binding_request(&srv_ufrag, peer_ufrag, &srv_pwd, 1, &tx4, &mut req4).unwrap();
-    let len6 =
-        stun_build_binding_request(&srv_ufrag, peer_ufrag, &srv_pwd, 2, &tx6, &mut req6).unwrap();
+    let len4 = write_binding_request(&srv_ufrag, peer_ufrag, &srv_pwd, 1, &tx4, &mut req4).unwrap();
+    let len6 = write_binding_request(&srv_ufrag, peer_ufrag, &srv_pwd, 2, &tx6, &mut req6).unwrap();
     assert!(len4 > 20 && len6 > 20);
 
     let srv4 = srv_v4(server_port);
@@ -778,8 +767,8 @@ fn tailscale_only_rejects_non_tailscale_peers() {
     assert!(peer6_sock.recv_from(&mut rx).is_err());
 
     let st = rtc.get_stats();
-    assert!(!st.ice_connected);
-    assert!(!st.dtls_connected);
+    assert!(!st.ice_ready);
+    assert!(!st.dtls_ready);
     assert!(!st.connected);
     assert_eq!(cb.connected_count.load(Ordering::SeqCst), 0);
 
@@ -873,7 +862,7 @@ fn api_error_codes() {
         -1
     );
     let st = rtc.get_stats();
-    assert!(!st.connected && st.packets_sent == 0);
+    assert!(!st.connected && st.packet_count == 0);
 }
 
 /// The Tailscale address filter accepts exactly the CGNAT range, its IPv4-mapped form and

@@ -8,34 +8,34 @@ use std::thread::JoinHandle;
 
 use polter_bwe::Bwe;
 use polter_dtls::Dtls;
-use polter_rtp::{RtpSender, Slab};
+use polter_rtp::{OutboundStream, Slab};
 use polter_sctp::{Sctp, SctpConfig, SctpError};
 use polter_sdp::{
-    sdp_generate_answer, sdp_parse_offer_ex, SdpAnswerParams, SdpDirection, SdpOffer, SetupRole,
-    VideoCodec,
+    parse_offer_preferring, write_answer, CodecChoice, SdpAnswerParams, SdpDirection, SdpOffer,
+    SetupRole,
 };
 use polter_srtp::{random_bytes, srtp_global_init};
 
 use crate::internal::{lock, AudioSlot, Inner, Io, StatsState, AUDIO_RING_SLOTS};
-use crate::platform::{create_udp_socket, WakePipe};
+use crate::platform::{create_udp_socket, WakeSignal};
 use crate::transport::{candidate_sockaddr, normalize_peer_addr, transport_start_io};
 use crate::SCTP_MAX_MSG_SIZE;
 
-/// Event sink of a session. Methods run on the I/O thread (`on_request_keyframe` also on the
+/// Event sink of a session. Methods run on the I/O thread (`on_intra_wanted` also on the
 /// thread calling `send_video_frame_ex`); none of them is called once teardown started.
 pub trait SessionCallbacks: Send + Sync {
     /// ICE and DTLS completed; media can flow.
-    fn on_connected(&self) {}
+    fn on_link_up(&self) {}
     /// The peer went away (DTLS close or failure, consent expiry, STUN 403); fires once.
-    fn on_disconnected(&self) {}
+    fn on_link_down(&self) {}
     /// The encoder should produce a keyframe (rate-limited to one per 300 ms).
-    fn on_request_keyframe(&self) {}
+    fn on_intra_wanted(&self) {}
     /// New target bitrate from the bandwidth estimator.
-    fn on_target_bitrate(&self, _bitrate_bps: u32) {}
+    fn on_rate_target(&self, _bitrate_bps: u32) {}
     /// The viewer opened a data channel with this label.
-    fn on_datachannel_open(&self, _label: &str) {}
+    fn on_channel_opened(&self, _label: &str) {}
     /// A data-channel message arrived.
-    fn on_datachannel_message(&self, _data: &[u8]) {}
+    fn on_channel_data(&self, _data: &[u8]) {}
 }
 
 /// Callbacks that ignore every event.
@@ -48,26 +48,26 @@ pub struct SessionConfig {
     /// Event sink.
     pub callbacks: Box<dyn SessionCallbacks>,
     /// Highest target bitrate (0 = 25 Mbps).
-    pub max_bitrate_bps: u32,
+    pub highest_bps: u32,
     /// Lowest target bitrate (0 = 300 kbps).
-    pub min_bitrate_bps: u32,
+    pub lowest_bps: u32,
     /// Path MTU used to size RTP payloads (0 = 1200).
     pub mtu: u16,
     /// Accept only Tailscale peers (100.64.0.0/10, fd7a:115c:a1e0::/48).
-    pub tailscale_only: bool,
+    pub tailnet_only: bool,
     /// Refuse offers with `a=setup:passive` (the size-optimized server-only DTLS build).
-    pub dtls_server_only: bool,
+    pub server_role_only: bool,
 }
 
 impl Default for SessionConfig {
     fn default() -> Self {
         SessionConfig {
             callbacks: Box::new(NoCallbacks),
-            max_bitrate_bps: 0,
-            min_bitrate_bps: 0,
+            highest_bps: 0,
+            lowest_bps: 0,
             mtu: 0,
-            tailscale_only: false,
-            dtls_server_only: false,
+            tailnet_only: false,
+            server_role_only: false,
         }
     }
 }
@@ -75,11 +75,11 @@ impl Default for SessionConfig {
 impl fmt::Debug for SessionConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionConfig")
-            .field("max_bitrate_bps", &self.max_bitrate_bps)
-            .field("min_bitrate_bps", &self.min_bitrate_bps)
+            .field("highest_bps", &self.highest_bps)
+            .field("lowest_bps", &self.lowest_bps)
             .field("mtu", &self.mtu)
-            .field("tailscale_only", &self.tailscale_only)
-            .field("dtls_server_only", &self.dtls_server_only)
+            .field("tailnet_only", &self.tailnet_only)
+            .field("server_role_only", &self.server_role_only)
             .finish_non_exhaustive()
     }
 }
@@ -88,15 +88,15 @@ impl fmt::Debug for SessionConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct VideoFrame<'a> {
     /// H.264 or H.265.
-    pub codec: VideoCodec,
+    pub codec: CodecChoice,
     /// Access unit bytes.
     pub data: &'a [u8],
     /// True for 4-byte big-endian length prefixes (AVCC/HVCC), false for Annex B.
-    pub is_avcc: bool,
+    pub length_prefixed: bool,
     /// RTP timestamp (90 kHz).
-    pub rtp_timestamp_90khz: u32,
+    pub rtp_ticks: u32,
     /// Keyframe: parameter sets are sent first when given.
-    pub is_keyframe: bool,
+    pub is_intra: bool,
     /// HEVC VPS (empty for none).
     pub vps: &'a [u8],
     /// SPS (empty for none).
@@ -111,67 +111,67 @@ pub struct Stats {
     /// DTLS completed and not disconnected.
     pub connected: bool,
     /// ICE has a selected peer address.
-    pub ice_connected: bool,
+    pub ice_ready: bool,
     /// DTLS handshake completed and not failed.
-    pub dtls_connected: bool,
+    pub dtls_ready: bool,
     /// RTP packets sent (video and RTX).
-    pub packets_sent: u64,
+    pub packet_count: u64,
     /// Bytes sent (video and RTX, SRTP size).
-    pub bytes_sent: u64,
+    pub wire_bytes: u64,
     /// Video frames packetized.
-    pub frames_sent: u64,
+    pub frames_packed: u64,
     /// Keyframes packetized.
-    pub keyframes_sent: u64,
+    pub intra_packed: u64,
     /// PLIs received.
-    pub pli_count: u64,
+    pub pli_seen: u64,
     /// FIRs received.
-    pub fir_count: u64,
+    pub fir_seen: u64,
     /// NACK packets received.
-    pub nack_count: u64,
+    pub nack_seen: u64,
     /// RTX packets sent.
-    pub retransmitted_packets_sent: u64,
+    pub repair_count: u64,
     /// RTX bytes sent.
-    pub retransmitted_bytes_sent: u64,
+    pub repair_bytes: u64,
     /// RTCP sender reports sent.
-    pub rtcp_sr_sent: u64,
+    pub sr_count: u64,
     /// RTCP receiver reports received.
-    pub rtcp_rr_received: u64,
+    pub rr_count: u64,
     /// Packets dropped from the TX slab.
-    pub slab_drops: u64,
+    pub outbox_drops: u64,
     /// Audio packets sent.
-    pub audio_packets_sent: u64,
+    pub opus_count: u64,
     /// Audio bytes sent (SRTP size).
-    pub audio_bytes_sent: u64,
+    pub opus_bytes: u64,
     /// Round-trip time (ms), 0 until measured.
-    pub rtt_ms: f64,
+    pub round_trip_millis: f64,
     /// Bandwidth estimate (bps).
-    pub available_outgoing_bitrate_bps: u32,
+    pub estimate_bps: u32,
     /// Encoder target (bps).
-    pub target_bitrate_bps: u32,
+    pub encoder_bps: u32,
     /// Negotiated video codec.
-    pub negotiated_codec: VideoCodec,
+    pub chosen_codec: CodecChoice,
     /// H.264 payload type (0 for H.265).
-    pub negotiated_h264_pt: u8,
+    pub h264_payload_type: u8,
     /// Video payload type.
-    pub negotiated_video_pt: u8,
+    pub video_payload_type: u8,
     /// RTX payload type (0 without RTX).
-    pub negotiated_rtx_pt: u8,
+    pub repair_payload_type: u8,
     /// Transport-wide-cc header extension id (0 without).
-    pub negotiated_twcc_ext_id: u8,
+    pub transport_cc_ext: u8,
     /// Opus payload type (0 without audio).
-    pub negotiated_audio_pt: u8,
+    pub audio_payload_type: u8,
     /// Audio is negotiated.
-    pub audio_enabled: bool,
+    pub sends_audio: bool,
     /// Stereo Opus was offered.
-    pub audio_stereo: bool,
+    pub stereo_audio: bool,
     /// The SCTP association is established.
-    pub sctp_connected: bool,
+    pub association_up: bool,
     /// A data channel is open.
-    pub datachannel_open: bool,
+    pub channel_open: bool,
     /// Negotiated H.264 profile-level-id.
-    pub negotiated_profile_level_id: String,
+    pub h264_profile_level: String,
     /// Raw fmtp of the negotiated video payload type.
-    pub negotiated_fmtp: String,
+    pub video_format_params: String,
 }
 
 /// Failure of a session call; `code()` gives its negative numeric code.
@@ -191,7 +191,7 @@ pub enum RtcError {
     StartFailed,
     /// The renegotiated offer changes the live video stream (-4).
     IncompatibleOffer,
-    /// The answer does not fit `answer_cap` (-5).
+    /// The answer does not fit `answer_limit` (-5).
     AnswerFailed,
     /// The I/O thread could not be started (-6).
     ThreadSpawn,
@@ -255,12 +255,12 @@ impl std::error::Error for RtcError {}
 /// Signalling-side state, used only by the calling threads.
 struct ApiState {
     mtu: u16,
-    dtls_server_only: bool,
-    preferred_codec: Vec<u8>,
-    sdp_version: u32,
+    server_role_only: bool,
+    codec_pref: Vec<u8>,
+    answer_version: u32,
     offer: SdpOffer,
-    has_offer: bool,
-    local_is_dtls_server: bool,
+    negotiated: bool,
+    near_is_dtls_server: bool,
     has_sctp: bool,
     dtls: Option<Dtls>,
 }
@@ -269,26 +269,26 @@ struct ApiState {
 pub struct Session {
     pub(crate) inner: Arc<Inner>,
     api: Mutex<ApiState>,
-    io_thread: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
-            .field("local_port", &self.inner.local_port)
+            .field("near_port", &self.inner.near_port)
             .finish_non_exhaustive()
     }
 }
 
-fn random_alnum(count: usize) -> Option<String> {
-    const K_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+fn random_word(count: usize) -> Option<String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     let n = count.min(64);
     let mut raw = [0u8; 64];
     random_bytes(&mut raw[..n]).ok()?;
     Some(
         raw[..n]
             .iter()
-            .map(|&b| char::from(K_CHARS[usize::from(b) % K_CHARS.len()]))
+            .map(|&b| char::from(ALPHABET[usize::from(b) % ALPHABET.len()]))
             .collect(),
     )
 }
@@ -299,23 +299,26 @@ fn random_u32() -> Option<u32> {
     Some(u32::from_ne_bytes(b))
 }
 
-fn offer_video_send_enabled(offer: &SdpOffer) -> bool {
-    if !offer.has_video {
+fn wants_our_video(offer: &SdpOffer) -> bool {
+    if !offer.offers_video {
         return false;
     }
-    match offer.video_mline_idx.and_then(|i| offer.msections.get(i)) {
+    match offer
+        .video_section_index
+        .and_then(|i| offer.msections.get(i))
+    {
         Some(m) => matches!(m.direction, SdpDirection::Recvonly | SdpDirection::Sendrecv),
         None => false,
     }
 }
 
-fn peer_max_dc(offer: &SdpOffer) -> u32 {
-    let max_dc = if offer.max_message_size != 0 {
-        offer.max_message_size
+fn far_limit(offer: &SdpOffer) -> u32 {
+    let limit = if offer.message_size_limit != 0 {
+        offer.message_size_limit
     } else {
         65536
     };
-    max_dc.min(SCTP_MAX_MSG_SIZE)
+    limit.min(SCTP_MAX_MSG_SIZE)
 }
 
 impl Session {
@@ -326,105 +329,111 @@ impl Session {
         srtp_global_init().map_err(|_| RtcError::CreateFailed)?;
 
         let mtu = if config.mtu == 0 { 1200 } else { config.mtu };
-        let max_bitrate_bps = if config.max_bitrate_bps == 0 {
+        let highest_bps = if config.highest_bps == 0 {
             25_000_000
         } else {
-            config.max_bitrate_bps
+            config.highest_bps
         };
-        let min_bitrate_bps = if config.min_bitrate_bps == 0 {
+        let lowest_bps = if config.lowest_bps == 0 {
             300_000
         } else {
-            config.min_bitrate_bps
+            config.lowest_bps
         };
 
         let dtls = Dtls::create().map_err(|_| RtcError::CreateFailed)?;
         let bound = create_udp_socket().ok_or(RtcError::CreateFailed)?;
-        let wake = WakePipe::new().ok_or(RtcError::CreateFailed)?;
+        let wake = WakeSignal::new().ok_or(RtcError::CreateFailed)?;
 
-        let local_ufrag = random_alnum(8).ok_or(RtcError::CreateFailed)?;
-        let local_pwd = random_alnum(24).ok_or(RtcError::CreateFailed)?;
+        let near_user = random_word(8).ok_or(RtcError::CreateFailed)?;
+        let near_secret = random_word(24).ok_or(RtcError::CreateFailed)?;
         let mut tb = [0u8; 8];
         random_bytes(&mut tb).map_err(|_| RtcError::CreateFailed)?;
-        let ice_tie_breaker = u64::from_ne_bytes(tb);
-        let mut video_ssrc = random_u32().ok_or(RtcError::CreateFailed)?;
-        let mut rtx_ssrc = random_u32().ok_or(RtcError::CreateFailed)?;
-        let mut audio_ssrc = random_u32().ok_or(RtcError::CreateFailed)?;
-        if video_ssrc == 0 {
-            video_ssrc = 0x5441_494C;
+        let tie_break = u64::from_ne_bytes(tb);
+        let mut video_source_id = random_u32().ok_or(RtcError::CreateFailed)?;
+        let mut repair_source_id = random_u32().ok_or(RtcError::CreateFailed)?;
+        let mut audio_source_id = random_u32().ok_or(RtcError::CreateFailed)?;
+        if video_source_id == 0 {
+            video_source_id = 0x5441_494C;
         }
-        if rtx_ssrc == 0 || rtx_ssrc == video_ssrc {
-            rtx_ssrc = video_ssrc ^ 0xA5A5_5A5A;
-            if rtx_ssrc == 0 {
-                rtx_ssrc = 0x5254_5801;
+        if repair_source_id == 0 || repair_source_id == video_source_id {
+            repair_source_id = video_source_id ^ 0xA5A5_5A5A;
+            if repair_source_id == 0 {
+                repair_source_id = 0x5254_5801;
             }
         }
-        if audio_ssrc == 0 || audio_ssrc == video_ssrc || audio_ssrc == rtx_ssrc {
-            audio_ssrc = video_ssrc ^ 0x4155_4449;
-            if audio_ssrc == 0 || audio_ssrc == video_ssrc || audio_ssrc == rtx_ssrc {
-                audio_ssrc = 0x4155_4401;
+        if audio_source_id == 0
+            || audio_source_id == video_source_id
+            || audio_source_id == repair_source_id
+        {
+            audio_source_id = video_source_id ^ 0x4155_4449;
+            if audio_source_id == 0
+                || audio_source_id == video_source_id
+                || audio_source_id == repair_source_id
+            {
+                audio_source_id = 0x4155_4401;
             }
         }
 
-        let audio_ring: Vec<Mutex<AudioSlot>> = (0..AUDIO_RING_SLOTS)
+        let opus_ring: Vec<Mutex<AudioSlot>> = (0..AUDIO_RING_SLOTS)
             .map(|_| Mutex::new(AudioSlot::default()))
             .collect();
 
         let inner = Inner {
             callbacks: config.callbacks,
             sock: bound.sock,
-            sock_fd: bound.fd,
-            is_dual_stack: bound.is_dual_stack,
-            local_port: bound.local_port,
+            raw_fd: bound.fd,
+            v4_mapped: bound.v4_mapped,
+            near_port: bound.near_port,
             wake,
-            tailscale_only: AtomicBool::new(config.tailscale_only),
-            local_ufrag,
-            local_pwd,
-            local_fingerprint: dtls.fingerprint().to_owned(),
-            ice_tie_breaker,
-            video_ssrc,
-            rtx_ssrc,
-            audio_ssrc,
+            tailnet_only: AtomicBool::new(config.tailnet_only),
+            near_user,
+            near_secret,
+            near_cert_digest: dtls.fingerprint().to_owned(),
+            tie_break,
+            video_source_id,
+            repair_source_id,
+            audio_source_id,
             sctp_shared: Mutex::new(None),
-            peer_max_dc_msg_size: AtomicU32::new(65536),
+            far_message_limit: AtomicU32::new(65536),
             srtp: Mutex::new(None),
-            send_lock: Mutex::new(RtpSender::default()),
-            tx_slab: Slab::new(),
-            audio_lock: Mutex::new(()),
-            audio_ring: audio_ring.into_boxed_slice(),
-            audio_head: AtomicU32::new(0),
-            audio_tail: AtomicU32::new(0),
-            video_enabled: AtomicBool::new(false),
-            audio_enabled: AtomicBool::new(false),
-            audio_pt: AtomicU8::new(0),
-            audio_stereo: AtomicBool::new(false),
-            desired_min_bps: AtomicU32::new(min_bitrate_bps),
-            desired_max_bps: AtomicU32::new(max_bitrate_bps),
-            limits_dirty: AtomicBool::new(false),
-            stop_flag: AtomicBool::new(false),
-            destroy_deferred: AtomicBool::new(false),
+            video_out: Mutex::new(OutboundStream::default()),
+            outbox: Slab::new(),
+            opus_writer: Mutex::new(()),
+            opus_ring: opus_ring.into_boxed_slice(),
+            opus_head: AtomicU32::new(0),
+            opus_tail: AtomicU32::new(0),
+            sends_video: AtomicBool::new(false),
+            sends_audio: AtomicBool::new(false),
+            audio_payload_type: AtomicU8::new(0),
+            stereo_audio: AtomicBool::new(false),
+            lowest_bps: AtomicU32::new(lowest_bps),
+            highest_bps: AtomicU32::new(highest_bps),
+            limits_changed: AtomicBool::new(false),
+            stop_requested: AtomicBool::new(false),
+            teardown_detached: AtomicBool::new(false),
             connected: AtomicBool::new(false),
-            ice_connected: AtomicBool::new(false),
-            dtls_connected: AtomicBool::new(false),
-            dtls_failed: AtomicBool::new(false),
-            disconnected_notified: AtomicBool::new(false),
-            last_kf_req_ms: AtomicU64::new(0),
-            stats_lock: Mutex::new(StatsState::default()),
+            ice_ready: AtomicBool::new(false),
+            dtls_ready: AtomicBool::new(false),
+            dtls_broken: AtomicBool::new(false),
+            gone_reported: AtomicBool::new(false),
+            intra_asked_millis: AtomicU64::new(0),
+            counters: Mutex::new(StatsState::default()),
         };
 
         Ok(Session {
             inner: Arc::new(inner),
             api: Mutex::new(ApiState {
                 mtu,
-                dtls_server_only: config.dtls_server_only,
-                preferred_codec: Vec::new(),
-                sdp_version: 2,
+                server_role_only: config.server_role_only,
+                codec_pref: Vec::new(),
+                answer_version: 2,
                 offer: SdpOffer::default(),
-                has_offer: false,
-                local_is_dtls_server: false,
+                negotiated: false,
+                near_is_dtls_server: false,
                 has_sctp: false,
                 dtls: Some(dtls),
             }),
-            io_thread: Mutex::new(None),
+            worker: Mutex::new(None),
         })
     }
 
@@ -438,120 +447,126 @@ impl Session {
     /// `handle_offer`; at most 15 bytes are kept.
     pub fn set_preferred_codec(&self, codec: Option<&str>) {
         let mut api = lock(&self.api);
-        api.preferred_codec.clear();
+        api.codec_pref.clear();
         if let Some(c) = codec {
             let b = c.as_bytes();
-            api.preferred_codec.extend_from_slice(&b[..b.len().min(15)]);
+            api.codec_pref.extend_from_slice(&b[..b.len().min(15)]);
         }
     }
 
     /// Enables or disables strict Tailscale-only ICE/UDP enforcement (100.64.0.0/10 and
     /// fd7a:115c:a1e0::/48); set before `handle_offer`.
     pub fn set_tailscale_only(&self, enabled: bool) {
-        self.inner.tailscale_only.store(enabled, Ordering::Release);
+        self.inner.tailnet_only.store(enabled, Ordering::Release);
     }
 
     /// Updates the bandwidth estimator bounds (thread-safe); 0 keeps a bound.
     pub fn set_bitrate_limits(&self, min_bps: u32, max_bps: u32) {
         let inner = &self.inner;
         if min_bps > 0 {
-            inner.desired_min_bps.store(min_bps, Ordering::Release);
+            inner.lowest_bps.store(min_bps, Ordering::Release);
         }
         if max_bps > 0 {
-            inner.desired_max_bps.store(max_bps, Ordering::Release);
+            inner.highest_bps.store(max_bps, Ordering::Release);
         }
-        inner.limits_dirty.store(true, Ordering::Release);
+        inner.limits_changed.store(true, Ordering::Release);
         inner.wake_io_thread();
     }
 
     /// Parses an SDP offer, starts the ICE/DTLS/SRTP/RTCP I/O thread and returns the SDP
-    /// answer, which must be shorter than `answer_cap` bytes (at least 256).
+    /// answer, which must be shorter than `answer_limit` bytes (at least 256).
     pub fn handle_offer(
         &self,
-        offer_sdp: &[u8],
-        host_ips: &[&str],
-        answer_cap: usize,
+        sdp: &[u8],
+        host_addresses: &[&str],
+        answer_limit: usize,
     ) -> Result<Vec<u8>, RtcError> {
-        if host_ips.is_empty() || answer_cap < 256 {
+        if host_addresses.is_empty() || answer_limit < 256 {
             return Err(RtcError::InvalidArgument);
         }
         let inner = &self.inner;
         let mut guard = lock(&self.api);
         let api = &mut *guard;
-        if api.has_offer {
+        if api.negotiated {
             return Err(RtcError::AlreadyNegotiated);
         }
 
-        let pref = String::from_utf8_lossy(&api.preferred_codec).into_owned();
+        let pref = String::from_utf8_lossy(&api.codec_pref).into_owned();
         let pref = (!pref.is_empty()).then_some(pref.as_str());
-        api.offer = sdp_parse_offer_ex(offer_sdp, pref).map_err(|_| RtcError::BadOffer)?;
+        api.offer = parse_offer_preferring(sdp, pref).map_err(|_| RtcError::BadOffer)?;
         let offer = &api.offer;
 
-        if api.dtls_server_only {
-            if offer.remote_setup == SetupRole::Passive {
+        if api.server_role_only {
+            if offer.far_setup == SetupRole::Passive {
                 return Err(RtcError::BadOffer);
             }
-            api.local_is_dtls_server = true;
+            api.near_is_dtls_server = true;
         } else {
-            api.local_is_dtls_server = offer.remote_setup != SetupRole::Passive;
+            api.near_is_dtls_server = offer.far_setup != SetupRole::Passive;
         }
 
-        let tailscale_only = inner.tailscale_only.load(Ordering::Acquire);
-        let mut remote_candidates = Vec::new();
+        let tailnet_only = inner.tailnet_only.load(Ordering::Acquire);
+        let mut far_candidates = Vec::new();
         for c in &offer.candidates {
-            if remote_candidates.len() >= polter_sdp::MAX_CANDIDATES {
+            if far_candidates.len() >= polter_sdp::MAX_CANDIDATES {
                 break;
             }
             let Some(raw) = candidate_sockaddr(&c.ip, c.port) else {
                 continue;
             };
-            if tailscale_only && !crate::is_tailscale_addr(&raw) {
+            if tailnet_only && !crate::is_tailscale_addr(&raw) {
                 continue;
             }
-            if let Some(norm) = normalize_peer_addr(inner.is_dual_stack, &raw) {
-                remote_candidates.push(norm);
+            if let Some(norm) = normalize_peer_addr(inner.v4_mapped, &raw) {
+                far_candidates.push(norm);
             }
         }
 
-        let mut max_payload: u16 = if api.mtu > 40 { api.mtu - 20 } else { 1180 };
-        if max_payload > 1180 {
-            max_payload = 1180;
+        let mut payload_budget: u16 = if api.mtu > 40 { api.mtu - 20 } else { 1180 };
+        if payload_budget > 1180 {
+            payload_budget = 1180;
         }
         {
-            let mut sender = lock(&inner.send_lock);
-            sender.init(inner.video_ssrc, offer.video_pt, max_payload);
-            sender.set_playout_delay(offer.playout_delay_ext_id);
-            sender.set_twcc(offer.twcc_ext_id);
+            let mut sender = lock(&inner.video_out);
+            sender.init(
+                inner.video_source_id,
+                offer.video_payload_type,
+                payload_budget,
+            );
+            sender.set_playout_delay(offer.playout_ext);
+            sender.set_twcc(offer.transport_cc_ext);
         }
-        let audio_rtp_sender = RtpSender::new(inner.audio_ssrc, offer.audio_pt, 1200);
+        let audio_out = OutboundStream::new(inner.audio_source_id, offer.audio_payload_type, 1200);
 
         inner
-            .video_enabled
-            .store(offer_video_send_enabled(offer), Ordering::Release);
+            .sends_video
+            .store(wants_our_video(offer), Ordering::Release);
 
-        if offer.has_audio && offer.audio_pt > 0 {
-            inner.audio_pt.store(offer.audio_pt, Ordering::Release);
+        if offer.offers_audio && offer.audio_payload_type > 0 {
             inner
-                .audio_stereo
-                .store(offer.audio_stereo, Ordering::Release);
-            inner.audio_enabled.store(true, Ordering::Release);
+                .audio_payload_type
+                .store(offer.audio_payload_type, Ordering::Release);
+            inner
+                .stereo_audio
+                .store(offer.stereo_audio, Ordering::Release);
+            inner.sends_audio.store(true, Ordering::Release);
         }
 
         let mut sctp = None;
-        if offer.has_application {
+        if offer.offers_data_channel {
             inner
-                .peer_max_dc_msg_size
-                .store(peer_max_dc(offer), Ordering::Release);
+                .far_message_limit
+                .store(far_limit(offer), Ordering::Release);
 
-            let port = if offer.sctp_port != 0 {
-                offer.sctp_port
+            let port = if offer.association_port != 0 {
+                offer.association_port
             } else {
                 5000
             };
             let scfg = SctpConfig {
-                local_port: port,
-                remote_port: port,
-                is_client: !api.local_is_dtls_server,
+                near_port: port,
+                far_port: port,
+                is_initiator: !api.near_is_dtls_server,
             };
             let s = Sctp::create(&scfg, &mut |b: &mut [u8]| random_bytes(b).is_ok())
                 .map_err(|_| RtcError::StartFailed)?;
@@ -561,49 +576,49 @@ impl Session {
         }
 
         // Pre-negotiation bitrate limits apply before the I/O thread starts.
-        let init_min = inner.desired_min_bps.load(Ordering::Acquire);
-        let init_max = inner.desired_max_bps.load(Ordering::Acquire);
-        let bwe = Bwe::new(init_min, init_max);
-        inner.limits_dirty.store(false, Ordering::Release);
+        let floor = inner.lowest_bps.load(Ordering::Acquire);
+        let ceiling = inner.highest_bps.load(Ordering::Acquire);
+        let bwe = Bwe::new(floor, ceiling);
+        inner.limits_changed.store(false, Ordering::Release);
 
-        let remote_fp = String::from_utf8_lossy(&offer.remote_fingerprint).into_owned();
+        let remote_fp = String::from_utf8_lossy(&offer.far_cert_digest).into_owned();
         let Some(dtls) = api.dtls.as_mut() else {
             return Err(RtcError::StartFailed);
         };
-        dtls.start(api.local_is_dtls_server, &remote_fp)
+        dtls.start(api.near_is_dtls_server, &remote_fp)
             .map_err(|_| RtcError::StartFailed)?;
 
         let ap = SdpAnswerParams {
             offer,
-            local_ufrag: &inner.local_ufrag,
-            local_pwd: &inner.local_pwd,
-            local_fingerprint: &inner.local_fingerprint,
-            local_is_dtls_server: api.local_is_dtls_server,
-            video_ssrc: inner.video_ssrc,
-            rtx_ssrc: inner.rtx_ssrc,
-            audio_ssrc: inner.audio_ssrc,
-            accept_audio: offer.has_audio,
-            accept_application: offer.has_application,
-            sdp_version: api.sdp_version,
-            local_port: inner.local_port,
-            host_ips,
+            near_user: &inner.near_user,
+            near_secret: &inner.near_secret,
+            near_cert_digest: &inner.near_cert_digest,
+            near_is_dtls_server: api.near_is_dtls_server,
+            video_source_id: inner.video_source_id,
+            repair_source_id: inner.repair_source_id,
+            audio_source_id: inner.audio_source_id,
+            with_audio: offer.offers_audio,
+            accept_data_channel: offer.offers_data_channel,
+            answer_version: api.answer_version,
+            near_port: inner.near_port,
+            host_addresses,
         };
-        let answer = sdp_generate_answer(&ap, answer_cap).map_err(|_| RtcError::AnswerFailed)?;
+        let answer = write_answer(&ap, answer_limit).map_err(|_| RtcError::AnswerFailed)?;
 
         {
-            let mut st = lock(&inner.stats_lock);
-            st.negotiated_codec = offer.video_codec;
-            st.negotiated_video_pt = offer.video_pt;
-            st.negotiated_h264_pt = offer.h264_pt;
-            st.negotiated_rtx_pt = offer.rtx_pt;
-            st.negotiated_twcc_ext_id = offer.twcc_ext_id;
-            st.available_outgoing_bitrate_bps = bwe.target_bps;
-            st.target_bitrate_bps = bwe.target_bps;
-            st.negotiated_profile_level_id = offer.h264_profile_level_id.clone();
-            st.negotiated_fmtp = offer.video_fmtp.clone();
+            let mut st = lock(&inner.counters);
+            st.chosen_codec = offer.chosen_codec;
+            st.video_payload_type = offer.video_payload_type;
+            st.h264_payload_type = offer.h264_payload_type;
+            st.repair_payload_type = offer.repair_payload_type;
+            st.transport_cc_ext = offer.transport_cc_ext;
+            st.estimate_bps = bwe.allowed_bps;
+            st.encoder_bps = bwe.allowed_bps;
+            st.h264_profile_level = offer.h264_profile_level.clone();
+            st.video_format_params = offer.video_format_params.clone();
         }
 
-        api.has_offer = true;
+        api.negotiated = true;
 
         let Some(dtls) = api.dtls.take() else {
             return Err(RtcError::StartFailed);
@@ -612,12 +627,12 @@ impl Session {
             api.offer.clone(),
             dtls,
             sctp,
-            remote_candidates,
-            audio_rtp_sender,
+            far_candidates,
+            audio_out,
             bwe,
         ));
         let handle = transport_start_io(inner, io)?;
-        *lock(&self.io_thread) = Some(handle);
+        *lock(&self.worker) = Some(handle);
         Ok(answer)
     }
 
@@ -625,96 +640,99 @@ impl Session {
     /// touching ICE, DTLS, SRTP, SCTP or video state.
     pub fn renegotiate_offer(
         &self,
-        offer_sdp: &[u8],
-        host_ips: &[&str],
-        answer_cap: usize,
+        sdp: &[u8],
+        host_addresses: &[&str],
+        answer_limit: usize,
     ) -> Result<Vec<u8>, RtcError> {
-        if host_ips.is_empty() || answer_cap < 256 {
+        if host_addresses.is_empty() || answer_limit < 256 {
             return Err(RtcError::InvalidArgument);
         }
         let inner = &self.inner;
         let mut guard = lock(&self.api);
         let api = &mut *guard;
-        if !api.has_offer || inner.stopping() {
+        if !api.negotiated || inner.stopping() {
             return Err(RtcError::NotNegotiated);
         }
 
         let pref_owned;
-        let pref: Option<&str> = if api.offer.has_video {
-            Some(if api.offer.video_codec == VideoCodec::H265 {
+        let pref: Option<&str> = if api.offer.offers_video {
+            Some(if api.offer.chosen_codec == CodecChoice::H265 {
                 "H265"
             } else {
                 "H264"
             })
-        } else if !api.preferred_codec.is_empty() {
-            pref_owned = String::from_utf8_lossy(&api.preferred_codec).into_owned();
+        } else if !api.codec_pref.is_empty() {
+            pref_owned = String::from_utf8_lossy(&api.codec_pref).into_owned();
             Some(pref_owned.as_str())
         } else {
             None
         };
-        let mut new_offer = sdp_parse_offer_ex(offer_sdp, pref).map_err(|_| RtcError::BadOffer)?;
+        let mut update = parse_offer_preferring(sdp, pref).map_err(|_| RtcError::BadOffer)?;
 
         let cur = &api.offer;
-        if new_offer.has_video
-            && cur.has_video
-            && (new_offer.video_mid != cur.video_mid
-                || new_offer.video_codec != cur.video_codec
-                || new_offer.video_pt != cur.video_pt
-                || (cur.rtx_pt != 0 && new_offer.rtx_pt != cur.rtx_pt))
+        if update.offers_video
+            && cur.offers_video
+            && (update.video_media_id != cur.video_media_id
+                || update.chosen_codec != cur.chosen_codec
+                || update.video_payload_type != cur.video_payload_type
+                || (cur.repair_payload_type != 0
+                    && update.repair_payload_type != cur.repair_payload_type))
         {
             return Err(RtcError::IncompatibleOffer);
         }
 
         // Keep the live video sender's header extensions and feedback.
-        new_offer.h264_pt = cur.h264_pt;
-        new_offer.h264_profile_level_id = cur.h264_profile_level_id.clone();
-        new_offer.video_fmtp = cur.video_fmtp.clone();
-        new_offer.playout_delay_ext_id = cur.playout_delay_ext_id;
-        new_offer.twcc_ext_id = cur.twcc_ext_id;
-        new_offer.fb_nack = cur.fb_nack;
-        new_offer.fb_nack_pli = cur.fb_nack_pli;
-        new_offer.fb_ccm_fir = cur.fb_ccm_fir;
-        new_offer.fb_transport_cc = cur.fb_transport_cc;
+        update.h264_payload_type = cur.h264_payload_type;
+        update.h264_profile_level = cur.h264_profile_level.clone();
+        update.video_format_params = cur.video_format_params.clone();
+        update.playout_ext = cur.playout_ext;
+        update.transport_cc_ext = cur.transport_cc_ext;
+        update.feedback_nack = cur.feedback_nack;
+        update.feedback_nack_pli = cur.feedback_nack_pli;
+        update.feedback_ccm_fir = cur.feedback_ccm_fir;
+        update.feedback_transport_cc = cur.feedback_transport_cc;
 
-        api.sdp_version = api.sdp_version.wrapping_add(1);
+        api.answer_version = api.answer_version.wrapping_add(1);
 
         let ap = SdpAnswerParams {
-            offer: &new_offer,
-            local_ufrag: &inner.local_ufrag,
-            local_pwd: &inner.local_pwd,
-            local_fingerprint: &inner.local_fingerprint,
-            local_is_dtls_server: api.local_is_dtls_server,
-            video_ssrc: inner.video_ssrc,
-            rtx_ssrc: inner.rtx_ssrc,
-            audio_ssrc: inner.audio_ssrc,
-            accept_audio: new_offer.has_audio,
-            accept_application: new_offer.has_application && api.has_sctp,
-            sdp_version: api.sdp_version,
-            local_port: inner.local_port,
-            host_ips,
+            offer: &update,
+            near_user: &inner.near_user,
+            near_secret: &inner.near_secret,
+            near_cert_digest: &inner.near_cert_digest,
+            near_is_dtls_server: api.near_is_dtls_server,
+            video_source_id: inner.video_source_id,
+            repair_source_id: inner.repair_source_id,
+            audio_source_id: inner.audio_source_id,
+            with_audio: update.offers_audio,
+            accept_data_channel: update.offers_data_channel && api.has_sctp,
+            answer_version: api.answer_version,
+            near_port: inner.near_port,
+            host_addresses,
         };
-        let answer = sdp_generate_answer(&ap, answer_cap).map_err(|_| RtcError::AnswerFailed)?;
+        let answer = write_answer(&ap, answer_limit).map_err(|_| RtcError::AnswerFailed)?;
 
-        if new_offer.has_application {
+        if update.offers_data_channel {
             inner
-                .peer_max_dc_msg_size
-                .store(peer_max_dc(&new_offer), Ordering::Release);
+                .far_message_limit
+                .store(far_limit(&update), Ordering::Release);
         }
 
         inner
-            .video_enabled
-            .store(offer_video_send_enabled(&new_offer), Ordering::Release);
+            .sends_video
+            .store(wants_our_video(&update), Ordering::Release);
 
-        if new_offer.has_audio && new_offer.audio_pt > 0 {
-            inner.audio_pt.store(new_offer.audio_pt, Ordering::Release);
+        if update.offers_audio && update.audio_payload_type > 0 {
             inner
-                .audio_stereo
-                .store(new_offer.audio_stereo, Ordering::Release);
-            inner.audio_enabled.store(true, Ordering::Release);
+                .audio_payload_type
+                .store(update.audio_payload_type, Ordering::Release);
+            inner
+                .stereo_audio
+                .store(update.stereo_audio, Ordering::Release);
+            inner.sends_audio.store(true, Ordering::Release);
         } else {
-            inner.audio_enabled.store(false, Ordering::Release);
-            inner.audio_pt.store(0, Ordering::Release);
-            inner.audio_stereo.store(false, Ordering::Release);
+            inner.sends_audio.store(false, Ordering::Release);
+            inner.audio_payload_type.store(0, Ordering::Release);
+            inner.stereo_audio.store(false, Ordering::Release);
         }
 
         Ok(answer)
@@ -726,62 +744,61 @@ impl Session {
         let shared = lock(&inner.sctp_shared).clone();
         let mut out = Stats {
             connected: inner.connected.load(Ordering::Acquire),
-            ice_connected: inner.ice_connected.load(Ordering::Acquire),
-            dtls_connected: inner.dtls_connected.load(Ordering::Acquire),
-            slab_drops: inner.tx_slab.drops(),
-            negotiated_audio_pt: inner.audio_pt.load(Ordering::Acquire),
-            audio_enabled: inner.audio_enabled.load(Ordering::Acquire),
-            audio_stereo: inner.audio_stereo.load(Ordering::Acquire),
-            sctp_connected: shared.as_ref().is_some_and(|s| s.is_established()),
-            datachannel_open: shared.as_ref().is_some_and(|s| s.is_dc_open()),
+            ice_ready: inner.ice_ready.load(Ordering::Acquire),
+            dtls_ready: inner.dtls_ready.load(Ordering::Acquire),
+            outbox_drops: inner.outbox.drops(),
+            audio_payload_type: inner.audio_payload_type.load(Ordering::Acquire),
+            sends_audio: inner.sends_audio.load(Ordering::Acquire),
+            stereo_audio: inner.stereo_audio.load(Ordering::Acquire),
+            association_up: shared.as_ref().is_some_and(|s| s.is_established()),
+            channel_open: shared.as_ref().is_some_and(|s| s.is_dc_open()),
             ..Stats::default()
         };
 
-        let st = lock(&inner.stats_lock);
-        out.packets_sent = st.packets_sent;
-        out.bytes_sent = st.bytes_sent;
-        out.frames_sent = st.frames_sent;
-        out.keyframes_sent = st.keyframes_sent;
-        out.pli_count = st.pli_count;
-        out.fir_count = st.fir_count;
-        out.nack_count = st.nack_count;
-        out.retransmitted_packets_sent = st.retransmitted_packets_sent;
-        out.retransmitted_bytes_sent = st.retransmitted_bytes_sent;
-        out.rtcp_sr_sent = st.rtcp_sr_sent;
-        out.rtcp_rr_received = st.rtcp_rr_received;
-        out.audio_packets_sent = st.audio_packets_sent;
-        out.audio_bytes_sent = st.audio_bytes_sent;
-        out.rtt_ms = st.rtt_ms;
-        out.available_outgoing_bitrate_bps = st.available_outgoing_bitrate_bps;
-        out.target_bitrate_bps = st.target_bitrate_bps;
-        out.negotiated_codec = st.negotiated_codec;
-        out.negotiated_h264_pt = st.negotiated_h264_pt;
-        out.negotiated_video_pt = st.negotiated_video_pt;
-        out.negotiated_rtx_pt = st.negotiated_rtx_pt;
-        out.negotiated_twcc_ext_id = st.negotiated_twcc_ext_id;
-        out.negotiated_profile_level_id =
-            String::from_utf8_lossy(&st.negotiated_profile_level_id).into_owned();
-        out.negotiated_fmtp = String::from_utf8_lossy(&st.negotiated_fmtp).into_owned();
+        let st = lock(&inner.counters);
+        out.packet_count = st.packet_count;
+        out.wire_bytes = st.wire_bytes;
+        out.frames_packed = st.frames_packed;
+        out.intra_packed = st.intra_packed;
+        out.pli_seen = st.pli_seen;
+        out.fir_seen = st.fir_seen;
+        out.nack_seen = st.nack_seen;
+        out.repair_count = st.repair_count;
+        out.repair_bytes = st.repair_bytes;
+        out.sr_count = st.sr_count;
+        out.rr_count = st.rr_count;
+        out.opus_count = st.opus_count;
+        out.opus_bytes = st.opus_bytes;
+        out.round_trip_millis = st.round_trip_millis;
+        out.estimate_bps = st.estimate_bps;
+        out.encoder_bps = st.encoder_bps;
+        out.chosen_codec = st.chosen_codec;
+        out.h264_payload_type = st.h264_payload_type;
+        out.video_payload_type = st.video_payload_type;
+        out.repair_payload_type = st.repair_payload_type;
+        out.transport_cc_ext = st.transport_cc_ext;
+        out.h264_profile_level = String::from_utf8_lossy(&st.h264_profile_level).into_owned();
+        out.video_format_params = String::from_utf8_lossy(&st.video_format_params).into_owned();
         out
     }
 
     /// Bound local UDP port.
-    pub fn local_port(&self) -> u16 {
-        self.inner.local_port
+    pub fn near_port(&self) -> u16 {
+        self.inner.near_port
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.inner.stop_flag.store(true, Ordering::Release);
+        self.inner.stop_requested.store(true, Ordering::Release);
         self.inner.wake_io_thread();
 
-        let handle = lock(&self.io_thread).take();
+        let handle = lock(&self.worker).take();
         if let Some(h) = handle {
             if h.thread().id() == std::thread::current().id() {
                 // Destroyed from a callback on the I/O thread: detach; the thread drops the
                 // last reference to the shared state when its loop ends.
-                self.inner.destroy_deferred.store(true, Ordering::Release);
+                self.inner.teardown_detached.store(true, Ordering::Release);
                 return;
             }
             let _ = h.join();

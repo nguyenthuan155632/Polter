@@ -1,0 +1,170 @@
+// The live diagnostics list of the stream popover: what the host encoder, the browser decoder
+// and the network path are doing, sampled once a second while the list is unfolded.
+import { copyText, make } from '../../core/dom.js';
+import { hostRequest } from '../../core/http.js';
+import { t } from '../../i18n/translate.js';
+import { describeNetworkPath, isRelayPath } from '../network-path.js';
+
+const SAMPLE_EVERY_MS = 1000;
+const COPIED_LABEL_MS = 1800;
+
+/** Field names of one end of the video pipeline in an RTC stats record. */
+const PIPELINE_ENDS = {
+  encoder: { impl: 'encoderImplementation', hw: 'powerEfficientEncoder', time: 'totalEncodeTime', frames: 'framesEncoded' },
+  decoder: { impl: 'decoderImplementation', hw: 'powerEfficientDecoder', time: 'totalDecodeTime', frames: 'framesDecoded' },
+};
+
+const dotted = (...parts) => parts.filter(Boolean).join(' · ');
+
+/**
+ * One end of the pipeline in a line: implementation, a HW mark, frame size, frame rate and
+ * the mean time spent per frame since the `earlier` record.
+ */
+export function pipelineLine(stats, end, earlier) {
+  const f = PIPELINE_ENDS[end];
+  const frames = stats[f.frames] - (earlier?.[f.frames] ?? 0);
+  const seconds = stats[f.time] - (earlier?.[f.time] ?? 0);
+  const size = stats.frameWidth && stats.frameHeight && `${stats.frameWidth} × ${stats.frameHeight}`;
+  const rate = Number.isFinite(stats.framesPerSecond) && `${Math.round(stats.framesPerSecond)} fps`;
+  const perFrame = frames > 0 && seconds >= 0 && `${((seconds * 1000) / frames).toFixed(1)} ms/f`;
+  return dotted(stats[f.impl], stats[f.hw] === true && 'HW', size, rate, perFrame);
+}
+
+export class MediaReadings {
+  /** Earlier records and the latest network figures, all tied to `#session`. */
+  #session;
+  #hostStats = null;
+  #videoStats = null;
+  #path = '';
+  #rtt = '';
+  #rate = '';
+  #busy = false;
+  #timer = null;
+
+  /**
+   * `fold` is the <details> element that holds the list; `codecMenu` the codec <select> whose
+   * first option names the codec picked automatically. isShown() tells whether the popover
+   * still shows this list.
+   */
+  constructor({ fold, codecMenu, getSession, getHost, getPrefs, isShown }) {
+    Object.assign(this, { fold, codecMenu, getSession, getHost, getPrefs, isShown });
+    this.list = make('dl', null, 'live-readings');
+    const row = (label, waiting) => {
+      const value = make('dd', waiting);
+      this.list.append(make('dt', label), value);
+      return value;
+    };
+    this.encoder = row('Host Encoder', 'Waiting for media…');
+    this.decoder = row('Browser Decoder', 'Waiting for media…');
+    this.network = row('Connection', 'Waiting for media…');
+    this.relayRow = make('dd', null, 'relay-row');
+    this.relayRow.hidden = true;
+    this.relayRow.append(this.#relayButton());
+    this.list.append(this.relayRow);
+    fold.append(this.list);
+    fold.ontoggle = () => {
+      this.stop();
+      if (!fold.open) return;
+      this.sample();
+      this.#timer = setInterval(() => this.sample(), SAMPLE_EVERY_MS);
+    };
+  }
+
+  stop() {
+    clearInterval(this.#timer);
+  }
+
+  // Copies a prompt that asks an AI assistant why the stream is relayed.
+  #relayButton() {
+    const button = make('button', t('stream.relayCopy'), 'relay-copy');
+    button.type = 'button';
+    let restore = null;
+    button.onclick = async () => {
+      await copyText(
+        t('stream.relayPrompt', {
+          path: describeNetworkPath(this.#path) || 'DERP',
+          detail: this.#rtt ? ` (${this.#rtt})` : '',
+          host: this.getHost().name || 'this host',
+        }),
+      );
+      button.textContent = t('stream.relayCopied');
+      clearTimeout(restore);
+      restore = setTimeout(() => (button.textContent = t('stream.relayCopy')), COPIED_LABEL_MS);
+    };
+    return button;
+  }
+
+  #live(session) {
+    return (
+      session === this.getSession() &&
+      document.visibilityState === 'visible' &&
+      this.isShown() &&
+      this.fold.open &&
+      this.fold.isConnected
+    );
+  }
+
+  #showNetwork() {
+    this.network.textContent = dotted(describeNetworkPath(this.#path), this.#rtt, this.#rate) || 'Waiting for network…';
+    this.relayRow.hidden = !isRelayPath(this.#path);
+  }
+
+  async #readHost(session) {
+    const stats = await hostRequest(`/api/sessions/${encodeURIComponent(session.id)}/stats`);
+    if (!this.#live(session)) return;
+    this.encoder.textContent = pipelineLine(stats, 'encoder', this.#hostStats) || 'Waiting for encoder…';
+    this.#path = stats.networkPath || '';
+    this.#showNetwork();
+    this.#hostStats = stats;
+  }
+
+  /** Reads the browser side; also names the automatic codec while the list is folded. */
+  async readBrowser(session) {
+    const report = await session.pc.getStats();
+    if (session !== this.getSession() || !this.isShown() || !this.fold.isConnected) return;
+    let video;
+    for (const entry of report.values()) {
+      if (entry.type === 'inbound-rtp' && entry.kind === 'video') {
+        video = entry;
+        break;
+      }
+    }
+    if (!video) return;
+    const codec = report.get(video.codecId)?.mimeType?.split('/')[1];
+    if (codec && this.getPrefs()?.codec === 'auto') {
+      this.codecMenu.options[0].text = t('stream.codecAutoNamed', { codec });
+    }
+    if (!this.fold.open) return;
+    const earlier = this.#videoStats;
+    const pair = report.get(report.get(video.transportId)?.selectedCandidatePairId);
+    this.decoder.textContent = dotted(
+      codec,
+      pipelineLine(video, 'decoder', earlier),
+      Number.isFinite(video.framesDropped) && `dropped ${video.framesDropped}`,
+    );
+    const rtt = pair?.currentRoundTripTime;
+    this.#rtt = Number.isFinite(rtt) ? `${Math.round(rtt * 1000)} ms RTT` : '';
+    const seconds = earlier ? (video.timestamp - earlier.timestamp) / 1000 : 0;
+    const bits = (video.bytesReceived - earlier?.bytesReceived) * 8;
+    this.#rate = seconds > 0 && bits >= 0 ? `${(bits / 1e6 / seconds).toFixed(1)} Mbps` : '';
+    this.#showNetwork();
+    this.#videoStats = video;
+  }
+
+  async sample() {
+    const session = this.getSession();
+    if (this.#busy || !session?.id || !this.#live(session)) return;
+    if (session !== this.#session) {
+      this.#session = session;
+      this.#hostStats = this.#videoStats = null;
+      this.#path = this.#rtt = this.#rate = '';
+    }
+    this.#busy = true;
+    const [host, browser] = await Promise.allSettled([this.#readHost(session), this.readBrowser(session)]);
+    if (this.#live(session)) {
+      if (host.status === 'rejected') this.encoder.textContent = host.reason?.message || String(host.reason);
+      if (browser.status === 'rejected') this.decoder.textContent = browser.reason?.message || String(browser.reason);
+    }
+    this.#busy = false;
+  }
+}

@@ -1,6 +1,6 @@
 //! AppKit checks that must run on the main thread, so this binary has its own `main`.
 //! `cargo test --test main_thread -- --ignored` also creates, lists and removes a 1920 x 1080
-//! virtual display through `PlatformDisplays`.
+//! virtual display through `ScreenSet`.
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -12,8 +12,8 @@ use objc2::MainThreadMarker;
 use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGMainDisplayID};
 use objc2_foundation::NSString;
 use polter_platform::{
-    online_displays, permissions, screen_display_ids, MemorySettingsStore, PlatformDisplayMode,
-    PlatformDisplays, VirtualSpec, VIRTUAL_DISPLAY_KEY,
+    connected_screens, permissions, screen_display_ids, MemorySettingsStore, ScreenMode, ScreenSet,
+    VirtualSize, VIRTUAL_DISPLAY_KEY,
 };
 
 type Check = fn(MainThreadMarker) -> Result<(), String>;
@@ -27,7 +27,7 @@ fn ensure(cond: bool, what: &str) -> Result<(), String> {
 }
 
 fn list_screens(mtm: MainThreadMarker) -> Result<(), String> {
-    let displays = PlatformDisplays::new(mtm, MemorySettingsStore::default());
+    let displays = ScreenSet::new(mtm, MemorySettingsStore::default());
     let rows = displays.list();
     ensure(!rows.is_empty(), "no screens listed (headless session?)")?;
     for row in &rows {
@@ -37,15 +37,15 @@ fn list_screens(mtm: MainThreadMarker) -> Result<(), String> {
             row.name,
             row.width,
             row.height,
-            row.pixel_width,
-            row.pixel_height,
-            row.refresh_rate,
+            row.native_width,
+            row.native_height,
+            row.hz,
             row.primary,
             row.modes.as_ref().map_or(0, Vec::len)
         );
         ensure(row.width > 0 && row.height > 0, "row with zero size")?;
-        ensure(!row.is_virtual, "unexpected virtual display")?;
-        ensure(!row.can_restore, "no original mode is saved")?;
+        ensure(!row.synthetic, "unexpected virtual display")?;
+        ensure(!row.restorable, "no original mode is saved")?;
         ensure(
             row.modes.as_ref().is_some_and(|m| !m.is_empty()),
             "physical row without modes",
@@ -91,37 +91,36 @@ fn list_screens(mtm: MainThreadMarker) -> Result<(), String> {
 }
 
 fn match_current_mode_is_a_no_op(mtm: MainThreadMarker) -> Result<(), String> {
-    let mut displays = PlatformDisplays::new(mtm, MemorySettingsStore::default());
+    let mut displays = ScreenSet::new(mtm, MemorySettingsStore::default());
     let main = CGMainDisplayID();
     let row = displays.row(main, None).ok_or("main display has no row")?;
     let before = CGDisplayCopyDisplayMode(main).ok_or("no current mode")?;
-    let hi_dpi = row.pixel_width == row.width * 2;
-    if !hi_dpi && row.pixel_width != row.width {
+    let retina = row.native_width == row.width * 2;
+    if !retina && row.native_width != row.width {
         println!("  skipped: current mode is neither 1x nor 2x");
         return Ok(());
     }
     // Guard: only call match_mode when it is certain to keep the current mode.
-    let target =
-        PlatformDisplayMode::matching_on_display(main, &before, row.width, row.height, hi_dpi)
-            .ok_or("current mode does not match itself")?;
+    let target = ScreenMode::matching_on_display(main, &before, row.width, row.height, retina)
+        .ok_or("current mode does not match itself")?;
     ensure(
-        PlatformDisplayMode::from_cg(&target).id == PlatformDisplayMode::from_cg(&before).id,
+        ScreenMode::from_cg(&target).id == ScreenMode::from_cg(&before).id,
         "matching would pick another mode",
     )?;
     displays
-        .match_mode(main, row.width, row.height, hi_dpi)
+        .match_mode(main, row.width, row.height, retina)
         .map_err(|e| e.to_string())?;
     let after = CGDisplayCopyDisplayMode(main).ok_or("no current mode")?;
     ensure(
-        PlatformDisplayMode::from_cg(&before).id == PlatformDisplayMode::from_cg(&after).id,
+        ScreenMode::from_cg(&before).id == ScreenMode::from_cg(&after).id,
         "mode changed",
     )?;
     ensure(
-        displays.settings().original_modes.is_none(),
+        displays.settings().modes_before.is_none(),
         "an original mode was recorded",
     )?;
     let err = displays
-        .match_mode(main, 0, row.height, hi_dpi)
+        .match_mode(main, 0, row.height, retina)
         .err()
         .ok_or("zero width accepted")?;
     ensure(err.status() == 400, "zero width is not a 400")?;
@@ -134,14 +133,14 @@ fn match_current_mode_is_a_no_op(mtm: MainThreadMarker) -> Result<(), String> {
 }
 
 fn virtual_display_round_trip(mtm: MainThreadMarker) -> Result<(), String> {
-    let mut displays = PlatformDisplays::new(mtm, MemorySettingsStore::default());
+    let mut displays = ScreenSet::new(mtm, MemorySettingsStore::default());
     let id = create_and_remove(&mut displays)?;
     wait_until_removed(&displays, id)
 }
 
-fn create_and_remove(displays: &mut PlatformDisplays<MemorySettingsStore>) -> Result<u32, String> {
+fn create_and_remove(displays: &mut ScreenSet<MemorySettingsStore>) -> Result<u32, String> {
     let err = displays
-        .set_virtual(8193, 1080, false)
+        .ensure_virtual(8193, 1080, false)
         .err()
         .ok_or("8193 accepted")?;
     ensure(
@@ -149,70 +148,67 @@ fn create_and_remove(displays: &mut PlatformDisplays<MemorySettingsStore>) -> Re
         "wrong limit message",
     )?;
     let err = displays
-        .set_virtual(4097, 1080, true)
+        .ensure_virtual(4097, 1080, true)
         .err()
         .ok_or("4097 at 2x accepted")?;
     ensure(err.message().contains("4096"), "wrong HiDPI limit")?;
 
     let started = Instant::now();
     displays
-        .set_virtual(1920, 1080, false)
+        .ensure_virtual(1920, 1080, false)
         .map_err(|e| e.to_string())?;
     println!("  set_virtual took {:?}", started.elapsed());
     let id = displays
         .resolve(VIRTUAL_DISPLAY_KEY)
         .ok_or("virtual does not resolve")?;
     ensure(
-        online_displays().contains(&id),
+        connected_screens().contains(&id),
         "virtual display is not online",
     )?;
     let rows = displays.list();
     let row = rows
         .iter()
-        .find(|r| r.is_virtual)
+        .find(|r| r.synthetic)
         .ok_or("virtual row missing")?;
     println!(
         "  virtual: {} \"{}\" {}x{} px {}x{} modes={:?}",
-        row.id, row.name, row.width, row.height, row.pixel_width, row.pixel_height, row.modes
+        row.id, row.name, row.width, row.height, row.native_width, row.native_height, row.modes
     );
     ensure(row.id == VIRTUAL_DISPLAY_KEY, "virtual row id")?;
     ensure((row.width, row.height) == (1920, 1080), "virtual size")?;
     ensure(
-        (row.pixel_width, row.pixel_height) == (1920, 1080),
+        (row.native_width, row.native_height) == (1920, 1080),
         "virtual pixel size",
     )?;
     ensure(row.modes.is_none(), "virtual row lists modes")?;
     ensure(
-        displays.settings().virtual_display
-            == Some(VirtualSpec {
+        displays.settings().virtual_size
+            == Some(VirtualSize {
                 width: 1920,
                 height: 1080,
-                hi_dpi: false,
+                retina: false,
             }),
         "virtual display not saved",
     )?;
-    displays.remove_virtual().map_err(|e| e.to_string())?;
+    displays.drop_virtual().map_err(|e| e.to_string())?;
     ensure(
-        displays.settings().virtual_display.is_none(),
+        displays.settings().virtual_size.is_none(),
         "virtual display still saved",
     )?;
     Ok(id)
 }
 
-fn wait_until_removed(
-    displays: &PlatformDisplays<MemorySettingsStore>,
-    id: u32,
-) -> Result<(), String> {
+fn wait_until_removed(displays: &ScreenSet<MemorySettingsStore>, id: u32) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(5);
-    while online_displays().contains(&id) && Instant::now() < deadline {
+    while connected_screens().contains(&id) && Instant::now() < deadline {
         run_main_loop(Duration::from_millis(50));
     }
     ensure(
-        !online_displays().contains(&id),
+        !connected_screens().contains(&id),
         "virtual display still online",
     )?;
     ensure(
-        !displays.list().iter().any(|r| r.is_virtual),
+        !displays.list().iter().any(|r| r.synthetic),
         "virtual row still listed",
     )?;
     Ok(())

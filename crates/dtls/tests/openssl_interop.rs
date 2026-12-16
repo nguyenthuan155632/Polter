@@ -142,8 +142,8 @@ fn check_keys(km: &[u8], keys: &SrtpKeys, is_server: bool) {
     } else {
         (client, server)
     };
-    assert_eq!(keys.local_key[..30], local[..]);
-    assert_eq!(keys.remote_key[..30], remote[..]);
+    assert_eq!(keys.near_key[..30], local[..]);
+    assert_eq!(keys.far_key[..30], remote[..]);
 }
 
 /// Runs one I/O round: timers, outgoing datagrams, at most one incoming datagram.
@@ -236,7 +236,7 @@ fn client_against_openssl_s_server() {
         keys = pump(&mut dtls, &sock, &mut peer, start, &mut received);
     }
     let keys = keys.unwrap_or_else(|| panic!("no handshake; s_server said:\n{}", server.output()));
-    assert!(dtls.is_connected());
+    assert!(dtls.handshake_done());
 
     assert!(server.wait_for("Keying material:", Duration::from_secs(5)));
     let km = keying_material(&server.output()).unwrap();

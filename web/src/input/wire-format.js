@@ -9,7 +9,7 @@
 //
 // Every other input event travels as JSON text on the 'input' channel.
 
-export const OPCODE = {
+const OPCODE = {
   MOVE: 0x01,
   BUTTON_DOWN: 0x02,
   BUTTON_UP: 0x03,

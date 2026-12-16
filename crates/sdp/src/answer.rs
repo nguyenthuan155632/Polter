@@ -4,7 +4,7 @@ use std::io::Write;
 
 use crate::text::{is_ipv6_literal, starts_ci, until_nul};
 use crate::{
-    SdpAnswerParams, SdpDirection, SdpError, VideoCodec, ANSWER_MIN_CAP, FMTP_CAP, MAX_MSECTIONS,
+    CodecChoice, SdpAnswerParams, SdpDirection, SdpError, ANSWER_MIN_CAP, FMTP_CAP, MAX_MSECTIONS,
 };
 
 /// Capacity of the BUNDLE tag list of the answer's `a=group:BUNDLE` line.
@@ -32,7 +32,7 @@ impl Out {
 
 /// Copies the fmtp tokens, rewriting any `sprop-max-don-diff=` to `sprop-max-don-diff=0`,
 /// truncated to `dst_cap - 1` bytes.
-fn sanitize_h265_fmtp(src: &[u8], dst_cap: usize) -> Vec<u8> {
+fn sanitize_h265_format_params(src: &[u8], dst_cap: usize) -> Vec<u8> {
     let mut dst = Vec::new();
     if dst_cap == 0 {
         return dst;
@@ -47,13 +47,13 @@ fn sanitize_h265_fmtp(src: &[u8], dst_cap: usize) -> Vec<u8> {
             break;
         }
         let semi = src[p..].iter().position(|&c| c == b';').map(|o| p + o);
-        let mut tok_len = semi.map_or(n - p, |s| s - p);
-        while tok_len > 0 && matches!(src[p + tok_len - 1], b' ' | b'\t') {
-            tok_len -= 1;
+        let mut token_len = semi.map_or(n - p, |s| s - p);
+        while token_len > 0 && matches!(src[p + token_len - 1], b' ' | b'\t') {
+            token_len -= 1;
         }
-        if tok_len > 0 {
-            let tok = &src[p..p + tok_len];
-            let emit: &[u8] = if tok_len >= 19 && starts_ci(tok, b"sprop-max-don-diff=") {
+        if token_len > 0 {
+            let tok = &src[p..p + token_len];
+            let emit: &[u8] = if token_len >= 19 && starts_ci(tok, b"sprop-max-don-diff=") {
                 b"sprop-max-don-diff=0"
             } else {
                 tok
@@ -73,8 +73,8 @@ fn sanitize_h265_fmtp(src: &[u8], dst_cap: usize) -> Vec<u8> {
 }
 
 /// `a=candidate:` lines for every non-empty host address.
-fn put_candidates(o: &mut Out, host_ips: &[&str], port: u16) {
-    for (c, ip) in host_ips.iter().enumerate() {
+fn put_candidates(o: &mut Out, host_addresses: &[&str], port: u16) {
+    for (c, ip) in host_addresses.iter().enumerate() {
         let ip = until_nul(ip.as_bytes());
         if ip.is_empty() {
             continue;
@@ -116,83 +116,86 @@ impl Transport<'_> {
     }
 }
 
-/// Writes the SDP answer for `params.offer`; fails if it needs `out_cap` bytes or more,
+/// Writes the SDP answer for `params.offer`; fails if it needs `answer_limit` bytes or more,
 /// so the answer always leaves one byte of the capacity free.
-pub fn sdp_generate_answer(
+pub fn write_answer(
     params: &SdpAnswerParams<'_>,
-    out_cap: usize,
+    answer_limit: usize,
 ) -> Result<Vec<u8>, SdpError> {
-    if out_cap < ANSWER_MIN_CAP || params.host_ips.is_empty() {
+    if answer_limit < ANSWER_MIN_CAP || params.host_addresses.is_empty() {
         return Err(SdpError::InvalidArgument);
     }
 
     let offer = params.offer;
-    let primary_ip = until_nul(params.host_ips[0].as_bytes());
-    let addr_type: &[u8] = if is_ipv6_literal(primary_ip) {
+    let first_address = until_nul(params.host_addresses[0].as_bytes());
+    let addr_type: &[u8] = if is_ipv6_literal(first_address) {
         b"IP6"
     } else {
         b"IP4"
     };
     let tr = Transport {
-        ufrag: until_nul(params.local_ufrag.as_bytes()),
-        pwd: until_nul(params.local_pwd.as_bytes()),
-        fingerprint: until_nul(params.local_fingerprint.as_bytes()),
-        setup: if params.local_is_dtls_server {
+        ufrag: until_nul(params.near_user.as_bytes()),
+        pwd: until_nul(params.near_secret.as_bytes()),
+        fingerprint: until_nul(params.near_cert_digest.as_bytes()),
+        setup: if params.near_is_dtls_server {
             b"passive"
         } else {
             b"active"
         },
     };
-    let answer_port: u16 = if params.local_port != 0 {
-        params.local_port
+    let advertised_port: u16 = if params.near_port != 0 {
+        params.near_port
     } else {
         9
     };
-    let use_rtx = offer.rtx_pt > 0 && params.rtx_ssrc != 0;
-    let audio_idx = offer.audio_mline_idx.filter(|&i| i < offer.msections.len());
-    let audio_is_inactive_offer = audio_idx.is_some_and(|i| {
+    let use_repair = offer.repair_payload_type > 0 && params.repair_source_id != 0;
+    let audio_idx = offer
+        .audio_section_index
+        .filter(|&i| i < offer.msections.len());
+    let offer_mutes_audio = audio_idx.is_some_and(|i| {
         matches!(
             offer.msections[i].direction,
             SdpDirection::Inactive | SdpDirection::Sendonly
         )
     });
-    let accept_audio = params.accept_audio
-        && offer.has_audio
-        && offer.audio_pt > 0
-        && params.audio_ssrc != 0
-        && !audio_is_inactive_offer
-        && offer.audio_mline_idx.is_some();
-    let accept_app =
-        params.accept_application && offer.has_application && offer.app_mline_idx.is_some();
-    let vpt = if offer.video_pt != 0 {
-        offer.video_pt
+    let with_audio = params.with_audio
+        && offer.offers_audio
+        && offer.audio_payload_type > 0
+        && params.audio_source_id != 0
+        && !offer_mutes_audio
+        && offer.audio_section_index.is_some();
+    let take_data = params.accept_data_channel
+        && offer.offers_data_channel
+        && offer.app_section_index.is_some();
+    let vpt = if offer.video_payload_type != 0 {
+        offer.video_payload_type
     } else {
-        offer.h264_pt
+        offer.h264_payload_type
     };
-    let codec_name: &[u8] = if offer.video_codec == VideoCodec::H265 {
+    let codec_label: &[u8] = if offer.chosen_codec == CodecChoice::H265 {
         b"H265/90000"
     } else {
         b"H264/90000"
     };
-    let sdp_ver = params.sdp_version.max(2);
-    let video_mid = until_nul(&offer.video_mid);
-    let audio_mid = until_nul(&offer.audio_mid);
-    let app_mid = until_nul(&offer.app_mid);
+    let version_text = params.answer_version.max(2);
+    let video_media_id = until_nul(&offer.video_media_id);
+    let audio_media_id = until_nul(&offer.audio_media_id);
+    let app_media_id = until_nul(&offer.app_media_id);
 
     // BUNDLE tags in the offer's a=group:BUNDLE order (RFC 8843 section 7.3.1), filtered to
     // accepted mids, then any accepted mid not listed there.
     let mut accepted: Vec<(&[u8], bool)> = Vec::new();
     for (i, ms) in offer.msections.iter().enumerate() {
-        let mid: Option<&[u8]> = if Some(i) == offer.video_mline_idx {
-            Some(video_mid)
-        } else if Some(i) == offer.audio_mline_idx && (accept_audio || audio_is_inactive_offer) {
-            Some(if audio_mid.is_empty() {
+        let mid: Option<&[u8]> = if Some(i) == offer.video_section_index {
+            Some(video_media_id)
+        } else if Some(i) == offer.audio_section_index && (with_audio || offer_mutes_audio) {
+            Some(if audio_media_id.is_empty() {
                 until_nul(&ms.mid)
             } else {
-                audio_mid
+                audio_media_id
             })
-        } else if Some(i) == offer.app_mline_idx && accept_app {
-            Some(app_mid)
+        } else if Some(i) == offer.app_section_index && take_data {
+            Some(app_media_id)
         } else {
             None
         };
@@ -204,7 +207,7 @@ pub fn sdp_generate_answer(
     }
 
     let mut bundle: Vec<u8> = Vec::new();
-    for tag in &offer.bundle_mids {
+    for tag in &offer.bundle_media_ids {
         let tag = until_nul(tag);
         if let Some(entry) = accepted.iter_mut().find(|(m, e)| !*e && *m == tag) {
             entry.1 = true;
@@ -227,18 +230,18 @@ pub fn sdp_generate_answer(
 
     let mut o = Out(Vec::with_capacity(4096));
     o.s(b"v=0\r\no=- 4219847261 ")
-        .n(sdp_ver)
+        .n(version_text)
         .s(b" IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE ")
         .s(if bundle.is_empty() {
-            video_mid
+            video_media_id
         } else {
             &bundle
         })
         .s(b"\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS desktop-video desktop-audio\r\n");
 
-    let mut emitted_candidates = false;
+    let mut candidates_written = false;
     for (i, ms) in offer.msections.iter().enumerate() {
-        if Some(i) == offer.video_mline_idx {
+        if Some(i) == offer.video_section_index {
             let vdir: &[u8] = if matches!(
                 ms.direction,
                 SdpDirection::Inactive | SdpDirection::Sendonly
@@ -248,67 +251,67 @@ pub fn sdp_generate_answer(
                 b"sendonly"
             };
             o.s(b"m=video ")
-                .n(answer_port)
+                .n(advertised_port)
                 .s(b" UDP/TLS/RTP/SAVPF ")
                 .n(vpt);
-            if use_rtx {
-                o.s(b" ").n(offer.rtx_pt);
+            if use_repair {
+                o.s(b" ").n(offer.repair_payload_type);
             }
             o.s(b"\r\nc=IN ")
                 .s(addr_type)
                 .s(b" ")
-                .s(primary_ip)
+                .s(first_address)
                 .s(b"\r\na=rtcp:")
-                .n(answer_port)
+                .n(advertised_port)
                 .s(b" IN ")
                 .s(addr_type)
                 .s(b" ")
-                .s(primary_ip)
+                .s(first_address)
                 .s(b"\r\n");
-            tr.put(&mut o, video_mid);
+            tr.put(&mut o, video_media_id);
             o.s(b"a=")
                 .s(vdir)
                 .s(b"\r\na=msid:desktop-video screen\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=rtpmap:")
                 .n(vpt)
                 .s(b" ")
-                .s(codec_name)
+                .s(codec_label)
                 .s(b"\r\n");
-            if offer.fb_ccm_fir {
+            if offer.feedback_ccm_fir {
                 o.s(b"a=rtcp-fb:").n(vpt).s(b" ccm fir\r\n");
             }
-            if offer.fb_nack_pli {
+            if offer.feedback_nack_pli {
                 o.s(b"a=rtcp-fb:").n(vpt).s(b" nack pli\r\n");
             }
-            if offer.fb_nack && use_rtx {
+            if offer.feedback_nack && use_repair {
                 o.s(b"a=rtcp-fb:").n(vpt).s(b" nack\r\n");
             }
-            if offer.fb_transport_cc {
+            if offer.feedback_transport_cc {
                 o.s(b"a=rtcp-fb:").n(vpt).s(b" transport-cc\r\n");
             }
 
-            if offer.video_codec == VideoCodec::H264 {
+            if offer.chosen_codec == CodecChoice::H264 {
                 o.s(b"a=fmtp:")
                     .n(vpt)
                     .s(b" level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=")
-                    .s(until_nul(&offer.h264_profile_level_id))
+                    .s(until_nul(&offer.h264_profile_level))
                     .s(b"\r\n");
             } else {
-                let fmtp = until_nul(&offer.video_fmtp);
+                let fmtp = until_nul(&offer.video_format_params);
                 if !fmtp.is_empty() {
-                    let sanitized = sanitize_h265_fmtp(fmtp, SANITIZED_FMTP_CAP);
+                    let sanitized = sanitize_h265_format_params(fmtp, SANITIZED_FMTP_CAP);
                     if !sanitized.is_empty() {
                         o.s(b"a=fmtp:").n(vpt).s(b" ").s(&sanitized).s(b"\r\n");
                     }
                 }
             }
 
-            let vssrc = params.video_ssrc;
-            if use_rtx {
-                let rssrc = params.rtx_ssrc;
+            let vssrc = params.video_source_id;
+            if use_repair {
+                let rssrc = params.repair_source_id;
                 o.s(b"a=rtpmap:")
-                    .n(offer.rtx_pt)
+                    .n(offer.repair_payload_type)
                     .s(b" rtx/90000\r\na=fmtp:")
-                    .n(offer.rtx_pt)
+                    .n(offer.repair_payload_type)
                     .s(b" apt=")
                     .n(vpt)
                     .s(b"\r\na=ssrc-group:FID ")
@@ -335,122 +338,124 @@ pub fn sdp_generate_answer(
                     .s(b" msid:desktop-video screen\r\n");
             }
 
-            if (1..=14).contains(&offer.playout_delay_ext_id) {
+            if (1..=14).contains(&offer.playout_ext) {
                 o.s(b"a=extmap:")
-                    .n(offer.playout_delay_ext_id)
+                    .n(offer.playout_ext)
                     .s(b" http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n");
             }
-            if (1..=14).contains(&offer.twcc_ext_id) {
-                o.s(b"a=extmap:").n(offer.twcc_ext_id).s(
+            if (1..=14).contains(&offer.transport_cc_ext) {
+                o.s(b"a=extmap:").n(offer.transport_cc_ext).s(
                     b" http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n",
                 );
             }
-            if !emitted_candidates {
-                emitted_candidates = true;
+            if !candidates_written {
+                candidates_written = true;
                 // The video section advertises the raw local port, even when it is 0.
-                put_candidates(&mut o, params.host_ips, params.local_port);
+                put_candidates(&mut o, params.host_addresses, params.near_port);
             }
             o.s(b"a=end-of-candidates\r\n");
-        } else if Some(i) == offer.audio_mline_idx && accept_audio {
-            let afmtp: &[u8] = if until_nul(&offer.audio_fmtp).is_empty() {
+        } else if Some(i) == offer.audio_section_index && with_audio {
+            let afmtp: &[u8] = if until_nul(&offer.audio_format_params).is_empty() {
                 b"minptime=10;useinbandfec=1"
             } else {
-                until_nul(&offer.audio_fmtp)
+                until_nul(&offer.audio_format_params)
             };
             o.s(b"m=audio ")
-                .n(answer_port)
+                .n(advertised_port)
                 .s(b" UDP/TLS/RTP/SAVPF ")
-                .n(offer.audio_pt)
+                .n(offer.audio_payload_type)
                 .s(b"\r\nc=IN ")
                 .s(addr_type)
                 .s(b" ")
-                .s(primary_ip)
+                .s(first_address)
                 .s(b"\r\na=rtcp:")
-                .n(answer_port)
+                .n(advertised_port)
                 .s(b" IN ")
                 .s(addr_type)
                 .s(b" ")
-                .s(primary_ip)
+                .s(first_address)
                 .s(b"\r\n");
-            tr.put(&mut o, audio_mid);
+            tr.put(&mut o, audio_media_id);
             o.s(b"a=sendonly\r\na=msid:desktop-audio system-audio\r\na=rtcp-mux\r\na=rtpmap:")
-                .n(offer.audio_pt)
+                .n(offer.audio_payload_type)
                 .s(b" opus/48000/2\r\na=fmtp:")
-                .n(offer.audio_pt)
+                .n(offer.audio_payload_type)
                 .s(b" ")
                 .s(afmtp)
                 .s(b"\r\na=ssrc:")
-                .n(params.audio_ssrc)
+                .n(params.audio_source_id)
                 .s(b" cname:")
                 .s(SSRC_CNAME)
                 .s(b"\r\na=ssrc:")
-                .n(params.audio_ssrc)
+                .n(params.audio_source_id)
                 .s(b" msid:desktop-audio system-audio\r\n");
-            if !emitted_candidates {
-                emitted_candidates = true;
-                put_candidates(&mut o, params.host_ips, answer_port);
+            if !candidates_written {
+                candidates_written = true;
+                put_candidates(&mut o, params.host_addresses, advertised_port);
             }
             o.s(b"a=end-of-candidates\r\n");
-        } else if Some(i) == offer.audio_mline_idx && audio_is_inactive_offer {
-            let amid = if audio_mid.is_empty() {
+        } else if Some(i) == offer.audio_section_index && offer_mutes_audio {
+            let amid = if audio_media_id.is_empty() {
                 until_nul(&ms.mid)
             } else {
-                audio_mid
+                audio_media_id
             };
-            let mut fmt_str = Out(Vec::new());
-            if offer.audio_pt > 0 {
-                fmt_str.n(offer.audio_pt);
+            let mut format_text = Out(Vec::new());
+            if offer.audio_payload_type > 0 {
+                format_text.n(offer.audio_payload_type);
             } else {
-                fmt_str.s(until_nul(&ms.first_fmt));
-                fmt_str.0.truncate(31);
+                format_text.s(until_nul(&ms.leading_format));
+                format_text.0.truncate(31);
             }
             o.s(b"m=audio ")
-                .n(answer_port)
+                .n(advertised_port)
                 .s(b" ")
                 .s(until_nul(&ms.proto))
                 .s(b" ")
-                .s(&fmt_str.0)
+                .s(&format_text.0)
                 .s(b"\r\nc=IN ")
                 .s(addr_type)
                 .s(b" ")
-                .s(primary_ip)
+                .s(first_address)
                 .s(b"\r\na=rtcp:")
-                .n(answer_port)
+                .n(advertised_port)
                 .s(b" IN ")
                 .s(addr_type)
                 .s(b" ")
-                .s(primary_ip)
+                .s(first_address)
                 .s(b"\r\n");
             tr.put(&mut o, amid);
             o.s(b"a=inactive\r\na=rtcp-mux\r\n");
-            if offer.audio_pt > 0 {
-                o.s(b"a=rtpmap:").n(offer.audio_pt).s(b" opus/48000/2\r\n");
+            if offer.audio_payload_type > 0 {
+                o.s(b"a=rtpmap:")
+                    .n(offer.audio_payload_type)
+                    .s(b" opus/48000/2\r\n");
             }
-            if !emitted_candidates {
-                emitted_candidates = true;
-                put_candidates(&mut o, params.host_ips, answer_port);
+            if !candidates_written {
+                candidates_written = true;
+                put_candidates(&mut o, params.host_addresses, advertised_port);
             }
             o.s(b"a=end-of-candidates\r\n");
-        } else if Some(i) == offer.app_mline_idx && accept_app {
-            let sport: u16 = if offer.sctp_port != 0 {
-                offer.sctp_port
+        } else if Some(i) == offer.app_section_index && take_data {
+            let sport: u16 = if offer.association_port != 0 {
+                offer.association_port
             } else {
                 5000
             };
             o.s(b"m=application ")
-                .n(answer_port)
+                .n(advertised_port)
                 .s(b" UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN ")
                 .s(addr_type)
                 .s(b" ")
-                .s(primary_ip)
+                .s(first_address)
                 .s(b"\r\n");
-            tr.put(&mut o, app_mid);
+            tr.put(&mut o, app_media_id);
             o.s(b"a=sctp-port:")
                 .n(sport)
                 .s(b"\r\na=max-message-size:262144\r\n");
-            if !emitted_candidates {
-                emitted_candidates = true;
-                put_candidates(&mut o, params.host_ips, answer_port);
+            if !candidates_written {
+                candidates_written = true;
+                put_candidates(&mut o, params.host_addresses, advertised_port);
             }
             o.s(b"a=end-of-candidates\r\n");
         } else {
@@ -465,7 +470,7 @@ pub fn sdp_generate_answer(
                 .s(b" 0 ")
                 .s(until_nul(&ms.proto))
                 .s(b" ")
-                .s(until_nul(&ms.first_fmt))
+                .s(until_nul(&ms.leading_format))
                 .s(b"\r\nc=IN IP4 0.0.0.0\r\na=mid:")
                 .s(mid)
                 .s(b"\r\na=inactive\r\n");
@@ -473,7 +478,7 @@ pub fn sdp_generate_answer(
     }
 
     // The answer must be shorter than the capacity; only the final length matters.
-    if o.0.len() >= out_cap {
+    if o.0.len() >= answer_limit {
         return Err(SdpError::BufferTooSmall);
     }
     Ok(o.0)

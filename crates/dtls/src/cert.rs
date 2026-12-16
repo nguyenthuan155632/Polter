@@ -119,7 +119,7 @@ pub(crate) fn generate_self_signed_cert() -> Option<LocalCert> {
     // The certificate must parse back to its own key.
     peer_public_key(&der)?;
 
-    let fingerprint = format_sha256_fp(&der);
+    let fingerprint = sha256_digest_text(&der);
     Some(LocalCert {
         der,
         key,
@@ -128,7 +128,7 @@ pub(crate) fn generate_self_signed_cert() -> Option<LocalCert> {
 }
 
 /// SHA-256 of `der` as 32 upper-case hex pairs joined by colons (95 characters).
-pub(crate) fn format_sha256_fp(der: &[u8]) -> String {
+pub(crate) fn sha256_digest_text(der: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let digest = sha256(der);
     let mut out = String::with_capacity(95);
@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn fingerprint_format() {
-        let fp = format_sha256_fp(b"abc");
+        let fp = sha256_digest_text(b"abc");
         assert_eq!(
             fp,
             "BA:78:16:BF:8F:01:CF:EA:41:41:40:DE:5D:AE:22:23:B0:03:61:A3:96:17:7A:9C:B4:10:FF:61:F2:00:15:AD"

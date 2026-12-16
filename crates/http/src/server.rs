@@ -92,7 +92,7 @@ impl Shared {
         }
     }
 
-    fn finish_startup(&self, state: &mut State, result: Result<(), ServerError>) {
+    fn report_bound(&self, state: &mut State, result: Result<(), ServerError>) {
         if state.startup.is_none() {
             state.startup = Some(result);
             self.changed.notify_all();
@@ -165,7 +165,7 @@ impl Server {
             Ok(listener) => listener,
             Err(e) => {
                 let error = ServerError::from(e);
-                shared.finish_startup(&mut shared.lock(), Err(error.clone()));
+                shared.report_bound(&mut shared.lock(), Err(error.clone()));
                 return Err(error);
             }
         };
@@ -175,7 +175,7 @@ impl Server {
             state.local_addr = local;
             state.listening_port = local.map(|a| a.port());
             state.accepting = true;
-            shared.finish_startup(&mut state, Ok(()));
+            shared.report_bound(&mut state, Ok(()));
         }
         loop {
             let stream = match listener.accept() {
@@ -300,6 +300,6 @@ impl Server {
             }
         }
         let mut state = shared.lock();
-        shared.finish_startup(&mut state, Err(ServerError::Cancelled));
+        shared.report_bound(&mut state, Err(ServerError::Cancelled));
     }
 }

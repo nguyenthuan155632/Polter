@@ -1,155 +1,103 @@
-// The connection screen: progress and failure messages, the access token form, the
-// "Copy diagnostics" button and the slow-connection hints shown after 4 s.
+// The connection screen: progress and failure messages, the access token form and the
+// "Copy diagnostics" button.
 import { byId, copyText } from '../core/dom.js';
 import { hostRequest } from '../core/http.js';
 import { currentLanguage, t } from '../i18n/translate.js';
 import { hostUpdate } from './host-update.js';
 import { composeTroubleshootPrompt } from './troubleshoot.js';
 
-const SLOW_CONNECT_AFTER_MS = 4000;
-const COPIED_LABEL_MS = 2000;
+const COPIED_FEEDBACK_MS = 2000;
+/** Parts of the screen that only show when a caller asks for them after show(). */
+const ON_REQUEST_PARTS = [
+  'token-form',
+  'token-error',
+  'take-over-button',
+  'keep-direction-button',
+  'add-virtual-button',
+  'h264-fallback-button',
+];
 
-export function createConnectionOverlay({
-  getHost,
-  getPrefs,
-  getSession,
-  getConnStates,
-  getRtcSummary,
-  refreshRtcSummary,
-  rememberRtcStats,
-  clearConnectOverlay,
-  reveal,
-  load,
-}) {
-  let failureDiag = null;
-  let copiedResetTimer = null;
-  let slowConnectTimer;
-  let slowConnectPoll;
+export class ConnectionScreen {
+  #deps;
+  #stopSlowHints;
+  /** The failure the diagnostics button would describe: { context, error }. */
+  #failure = null;
+  #copiedTimer = null;
+
+  /** `deps` are the callbacks of createOverlay; stopSlowHints() ends the slow-connection hints. */
+  constructor(deps, stopSlowHints) {
+    this.#deps = deps;
+    this.#stopSlowHints = stopSlowHints;
+    byId('token-form').onsubmit = (event) => this.#submitToken(event);
+    byId('copy-diagnostics-button').onclick = () => this.#copyDiagnostics();
+  }
+
+  // The diagnostics button in its resting state, before or after a "copied" confirmation.
+  #restCopyButton(copied = false) {
+    const button = byId('copy-diagnostics-button');
+    button.textContent = t(copied ? 'help.copied' : 'help.copy');
+    button.classList.toggle('copied', copied);
+    return button;
+  }
 
   /**
    * Shows the screen with `title`. A failed screen offers Reconnect, and with `diag`
    * ({ context, error }) also Copy diagnostics. Ignored while a host update is followed.
    */
-  function show(title, failed = false, diag = null) {
+  show = (title, failed = false, diag = null) => {
     if (hostUpdate.updating) return;
     byId('connect-detail').hidden = true;
-    clearConnectOverlay();
-    byId('connect-overlay').hidden = false;
-    byId('connect-overlay').classList.toggle('failed', failed);
+    this.#deps.clearConnectOverlay();
+    const screen = byId('connect-overlay');
+    screen.hidden = false;
+    screen.classList.toggle('failed', failed);
     byId('connect-title').textContent = title;
-    byId('token-form').hidden = true;
-    byId('token-error').hidden = true;
-    byId('take-over-button').hidden = true;
-    byId('keep-direction-button').hidden = true;
-    byId('add-virtual-button').hidden = true;
-    byId('h264-fallback-button').hidden = true;
+    for (const id of ON_REQUEST_PARTS) byId(id).hidden = true;
     byId('reconnect-button').hidden = !failed;
-    const copyButton = byId('copy-diagnostics-button');
-    clearTimeout(copiedResetTimer);
-    copiedResetTimer = null;
-    copyButton.classList.remove('copied');
-    copyButton.textContent = t('ai.copy');
-    if (failed && diag) {
-      failureDiag = diag;
-      copyButton.hidden = false;
-      void refreshRtcSummary?.();
-    } else {
-      failureDiag = null;
-      copyButton.hidden = true;
-    }
-    if (failed) clearSlowConnect();
-    reveal();
-  }
 
-  function clearSlowConnect() {
-    clearTimeout(slowConnectTimer);
-    clearInterval(slowConnectPoll);
-    slowConnectTimer = null;
-    slowConnectPoll = null;
-    byId('h264-fallback-button').hidden = true;
-  }
-
-  // After 4 s without a picture, explains every second what the connection is waiting for.
-  function startSlowConnectHints(session) {
-    clearSlowConnect();
-    const isStale = () =>
-      hostUpdate.updating ||
-      getSession() !== session ||
-      byId('connect-overlay').hidden ||
-      byId('connect-overlay').classList.contains('failed');
-    const update = async () => {
-      if (isStale()) {
-        clearSlowConnect();
-        return;
-      }
-      const ice = session.pc.iceConnectionState || 'new';
-      let packets = 0;
-      let decoded = 0;
-      try {
-        const report = await session.pc.getStats();
-        rememberRtcStats?.(report, session.pc);
-        for (const entry of report.values()) {
-          if (entry.type === 'inbound-rtp' && entry.kind === 'video') {
-            packets = entry.packetsReceived || 0;
-            decoded = entry.framesDecoded || 0;
-            break;
-          }
-        }
-      } catch {}
-      if (isStale()) return;
-      const detail = byId('connect-detail');
-      if (ice !== 'connected' && ice !== 'completed') {
-        detail.textContent = t('conn.diagIce', { state: ice });
-      } else if (packets === 0) {
-        detail.textContent = t('conn.diagNoVideo');
-      } else {
-        detail.textContent = t('conn.diagDecode', { pkts: packets, decoded });
-      }
-      detail.hidden = false;
-      const host = getHost();
-      const prefs = getPrefs();
-      const hostCodecs = Array.isArray(host?.codecs) ? host.codecs : [];
-      const canH264 = hostCodecs.length === 0 || hostCodecs.includes('H264');
-      byId('h264-fallback-button').hidden = !(prefs && canH264 && (prefs.codec !== 'H264' || !prefs.dataSaver));
-    };
-    slowConnectTimer = setTimeout(() => {
-      slowConnectTimer = null;
-      update();
-      slowConnectPoll = setInterval(update, 1000);
-    }, SLOW_CONNECT_AFTER_MS);
-  }
+    clearTimeout(this.#copiedTimer);
+    this.#copiedTimer = null;
+    this.#failure = failed && diag ? diag : null;
+    this.#restCopyButton().hidden = !this.#failure;
+    if (this.#failure) void this.#deps.refreshRtcSummary?.();
+    if (failed) this.#stopSlowHints();
+    this.#deps.reveal();
+  };
 
   /** Asks for the access token, with an optional error message. */
-  function showAuth(message = '') {
-    show(t('conn.authPrompt'), true);
+  showAuth = (message = '') => {
+    this.show(t('start.tokenPrompt'), true);
     byId('reconnect-button').hidden = true;
     byId('token-form').hidden = false;
-    byId('token-error').textContent = message;
-    byId('token-error').hidden = !message;
+    const error = byId('token-error');
+    error.textContent = message;
+    error.hidden = !message;
     byId('token-submit').disabled = false;
     setTimeout(() => byId('token-input').focus(), 0);
-  }
+  };
 
-  byId('token-form').onsubmit = async (event) => {
+  async #submitToken(event) {
     event.preventDefault();
-    const token = byId('token-input').value.trim();
+    const field = byId('token-input');
+    const token = field.value.trim();
     if (!token) return;
     byId('token-submit').disabled = true;
     byId('token-error').hidden = true;
     try {
       await hostRequest('/api/auth', 'POST', { token });
-      byId('token-input').value = '';
-      show(t('conn.connecting'));
-      await load();
+      field.value = '';
+      this.show(t('start.connecting'));
+      await this.#deps.load();
     } catch (error) {
-      showAuth(error.message || t('conn.badToken'));
+      this.showAuth(error.message || t('start.tokenRejected'));
     }
-  };
+  }
 
-  byId('copy-diagnostics-button').onclick = async () => {
-    const diag = failureDiag;
+  async #copyDiagnostics() {
+    const diag = this.#failure;
     if (!diag) return;
-    const prompt = composeTroubleshootPrompt({
+    const { getHost, getPrefs, getSession, getConnStates, getRtcSummary } = this.#deps;
+    const report = composeTroubleshootPrompt({
       diag,
       rtcSummary: getRtcSummary?.(),
       language: currentLanguage(),
@@ -160,18 +108,12 @@ export function createConnectionOverlay({
       session: getSession(),
       connStates: getConnStates(),
     });
-    const copied = await copyText(prompt);
-    if (!copied) return;
-    const button = byId('copy-diagnostics-button');
-    button.textContent = t('ai.copied');
-    button.classList.add('copied');
-    clearTimeout(copiedResetTimer);
-    copiedResetTimer = setTimeout(() => {
-      copiedResetTimer = null;
-      button.textContent = t('ai.copy');
-      button.classList.remove('copied');
-    }, COPIED_LABEL_MS);
-  };
-
-  return { show, showAuth, clearSlowConnect, startSlowConnectHints };
+    if (!(await copyText(report))) return;
+    this.#restCopyButton(true);
+    clearTimeout(this.#copiedTimer);
+    this.#copiedTimer = setTimeout(() => {
+      this.#copiedTimer = null;
+      this.#restCopyButton();
+    }, COPIED_FEEDBACK_MS);
+  }
 }

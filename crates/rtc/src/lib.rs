@@ -5,7 +5,7 @@
 //! the paced SRTP video path with NACK/RTX and transport-wide congestion control, the
 //! priority Opus audio path, RTCP sender reports and feedback, and an SCTP data channel.
 //! Every public method is safe to call from any thread; callbacks run on the I/O thread
-//! (except `on_request_keyframe`, which can also fire from `send_video_frame_ex`).
+//! (except `on_intra_wanted`, which can also fire from `send_video_frame_ex`).
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod internal;
@@ -15,7 +15,7 @@ mod send;
 mod session;
 mod transport;
 
-pub use polter_sdp::VideoCodec;
+pub use polter_sdp::CodecChoice;
 pub use session::{RtcError, Session, SessionCallbacks, SessionConfig, Stats, VideoFrame};
 pub use transport::is_tailscale_addr;
 

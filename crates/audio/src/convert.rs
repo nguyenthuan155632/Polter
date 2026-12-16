@@ -16,8 +16,8 @@ const SCRATCH_INITIAL_SAMPLES: usize = 2048;
 /// Two-buffer `AudioBufferList`, large enough for interleaved or planar stereo.
 #[repr(C)]
 struct StereoBufferList {
-    m_number_buffers: u32,
-    m_buffers: [AudioBuffer; 2],
+    buffer_total: u32,
+    channel_bufs: [AudioBuffer; 2],
 }
 
 /// Converts one Float32 sample to Int16 the way the capture path does: clamp to [-1, 1]
@@ -45,17 +45,17 @@ pub fn convert_planar(left: &[f32], right: &[f32], out: &mut [i16]) {
 }
 
 /// Sample-buffer handler of the system-audio stream output, with its reusable Int16 scratch.
-pub struct SystemAudioOutput {
+pub struct PcmExtractor {
     scratch: Vec<i16>,
 }
 
-impl Default for SystemAudioOutput {
+impl Default for PcmExtractor {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl SystemAudioOutput {
+impl PcmExtractor {
     /// Creates the handler with a 2048-sample scratch buffer.
     pub fn new() -> Self {
         Self {
@@ -63,25 +63,24 @@ impl SystemAudioOutput {
         }
     }
 
-    /// Handles one stream sample buffer; calls `on_pcm` with interleaved Int16 PCM when it is a
+    /// Handles one stream sample buffer; calls `deliver_pcm` with interleaved Int16 PCM when it is a
     /// valid 48 kHz stereo Float32 audio buffer, and silently ignores anything else.
     pub fn stream_did_output_sample_buffer(
         &mut self,
-        sample_buffer: &CMSampleBuffer,
+        media_sample: &CMSampleBuffer,
         is_audio: bool,
-        on_pcm: impl FnOnce(&[i16]),
+        deliver_pcm: impl FnOnce(&[i16]),
     ) {
         if !is_audio {
             return;
         }
-        // SAFETY: `sample_buffer` is a live CMSampleBuffer reference.
-        let (valid, num_samples) =
-            unsafe { (sample_buffer.is_valid(), sample_buffer.num_samples()) };
+        // SAFETY: `media_sample` is a live CMSampleBuffer reference.
+        let (valid, num_samples) = unsafe { (media_sample.is_valid(), media_sample.num_samples()) };
         if !valid || num_samples <= 0 {
             return;
         }
         // SAFETY: as above.
-        let Some(format) = (unsafe { sample_buffer.format_description() }) else {
+        let Some(format) = (unsafe { media_sample.format_description() }) else {
             return;
         };
         // SAFETY: `format` is a live format description; the call returns null for non-audio.
@@ -107,8 +106,8 @@ impl SystemAudioOutput {
         }
 
         let mut list = StereoBufferList {
-            m_number_buffers: 0,
-            m_buffers: [AudioBuffer {
+            buffer_total: 0,
+            channel_bufs: [AudioBuffer {
                 mNumberChannels: 0,
                 mDataByteSize: 0,
                 mData: ptr::null_mut(),
@@ -118,7 +117,7 @@ impl SystemAudioOutput {
         let mut list_size: usize = 0;
         // SAFETY: size query only; no list or block buffer is requested.
         let status = unsafe {
-            sample_buffer.audio_buffer_list_with_retained_block_buffer(
+            media_sample.audio_buffer_list_with_retained_block_buffer(
                 &mut list_size,
                 ptr::null_mut(),
                 0,
@@ -135,7 +134,7 @@ impl SystemAudioOutput {
         // SAFETY: `list` is a writable AudioBufferList-compatible struct at least `list_size`
         // bytes long; `block` receives a +1 reference that is released below.
         let status = unsafe {
-            sample_buffer.audio_buffer_list_with_retained_block_buffer(
+            media_sample.audio_buffer_list_with_retained_block_buffer(
                 ptr::null_mut(),
                 (&mut list as *mut StereoBufferList).cast(),
                 list_size,
@@ -153,7 +152,7 @@ impl SystemAudioOutput {
 
         let planar = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0;
         let expected_buffers = if planar { 2 } else { 1 };
-        if list.m_number_buffers != expected_buffers {
+        if list.buffer_total != expected_buffers {
             return;
         }
         let float_slice = |buffer: &AudioBuffer, count: usize| -> Option<&[f32]> {
@@ -167,18 +166,18 @@ impl SystemAudioOutput {
         let out = &mut self.scratch[..needed];
         if planar {
             let (Some(left), Some(right)) = (
-                float_slice(&list.m_buffers[0], frames),
-                float_slice(&list.m_buffers[1], frames),
+                float_slice(&list.channel_bufs[0], frames),
+                float_slice(&list.channel_bufs[1], frames),
             ) else {
                 return;
             };
             convert_planar(left, right, out);
         } else {
-            let Some(interleaved) = float_slice(&list.m_buffers[0], needed) else {
+            let Some(interleaved) = float_slice(&list.channel_bufs[0], needed) else {
                 return;
             };
             convert_interleaved(interleaved, out);
         }
-        on_pcm(&self.scratch[..needed]);
+        deliver_pcm(&self.scratch[..needed]);
     }
 }

@@ -11,7 +11,7 @@ fn parse_and_write_match_foundation() {
             Some((_, sorted, pretty_sorted, no_slash)) => {
                 let v = parsed.unwrap_or_else(|e| panic!("rejected {input:?}: {e}"));
                 let sorted_opts = WriteOptions {
-                    sorted_keys: true,
+                    ordered_keys: true,
                     ..WriteOptions::default()
                 };
                 assert_eq!(

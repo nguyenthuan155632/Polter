@@ -11,7 +11,7 @@ fn congest_ignores_clock_going_backwards() {
     let mut clock = PacerClock::default();
     let cap = congest(&mut clock, 0, 5_000_000_000);
     assert_eq!(congest(&mut clock, cap, 4_000_000_000), cap);
-    assert_eq!(clock.last_congestion_ns, 4_000_000_000);
+    assert_eq!(clock.pressure_ns, 4_000_000_000);
 }
 
 #[test]

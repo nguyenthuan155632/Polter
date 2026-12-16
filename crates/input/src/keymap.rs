@@ -4,7 +4,7 @@ use objc2_core_foundation::{CGFloat, CGPoint, CGRect};
 use objc2_core_graphics::{CGEventFlags, CGKeyCode};
 
 /// DOM physical key codes mapped to the virtual hardware key codes of HIToolbox (`Events.h`).
-pub const KEY_CODES: &[(&str, CGKeyCode)] = &[
+pub const VIRTUAL_KEYS: &[(&str, CGKeyCode)] = &[
     ("KeyA", 0x00),
     ("KeyS", 0x01),
     ("KeyD", 0x02),
@@ -128,14 +128,14 @@ pub const KEY_CODES: &[(&str, CGKeyCode)] = &[
 ];
 
 /// Virtual key code of the Fn key.
-pub const FN_KEY_CODE: CGKeyCode = 0x3F;
+pub const FN_VIRTUAL_KEY: CGKeyCode = 0x3F;
 
 /// Virtual key codes of the modifier keys (0x36 to 0x3F), which post as flags-changed events.
-pub const MODIFIER_KEYS: std::ops::RangeInclusive<CGKeyCode> = 0x36..=0x3F;
+pub const MODIFIER_CODES: std::ops::RangeInclusive<CGKeyCode> = 0x36..=0x3F;
 
 /// Virtual key code for a DOM `KeyboardEvent.code`.
-pub fn key_code(code: &str) -> Option<CGKeyCode> {
-    KEY_CODES
+pub fn mac_keycode(code: &str) -> Option<CGKeyCode> {
+    VIRTUAL_KEYS
         .iter()
         .find(|(name, _)| *name == code)
         .map(|&(_, key)| key)
@@ -143,11 +143,11 @@ pub fn key_code(code: &str) -> Option<CGKeyCode> {
 
 /// Whether a virtual key is a modifier key.
 pub fn is_modifier_key(key: CGKeyCode) -> bool {
-    MODIFIER_KEYS.contains(&key)
+    MODIFIER_CODES.contains(&key)
 }
 
 /// Quartz button number for a DOM button: 0 left, 1 middle, 2 right, 3 back, 4 forward.
-pub fn cg_button_number(dom_button: i64) -> Option<i64> {
+pub fn quartz_button(dom_button: i64) -> Option<i64> {
     match dom_button {
         0 => Some(0),
         1 => Some(2),
@@ -180,7 +180,7 @@ pub fn flags_from_bits(bits: i64) -> CGEventFlags {
 }
 
 /// Quartz wheel delta for a DOM delta: DOM grows down/right, Quartz grows up/left.
-pub fn wheel_delta(web_delta: f64) -> i32 {
+pub fn scroll_amount(web_delta: f64) -> i32 {
     (-web_delta.round()).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
 }
 
@@ -192,11 +192,11 @@ pub fn rect_is_empty(rect: CGRect) -> bool {
         || rect.size.height == 0.0
 }
 
-fn min_x(rect: CGRect) -> CGFloat {
+fn low_x(rect: CGRect) -> CGFloat {
     rect.origin.x + rect.size.width.min(0.0)
 }
 
-fn min_y(rect: CGRect) -> CGFloat {
+fn low_y(rect: CGRect) -> CGFloat {
     rect.origin.y + rect.size.height.min(0.0)
 }
 
@@ -208,8 +208,8 @@ pub fn point_in_bounds(bounds: CGRect, x: f64, y: f64) -> Option<CGPoint> {
     let width = bounds.size.width.abs();
     let height = bounds.size.height.abs();
     Some(CGPoint::new(
-        min_x(bounds) + x.clamp(0.0, 1.0) * (width - 1.0),
-        min_y(bounds) + y.clamp(0.0, 1.0) * (height - 1.0),
+        low_x(bounds) + x.clamp(0.0, 1.0) * (width - 1.0),
+        low_y(bounds) + y.clamp(0.0, 1.0) * (height - 1.0),
     ))
 }
 
@@ -225,21 +225,21 @@ mod tests {
 
     #[test]
     fn key_table_matches_hitoolbox_codes() {
-        assert_eq!(KEY_CODES.len(), 120);
-        assert_eq!(key_code("KeyA"), Some(0x00));
-        assert_eq!(key_code("Enter"), Some(0x24));
-        assert_eq!(key_code("Insert"), Some(0x72));
-        assert_eq!(key_code("Help"), Some(0x72));
-        assert_eq!(key_code("ArrowLeft"), Some(0x7B));
-        assert_eq!(key_code("ArrowUp"), Some(0x7E));
-        assert_eq!(key_code("F1"), Some(0x7A));
-        assert_eq!(key_code("Fn"), Some(FN_KEY_CODE));
-        assert_eq!(key_code("Unidentified"), None);
-        assert_eq!(key_code("keya"), None);
-        let mut names: Vec<&str> = KEY_CODES.iter().map(|(n, _)| *n).collect();
+        assert_eq!(VIRTUAL_KEYS.len(), 120);
+        assert_eq!(mac_keycode("KeyA"), Some(0x00));
+        assert_eq!(mac_keycode("Enter"), Some(0x24));
+        assert_eq!(mac_keycode("Insert"), Some(0x72));
+        assert_eq!(mac_keycode("Help"), Some(0x72));
+        assert_eq!(mac_keycode("ArrowLeft"), Some(0x7B));
+        assert_eq!(mac_keycode("ArrowUp"), Some(0x7E));
+        assert_eq!(mac_keycode("F1"), Some(0x7A));
+        assert_eq!(mac_keycode("Fn"), Some(FN_VIRTUAL_KEY));
+        assert_eq!(mac_keycode("Unidentified"), None);
+        assert_eq!(mac_keycode("keya"), None);
+        let mut names: Vec<&str> = VIRTUAL_KEYS.iter().map(|(n, _)| *n).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), KEY_CODES.len());
+        assert_eq!(names.len(), VIRTUAL_KEYS.len());
     }
 
     #[test]
@@ -253,13 +253,13 @@ mod tests {
 
     #[test]
     fn button_mapping() {
-        assert_eq!(cg_button_number(0), Some(0));
-        assert_eq!(cg_button_number(1), Some(2));
-        assert_eq!(cg_button_number(2), Some(1));
-        assert_eq!(cg_button_number(3), Some(3));
-        assert_eq!(cg_button_number(4), Some(4));
-        assert_eq!(cg_button_number(5), None);
-        assert_eq!(cg_button_number(-1), None);
+        assert_eq!(quartz_button(0), Some(0));
+        assert_eq!(quartz_button(1), Some(2));
+        assert_eq!(quartz_button(2), Some(1));
+        assert_eq!(quartz_button(3), Some(3));
+        assert_eq!(quartz_button(4), Some(4));
+        assert_eq!(quartz_button(5), None);
+        assert_eq!(quartz_button(-1), None);
     }
 
     #[test]
@@ -283,13 +283,13 @@ mod tests {
 
     #[test]
     fn wheel_delta_negates_rounds_and_clamps() {
-        assert_eq!(wheel_delta(50.0), -50);
-        assert_eq!(wheel_delta(-12.5), 13);
-        assert_eq!(wheel_delta(3.25), -3);
-        assert_eq!(wheel_delta(2.5), -3);
-        assert_eq!(wheel_delta(0.0), 0);
-        assert_eq!(wheel_delta(1e12), i32::MIN);
-        assert_eq!(wheel_delta(-1e12), i32::MAX);
+        assert_eq!(scroll_amount(50.0), -50);
+        assert_eq!(scroll_amount(-12.5), 13);
+        assert_eq!(scroll_amount(3.25), -3);
+        assert_eq!(scroll_amount(2.5), -3);
+        assert_eq!(scroll_amount(0.0), 0);
+        assert_eq!(scroll_amount(1e12), i32::MIN);
+        assert_eq!(scroll_amount(-1e12), i32::MAX);
     }
 
     #[test]

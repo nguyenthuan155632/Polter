@@ -1,37 +1,40 @@
-// Form rows used in the popovers.
+// Labelled form rows for the popovers. Each builder answers { row, select }: the caller
+// places `row`, and select(value) shows `value` as chosen without reporting it.
 import { make } from '../../core/dom.js';
 
-/** A labelled row of toggle buttons; onChange(value) runs when one is pressed. */
-export function segmentedField(parent, label, choices, selected, onChange) {
-  const row = make('div', null, 'field');
-  const group = make('div', null, 'segmented');
-  group.setAttribute('role', 'group');
-  group.setAttribute('aria-label', label);
-  const buttons = [];
-  for (const [value, title] of choices) {
-    const button = make('button', title);
-    button.type = 'button';
-    button.setAttribute('aria-pressed', String(value === selected));
-    button.onclick = () => {
-      for (const item of buttons) item.setAttribute('aria-pressed', String(item === button));
-      onChange(value);
-    };
-    buttons.push(button);
-    group.append(button);
-  }
-  row.append(make('span', label), group);
-  parent.append(row);
+function captioned(tag, caption, control) {
+  const row = make(tag, null, 'field');
+  row.append(make('span', caption), control);
   return row;
 }
 
-/** A labelled select; onChange(value) runs on every change. */
-export function selectField(parent, label, choices, selected, onChange) {
-  const row = make('label', null, 'field');
+/** A row of toggle buttons for [value, title] choices; onPick(value) runs on a press. */
+export function choiceRow(caption, choices, chosen, onPick) {
+  const group = make('div', null, 'choice-group');
+  group.setAttribute('role', 'group');
+  group.setAttribute('aria-label', caption);
+  const buttons = choices.map(([value, title]) => {
+    const button = make('button', title);
+    button.type = 'button';
+    button.onclick = () => {
+      select(value);
+      onPick(value);
+    };
+    return [value, button];
+  });
+  function select(value) {
+    for (const [own, button] of buttons) button.setAttribute('aria-pressed', String(own === value));
+  }
+  group.append(...buttons.map(([, button]) => button));
+  select(chosen);
+  return { row: captioned('div', caption, group), select };
+}
+
+/** A <select> row for [value, title] choices; `select` is the element itself. */
+export function menuRow(caption, choices, chosen, onPick) {
   const select = make('select');
   for (const [value, title] of choices) select.add(new Option(title, value));
-  select.value = selected;
-  select.onchange = () => onChange(select.value);
-  row.append(make('span', label), select);
-  parent.append(row);
-  return row;
+  select.value = chosen;
+  select.onchange = () => onPick(select.value);
+  return { row: captioned('label', caption, select), select };
 }

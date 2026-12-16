@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use common::*;
 use polter_app::backend::{AppBackend, BackendHooks};
-use polter_ui::{HubViewModel, Scheduler};
+use polter_ui::{HomeModel, Scheduler};
 
 fn wake(f: &HostFixture, body: &str, direct: bool) -> u16 {
     let mut req = host_request("POST", "/api/wake", body);
@@ -52,7 +52,7 @@ fn drop_target_endpoint_validates_coords_and_returns_payload() {
     assert_eq!(response.status, 400);
     assert_eq!(
         body_json(&response).str("error"),
-        Some("Supply finite x and y coordinates.")
+        Some("x and y must be finite numbers.")
     );
     let mut nan = host_request("GET", "/api/drop-target", "");
     nan.query = HashMap::from([
@@ -97,7 +97,7 @@ fn drop_target_ok_paths_use_the_probe() {
 fn status_reports_host_state_without_tailscale() {
     let f = host_fixture("status");
     f.host
-        .set_network_error(Some("Connect Tailscale to continue.".into()));
+        .set_tailnet_problem(Some("Set up Tailscale to continue.".into()));
     let response = f.host.handle(host_request("GET", "/api/status", ""));
     assert_eq!(response.status, 200);
     let json = body_json(&response);
@@ -105,7 +105,7 @@ fn status_reports_host_state_without_tailscale() {
     assert_eq!(json.str("platform"), Some("macos"));
     assert_eq!(
         json.str("networkError"),
-        Some("Connect Tailscale to continue.")
+        Some("Set up Tailscale to continue.")
     );
     assert_eq!(json.bool("screenRecording"), Some(true));
     assert_eq!(json.bool("accessibility"), Some(false));
@@ -136,7 +136,7 @@ fn update_routes_answer_as_when_no_update_exists() {
     assert_eq!(install.status, 409);
     assert_eq!(
         body_json(&install).str("error"),
-        Some("No update available.")
+        Some("There is no update to install.")
     );
 }
 
@@ -147,7 +147,7 @@ fn offer_validates_payload_display_and_frame_rate() {
     assert_eq!(invalid.status, 400);
     assert_eq!(
         body_json(&invalid).str("error"),
-        Some("Invalid offer payload.")
+        Some("The offer could not be read.")
     );
     let unknown = f.host.handle(host_request(
         "POST",
@@ -163,12 +163,12 @@ fn offer_validates_payload_display_and_frame_rate() {
     assert_eq!(rate.status, 400);
     assert_eq!(
         body_json(&rate).str("error"),
-        Some("Unsupported frame rate.")
+        Some("That frame rate is not supported.")
     );
     let status = body_json(&f.host.handle(host_request("GET", "/api/status", "")));
     assert_eq!(
         status.str("lastSessionError"),
-        Some("Unsupported frame rate.")
+        Some("That frame rate is not supported.")
     );
 }
 
@@ -197,8 +197,8 @@ fn virtual_display_create_and_delete_run_on_the_main_executor() {
         .handle(host_request("DELETE", "/api/displays/virt-9", ""));
     assert_eq!(deleted.status, 200);
     let calls = f.display_calls.lock().unwrap().clone();
-    assert!(calls.contains(&"set_virtual 1920x1080 true".to_string()));
-    assert!(calls.contains(&"remove_virtual".to_string()));
+    assert!(calls.contains(&"ensure_virtual 1920x1080 true".to_string()));
+    assert!(calls.contains(&"drop_virtual".to_string()));
 }
 
 #[test]
@@ -217,7 +217,7 @@ impl Scheduler for NoScheduler {
 }
 
 struct Hub {
-    model: Rc<HubViewModel>,
+    model: Rc<HomeModel>,
     sync_calls: Rc<Cell<u32>>,
     saw_discovering_during_sync: Rc<Cell<bool>>,
     saw_nil_error_during_sync: Rc<Cell<bool>>,
@@ -229,11 +229,11 @@ fn hub(tag: &str) -> Hub {
     fixture.host.set_access(None);
     fixture
         .host
-        .set_network_error(Some("Connect Tailscale to continue.".into()));
+        .set_tailnet_problem(Some("Set up Tailscale to continue.".into()));
     let sync_calls = Rc::new(Cell::new(0));
     let saw_discovering = Rc::new(Cell::new(false));
     let saw_nil_error = Rc::new(Cell::new(false));
-    let model_ref: Rc<RefCell<Option<Rc<HubViewModel>>>> = Rc::default();
+    let model_ref: Rc<RefCell<Option<Rc<HomeModel>>>> = Rc::default();
     let (calls, discovering, nil_error, slot) = (
         sync_calls.clone(),
         saw_discovering.clone(),
@@ -247,18 +247,18 @@ fn hub(tag: &str) -> Hub {
                 if model.discovering() {
                     discovering.set(true);
                 }
-                if model.discovery_error().is_none() {
+                if model.scan_problem().is_none() {
                     nil_error.set(true);
                 }
             }
             done(());
         }),
-        open_peer: Box::new(|_| {}),
-        peers_updated: Box::new(|_| {}),
-        read_recent: Box::new(HashMap::new),
+        open_machine: Box::new(|_| {}),
+        machines_changed: Box::new(|_| {}),
+        recent_names: Box::new(HashMap::new),
     };
     let backend = Rc::new(AppBackend::new(fixture.host.clone(), hooks, None));
-    let model = HubViewModel::with_test_mode(backend, Rc::new(NoScheduler), false);
+    let model = HomeModel::with_test_mode(backend, Rc::new(NoScheduler), false);
     *model_ref.borrow_mut() = Some(model.clone());
     Hub {
         model,
@@ -272,48 +272,48 @@ fn hub(tag: &str) -> Hub {
 #[test]
 fn refresh_peers_background_skips_sync_in_direct_only_mode() {
     let h = hub("hub-direct");
-    h.model.set_direct_enabled_value(true);
+    h.model.store_gate_on(true);
     h.model
-        .set_discovery_error(Some("Connect Tailscale to continue.".into()));
+        .set_scan_problem(Some("Set up Tailscale to continue.".into()));
     let changes: Rc<RefCell<Vec<bool>>> = Rc::default();
     let seen = changes.clone();
-    h.model.set_on_change(Some(Rc::new(move |state| {
+    h.model.set_state_sink(Some(Rc::new(move |state| {
         seen.borrow_mut().push(state.discovering)
     })));
-    h.model.refresh_peers(false, true);
+    h.model.rescan_machines(false, true);
     assert_eq!(h.sync_calls.get(), 0);
     assert!(!h.model.discovering());
     assert!(changes.borrow().is_empty());
     assert_eq!(
-        h.model.discovery_error().as_deref(),
-        Some("Connect Tailscale to continue.")
+        h.model.scan_problem().as_deref(),
+        Some("Set up Tailscale to continue.")
     );
 }
 
 #[test]
 fn refresh_peers_background_preserves_discovery_error_without_flicker() {
     let h = hub("hub-background");
-    h.model.set_direct_enabled_value(false);
+    h.model.store_gate_on(false);
     h.model
-        .set_discovery_error(Some("Connect Tailscale to continue.".into()));
+        .set_scan_problem(Some("Set up Tailscale to continue.".into()));
     let change_count = Rc::new(Cell::new(0));
     let saw_discovering = Rc::new(Cell::new(false));
     let (count, discovering) = (change_count.clone(), saw_discovering.clone());
-    h.model.set_on_change(Some(Rc::new(move |state| {
+    h.model.set_state_sink(Some(Rc::new(move |state| {
         count.set(count.get() + 1);
         if state.discovering {
             discovering.set(true);
         }
     })));
-    h.model.refresh_peers(false, true);
+    h.model.rescan_machines(false, true);
     assert_eq!(h.sync_calls.get(), 1);
     assert!(!saw_discovering.get());
     assert!(!h.saw_discovering_during_sync.get());
     assert!(!h.saw_nil_error_during_sync.get());
     assert!(!h.model.discovering());
     assert_eq!(
-        h.model.discovery_error().as_deref(),
-        Some("Connect Tailscale to continue.")
+        h.model.scan_problem().as_deref(),
+        Some("Set up Tailscale to continue.")
     );
     assert_eq!(change_count.get(), 0);
 }
@@ -321,13 +321,13 @@ fn refresh_peers_background_preserves_discovery_error_without_flicker() {
 #[test]
 fn refresh_peers_manual_still_syncs_in_direct_only_mode() {
     let h = hub("hub-manual");
-    h.model.set_direct_enabled_value(true);
-    h.model.refresh_peers(false, false);
+    h.model.store_gate_on(true);
+    h.model.rescan_machines(false, false);
     assert_eq!(h.sync_calls.get(), 1);
     assert!(h.saw_discovering_during_sync.get());
     assert!(!h.model.discovering());
     assert_eq!(
-        h.model.discovery_error().as_deref(),
-        Some("Connect Tailscale to continue.")
+        h.model.scan_problem().as_deref(),
+        Some("Set up Tailscale to continue.")
     );
 }

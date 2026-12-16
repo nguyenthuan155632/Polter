@@ -1,41 +1,16 @@
-// The control bar popovers: display, stream and host update.
-import { attachDisplayPanel } from './display-panel.js';
-import { createPopover } from './popover.js';
-import { attachStreamPanel } from './stream-panel.js';
+// The control bar popovers share one dialog: display, stream and host update fill it in turn.
+import { mountDisplayPanel } from './display-panel.js';
+import { Popover } from './popover.js';
+import { mountStreamPanel } from './stream-panel.js';
 import { createUpdatePanel } from './update-panel.js';
 
-export function installPopovers({
-  panel,
-  toolbar,
-  stage,
-  viewport,
-  touchUi,
-  phoneUi = false,
-  input,
-  getHost,
-  setHost,
-  getDisplay,
-  setDisplay,
-  getPrefs,
-  getSession,
-  save,
-  streamProfile,
-  normalizeCodecName,
-  selectDisplay,
-  beginSelection,
-  getSelectionGeneration,
-  isSelectionCurrent,
-  connect,
-  load,
-  refreshBadges,
-  refreshHud,
-  scheduleHide,
-  clearHideTimer,
-  onHostUpdate,
-  onCodecChange,
-  showToast,
-}) {
-  const popover = createPopover({
+/**
+ * Wires the popover buttons of the control bar. `deps` carries the dialog and bar elements,
+ * the viewer state accessors and the actions the panels trigger.
+ */
+export function installPopovers(deps) {
+  const { panel, toolbar, stage, input, getPrefs, getDisplay, scheduleHide, clearHideTimer } = deps;
+  const popover = new Popover({
     panel,
     toolbar,
     stage,
@@ -44,47 +19,12 @@ export function installPopovers({
     scheduleHide,
     clearHideTimer,
   });
-  const updatePanel = createUpdatePanel({ popover, onHostUpdate });
-  attachDisplayPanel({
-    popover,
-    viewport,
-    touchUi,
-    phoneUi,
-    getHost,
-    setHost,
-    getDisplay,
-    setDisplay,
-    getPrefs,
-    getSession,
-    save,
-    selectDisplay,
-    beginSelection,
-    getSelectionGeneration,
-    isSelectionCurrent,
-    connect,
-    load,
-    refreshBadges,
-    showToast,
-  });
-  const streamPanel = attachStreamPanel({
-    popover,
-    input,
-    getHost,
-    getPrefs,
-    getSession,
-    save,
-    streamProfile,
-    normalizeCodecName,
-    connect,
-    refreshBadges,
-    refreshHud,
-    onCodecChange,
-    showToast,
-  });
-
+  const update = createUpdatePanel({ popover, onHostUpdate: deps.onHostUpdate });
+  mountDisplayPanel(popover, deps);
+  const stream = mountStreamPanel(popover, deps);
   return {
     closePanel: popover.close,
-    refreshUpdate: updatePanel.refresh,
-    setDataSaver: streamPanel.setDataSaver,
+    refreshUpdate: update.refresh,
+    setDataSaver: stream.setDataSaver,
   };
 }

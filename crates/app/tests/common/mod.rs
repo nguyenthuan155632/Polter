@@ -17,12 +17,12 @@ use std::time::Duration;
 
 use polter_app::host::{Host, HostSystem};
 use polter_app::main_thread::{Displays, MainServices, ThreadMain};
-use polter_app::server::{HostRequest, HostServer, ServerConfig, UploadSpec};
+use polter_app::server::{ApiCall, HostServer, ServerConfig, UploadSpec};
 use polter_app::transports::UnavailableBackend;
 use polter_app::web::{WebAssets, WebFile};
 use polter_http::{Response, TransferPacer};
 use polter_json::Object;
-use polter_platform::{DisplayRow, PlatformError};
+use polter_platform::{DisplayRow, SystemError};
 use polter_transfer::{
     ClipboardSync, DropResult, DropTargetResult, PlatformTransfer, UploadRequest,
 };
@@ -103,7 +103,7 @@ fn json_string(s: &str) -> String {
 }
 
 /// Echoes what the server handed over, so a test can check how a request was routed.
-pub fn echo_handler(request: HostRequest) -> Response {
+pub fn echo_handler(request: ApiCall) -> Response {
     let body = format!(
         "{{\"method\":{},\"path\":{},\"size\":{},\"sha256\":\"{}\",\"local\":{},\"direct\":{},\"clientIP\":{},\"host\":{},\"token\":{}}}",
         json_string(&request.method),
@@ -114,7 +114,7 @@ pub fn echo_handler(request: HostRequest) -> Response {
         request.direct,
         json_string(request.client_ip.as_deref().unwrap_or("")),
         json_string(request.host_header.as_deref().unwrap_or("")),
-        json_string(request.direct_token.as_deref().unwrap_or("")),
+        json_string(request.gate_token.as_deref().unwrap_or("")),
     );
     Response::with_type(200, "application/json", body.into_bytes(), &[])
 }
@@ -143,18 +143,18 @@ impl ServerFixture {
             port: 0,
             web: Arc::new(fixture_web()),
             handler: Arc::new(echo_handler),
-            create_upload: Arc::new(move |spec: &UploadSpec| {
+            open_upload: Arc::new(move |spec: &UploadSpec| {
                 let mut req = UploadRequest::new(&spec.filename, &spec.destination);
-                req.relative_path = spec.relative_path.as_deref();
-                req.transfer_id = spec.transfer_id.as_deref();
-                req.is_directory = spec.is_directory;
-                req.destination_path = spec.destination_path.as_deref();
+                req.relative_path = spec.subpath.as_deref();
+                req.transfer_id = spec.batch.as_deref();
+                req.is_directory = spec.folder;
+                req.destination_path = spec.target_dir.as_deref();
                 if spec.destination != "folder" {
                     req.base_directory_override = Some(&uploads);
                 }
-                transfer.create_upload_file_with_lease(&req)
+                transfer.open_leased_upload(&req)
             }),
-            download_lookup: Arc::new(move |token| {
+            find_download: Arc::new(move |token| {
                 (token == "known").then(|| (download.clone(), "文件 café.png".to_string()))
             }),
             apple_touch_icon: icon
@@ -165,8 +165,8 @@ impl ServerFixture {
         let thread = std::thread::spawn(move || {
             let _ = runner.run();
         });
-        server.wait_until_listening().unwrap();
-        let port = server.listening_port().unwrap();
+        server.wait_until_ready().unwrap();
+        let port = server.bound_port().unwrap();
         ServerFixture {
             root,
             server,
@@ -206,12 +206,11 @@ impl ServerFixture {
     }
 
     pub fn direct_with(&self, port: u16, token: &str) -> Result<(), polter_http::ServerError> {
-        self.server
-            .configure_direct(&polter_net::DirectNetworkConfig {
-                enabled: true,
-                port,
-                token: token.to_string(),
-            })
+        self.server.apply_gate(&polter_net::LanAccess {
+            enabled: true,
+            port,
+            token: token.to_string(),
+        })
     }
 
     pub fn stop(&mut self) {
@@ -445,12 +444,12 @@ fn row(id: &str, name: &str, w: i64, h: i64, scale: i64, primary: bool, virt: bo
         name: name.to_string(),
         width: w,
         height: h,
-        pixel_width: w * scale,
-        pixel_height: h * scale,
-        refresh_rate: 60.0,
+        native_width: w * scale,
+        native_height: h * scale,
+        hz: 60.0,
         primary,
-        is_virtual: virt,
-        can_restore: false,
+        synthetic: virt,
+        restorable: false,
         modes: None,
     }
 }
@@ -482,15 +481,15 @@ impl Displays for FakeDisplays {
         let wanted = if id == 1 { "main-1" } else { "virt-9" };
         self.list().into_iter().find(|r| r.id == wanted)
     }
-    fn set_virtual(&mut self, width: i64, height: i64, hi_dpi: bool) -> Result<(), PlatformError> {
+    fn ensure_virtual(&mut self, width: i64, height: i64, retina: bool) -> Result<(), SystemError> {
         if width < 640 {
-            return Err(PlatformError::new("Unsupported virtual display size.", 400));
+            return Err(SystemError::new("Unsupported virtual display size.", 400));
         }
-        self.virtual_size = Some((width, height, hi_dpi));
+        self.virtual_size = Some((width, height, retina));
         self.calls
             .lock()
             .unwrap()
-            .push(format!("set_virtual {width}x{height} {hi_dpi}"));
+            .push(format!("ensure_virtual {width}x{height} {retina}"));
         Ok(())
     }
     fn match_mode(
@@ -498,27 +497,27 @@ impl Displays for FakeDisplays {
         id: u32,
         width: i64,
         height: i64,
-        hi_dpi: bool,
-    ) -> Result<(), PlatformError> {
+        retina: bool,
+    ) -> Result<(), SystemError> {
         self.calls
             .lock()
             .unwrap()
-            .push(format!("match {id} {width}x{height} {hi_dpi}"));
+            .push(format!("match {id} {width}x{height} {retina}"));
         Ok(())
     }
-    fn restore_mode(&mut self, id: u32) -> Result<(), PlatformError> {
+    fn revert_mode(&mut self, id: u32) -> Result<(), SystemError> {
         self.calls.lock().unwrap().push(format!("restore {id}"));
         Ok(())
     }
-    fn remove_virtual(&mut self) -> Result<(), PlatformError> {
+    fn drop_virtual(&mut self) -> Result<(), SystemError> {
         self.virtual_size = None;
-        self.calls.lock().unwrap().push("remove_virtual".into());
+        self.calls.lock().unwrap().push("drop_virtual".into());
         Ok(())
     }
-    fn restore_virtual(&mut self) -> Result<(), PlatformError> {
+    fn revive_virtual(&mut self) -> Result<(), SystemError> {
         Ok(())
     }
-    fn restore_physical_modes(&mut self) {
+    fn revert_physical(&mut self) {
         self.calls.lock().unwrap().push("restore_physical".into());
     }
 }
@@ -560,15 +559,15 @@ pub fn host_fixture(tag: &str) -> HostFixture {
     let system = HostSystem {
         settings_path: root.join("settings.json"),
         version: "9.9.9".into(),
-        device_name: Arc::new(|| "Test Mac".to_string()),
-        device_type: "desktop".into(),
+        mac_name: Arc::new(|| "Test Mac".to_string()),
+        mac_kind: "desktop".into(),
         permissions: Arc::new(|| (true, false)),
-        launch_at_login: Arc::new(|| false),
-        lock_screen_access: Arc::new(|| false),
-        wake_display: Arc::new(|| {}),
+        starts_at_login: Arc::new(|| false),
+        unlock_helper: Arc::new(|| false),
+        rouse_display: Arc::new(|| {}),
         lan_interfaces: Arc::new(Vec::new),
-        direct_interfaces: Arc::new(|| {
-            vec![polter_net::DirectNetworkInterface {
+        gate_addresses: Arc::new(|| {
+            vec![polter_net::LanEndpoint {
                 name: "en0".into(),
                 address: "192.168.1.10".into(),
                 label: "Wi-Fi · 192.168.1.10".into(),
@@ -579,8 +578,8 @@ pub fn host_fixture(tag: &str) -> HostFixture {
             probe_log.lock().unwrap().push((x, y, d));
             DropTargetResult::new("desktop", "Desktop")
         }),
-        paste_at: Arc::new(|_, _, _| false),
-        perform_drop: Arc::new(
+        paste_into: Arc::new(|_, _, _| false),
+        drop_files: Arc::new(
             |_files: &[PathBuf], _x, _y, _d, _fallback: &mut dyn FnMut() -> bool| {
                 DropResult::default()
             },
@@ -601,14 +600,14 @@ pub fn host_fixture(tag: &str) -> HostFixture {
     }
 }
 
-pub fn host_request(method: &str, path: &str, body: &str) -> HostRequest {
-    HostRequest {
+pub fn host_request(method: &str, path: &str, body: &str) -> ApiCall {
+    ApiCall {
         method: method.to_string(),
         path: path.to_string(),
         body: body.as_bytes().to_vec(),
         local: true,
         direct: false,
-        direct_token: None,
+        gate_token: None,
         client_ip: None,
         host_header: Some("127.0.0.1:17581".into()),
         query: HashMap::new(),

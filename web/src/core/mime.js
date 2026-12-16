@@ -2,10 +2,9 @@
 
 /** File extension for a MIME type: 'jpg' for JPEG, the plain subtype when it is alphanumeric, else 'png'. */
 export function extensionForMime(type) {
-  const subtype = String(type || '').toLowerCase().split('/')[1]?.split(';')[0]?.split('+')[0] || '';
-  if (subtype === 'jpeg') return 'jpg';
-  if (/^[a-z0-9]+$/.test(subtype)) return subtype;
-  return 'png';
+  const subtype = /^[^/]*\/([^/;+]*)/.exec(String(type || '').toLowerCase())?.[1] ?? '';
+  if (!/^[a-z0-9]+$/.test(subtype)) return 'png';
+  return subtype === 'jpeg' ? 'jpg' : subtype;
 }
 
 /** True when an HTML fragment embeds media (images, SVG, canvas, video, objects or data: images). */

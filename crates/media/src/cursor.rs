@@ -25,7 +25,7 @@ impl Fingerprint {
         Fingerprint { hash: FNV_OFFSET }
     }
 
-    fn mix_byte(&mut self, byte: u8) {
+    fn fold_byte(&mut self, byte: u8) {
         self.hash ^= u64::from(byte);
         self.hash = self.hash.wrapping_mul(FNV_PRIME);
     }
@@ -33,15 +33,15 @@ impl Fingerprint {
     fn mix_u64(&mut self, value: u64) {
         let mut v = value;
         for _ in 0..8 {
-            self.mix_byte(v as u8);
+            self.fold_byte(v as u8);
             v >>= 8;
         }
     }
 
-    fn mix_bytes(&mut self, bytes: &[u8]) {
-        let aligned_end = bytes.len() & !7;
+    fn fold_bytes(&mut self, bytes: &[u8]) {
+        let word_end = bytes.len() & !7;
         let mut offset = 0;
-        while offset < aligned_end {
+        while offset < word_end {
             let mut word = [0u8; 8];
             word.copy_from_slice(&bytes[offset..offset + 8]);
             self.hash ^= u64::from_le_bytes(word);
@@ -55,31 +55,31 @@ impl Fingerprint {
         }
     }
 
-    /// Mixes `height` rows of `row_bytes` bytes spaced `bytes_per_row` apart.
+    /// Mixes `height` rows of `row_len` bytes spaced `row_stride` apart.
     ///
     /// # Safety
     ///
-    /// `ptr` must be readable for `bytes_per_row * (height - 1) + row_bytes` bytes.
-    unsafe fn mix_plane(
+    /// `ptr` must be readable for `row_stride * (height - 1) + row_len` bytes.
+    unsafe fn fold_plane(
         &mut self,
         ptr: *const u8,
-        row_bytes: isize,
-        bytes_per_row: isize,
+        row_len: isize,
+        row_stride: isize,
         height: isize,
     ) {
-        if row_bytes <= 0 {
+        if row_len <= 0 {
             return;
         }
-        if row_bytes == bytes_per_row {
-            let len = (row_bytes * height).max(0) as usize;
+        if row_len == row_stride {
+            let len = (row_len * height).max(0) as usize;
             // SAFETY: The caller guarantees the plane is readable.
-            self.mix_bytes(unsafe { std::slice::from_raw_parts(ptr, len) });
+            self.fold_bytes(unsafe { std::slice::from_raw_parts(ptr, len) });
         } else {
             for row in 0..height.max(0) {
                 // SAFETY: The caller guarantees every row is readable.
-                let row_ptr = unsafe { ptr.offset(row * bytes_per_row) };
+                let row_start = unsafe { ptr.offset(row * row_stride) };
                 // SAFETY: As above.
-                self.mix_bytes(unsafe { std::slice::from_raw_parts(row_ptr, row_bytes as usize) });
+                self.fold_bytes(unsafe { std::slice::from_raw_parts(row_start, row_len as usize) });
             }
         }
     }
@@ -90,12 +90,12 @@ fn data_bytes(data: &NSData) -> Vec<u8> {
 }
 
 thread_local! {
-    static COLOR_SPACE_HASH_CACHE: RefCell<Vec<(Retained<NSColorSpace>, u64)>> =
+    static SPACE_DIGEST_MEMO: RefCell<Vec<(Retained<NSColorSpace>, u64)>> =
         const { RefCell::new(Vec::new()) };
 }
 
-fn color_space_fingerprint(cs: &NSColorSpace) -> u64 {
-    let cached = COLOR_SPACE_HASH_CACHE.with(|cache| {
+fn space_digest(cs: &NSColorSpace) -> u64 {
+    let cached = SPACE_DIGEST_MEMO.with(|cache| {
         cache
             .borrow()
             .iter()
@@ -113,26 +113,26 @@ fn color_space_fingerprint(cs: &NSColorSpace) -> u64 {
         .and_then(|cg| CGColorSpace::name(Some(&cg)))
     {
         Some(name) => {
-            fp.mix_byte(1);
+            fp.fold_byte(1);
             let utf8 = name.to_string();
             fp.mix_u64(utf8.len() as u64);
             for byte in utf8.bytes() {
-                fp.mix_byte(byte);
+                fp.fold_byte(byte);
             }
         }
-        None => fp.mix_byte(0),
+        None => fp.fold_byte(0),
     }
     match cs.ICCProfileData() {
         Some(icc) => {
-            fp.mix_byte(1);
+            fp.fold_byte(1);
             let bytes = data_bytes(&icc);
             fp.mix_u64(bytes.len() as u64);
-            fp.mix_bytes(&bytes);
+            fp.fold_bytes(&bytes);
         }
-        None => fp.mix_byte(0),
+        None => fp.fold_byte(0),
     }
     let hash = fp.hash;
-    COLOR_SPACE_HASH_CACHE.with(|cache| {
+    SPACE_DIGEST_MEMO.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.len() >= 64 {
             cache.clear();
@@ -159,23 +159,23 @@ fn bitmap_planes(rep: &NSBitmapImageRep) -> [*mut u8; 5] {
 /// Content fingerprint of a cursor: hot spot, logical size and every bitmap representation
 /// (geometry, format, color space and pixels), or the TIFF data when a representation is not a
 /// readable bitmap. `None` when the image has no TIFF representation either.
-pub fn cursor_fingerprint(cursor: &NSCursor) -> Option<u64> {
+pub fn cursor_digest(cursor: &NSCursor) -> Option<u64> {
     let mut fp = Fingerprint::new();
-    let hot_spot = cursor.hotSpot();
-    fp.mix_u64((hot_spot.x + 0.0).to_bits());
-    fp.mix_u64((hot_spot.y + 0.0).to_bits());
+    let anchor_px = cursor.hotSpot();
+    fp.mix_u64((anchor_px.x + 0.0).to_bits());
+    fp.mix_u64((anchor_px.y + 0.0).to_bits());
     let image = cursor.image();
-    let image_size = image.size();
-    fp.mix_u64((image_size.width + 0.0).to_bits());
-    fp.mix_u64((image_size.height + 0.0).to_bits());
+    let art_size = image.size();
+    fp.mix_u64((art_size.width + 0.0).to_bits());
+    fp.mix_u64((art_size.height + 0.0).to_bits());
 
     let reps = image.representations();
     let reps: Vec<Retained<objc2_app_kit::NSImageRep>> = reps.to_vec();
-    let mut all_readable_bitmaps = !reps.is_empty();
-    if all_readable_bitmaps {
+    let mut readable_reps = !reps.is_empty();
+    if readable_reps {
         for rep in &reps {
             let Some(bitmap) = as_bitmap(rep) else {
-                all_readable_bitmaps = false;
+                readable_reps = false;
                 break;
             };
             if !(bitmap.pixelsWide() > 0
@@ -183,26 +183,26 @@ pub fn cursor_fingerprint(cursor: &NSCursor) -> Option<u64> {
                 && bitmap.bitsPerPixel() > 0
                 && !bitmap.bitmapData().is_null())
             {
-                all_readable_bitmaps = false;
+                readable_reps = false;
                 break;
             }
             if bitmap.isPlanar() {
-                let plane_count = bitmap.numberOfPlanes();
-                if !(plane_count > 0 && plane_count <= 5) {
-                    all_readable_bitmaps = false;
+                let plane_total = bitmap.numberOfPlanes();
+                if !(plane_total > 0 && plane_total <= 5) {
+                    readable_reps = false;
                     break;
                 }
                 let planes = bitmap_planes(bitmap);
-                if planes[..plane_count as usize].iter().any(|p| p.is_null()) {
-                    all_readable_bitmaps = false;
+                if planes[..plane_total as usize].iter().any(|p| p.is_null()) {
+                    readable_reps = false;
                     break;
                 }
             }
         }
     }
 
-    if all_readable_bitmaps {
-        fp.mix_byte(1);
+    if readable_reps {
+        fp.fold_byte(1);
         fp.mix_u64(reps.len() as u64);
         for raw_rep in &reps {
             let Some(rep) = as_bitmap(raw_rep) else {
@@ -218,44 +218,44 @@ pub fn cursor_fingerprint(cursor: &NSCursor) -> Option<u64> {
             fp.mix_u64(rep.bitsPerSample() as i64 as u64);
             fp.mix_u64(rep.samplesPerPixel() as i64 as u64);
             fp.mix_u64(rep.bitmapFormat().0 as u64);
-            fp.mix_byte(u8::from(rep.isPlanar()));
+            fp.fold_byte(u8::from(rep.isPlanar()));
             fp.mix_u64(rep.numberOfPlanes() as i64 as u64);
-            let color_space_name = rep.colorSpaceName().to_string();
-            fp.mix_u64(color_space_name.len() as u64);
-            for byte in color_space_name.bytes() {
-                fp.mix_byte(byte);
+            let space_label = rep.colorSpaceName().to_string();
+            fp.mix_u64(space_label.len() as u64);
+            for byte in space_label.bytes() {
+                fp.fold_byte(byte);
             }
-            fp.mix_u64(color_space_fingerprint(&rep.colorSpace()));
+            fp.mix_u64(space_digest(&rep.colorSpace()));
 
             if rep.isPlanar() {
-                let plane_count = rep.numberOfPlanes();
+                let plane_total = rep.numberOfPlanes();
                 let planes = bitmap_planes(rep);
-                let bits_per_plane_pixel = if rep.bitsPerSample() > 0 {
+                let plane_bit_depth = if rep.bitsPerSample() > 0 {
                     rep.bitsPerSample()
                 } else {
                     rep.bitsPerPixel()
                 };
-                let row_bytes = rep
+                let row_len = rep
                     .bytesPerRow()
-                    .min((rep.pixelsWide() * bits_per_plane_pixel + 7) / 8);
+                    .min((rep.pixelsWide() * plane_bit_depth + 7) / 8);
                 for (plane_index, plane) in
-                    planes.iter().enumerate().take(plane_count.max(0) as usize)
+                    planes.iter().enumerate().take(plane_total.max(0) as usize)
                 {
                     fp.mix_u64(plane_index as u64);
                     if !plane.is_null() {
                         // SAFETY: AppKit planes hold `bytesPerRow * pixelsHigh` bytes each.
                         unsafe {
-                            fp.mix_plane(*plane, row_bytes, rep.bytesPerRow(), rep.pixelsHigh());
+                            fp.fold_plane(*plane, row_len, rep.bytesPerRow(), rep.pixelsHigh());
                         }
                     }
                 }
             } else {
-                let row_bytes = rep
+                let row_len = rep
                     .bytesPerRow()
                     .min((rep.pixelsWide() * rep.bitsPerPixel() + 7) / 8);
                 // SAFETY: Meshed bitmap data holds `bytesPerRow * pixelsHigh` bytes.
                 unsafe {
-                    fp.mix_plane(data, row_bytes, rep.bytesPerRow(), rep.pixelsHigh());
+                    fp.fold_plane(data, row_len, rep.bytesPerRow(), rep.pixelsHigh());
                 }
             }
         }
@@ -263,10 +263,10 @@ pub fn cursor_fingerprint(cursor: &NSCursor) -> Option<u64> {
     }
 
     let tiff = image.TIFFRepresentation()?;
-    fp.mix_byte(2);
+    fp.fold_byte(2);
     let bytes = data_bytes(&tiff);
     if !bytes.is_empty() {
-        fp.mix_bytes(&bytes);
+        fp.fold_bytes(&bytes);
     }
     Some(fp.hash)
 }
@@ -281,7 +281,7 @@ fn system_cursor(selector: Sel) -> Option<Retained<NSCursor>> {
 /// Fingerprints of the AppKit system cursors mapped to CSS cursor names (first name wins).
 ///
 /// Built once; call first on the main thread so AppKit can vend the system cursors.
-fn known_cursor_shapes() -> &'static HashMap<u64, &'static str> {
+fn stock_cursors() -> &'static HashMap<u64, &'static str> {
     static TABLE: OnceLock<HashMap<u64, &'static str>> = OnceLock::new();
     TABLE.get_or_init(|| {
         let pairs: [(Option<Retained<NSCursor>>, &'static str); 14] = [
@@ -305,7 +305,7 @@ fn known_cursor_shapes() -> &'static HashMap<u64, &'static str> {
         ];
         let mut table = HashMap::with_capacity(pairs.len());
         for (cursor, name) in &pairs {
-            let Some(fingerprint) = cursor.as_deref().and_then(cursor_fingerprint) else {
+            let Some(fingerprint) = cursor.as_deref().and_then(cursor_digest) else {
                 continue;
             };
             table.entry(fingerprint).or_insert(*name);
@@ -315,11 +315,11 @@ fn known_cursor_shapes() -> &'static HashMap<u64, &'static str> {
 }
 
 /// CSS cursor name of a cursor (`default` when unknown).
-pub fn cursor_shape(cursor: &NSCursor) -> &'static str {
-    let Some(fingerprint) = cursor_fingerprint(cursor) else {
+pub fn cursor_look(cursor: &NSCursor) -> &'static str {
+    let Some(fingerprint) = cursor_digest(cursor) else {
         return "default";
     };
-    known_cursor_shapes()
+    stock_cursors()
         .get(&fingerprint)
         .copied()
         .unwrap_or("default")
@@ -327,9 +327,9 @@ pub fn cursor_shape(cursor: &NSCursor) -> &'static str {
 
 /// CSS cursor name of the cursor currently shown by the system.
 #[allow(deprecated)]
-pub fn current_cursor_shape() -> &'static str {
+pub fn sample_cursor() -> &'static str {
     match NSCursor::currentSystemCursor() {
-        Some(current) => cursor_shape(&current),
+        Some(current) => cursor_look(&current),
         None => "default",
     }
 }
@@ -341,10 +341,10 @@ mod tests {
     #[test]
     fn hasher_matches_reference_values() {
         let mut fp = Fingerprint::new();
-        fp.mix_byte(b'a');
+        fp.fold_byte(b'a');
         assert_eq!(fp.hash, 0xaf63_dc4c_8601_ec8c);
         let mut words = Fingerprint::new();
-        words.mix_bytes(&[1, 0, 0, 0, 0, 0, 0, 0, 7]);
+        words.fold_bytes(&[1, 0, 0, 0, 0, 0, 0, 0, 7]);
         let mut manual = FNV_OFFSET ^ 1;
         manual = manual.wrapping_mul(FNV_PRIME);
         manual ^= 7;

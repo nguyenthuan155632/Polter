@@ -20,17 +20,17 @@ pub mod probe;
 pub mod upload;
 
 pub use cancel::CancelToken;
-pub use clipboard::{ClipboardEvent, ClipboardSync, DownloadEntry, DownloadRegistry};
+pub use clipboard::{ClipboardEvent, ClipboardSync, DownloadRegistry, OutboundFile};
 pub use drag::{
-    DragEventSink, DragExecutor, DragGeometry, DropOutcome, DropResult, EventTimings,
-    ExecutionResult, MouseEventKind, NativeFileDrag,
+    DragEventSink, DragLayout, DragRunner, DropResult, DropVerdict, EventTimings, MouseEventKind,
+    NativeFileDrag, RunReport,
 };
 pub use error::TransferError;
 pub use polter_http::pacer;
 pub use polter_http::TransferPacer;
-pub use probe::{AttributeValue, DropTargetProbe, DropTargetResult, PasteHooks, WindowInfo};
+pub use probe::{AttrValue, DropTargetProbe, DropTargetResult, PasteHooks, WindowInfo};
 pub use upload::{
-    FolderLease, PlatformTransfer, ResolvedClipboardFile, UploadRequest, UploadTarget, UploadWriter,
+    FolderLease, PastedFile, PlatformTransfer, UploadRequest, UploadTarget, UploadWriter,
 };
 
 /// Re-exported geometry types used by the drag and probe APIs.

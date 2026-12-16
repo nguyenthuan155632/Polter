@@ -111,7 +111,7 @@ unsafe extern "C-unwind" fn decode_input(
     let data = unsafe { &mut *io_data.as_ptr() };
     if input.consumed {
         *packets = 0;
-        return K_NO_MORE_AUDIO_DATA;
+        return INPUT_DRAINED;
     }
     input.consumed = true;
     *packets = 1;
@@ -138,14 +138,14 @@ struct OpusDecoder {
 
 impl OpusDecoder {
     fn new() -> Self {
-        let mut in_desc = opus_output_format();
-        let mut out_desc = pcm_input_format();
+        let mut opus_side = opus_output_format();
+        let mut pcm_side = pcm_input_format();
         let mut conv: AudioConverterRef = ptr::null_mut();
         // SAFETY: pointers to live locals.
         let status = unsafe {
             AudioConverterNew(
-                NonNull::from(&mut in_desc),
-                NonNull::from(&mut out_desc),
+                NonNull::from(&mut opus_side),
+                NonNull::from(&mut pcm_side),
                 NonNull::from(&mut conv),
             )
         };
@@ -185,7 +185,7 @@ impl OpusDecoder {
             )
         };
         assert!(
-            status == 0 || status == K_NO_MORE_AUDIO_DATA,
+            status == 0 || status == INPUT_DRAINED,
             "decode failed: {status}"
         );
         out.truncate(frames as usize * 2);
@@ -203,13 +203,13 @@ impl Drop for OpusDecoder {
 }
 
 fn encode_generated(seconds: usize) -> Vec<Vec<u8>> {
-    let mut encoder = OpusEncoder::new().expect("encoder");
+    let mut encoder = PacketEncoder::new().expect("encoder");
     let mut gen = SyntheticAudioGenerator::new();
     let mut pcm = Vec::new();
     let mut packets = Vec::new();
     for _ in 0..seconds * 100 {
         gen.fill_10ms_chunk(&mut pcm);
-        encoder.push_pcm(&pcm, |p| packets.push(p.to_vec()));
+        encoder.feed(&pcm, |p| packets.push(p.to_vec()));
     }
     packets
 }
@@ -235,19 +235,19 @@ fn chunk() -> Vec<i16> {
 
 const MS: u64 = 1_000_000;
 
-/// Pushes 20 ms of the generated tone at `now_ns`; returns the RTP timestamps sent by this push.
+/// Pushes 20 ms of the generated tone at `instant_ns`; returns the RTP timestamps sent by this push.
 fn push_20ms(
     pipeline: &AudioPipeline,
     gen: &mut SyntheticAudioGenerator,
     sent: &Sent,
-    now_ns: u64,
+    instant_ns: u64,
 ) -> Vec<u32> {
     let before = sent.lock().unwrap().len();
     let (mut a, mut b) = (Vec::new(), Vec::new());
     gen.fill_10ms_chunk(&mut a);
     gen.fill_10ms_chunk(&mut b);
     let pcm: Vec<i16> = a.iter().chain(&b).copied().collect();
-    pipeline.push_audio_pcm_at(&pcm, now_ns);
+    pipeline.push_audio_pcm_at(&pcm, instant_ns);
     sent.lock().unwrap()[before..].iter().map(|s| s.1).collect()
 }
 
@@ -256,12 +256,12 @@ fn push_20ms(
 
 #[test]
 fn opus_settings() {
-    assert_eq!(FRAME_COUNT_PER_PACKET, 960);
+    assert_eq!(PACKET_FRAMES, 960);
     assert_eq!(CHANNELS, 2);
-    assert_eq!(SAMPLE_RATE, 48_000.0);
-    assert_eq!(BIT_RATE, 128_000);
+    assert_eq!(RATE_HZ, 48_000.0);
+    assert_eq!(OPUS_BPS, 128_000);
     assert_eq!(OUTPUT_BUFFER_SIZE, 1275);
-    assert_eq!(K_NO_MORE_AUDIO_DATA, i32::from_be_bytes(*b"nomo"));
+    assert_eq!(INPUT_DRAINED, i32::from_be_bytes(*b"nomo"));
     let i = pcm_input_format();
     assert_eq!(
         (
@@ -290,17 +290,17 @@ fn opus_settings() {
 
 #[test]
 fn samples_48k_conversion() {
-    assert_eq!(samples_48k(0), 0);
-    assert_eq!(samples_48k(MS), 48);
-    assert_eq!(samples_48k(20 * MS), 960);
-    assert_eq!(samples_48k(1_000_000_000), 48_000);
-    assert_eq!(samples_48k(20_833), 0);
-    assert_eq!(samples_48k(20_834), 1);
-    assert_eq!(samples_48k(100 * MS + 999_999), 4_847);
+    assert_eq!(ticks_48k(0), 0);
+    assert_eq!(ticks_48k(MS), 48);
+    assert_eq!(ticks_48k(20 * MS), 960);
+    assert_eq!(ticks_48k(1_000_000_000), 48_000);
+    assert_eq!(ticks_48k(20_833), 0);
+    assert_eq!(ticks_48k(20_834), 1);
+    assert_eq!(ticks_48k(100 * MS + 999_999), 4_847);
     // Truncated to 32 bits like UInt32(truncatingIfNeeded:): 4294967280 + 21 = 2^32 + 5.
-    assert_eq!(samples_48k(89_478_485 * MS), 4_294_967_280);
-    assert_eq!(samples_48k(89_478_485 * MS + 437_500), 5);
-    assert_eq!(samples_48k(u64::MAX), {
+    assert_eq!(ticks_48k(89_478_485 * MS), 4_294_967_280);
+    assert_eq!(ticks_48k(89_478_485 * MS + 437_500), 5);
+    assert_eq!(ticks_48k(u64::MAX), {
         let whole = (u64::MAX / MS).wrapping_mul(48);
         whole.wrapping_add((u64::MAX % MS) * 48 / MS) as u32
     });
@@ -356,7 +356,7 @@ fn encodes_one_packet_per_960_frames() {
 
 #[test]
 fn every_call_after_startup_yields_one_packet() {
-    let mut encoder = OpusEncoder::new().expect("encoder");
+    let mut encoder = PacketEncoder::new().expect("encoder");
     let mut gen = SyntheticAudioGenerator::new();
     let (mut a, mut b) = (Vec::new(), Vec::new());
     let mut per_call = Vec::new();
@@ -365,7 +365,7 @@ fn every_call_after_startup_yields_one_packet() {
         gen.fill_10ms_chunk(&mut b);
         let pcm: Vec<i16> = a.iter().chain(&b).copied().collect();
         let mut n = 0;
-        encoder.push_pcm(&pcm, |_| n += 1);
+        encoder.feed(&pcm, |_| n += 1);
         per_call.push(n);
     }
     let first_emitting = per_call.iter().position(|n| *n == 1).expect("a packet");
@@ -379,7 +379,7 @@ fn every_call_after_startup_yields_one_packet() {
 #[test]
 fn packets_never_exceed_the_output_buffer() {
     // Broadband input (pseudo-random noise at full scale) asks for large packets.
-    let mut encoder = OpusEncoder::new().expect("encoder");
+    let mut encoder = PacketEncoder::new().expect("encoder");
     let mut seed: u32 = 0x1234_5678;
     let mut packets = Vec::new();
     for _ in 0..100 {
@@ -389,7 +389,7 @@ fn packets_never_exceed_the_output_buffer() {
                 (seed >> 16) as i16
             })
             .collect();
-        encoder.push_pcm(&pcm, |p| packets.push(p.len()));
+        encoder.feed(&pcm, |p| packets.push(p.len()));
     }
     assert!(packets.len() <= 50);
     assert!(packets.iter().all(|n| *n > 0 && *n <= OUTPUT_BUFFER_SIZE));
@@ -397,20 +397,20 @@ fn packets_never_exceed_the_output_buffer() {
 
 #[test]
 fn partial_frames_are_accumulated_across_calls() {
-    let mut encoder = OpusEncoder::new().expect("encoder");
+    let mut encoder = PacketEncoder::new().expect("encoder");
     let mut count = 0;
     let pcm = vec![0i16; 959 * 2];
-    encoder.push_pcm(&pcm, |_| count += 1);
+    encoder.feed(&pcm, |_| count += 1);
     assert_eq!(count, 0);
     // An odd trailing sample is ignored (frames = len / 2).
-    encoder.push_pcm(&[0, 0, 7], |_| count += 1);
+    encoder.feed(&[0, 0, 7], |_| count += 1);
     assert_eq!(count, 1);
-    encoder.push_pcm(&[], |_| count += 1);
-    encoder.push_pcm(&[1], |_| count += 1);
+    encoder.feed(&[], |_| count += 1);
+    encoder.feed(&[1], |_| count += 1);
     assert_eq!(count, 1);
     // One push spanning three packets.
     let pcm = vec![0i16; 960 * 3 * 2];
-    encoder.push_pcm(&pcm, |_| count += 1);
+    encoder.feed(&pcm, |_| count += 1);
     assert_eq!(count, 4);
 }
 
@@ -478,7 +478,7 @@ fn pipeline_timestamps_advance_by_960_per_packet() {
         assert!(*len > 0 && *len <= OUTPUT_BUFFER_SIZE);
         assert_eq!(*ts, i as u32 * 960);
     }
-    assert_eq!(pipeline.rtp_timestamp(), sent.len() as u32 * 960);
+    assert_eq!(pipeline.rtp_clock(), sent.len() as u32 * 960);
 }
 
 #[test]
@@ -498,7 +498,7 @@ fn pipeline_gap_over_100ms_advances_timestamp() {
     );
     // 500 ms + 1 ns after the last packet: advanced by the elapsed 48 kHz ticks.
     let resume = 1_600 * MS + 1;
-    let jump = samples_48k(resume - 1_100 * MS);
+    let jump = ticks_48k(resume - 1_100 * MS);
     assert_eq!(jump, 24_000);
     assert_eq!(
         push_20ms(&pipeline, &mut gen, &sent, resume),
@@ -524,7 +524,7 @@ fn pipeline_drops_without_sink_or_encoder() {
     for i in 0..10 {
         pipeline.push_audio_pcm_at(&pcm, i * 10 * MS);
     }
-    assert_eq!(pipeline.rtp_timestamp(), 0);
+    assert_eq!(pipeline.rtp_clock(), 0);
 
     let (sent, sink) = recording_sink();
     let pipeline = AudioPipeline::new(false, Some(sink));
@@ -555,7 +555,7 @@ fn late_enable_and_reenable_keep_timestamps_continuous() {
     }
     let n1 = sent.lock().unwrap().len() as u32;
     assert!(n1 >= 5);
-    assert_eq!(pipeline.rtp_timestamp(), n1 * 960);
+    assert_eq!(pipeline.rtp_clock(), n1 * 960);
 
     // Renegotiated without audio: encoder dropped.
     pipeline.disable_audio_pipeline();
@@ -566,10 +566,10 @@ fn late_enable_and_reenable_keep_timestamps_continuous() {
 
     // Re-enabled 2 s after the last packet (at 200 ms): advanced by the elapsed time.
     pipeline.enable_encoder_at(2_200 * MS);
-    assert_eq!(pipeline.rtp_timestamp(), n1 * 960 + 96_000);
+    assert_eq!(pipeline.rtp_clock(), n1 * 960 + 96_000);
     // Enabling again while an encoder exists changes nothing.
     pipeline.enable_encoder_at(5_000 * MS);
-    assert_eq!(pipeline.rtp_timestamp(), n1 * 960 + 96_000);
+    assert_eq!(pipeline.rtp_clock(), n1 * 960 + 96_000);
     for k in 1..=10u64 {
         push_20ms(&pipeline, &mut gen, &sent, 2_200 * MS + k * 20 * MS);
     }
@@ -584,7 +584,7 @@ fn late_enable_and_reenable_keep_timestamps_continuous() {
 fn first_enable_does_not_touch_timestamp() {
     let pipeline = AudioPipeline::new(false, None);
     pipeline.enable_encoder_at(123_456 * MS);
-    assert_eq!(pipeline.rtp_timestamp(), 0);
+    assert_eq!(pipeline.rtp_clock(), 0);
 }
 
 #[test]
@@ -599,8 +599,8 @@ fn uptime_is_monotonic() {
 
 #[repr(C)]
 struct TwoBufferList {
-    m_number_buffers: u32,
-    m_buffers: [AudioBuffer; 2],
+    buffer_total: u32,
+    channel_bufs: [AudioBuffer; 2],
 }
 
 fn float_asbd(sample_rate: f64, planar: bool) -> AudioStreamBasicDescription {
@@ -672,12 +672,12 @@ fn make_sample_buffer(
         mData: ptr::null_mut(),
     };
     let mut list = TwoBufferList {
-        m_number_buffers: channels.len() as u32,
-        m_buffers: [empty; 2],
+        buffer_total: channels.len() as u32,
+        channel_bufs: [empty; 2],
     };
     let per_buffer_channels = if channels.len() == 1 { 2 } else { 1 };
     for (i, ch) in channels.iter_mut().enumerate() {
-        list.m_buffers[i] = AudioBuffer {
+        list.channel_bufs[i] = AudioBuffer {
             mNumberChannels: per_buffer_channels,
             mDataByteSize: (ch.len() * 4) as u32,
             mData: ch.as_mut_ptr().cast(),
@@ -702,7 +702,7 @@ fn sample_buffer_interleaved_float_is_converted() {
     let data: Vec<f32> = (0..frames * 2).map(|i| (i as f32 / 480.0) - 1.0).collect();
     let mut channels = vec![data.clone()];
     let sb = make_sample_buffer(float_asbd(48_000.0, false), frames, &mut channels);
-    let mut output = SystemAudioOutput::new();
+    let mut output = PcmExtractor::new();
     let mut got = None;
     output.stream_did_output_sample_buffer(&sb, true, |pcm| got = Some(pcm.to_vec()));
     let got = got.expect("pcm delivered");
@@ -720,7 +720,7 @@ fn sample_buffer_planar_float_is_interleaved() {
         .collect();
     let mut channels = vec![left.clone(), right.clone()];
     let sb = make_sample_buffer(float_asbd(48_000.0, true), frames, &mut channels);
-    let mut output = SystemAudioOutput::new();
+    let mut output = PcmExtractor::new();
     let mut got = None;
     output.stream_did_output_sample_buffer(&sb, true, |pcm| got = Some(pcm.to_vec()));
     let got = got.expect("pcm delivered");
@@ -734,7 +734,7 @@ fn sample_buffer_planar_float_is_interleaved() {
 #[test]
 fn sample_buffer_wrong_type_or_format_is_ignored() {
     let frames = 480;
-    let mut output = SystemAudioOutput::new();
+    let mut output = PcmExtractor::new();
     let mut calls = 0;
 
     let mut channels = vec![vec![0.25f32; frames * 2]];
@@ -753,7 +753,7 @@ fn sample_buffer_feeds_pipeline_end_to_end() {
     let (sent, sink) = recording_sink();
     let pipeline = AudioPipeline::new(false, Some(sink));
     pipeline.enable_encoder_at(0);
-    let mut output = SystemAudioOutput::new();
+    let mut output = PcmExtractor::new();
     let frames = 480;
     for n in 0..100u64 {
         let data: Vec<f32> = (0..frames * 2)

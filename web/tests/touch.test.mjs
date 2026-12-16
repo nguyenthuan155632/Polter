@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { attachTouchInput, trackpadAcceleration } from '../src/input/touch-gestures.js';
+import { attachTouchGestures } from '../src/input/touch-gestures.js';
+import { SyntheticPointer, trackpadAcceleration } from '../src/input/touch-pointer.js';
 import { createTouchViewport } from '../src/display/touch-viewport.js';
 import { createDesktopViewport } from '../src/display/desktop-viewport.js';
 
@@ -168,26 +169,26 @@ function createTouchHarness({
     pointerEvents.push({ action, button, mods, pos: { ...state.pos } });
   }
 
-  const touch = attachTouchInput({
-    stage,
+  state.locate = pointAt;
+  state.emit = pointer;
+  const touchMode = () => curMode;
+  const cursor = new SyntheticPointer({
     viewport: zoom,
     touchUi: touchViewer,
     pointerEl: touchCursor,
+    touchMode,
+    pointer: state,
+  });
+  const touch = attachTouchGestures({
+    stage,
+    viewport: zoom,
+    touchUi: touchViewer,
     textSink: softKeyboard,
-    touchMode: () => curMode,
-    state,
-    modifierFlags: () => 0,
-    locate: pointAt,
-    emitPointer: pointer,
-    deliver: (msg) => sent.push(msg),
-    transmitNow: (msg) => sent.push(msg),
-    writeKeyEvent() {},
-    queueInput: (fn) => fn(),
-    queuePaste: (fn) => fn(),
-    tapKey() {},
-    releaseStickyModifiers() {},
-    takeStickyModifiers: () => [],
-    releaseTakenModifiers() {},
+    touchMode,
+    pointer: state,
+    cursor,
+    keys: { flagsWith: () => 0 },
+    queue: { post: (msg) => sent.push(msg) },
   });
 
   function dispatchTouch(type, coords) {
@@ -405,11 +406,11 @@ test('touchcancel mid-drag releases button with zero stuck buttons', () => {
     h.dispatchTouch('touchstart', [[f.left + 40, f.top + 40]]);
     h.dispatchTouch('touchmove', [[f.left + 70, f.top + 40]]);
     assert.equal(h.state.buttons, 1);
-    assert.equal(h.touch.isGestureActive(), true);
+    assert.equal(h.touch.isActive(), true);
 
     h.dispatchTouch('touchcancel', []);
     assert.equal(h.state.buttons, 0);
-    assert.equal(h.touch.isGestureActive(), false);
+    assert.equal(h.touch.isActive(), false);
     assert.equal(h.pointerEvents.at(-1).action, 'up');
 
     // Trackpad long-press drag interrupted by touchcancel
@@ -434,14 +435,14 @@ test('2->1 finger lift mid-pinch and mid-scroll causes no accidental click or dr
   assert.ok(h.zoom.scale > 1.5);
   // Lift one finger -> still 1 touch remaining
   h.dispatchTouch('touchend', [[110, 400]]);
-  assert.equal(h.touch.isGestureActive(), true);
+  assert.equal(h.touch.isActive(), true);
   // Remaining finger moves -> ignored (touches.length !== g.count)
   const scaleBefore = h.zoom.scale;
   h.dispatchTouch('touchmove', [[180, 450]]);
   assert.equal(h.zoom.scale, scaleBefore);
   // Lift last finger -> ends pinch cleanly without clicking
   h.dispatchTouch('touchend', []);
-  assert.equal(h.touch.isGestureActive(), false);
+  assert.equal(h.touch.isActive(), false);
   assert.equal(h.pointerEvents.some((e) => e.action === 'down'), false);
   assert.equal(h.state.buttons, 0);
 
@@ -519,7 +520,7 @@ test('createDesktopViewport handles fit vs actual pixel scaling and scroll offse
   let hostScale = 2;
 
   const view = createDesktopViewport(stage, video, extent, () => hostScale);
-  assert.equal(stageClasses.contains('desktop-view'), true);
+  assert.equal(stageClasses.contains('desk-mode'), true);
   assert.equal(extent.hidden, false);
   assert.equal(view.viewMode, 'fit');
 
@@ -532,7 +533,7 @@ test('createDesktopViewport handles fit vs actual pixel scaling and scroll offse
   // Switch to actual mode with hostScale=2 -> 1920 x 1080
   view.setViewMode('actual');
   assert.equal(view.viewMode, 'actual');
-  assert.equal(stageClasses.contains('actual-size'), true);
+  assert.equal(stageClasses.contains('native-scale'), true);
   assert.deepEqual(scrolledTo, [0, 0]);
   assert.equal(view.frame.width, 1920);
   assert.equal(view.frame.height, 1080);
@@ -562,6 +563,6 @@ test('createDesktopViewport handles fit vs actual pixel scaling and scroll offse
   video.videoWidth = 1920;
   video.videoHeight = 1080;
   view.setViewMode('fit');
-  assert.equal(stageClasses.contains('actual-size'), false);
+  assert.equal(stageClasses.contains('native-scale'), false);
   assert.ok(Math.abs(view.frame.width - 1000) < 1e-6);
 });

@@ -8,12 +8,12 @@ fn main() {
     if args.iter().any(|a| a == "--daemon") {
         polter_input::run_daemon();
     }
-    if cli::should_handle(&args) {
+    if cli::is_command(&args) {
         let code = cli::Cli::live().run(&args);
         std::process::exit(code);
     }
     if args.len() == 1 {
-        cli::activate_existing_if_running();
+        cli::raise_running_copy();
     }
     polter_app::app::run(args);
 }

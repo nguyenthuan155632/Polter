@@ -1,6 +1,6 @@
 //! Crypto helper tests: RFC 2202 / RFC 4231 HMAC vectors, random bytes, zeroize.
 
-use polter_srtp::{hmac_sha1, hmac_sha256, random_bytes, zeroize};
+use polter_srtp::{mac_sha1, mac_sha256, random_bytes, zeroize};
 
 fn hex(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -11,17 +11,17 @@ fn hex(s: &str) -> Vec<u8> {
 
 #[test]
 fn hmac_sha1_rfc2202() {
-    let out = hmac_sha1(&[0x0b; 20], b"Hi There").unwrap();
+    let out = mac_sha1(&[0x0b; 20], b"Hi There").unwrap();
     assert_eq!(
         &out[..],
         &hex("b617318655057264e28bc0b6fb378c8ef146be00")[..]
     );
-    let out = hmac_sha1(b"Jefe", b"what do ya want for nothing?").unwrap();
+    let out = mac_sha1(b"Jefe", b"what do ya want for nothing?").unwrap();
     assert_eq!(
         &out[..],
         &hex("effcdf6ae5eb2fa2d27416d5f184df9c259a7c79")[..]
     );
-    let out = hmac_sha1(
+    let out = mac_sha1(
         &[0xaa; 80],
         b"Test Using Larger Than Block-Size Key - Hash Key First",
     )
@@ -30,7 +30,7 @@ fn hmac_sha1_rfc2202() {
         &out[..],
         &hex("aa4ae5e15272d00e95705637ce8a3b55ed402112")[..]
     );
-    let out = hmac_sha1(b"", b"").unwrap();
+    let out = mac_sha1(b"", b"").unwrap();
     assert_eq!(
         &out[..],
         &hex("fbdb1d1b18aa6c08324b7d64b71fb76370690e1d")[..]
@@ -39,17 +39,17 @@ fn hmac_sha1_rfc2202() {
 
 #[test]
 fn hmac_sha256_rfc4231() {
-    let out = hmac_sha256(&[0x0b; 20], b"Hi There").unwrap();
+    let out = mac_sha256(&[0x0b; 20], b"Hi There").unwrap();
     assert_eq!(
         &out[..],
         &hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")[..]
     );
-    let out = hmac_sha256(b"Jefe", b"what do ya want for nothing?").unwrap();
+    let out = mac_sha256(b"Jefe", b"what do ya want for nothing?").unwrap();
     assert_eq!(
         &out[..],
         &hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")[..]
     );
-    let out = hmac_sha256(
+    let out = mac_sha256(
         &[0xaa; 131],
         b"Test Using Larger Than Block-Size Key - Hash Key First",
     )

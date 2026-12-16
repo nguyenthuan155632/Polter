@@ -1,26 +1,35 @@
-// Local keyboard, mouse, wheel, gesture and paste handling for the remote stage.
-//
-// Events become protocol messages ({ type: 'pointer' | 'key' | 'wheel' | 'magnify' | 'sas' ... })
-// handed to `deliver`. Messages are queued so that a paste waits for the clipboard to reach
-// the host before Cmd/Ctrl+V is sent, and consecutive moves are merged while the queue waits.
-import { onReliableChannelClosed } from './channel-sender.js';
+// Input for the remote stage: wires the browser's mouse, wheel, keyboard, gesture and paste
+// events to the pieces that turn them into protocol messages, and exposes the controller
+// that the touch controls, popovers and session code drive.
+import { onOrderedChannelClosed } from './channel-sender.js';
 import { readPastePayload } from './clipboard-capture.js';
-import { BUTTON_BITS, CAPS_LOCK_FLAG, MODIFIER_BITS, clampUnit, eventModifierFlags } from './keycodes.js';
-import { attachTouchInput } from './touch-gestures.js';
+import { InputQueue, PasteWait } from './command-queue.js';
+import { KeyLedger } from './key-ledger.js';
+import { BUTTON_MASKS, CONTROL, META, MODIFIER_MASKS, eventModifierFlags, isClipboardChord } from './keycodes.js';
+import { MagnifyRelay } from './magnify.js';
+import { RemotePointer } from './remote-pointer.js';
+import { attachTextSink } from './soft-keyboard.js';
+import { attachTouchGestures } from './touch-gestures.js';
+import { SyntheticPointer } from './touch-pointer.js';
 
-/** Clicks closer together than this (ms) and 5 px count as a multi-click. */
-const MULTI_CLICK_MS = 480;
-/** How long a Cmd/Ctrl+V waits for the browser's paste event. */
+/** How long a paste shortcut waits for the browser's paste event. */
 const PASTE_EVENT_WAIT_MS = 80;
+/** Wheel deltaMode 1 counts lines; one line is taken as this many pixels. */
+const WHEEL_LINE_PX = 16;
+
+// Back and forward mouse buttons, which browsers would otherwise use for history navigation.
+const isNavigationButton = (button) => button === 3 || button === 4;
+const isCopyOrCut = (code) => code === 'KeyC' || code === 'KeyX';
 
 /**
- * Installs the input handlers and returns the controller used by the touch controls,
- * popovers and session code.
+ * Installs the input handlers on the stage and returns the input controller.
  *
- * Options: stage element, viewport (touch or desktop view), touchUi flag, pointerEl (synthetic
- * pointer), textSink (hidden textarea), deliver(message) -> false when not sent, dropPending(),
- * touchMode() -> 'trackpad' | 'direct', getHost(), beforePaste(payloadPromise) -> allow paste,
- * onRemoteCopy() for Cmd/Ctrl+C and X.
+ * Options: `stage` element; `viewport` (touch or desktop view); `touchUi` flag; `pointerEl`
+ * (the drawn pointer of trackpad mode); `textSink` (hidden textarea behind the on-screen
+ * keyboard); `deliver(message)`, answering false when the message was not sent;
+ * `dropPending()`; `touchMode()` giving 'trackpad' or 'direct'; `getHost()`;
+ * `beforePaste(payloadPromise)`, answering whether the paste may go ahead; `onRemoteCopy()`,
+ * run for copy and cut shortcuts.
  */
 export function createInputController({
   stage,
@@ -35,561 +44,263 @@ export function createInputController({
   beforePaste,
   onRemoteCopy,
 }) {
-  const transmitRaw = deliver;
-  let buttonsOnWire = 0;
-
-  // Sends immediately and tracks which buttons the host believes are down.
-  function transmitNow(message) {
-    const ok = transmitRaw(message);
-    if (message?.type === 'pointer') {
-      if (ok === false) {
-        if (message.action === 'down' || message.action === 'up') buttonsOnWire = 0;
-      } else if (message.action === 'down') {
-        buttonsOnWire |= BUTTON_BITS[message.button] || 0;
-      } else if (message.action === 'up') {
-        buttonsOnWire &= ~(BUTTON_BITS[message.button] || 0);
-      }
-    }
-    return ok;
-  }
-
-  let pending = null;
-  let generation = 0;
-  let mergeableMove = null;
-
-  // Runs a command now, or after the commands already waiting. Commands queued before a
-  // releaseAll() are skipped.
-  function queueInput(command) {
-    if (!pending) {
-      const result = command();
-      if (!result?.then) return result;
-      pending = result;
-    } else {
-      const queuedIn = generation;
-      pending = pending.then(() => {
-        if (queuedIn === generation) return command();
-      });
-    }
-    const tail = pending;
-    tail.finally(() => {
-      if (pending === tail) pending = null;
-    });
-  }
-
-  const send = (message) => {
-    if (pending && message.type === 'pointer' && message.action === 'move') {
-      if (
-        mergeableMove &&
-        mergeableMove.message.buttons === message.buttons &&
-        mergeableMove.message.modifiers === message.modifiers
-      ) {
-        mergeableMove.message = message;
-      } else {
-        const slot = { message };
-        mergeableMove = slot;
-        queueInput(() => {
-          if (mergeableMove === slot) mergeableMove = null;
-          transmitNow(slot.message);
-        });
-      }
-      return;
-    }
-    mergeableMove = null;
-    queueInput(() => transmitNow(message));
+  // Every message leaves through here, so the pointer can follow the host's button state.
+  const transmit = (message) => {
+    const outcome = deliver(message);
+    if (message?.type === 'pointer') pointer.noteOutcome(message, outcome);
+    return outcome;
   };
+  const queue = new InputQueue(transmit);
+  const keys = new KeyLedger(queue, transmit);
+  const post = (message) => queue.post(message);
+  const pointer = new RemotePointer(viewport, post, () => cursor.draw());
+  const magnify = new MagnifyRelay(post);
+  const pasteWait = new PasteWait(PASTE_EVENT_WAIT_MS);
+  const cursor = new SyntheticPointer({ viewport, touchUi, pointerEl, touchMode, pointer });
+  const gestures = attachTouchGestures({ stage, viewport, touchUi, textSink, touchMode, pointer, cursor, keys, queue });
+  const typing = attachTextSink({ stage, textSink, keys, queue, beforePaste, onRemoteCopy });
 
-  // Queues a paste: waits for earlier input and the paste payload, lets beforePaste push the
-  // local clipboard to the host, then runs `command` (or `onCancel` when the sync declined).
-  function queuePaste(command, payloadPromise, onCancel) {
-    const queuedIn = generation;
-    const previous = pending;
-    const ready = (async () => {
-      if (previous) await previous;
-      const payload = payloadPromise ? await payloadPromise : undefined;
-      if (queuedIn !== generation) return { cancelled: true };
-      return payload;
-    })();
-    let synced;
-    try {
-      synced = Promise.resolve(beforePaste(ready)).catch(() => false);
-    } catch {
-      synced = Promise.resolve(false);
-    }
-    queueInput(async () => {
-      await ready;
-      let proceed;
-      try {
-        proceed = await synced;
-      } catch {
-        proceed = false;
-      }
-      if (queuedIn === generation && proceed !== false) command();
-      else if (queuedIn === generation) onCancel?.();
-    });
-  }
+  const isOnStage = (node) => node === stage || stage.contains(node);
+  const wheelMessage = (at, dx, dy, modifiers) => ({ type: 'wheel', x: at.x, y: at.y, dx, dy, modifiers });
 
-  let waitingPaste = null;
-  function abandonWaitingPaste() {
-    if (!waitingPaste) return;
-    const entry = waitingPaste;
-    waitingPaste = null;
-    clearTimeout(entry.timer);
-    entry.resolve(undefined);
-  }
+  // ----- mouse. The browser counts multi-clicks; a drag carries on beyond the picture.
 
-  const state = {
-    pos: { x: 0.5, y: 0.5 },
-    buttons: 0,
-    sticky: new Set(),
-  };
-  const { sticky } = state;
-  let lastClick = { button: -1, count: 0 };
-  const physicallyHeld = new Set();
-  const keysOnWire = new Set();
-  const stickyReleasesOwed = new Map();
-  let onStickyChange = null;
-
-  function wireModifierMask() {
-    let mask = 0;
-    for (const code of keysOnWire) mask |= MODIFIER_BITS[code] || 0;
-    return mask;
-  }
-
-  // Sends a key message now. The modifier byte reflects the modifier keys the host holds;
-  // for a non-modifier key the event's own modifier flags are added.
-  function writeKeyEvent(action, code, flags = 0, repeat = false) {
-    if (!code || code === 'Unidentified') return false;
-    const bit = MODIFIER_BITS[code] || 0;
-    const capsLock = flags & CAPS_LOCK_FLAG;
-    if (action === 'up') {
-      if (!keysOnWire.has(code)) return false;
-      keysOnWire.delete(code);
-      const modifiers = wireModifierMask() | capsLock;
-      const ok = transmitNow({ type: 'key', action: 'up', code, modifiers, repeat: false });
-      if (ok === false) {
-        keysOnWire.clear();
-        return false;
-      }
-      return true;
-    }
-    const modifiers = (bit ? (wireModifierMask() | bit) : (wireModifierMask() | (flags & 0x0f))) | capsLock;
-    const ok = transmitNow({ type: 'key', action: 'down', code, modifiers, repeat: Boolean(repeat) });
-    if (ok === false) {
-      keysOnWire.clear();
-      return false;
-    }
-    keysOnWire.add(code);
-    return true;
-  }
-
-  // Event modifier flags plus the sticky modifiers toggled from the key strip.
-  function modifierFlags(event) {
-    let flags = eventModifierFlags(event);
-    for (const code of sticky) flags |= MODIFIER_BITS[code];
-    return flags;
-  }
-
-  function queueKey(action, code, flags = 0, repeat = false) {
-    mergeableMove = null;
-    queueInput(() => writeKeyEvent(action, code, flags, repeat));
-  }
-
-  // Clears the sticky modifiers and remembers that their key-up is still owed to the host.
-  function takeStickyModifiers() {
-    if (!sticky.size) return [];
-    const codes = [...sticky];
-    sticky.clear();
-    for (const code of codes) stickyReleasesOwed.set(code, (stickyReleasesOwed.get(code) || 0) + 1);
-    onStickyChange?.();
-    return codes;
-  }
-
-  // Sends the owed key-ups for taken sticky modifiers that are not physically held.
-  function releaseTakenModifiers(codes, emit) {
-    const release = [];
-    for (const code of codes) {
-      const owed = stickyReleasesOwed.get(code) || 0;
-      if (!owed) continue;
-      if (owed === 1) stickyReleasesOwed.delete(code);
-      else stickyReleasesOwed.set(code, owed - 1);
-      if (!physicallyHeld.has(code)) release.push(code);
-    }
-    for (const code of release) {
-      emit('up', code, 0);
-    }
-  }
-
-  function releaseStickyModifiers() {
-    const codes = takeStickyModifiers();
-    if (!codes.length) return;
-    releaseTakenModifiers(codes, (action, code, flags) => queueKey(action, code, flags));
-  }
-
-  function tapKey(code) {
-    queueKey('down', code, 0);
-    queueKey('up', code, 0);
-    if (sticky.size && !MODIFIER_BITS[code]) releaseStickyModifiers();
-  }
-
-  function toggleModifier(code) {
-    if (!MODIFIER_BITS[code]) return;
-    if (sticky.has(code)) {
-      sticky.delete(code);
-      if (!physicallyHeld.has(code)) queueKey('up', code, 0);
-    } else {
-      sticky.add(code);
-      queueKey('down', code, 0);
-    }
-    onStickyChange?.();
-  }
-
-  // Maps a client point to 0..1 remote coordinates; null outside the frame unless `clamp`.
-  function locate(clientX, clientY, clamp = false) {
-    const frame = viewport.frame;
-    if (!frame) return null;
-    const view = viewport.viewport;
-    if (!clamp && (clientX < view.left || clientX >= view.left + view.width ||
-                   clientY < view.top || clientY >= view.top + view.height)) return null;
-    const x = (clientX - frame.left) / frame.width;
-    const y = (clientY - frame.top) / frame.height;
-    if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
-    return { x: clampUnit(x), y: clampUnit(y) };
-  }
-
-  function emitPointer(action, button, flags = 0, detail = 0) {
-    if (action === 'down') {
-      const now = performance.now();
-      const frame = viewport.frame;
-      const sameSpot =
-        frame &&
-        Math.abs(lastClick.x - state.pos.x) * frame.width < 5 &&
-        Math.abs(lastClick.y - state.pos.y) * frame.height < 5;
-      const count =
-        detail ||
-        (lastClick.button === button && now - lastClick.at < MULTI_CLICK_MS && sameSpot
-          ? Math.min(3, lastClick.count + 1)
-          : 1);
-      lastClick = { ...state.pos, button, count, at: now };
-      state.buttons |= BUTTON_BITS[button];
-    } else if (action === 'up') {
-      state.buttons &= ~BUTTON_BITS[button];
-    }
-    send({
-      type: 'pointer',
-      action,
-      ...state.pos,
-      button,
-      buttons: state.buttons,
-      clickCount: detail || lastClick.count || 1,
-      modifiers: flags,
-    });
-    touch.renderPointer();
-  }
-
-  // Mouse: the browser supplies the multi-click count; a drag keeps going past the video edges.
   stage.addEventListener('mousedown', (event) => {
-    if (event.button === 3 || event.button === 4) event.preventDefault();
-    const point = locate(event.clientX, event.clientY);
-    if (!point || !BUTTON_BITS[event.button]) return;
+    const { button } = event;
+    if (isNavigationButton(button)) event.preventDefault();
+    const at = pointer.locate(event.clientX, event.clientY);
+    if (!at || !BUTTON_MASKS[button]) return;
     event.preventDefault();
     stage.focus({ preventScroll: true });
-    state.pos = point;
-    emitPointer('down', event.button, modifierFlags(event), event.detail);
+    pointer.pos = at;
+    pointer.emit('down', button, keys.flagsWith(event), event.detail);
   });
+
   window.addEventListener('mousemove', (event) => {
-    touch.avoidBadge(event.clientX, event.clientY);
-    if (!state.buttons && !stage.contains(event.target)) return;
-    const point = locate(event.clientX, event.clientY, Boolean(state.buttons));
-    if (!point) return;
-    state.pos = point;
-    emitPointer('move', 0, modifierFlags(event));
+    const { clientX, clientY } = event;
+    cursor.avoidBadge(clientX, clientY);
+    const dragging = pointer.buttons !== 0;
+    if (!dragging && !stage.contains(event.target)) return;
+    const at = pointer.locate(clientX, clientY, dragging);
+    if (!at) return;
+    pointer.pos = at;
+    pointer.emit('move', 0, keys.flagsWith(event));
   });
-  document.addEventListener('mouseleave', () => touch.clearBadgeAvoidance());
+
   window.addEventListener('mouseup', (event) => {
-    const bit = BUTTON_BITS[event.button];
-    if (!bit || !(state.buttons & bit)) {
-      if ((event.button === 3 || event.button === 4) && (event.target === stage || stage.contains(event.target))) {
-        event.preventDefault();
-      }
+    const { button } = event;
+    if (!(pointer.buttons & BUTTON_MASKS[button])) {
+      if (isNavigationButton(button) && isOnStage(event.target)) event.preventDefault();
       return;
     }
     event.preventDefault();
-    state.pos = locate(event.clientX, event.clientY, true) || state.pos;
-    emitPointer('up', event.button, modifierFlags(event), event.detail);
+    const at = pointer.locate(event.clientX, event.clientY, true);
+    if (at) pointer.pos = at;
+    pointer.emit('up', button, keys.flagsWith(event), event.detail);
   });
-  stage.addEventListener('auxclick', (event) => {
-    if (event.button === 3 || event.button === 4) event.preventDefault();
-  });
+
+  document.addEventListener('mouseleave', () => cursor.clearBadgeAvoidance());
   stage.addEventListener('contextmenu', (event) => event.preventDefault());
+  stage.addEventListener('auxclick', (event) => {
+    if (isNavigationButton(event.button)) event.preventDefault();
+  });
 
-  // Magnify gestures (Safari gesture events, Ctrl+wheel pinch) are forwarded as
-  // begin / change / end messages with incremental amounts.
-  let pinchPoint;
-  let pinchTimer;
-  function updatePinch(point, amount) {
-    if (!pinchPoint) send({ type: 'magnify', phase: 'begin', ...point, amount: 0 });
-    pinchPoint = point;
-    if (amount && Number.isFinite(amount)) send({ type: 'magnify', phase: 'change', ...point, amount });
-  }
-  function endPinch() {
-    if (pinchPoint) send({ type: 'magnify', phase: 'end', ...pinchPoint, amount: 0 });
-    pinchPoint = null;
-    clearTimeout(pinchTimer);
-  }
+  // ----- magnify and wheel
 
-  let gestureScale = 1;
   stage.addEventListener('gesturestart', (event) => {
     event.preventDefault();
-    if (touch.isGestureActive()) return;
-    const point = locate(event.clientX, event.clientY);
-    if (!point) return;
-    gestureScale = 1;
-    updatePinch(point, 0);
+    if (gestures.isActive()) return;
+    const at = pointer.locate(event.clientX, event.clientY);
+    if (at) magnify.gestureBegan(at);
   });
   stage.addEventListener('gesturechange', (event) => {
     event.preventDefault();
-    if (touch.isGestureActive() || !pinchPoint) return;
-    updatePinch(locate(event.clientX, event.clientY, true) || pinchPoint, event.scale / gestureScale - 1);
-    gestureScale = event.scale;
+    if (!magnify.active || gestures.isActive()) return;
+    magnify.gestureScaled(pointer.locate(event.clientX, event.clientY, true), event.scale);
   });
   stage.addEventListener('gestureend', (event) => {
     event.preventDefault();
-    if (!pinchPoint) return;
-    endPinch();
+    magnify.end();
   });
 
-  stage.addEventListener(
-    'wheel',
-    (event) => {
-      if (event.defaultPrevented) return;
-      if (event.ctrlKey) event.preventDefault();
-      const point = locate(event.clientX, event.clientY);
-      if (!point) return;
+  function wheelUnitPx(deltaMode) {
+    if (deltaMode === 1) return WHEEL_LINE_PX;
+    return deltaMode === 2 ? stage.clientHeight : 1;
+  }
+
+  function onWheel(event) {
+    if (event.defaultPrevented) return;
+    const pinching = event.ctrlKey;
+    if (pinching) event.preventDefault();
+    const at = pointer.locate(event.clientX, event.clientY);
+    if (!at) return;
+    event.preventDefault();
+    const unit = wheelUnitPx(event.deltaMode);
+    if (pinching) magnify.wheelPinched(at, event.deltaY * unit);
+    else post(wheelMessage(at, event.deltaX * unit, event.deltaY * unit, keys.flagsWith(event)));
+  }
+  stage.addEventListener('wheel', onWheel, { passive: false });
+
+  // ----- hardware keyboard
+
+  // Ctrl+Alt+End and Ctrl+Alt+Del stand for the secure attention sequence of a Windows host.
+  function isSecureAttentionChord(event) {
+    if (event.code !== 'End' && event.code !== 'Delete') return false;
+    if (!event.ctrlKey || !event.altKey || event.metaKey) return false;
+    return getHost?.()?.platform === 'windows';
+  }
+
+  // The key-down of a paste shortcut is held back until the browser's paste event has handed
+  // over the local clipboard and it has been synced to the host.
+  function pasteFromHardware(flags) {
+    keys.noteHardware('KeyV', true);
+    queue.runAfterSync(
+      beforePaste,
+      () => keys.write('down', 'KeyV', flags, false),
+      pasteWait.begin(),
+      () => keys.forgetHardware('KeyV'),
+    );
+  }
+
+  function onKey(event) {
+    const { code } = event;
+    if (!code || code === 'Unidentified') return;
+    const down = event.type === 'keydown';
+    const firstPress = down && !event.repeat;
+    if (down && isSecureAttentionChord(event)) {
       event.preventDefault();
-      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? stage.clientHeight : 1;
-      if (event.ctrlKey) {
-        const rawExponent = (-event.deltaY * unit) / 100;
-        const exponent = Number.isFinite(rawExponent) ? Math.max(-4, Math.min(4, rawExponent)) : 0;
-        updatePinch(point, Math.expm1(exponent));
-        clearTimeout(pinchTimer);
-        pinchTimer = setTimeout(endPinch, 120);
+      if (firstPress) sendSecureAttention();
+      return;
+    }
+    const flags = eventModifierFlags(event);
+    if (firstPress && isClipboardChord(flags)) {
+      if (beforePaste && code === 'KeyV') {
+        // Not prevented: the browser must go on to fire the paste event.
+        pasteFromHardware(flags);
         return;
       }
-      send({
-        type: 'wheel',
-        ...point,
-        dx: event.deltaX * unit,
-        dy: event.deltaY * unit,
-        modifiers: modifierFlags(event),
-      });
-    },
-    { passive: false },
-  );
-
-  const isClipboardChord = (event) => ((event.metaKey && !event.shiftKey) || event.ctrlKey) && !event.altKey;
-
-  function onHardwareKey(event) {
-    if (!event.code || event.code === 'Unidentified') return;
-    const down = event.type === 'keydown';
-    // Ctrl+Alt+End and Ctrl+Alt+Del on a Windows host send the secure attention sequence.
-    if (down && getHost?.()?.platform === 'windows' &&
-        event.ctrlKey && event.altKey && !event.metaKey &&
-        (event.code === 'End' || event.code === 'Delete')) {
-      event.preventDefault();
-      if (!event.repeat) sendSecureAttention();
-      return;
-    }
-    // Cmd/Ctrl+V: let the browser's paste event deliver the local clipboard first.
-    if (down && !event.repeat && beforePaste && event.code === 'KeyV' && isClipboardChord(event)) {
-      const flags = eventModifierFlags(event);
-      physicallyHeld.add(event.code);
-      abandonWaitingPaste();
-      let resolvePayload;
-      const payload = new Promise((resolve) => {
-        resolvePayload = resolve;
-      });
-      const entry = {
-        resolve(value) {
-          if (waitingPaste === entry) waitingPaste = null;
-          clearTimeout(entry.timer);
-          resolvePayload(value);
-        },
-        timer: setTimeout(() => entry.resolve(undefined), PASTE_EVENT_WAIT_MS),
-      };
-      waitingPaste = entry;
-      queuePaste(
-        () => writeKeyEvent('down', 'KeyV', flags, false),
-        payload,
-        () => {
-          physicallyHeld.delete('KeyV');
-        },
-      );
-      return;
-    }
-    if (down && !event.repeat && onRemoteCopy &&
-        (event.code === 'KeyC' || event.code === 'KeyX') && isClipboardChord(event)) {
-      queueInput(() => onRemoteCopy());
+      if (onRemoteCopy && isCopyOrCut(code)) queue.run(() => onRemoteCopy());
     }
     event.preventDefault();
-    if (down) {
-      physicallyHeld.add(event.code);
-    } else {
-      physicallyHeld.delete(event.code);
-      if (sticky.delete(event.code)) onStickyChange?.();
-    }
-    queueKey(down ? 'down' : 'up', event.code, eventModifierFlags(event), event.repeat);
+    keys.noteHardware(code, down);
+    keys.enqueue(down ? 'down' : 'up', code, flags, event.repeat);
   }
-  stage.addEventListener('keydown', onHardwareKey);
-  stage.addEventListener('keyup', onHardwareKey);
+  stage.addEventListener('keydown', onKey);
+  stage.addEventListener('keyup', onKey);
+
   window.addEventListener('paste', (event) => {
-    if (!beforePaste || !waitingPaste) return;
-    if (document.activeElement !== stage && !stage.contains(document.activeElement)) return;
+    if (!beforePaste || !pasteWait.pending || !isOnStage(document.activeElement)) return;
     event.preventDefault();
-    waitingPaste.resolve(readPastePayload(event.clipboardData));
+    pasteWait.settle(readPastePayload(event.clipboardData));
   });
 
-  const touch = attachTouchInput({
-    stage,
-    viewport,
-    touchUi,
-    pointerEl,
-    textSink,
-    touchMode,
-    state,
-    modifierFlags,
-    locate,
-    emitPointer,
-    deliver: send,
-    transmitNow,
-    writeKeyEvent,
-    queueInput,
-    queuePaste,
-    tapKey,
-    releaseStickyModifiers,
-    takeStickyModifiers,
-    releaseTakenModifiers,
-    beforePaste,
-    onRemoteCopy,
-  });
+  // ----- release and reset
 
-  // Forgets every queued command and modifier; `sendReleases` sends key-ups and button-ups
-  // for whatever the host still holds.
-  function resetInputState(sendReleases) {
+  // Drops everything queued and every key, button and gesture in progress. With `tellHost`
+  // the host is sent a release for each key and button it still holds.
+  function reset(tellHost) {
     dropPending?.();
-    transmitRaw.cancelPending?.();
-    touch.cancelTextInput();
-    generation++;
-    abandonWaitingPaste();
-    pending = null;
-    mergeableMove = null;
-    endPinch();
-    const hadSticky = sticky.size > 0;
-    if (sendReleases) {
-      for (const code of [...keysOnWire]) writeKeyEvent('up', code, 0);
-    }
-    physicallyHeld.clear();
-    keysOnWire.clear();
-    sticky.clear();
-    stickyReleasesOwed.clear();
-    if (hadSticky) onStickyChange?.();
-    if (sendReleases) {
-      const heldButtons = buttonsOnWire | state.buttons;
-      for (let button = 0; button < BUTTON_BITS.length; button++) {
-        if (heldButtons & BUTTON_BITS[button]) emitPointer('up', button);
-      }
-    }
-    state.buttons = 0;
-    buttonsOnWire = 0;
-    touch.cancelGesture();
+    deliver.cancelPending?.();
+    typing.cancel();
+    queue.clear();
+    pasteWait.settle(undefined);
+    magnify.end();
+    keys.reset(tellHost);
+    pointer.releaseButtons(tellHost);
+    gestures.cancel();
   }
 
-  function releaseAll() {
-    resetInputState(true);
-  }
+  const releaseEverything = () => reset(true);
 
   function sendSecureAttention() {
-    releaseAll();
-    return transmitNow({ type: 'sas' });
+    releaseEverything();
+    return transmit({ type: 'sas' });
   }
 
-  onReliableChannelClosed(() => resetInputState(false));
-  // Nothing stays pressed on the host when this page loses focus or is hidden.
-  window.addEventListener('blur', () => releaseAll({ cancelPaste: true }));
-  stage.addEventListener('blur', () => releaseAll({ cancelPaste: true }));
+  onOrderedChannelClosed(() => reset(false));
+  // Nothing may stay pressed on the host once this page is out of focus or out of sight.
+  window.addEventListener('blur', releaseEverything);
+  stage.addEventListener('blur', releaseEverything);
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) releaseAll({ cancelPaste: true });
+    if (document.hidden) releaseEverything();
   });
 
+  // ----- controller
+
+  const hasPicture = () => Boolean(viewport.frame);
+  const emitWithSticky = (action, button) => pointer.emit(action, button, keys.flagsWith());
+  const settle = (taken) => keys.settleTaken(taken, (action, code) => keys.write(action, code));
+
+  // Types modifier+key as one shortcut. A modifier the host already holds is left alone.
+  function typeCombo(modifierCode, keyCode, taken) {
+    const ownModifier = !keys.isOnWire(modifierCode);
+    if (ownModifier) keys.write('down', modifierCode);
+    keys.write('down', keyCode);
+    keys.write('up', keyCode);
+    if (ownModifier) keys.write('up', modifierCode);
+    settle(taken);
+  }
+
   return {
-    releaseAll,
+    releaseAll: releaseEverything,
     sendSecureAttention,
-    openTextInput: touch.openTextInput,
-    closeTextInput: touch.closeTextInput,
-    isTextInputOpen: touch.isTextInputOpen,
-    /** Client Y of the remote pointer, used to keep it visible above the soft keyboard. */
-    pointerClientY() {
-      const { frame } = viewport;
-      return frame ? frame.top + state.pos.y * frame.height : null;
-    },
-    tapKey,
-    /** Presses modCode+keyCode (e.g. MetaLeft+KeyC), consuming the sticky modifiers. */
+    openTextInput: typing.open,
+    closeTextInput: typing.close,
+    isTextInputOpen: typing.isOpen,
+    /** Client Y of the remote pointer, used to keep it visible above the on-screen keyboard. */
+    pointerClientY: () => pointer.clientY(),
+    tapKey: (code) => keys.tap(code),
+    /**
+     * Presses modCode+keyCode (for example MetaLeft+KeyC) and uses up the sticky modifiers.
+     * Paste waits for the clipboard sync; copy and cut announce themselves to onRemoteCopy.
+     */
     pressCombo(modCode, keyCode) {
-      const bit = MODIFIER_BITS[modCode] || 0;
-      const taken = takeStickyModifiers();
-      const combo = () => {
-        const pressModifier = !keysOnWire.has(modCode);
-        if (pressModifier) writeKeyEvent('down', modCode, 0);
-        writeKeyEvent('down', keyCode, 0);
-        writeKeyEvent('up', keyCode, 0);
-        if (pressModifier) writeKeyEvent('up', modCode, 0);
-        if (taken.length) releaseTakenModifiers(taken, writeKeyEvent);
-      };
-      if (beforePaste && keyCode === 'KeyV' && (bit === 2 || bit === 8)) {
-        queuePaste(combo, undefined, () => {
-          if (taken.length) releaseTakenModifiers(taken, writeKeyEvent);
-        });
-      } else if (onRemoteCopy && (keyCode === 'KeyC' || keyCode === 'KeyX') && (bit === 2 || bit === 8)) {
-        queueInput(() => {
+      const modifier = MODIFIER_MASKS[modCode];
+      const clipboardChord = modifier === CONTROL || modifier === META;
+      const taken = keys.takeSticky();
+      const combo = () => typeCombo(modCode, keyCode, taken);
+      if (clipboardChord && beforePaste && keyCode === 'KeyV') {
+        queue.runAfterSync(beforePaste, combo, undefined, () => settle(taken));
+      } else if (clipboardChord && onRemoteCopy && isCopyOrCut(keyCode)) {
+        queue.run(() => {
           onRemoteCopy();
           combo();
         });
       } else {
-        queueInput(combo);
+        queue.run(combo);
       }
     },
-    toggleModifier,
-    releaseStickyModifiers,
-    hasStickyModifier: (code) => sticky.has(code),
+    toggleModifier: (code) => keys.toggle(code),
+    releaseStickyModifiers: () => keys.releaseSticky(),
+    hasStickyModifier: (code) => keys.sticky.has(code),
     set onStickyChange(listener) {
-      onStickyChange = listener;
+      keys.onStickyChange = listener;
     },
     showPointer() {
-      if (viewport.frame) {
-        touch.movePointerBy(0, 0);
-        emitPointer('move', 0, modifierFlags());
-      } else {
-        touch.renderPointer();
+      if (!hasPicture()) {
+        cursor.draw();
+        return;
       }
+      cursor.nudge(0, 0);
+      emitWithSticky('move', 0);
     },
-    syncPointer() {
-      touch.renderPointer();
-    },
+    syncPointer: () => cursor.draw(),
     padButtonDown(button) {
-      if (!viewport.frame || !BUTTON_BITS[button]) return;
-      touch.movePointerBy(0, 0);
-      if (!(state.buttons & BUTTON_BITS[button])) emitPointer('down', button, modifierFlags());
+      const mask = BUTTON_MASKS[button];
+      if (!mask || !hasPicture()) return;
+      cursor.nudge(0, 0);
+      if (!(pointer.buttons & mask)) emitWithSticky('down', button);
     },
     padButtonUp(button) {
-      if (state.buttons & BUTTON_BITS[button]) emitPointer('up', button, modifierFlags());
+      if (pointer.buttons & BUTTON_MASKS[button]) emitWithSticky('up', button);
     },
     padDrag(dx, dy) {
-      if (!viewport.frame) return;
-      touch.movePointerBy(dx, dy);
-      emitPointer('move', 0, modifierFlags());
+      if (!hasPicture()) return;
+      cursor.nudge(dx, dy);
+      emitWithSticky('move', 0);
     },
     scroll(dx, dy) {
-      if (!viewport.frame) return;
-      send({ type: 'wheel', ...state.pos, dx, dy, modifiers: modifierFlags() });
+      if (hasPicture()) post(wheelMessage(pointer.pos, dx, dy, keys.flagsWith()));
     },
   };
 }

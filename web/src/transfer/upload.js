@@ -1,73 +1,87 @@
 // File uploads to POST /api/files/upload.
+import { describeHostError } from '../core/host-errors.js';
 import { hostRequest } from '../core/http.js';
-import { describeHostError, t } from '../i18n/translate.js';
+import { t } from '../i18n/translate.js';
 
 /** Groups the files of one drop or paste on the host: 'xfer-<base36 time>-<6 random chars>'. */
 export function newTransferId() {
-  return `xfer-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const stamp = Date.now().toString(36);
+  const salt = Math.random().toString(36).slice(2, 8);
+  return ['xfer', stamp, salt].join('-');
+}
+
+// Request headers of one entry, in the order they are set. Names and paths are URI-encoded.
+function entryHeaders(leaf, { isDir, relPath, transferId, destination, destPath }) {
+  return [
+    ['X-Filename', encodeURIComponent(leaf)],
+    isDir && ['X-Entry-Type', 'directory'],
+    relPath && ['X-Relative-Path', encodeURIComponent(relPath)],
+    transferId && ['X-Transfer-Id', transferId],
+    ['X-Destination', destination],
+    destination === 'folder' && destPath && ['X-Destination-Path', encodeURIComponent(destPath)],
+  ].filter(Boolean);
+}
+
+function parseJson(text) {
+  try {
+    return { parsed: true, value: JSON.parse(text) };
+  } catch {
+    return { parsed: false, value: null };
+  }
+}
+
+// The Error for a non-2xx answer: the host's own description when it sent one.
+function rejection(xhr) {
+  const { value } = parseJson(xhr.responseText);
+  return new Error(value?.error ? describeHostError(value.error, value.code, xhr.status) : t('files.uploadFailed'));
 }
 
 /**
- * Uploads one file, or creates one empty directory (isDir). The body is the raw file.
- * Headers: X-Filename (URI-encoded leaf name), X-Entry-Type: directory for directories,
- * X-Relative-Path (URI-encoded), X-Transfer-Id, X-Destination (downloads | desktop |
- * clipboard | folder) and, for 'folder', X-Destination-Path (URI-encoded).
- * Resolves to the host's { name, path }; rejects with a localized Error (aborted ones carry
- * `aborted: true`).
+ * Uploads one file, or creates one empty directory (isDir); the body is the raw file.
+ * `destination` is downloads | desktop | clipboard | folder, and 'folder' also takes destPath.
+ * onRegister(xhr) receives the request before it is opened, onProgress(loaded, total) its
+ * upload progress. Resolves to the host's { name, path }; rejects with a localized Error
+ * (an aborted upload carries `aborted: true`).
  */
-export function uploadEntry({ file, isDir = false, name = '', relPath, destination, destPath = '', transferId, onProgress, onRegister }) {
+export function sendEntry({ file, isDir = false, name = '', relPath, destination, destPath = '', transferId, onProgress, onRegister }) {
+  const leaf = isDir ? name || 'folder' : file?.name || name || 'file';
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    if (onRegister) onRegister(xhr);
+    onRegister?.(xhr);
     xhr.open('POST', '/api/files/upload');
-    const leafName = isDir ? (name || 'folder') : (file?.name || name || 'file');
-    xhr.setRequestHeader('X-Filename', encodeURIComponent(leafName));
-    if (isDir) xhr.setRequestHeader('X-Entry-Type', 'directory');
-    if (relPath) xhr.setRequestHeader('X-Relative-Path', encodeURIComponent(relPath));
-    if (transferId) xhr.setRequestHeader('X-Transfer-Id', transferId);
-    xhr.setRequestHeader('X-Destination', destination);
-    if (destination === 'folder' && destPath) {
-      xhr.setRequestHeader('X-Destination-Path', encodeURIComponent(destPath));
+    for (const [header, value] of entryHeaders(leaf, { isDir, relPath, transferId, destination, destPath })) {
+      xhr.setRequestHeader(header, value);
     }
-    xhr.upload.onprogress = (event) => {
-      if (onProgress && event.lengthComputable) onProgress(event.loaded, event.total);
+    xhr.upload.onprogress = ({ lengthComputable, loaded, total }) => {
+      if (lengthComputable) onProgress?.(loaded, total);
     };
     xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        try {
-          resolve(JSON.parse(xhr.responseText));
-        } catch {
-          resolve({ name: leafName, path: relPath || leafName });
-        }
-      } else {
-        let message = t('transfer.uploadFailed');
-        try {
-          const parsed = JSON.parse(xhr.responseText);
-          if (parsed?.error) message = describeHostError(parsed.error, parsed.code, xhr.status);
-        } catch {}
-        reject(new Error(message));
-      }
+      const accepted = xhr.status >= 200 && xhr.status <= 299;
+      if (!accepted) return reject(rejection(xhr));
+      const body = parseJson(xhr.responseText);
+      resolve(body.parsed ? body.value : { name: leaf, path: relPath || leaf });
     };
-    xhr.onerror = () => reject(new Error(t('transfer.networkError')));
-    xhr.onabort = () => reject(Object.assign(new Error(t('transfer.cancelled')), { aborted: true }));
+    xhr.onerror = () => reject(new Error(t('files.networkError')));
+    xhr.onabort = () => {
+      const stopped = new Error(t('files.cancelled'));
+      stopped.aborted = true;
+      reject(stopped);
+    };
     xhr.send(isDir ? null : file);
   });
 }
 
+/** Path the host stored an entry under, with the conventional one as a fallback. */
+export const storedPath = (stored, transferId, fallbackName) =>
+  stored?.path || `${transferId}/${stored?.name || fallbackName}`;
+
 /** Uploads pasted files to the clipboard staging area, then puts them on the host clipboard. */
-export async function uploadClipboardFiles(files) {
-  const transferId = newTransferId();
-  const storedPaths = [];
+export async function stagePastedFiles(files) {
+  const batch = newTransferId();
+  const paths = [];
   for (const file of files) {
-    const stored = await uploadEntry({
-      file,
-      relPath: '',
-      destination: 'clipboard',
-      transferId,
-    });
-    storedPaths.push(stored?.path || `${transferId}/${stored?.name || file.name}`);
+    const stored = await sendEntry({ file, relPath: '', destination: 'clipboard', transferId: batch });
+    paths.push(storedPath(stored, batch, file.name));
   }
-  if (storedPaths.length > 0) {
-    await hostRequest('/api/clipboard', 'POST', { files: storedPaths });
-  }
+  if (paths.length > 0) await hostRequest('/api/clipboard', 'POST', { files: paths });
 }

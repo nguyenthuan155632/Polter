@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { attachTextSink } from '../src/input/soft-keyboard.js';
+import { attachTextSink, textChunks } from '../src/input/soft-keyboard.js';
 
 function makeSink() {
   const sink = new EventTarget();
@@ -16,10 +16,13 @@ function setup() {
   const keyboard = attachTextSink({
     stage: { focus() {} },
     textSink,
-    state: { sticky: new Set() },
-    modifierFlags: () => 0,
-    deliver: (message) => sent.push(message.text),
-    tapKey: (code) => sent.push(`<${code}>`),
+    keys: {
+      sticky: new Set(),
+      flagsWith: () => 0,
+      tap: (code) => sent.push(`<${code}>`),
+      releaseSticky() {},
+    },
+    queue: { post: (message) => sent.push(message.text) },
   });
   keyboard.open();
   const type = (value, composing = false) => {
@@ -78,4 +81,22 @@ test('text is held back while a composition is in progress', () => {
     assert.deepEqual(sent, ['là']);
     resolve();
   }, 5));
+});
+
+test('long text is split into messages of at most 1024 code units, never inside a surrogate pair', () => {
+  assert.deepEqual([...textChunks('')], []);
+  assert.deepEqual([...textChunks('abc')], ['abc']);
+  assert.deepEqual([...textChunks('a'.repeat(1024))], ['a'.repeat(1024)]);
+  assert.deepEqual([...textChunks('a'.repeat(1025))], ['a'.repeat(1024), 'a']);
+  // The pair would straddle the limit, so it moves whole into the next message.
+  const straddling = 'a'.repeat(1023) + '😀' + 'b';
+  assert.deepEqual([...textChunks(straddling)], ['a'.repeat(1023), '😀b']);
+  const emoji = '😀'.repeat(1500);
+  const pieces = [...textChunks(emoji)];
+  assert.deepEqual(pieces.map((piece) => piece.length), [1024, 1024, 952]);
+  assert.equal(pieces.join(''), emoji);
+
+  const { sent, type } = setup();
+  type(straddling);
+  assert.deepEqual(sent, ['a'.repeat(1023), '😀b']);
 });

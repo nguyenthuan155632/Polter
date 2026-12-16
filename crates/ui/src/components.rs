@@ -18,12 +18,12 @@ use objc2_foundation::{MainThreadMarker, NSArray, NSObject, NSString};
 use objc2_quartz_core::kCACornerCurveContinuous;
 
 use crate::controls::{
-    cg, with_alpha, CustomDrawView, DrawContent, HubActionControl, IconBadge, ModernButton, Style,
-    ThemedView, Tone, Variant,
+    cg, with_alpha, ActionButton, CanvasView, DrawContent, GlyphBadge, PaintedView, Style,
+    TapControl, Tone, Variant,
 };
-use crate::language::AppLanguage;
-use crate::layout::{self, ACTION_PILL_MIN_WIDTH};
-use crate::model::{DesktopPeer, HubState, WakeFeedback};
+use crate::language::UiLanguage;
+use crate::layout::{self, ROW_BUTTON_MIN_WIDTH};
+use crate::model::{HomeState, Machine, WakeNote};
 use crate::palette;
 
 /// Font weight.
@@ -57,12 +57,12 @@ impl Weight {
 /// Required layout priority.
 pub const REQUIRED: NSLayoutPriority = 1000.0;
 /// Default low layout priority.
-pub const DEFAULT_LOW: NSLayoutPriority = 250.0;
+pub const PRIORITY_LOW: NSLayoutPriority = 250.0;
 /// Default high layout priority.
 pub const DEFAULT_HIGH: NSLayoutPriority = 750.0;
 
 /// Appearance and theme helpers.
-pub mod hub_theme {
+pub mod skin {
     use super::*;
 
     /// Color of success states (mint).
@@ -76,7 +76,7 @@ pub mod hub_theme {
     }
 
     /// True when `appearance` best matches Dark Aqua.
-    pub fn is_dark(appearance: &objc2_app_kit::NSAppearance) -> bool {
+    pub fn uses_dark(appearance: &objc2_app_kit::NSAppearance) -> bool {
         // SAFETY: reading immutable AppKit constants.
         let (dark, aqua) = unsafe {
             (
@@ -92,7 +92,7 @@ pub mod hub_theme {
     }
 
     /// System (or monospaced system) font.
-    pub fn system_font(
+    pub fn plain_font(
         size: f64,
         weight: Weight,
         monospaced: bool,
@@ -134,31 +134,31 @@ pub mod hub_theme {
     }
 
     /// Non-editable label.
-    pub fn make_label(
+    pub fn text_label(
         mtm: MainThreadMarker,
         text: &str,
         size: f64,
         weight: Weight,
         monospaced: bool,
         color: &NSColor,
-        single_line: bool,
+        one_line: bool,
     ) -> Retained<NSTextField> {
         let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
-        label.setFont(Some(&system_font(size, weight, monospaced)));
+        label.setFont(Some(&plain_font(size, weight, monospaced)));
         label.setTextColor(Some(color));
         label.setEditable(false);
         label.setSelectable(false);
         label.setBezeled(false);
         label.setDrawsBackground(false);
         label.setTranslatesAutoresizingMaskIntoConstraints(false);
-        if single_line {
+        if one_line {
             label.setMaximumNumberOfLines(1);
             label.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
             if let Some(cell) = label.cell() {
                 cell.setUsesSingleLineMode(true);
             }
             label.setContentCompressionResistancePriority_forOrientation(
-                DEFAULT_LOW,
+                PRIORITY_LOW,
                 NSLayoutConstraintOrientation::Horizontal,
             );
         } else {
@@ -179,12 +179,12 @@ pub mod hub_theme {
         weight: Weight,
         color: &NSColor,
     ) -> Retained<NSTextField> {
-        make_label(mtm, text, size, weight, false, color, true)
+        text_label(mtm, text, size, weight, false, color, true)
     }
 
     /// SF Symbol image at a point size and weight. `name` may list alternatives separated by
     /// `|`; the first one this system has is used.
-    pub fn symbol_image(
+    pub fn glyph_image(
         name: &str,
         size: f64,
         weight: Weight,
@@ -203,7 +203,7 @@ pub mod hub_theme {
     }
 
     /// Image view showing a tinted symbol.
-    pub fn make_symbol_view(
+    pub fn glyph_image_view(
         mtm: MainThreadMarker,
         name: &str,
         size: f64,
@@ -212,13 +212,13 @@ pub mod hub_theme {
     ) -> Retained<NSImageView> {
         let iv = NSImageView::new(mtm);
         iv.setTranslatesAutoresizingMaskIntoConstraints(false);
-        iv.setImage(symbol_image(name, size, weight).as_deref());
+        iv.setImage(glyph_image(name, size, weight).as_deref());
         iv.setContentTintColor(Some(tint));
         iv
     }
 
     /// Stack view; a vertical stack with "width" alignment pins every arranged view full width.
-    pub fn make_stack(
+    pub fn stack_of(
         mtm: MainThreadMarker,
         views: &[&NSView],
         orientation: NSUserInterfaceLayoutOrientation,
@@ -228,7 +228,7 @@ pub mod hub_theme {
         if orientation == NSUserInterfaceLayoutOrientation::Vertical
             && alignment == StackAlignment::Width
         {
-            let stack = FullWidthStackView::new(mtm);
+            let stack = FillStackView::new(mtm);
             stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
             stack.setAlignment(NSLayoutAttribute::Leading);
             stack.setSpacing(spacing);
@@ -254,7 +254,7 @@ pub mod hub_theme {
         alignment: StackAlignment,
         spacing: f64,
     ) -> Retained<NSStackView> {
-        make_stack(
+        stack_of(
             mtm,
             views,
             NSUserInterfaceLayoutOrientation::Horizontal,
@@ -270,7 +270,7 @@ pub mod hub_theme {
         alignment: StackAlignment,
         spacing: f64,
     ) -> Retained<NSStackView> {
-        make_stack(
+        stack_of(
             mtm,
             views,
             NSUserInterfaceLayoutOrientation::Vertical,
@@ -280,9 +280,9 @@ pub mod hub_theme {
     }
 
     /// Flexible spacer.
-    pub fn make_spacer(
+    pub fn flex_spacer(
         mtm: MainThreadMarker,
-        min_width: f64,
+        width_floor: f64,
         priority: NSLayoutPriority,
     ) -> Retained<NSView> {
         let spacer = NSView::new(mtm);
@@ -295,50 +295,54 @@ pub mod hub_theme {
             priority,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        if min_width > 0.0 {
+        if width_floor > 0.0 {
             spacer
                 .widthAnchor()
-                .constraintGreaterThanOrEqualToConstant(min_width)
+                .constraintGreaterThanOrEqualToConstant(width_floor)
                 .setActive(true);
         }
         spacer
     }
 
     /// 1-pt divider, optionally inset from the leading edge.
-    pub fn make_divider(mtm: MainThreadMarker, alpha: f64, leading_inset: f64) -> Retained<NSView> {
+    pub fn hairline_rule(
+        mtm: MainThreadMarker,
+        alpha: f64,
+        leading_inset: f64,
+    ) -> Retained<NSView> {
         let alpha = (alpha * 2.0).clamp(0.0, 1.0);
-        let line = ThemedView::with_style(mtm, Style::fill(palette::hairline(), alpha));
-        line.pin_size(None, Some(1.0));
+        let line = PaintedView::with_style(mtm, Style::fill(palette::hairline(), alpha));
+        line.fix_size(None, Some(1.0));
         if leading_inset <= 0.0 {
             return Retained::into_super(line);
         }
         let container = NSView::new(mtm);
         container.setTranslatesAutoresizingMaskIntoConstraints(false);
         container.addSubview(&line);
-        line.pin_edges(&container, 0.0, leading_inset, 0.0, 0.0);
+        line.inset_in(&container, 0.0, leading_inset, 0.0, 0.0);
         container
     }
 
     /// Card (or warning banner) with rounded continuous corners and an optional shadow.
-    pub fn make_card(
+    pub fn card_view(
         mtm: MainThreadMarker,
-        warning_banner: bool,
-        corner_radius: f64,
-        has_shadow: bool,
-    ) -> Retained<ThemedView> {
-        let style = if warning_banner {
+        as_warning: bool,
+        rounding_radius: f64,
+        casts_shadow: bool,
+    ) -> Retained<PaintedView> {
+        let style = if as_warning {
             Style::WarningBanner
         } else {
-            Style::Card { has_shadow }
+            Style::Card { casts_shadow }
         };
-        let card = ThemedView::with_style(mtm, style);
+        let card = PaintedView::with_style(mtm, style);
         if let Some(layer) = card.layer() {
-            layer.setCornerRadius(corner_radius);
+            layer.setCornerRadius(rounding_radius);
             // SAFETY: reading an immutable QuartzCore constant.
             layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
             layer.setBorderWidth(1.0);
             layer.setMasksToBounds(false);
-            if has_shadow && !warning_banner {
+            if casts_shadow && !as_warning {
                 layer.setShadowRadius(6.0);
                 layer.setShadowOffset(CGSize::new(0.0, -2.0));
                 layer.setShadowOpacity(1.0);
@@ -348,16 +352,16 @@ pub mod hub_theme {
     }
 
     /// Round dot.
-    pub fn make_dot(
+    pub fn round_dot(
         mtm: MainThreadMarker,
         size: f64,
         color: Retained<NSColor>,
-    ) -> Retained<ThemedView> {
-        let dot = ThemedView::with_style(mtm, Style::fill(color, 1.0));
+    ) -> Retained<PaintedView> {
+        let dot = PaintedView::with_style(mtm, Style::fill(color, 1.0));
         if let Some(layer) = dot.layer() {
             layer.setCornerRadius(size / 2.0);
         }
-        dot.pin_size(Some(size), Some(size));
+        dot.fix_size(Some(size), Some(size));
         dot
     }
 }
@@ -383,8 +387,8 @@ impl StackAlignment {
     }
 }
 
-/// Instance variables of [`FullWidthStackView`].
-pub struct FullWidthIvars {
+/// Instance variables of [`FillStackView`].
+pub struct FillStackIvars {
     tracked: RefCell<Vec<Weak<NSView>>>,
 }
 
@@ -392,17 +396,17 @@ define_class!(
     // SAFETY: NSStackView has no subclassing requirements; no Drop.
     #[unsafe(super(NSStackView, NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = FullWidthIvars]
+    #[ivars = FillStackIvars]
     /// Vertical stack that pins every arranged view to its full width.
-    pub struct FullWidthStackView;
+    pub struct FillStackView;
 
-    impl FullWidthStackView {
+    impl FillStackView {
         #[unsafe(method(addArrangedSubview:))]
         fn add_arranged_subview(&self, view: &NSView) {
             self.track(view);
             // SAFETY: forwards the view to the superclass.
             let _: () = unsafe { msg_send![super(self), addArrangedSubview: view] };
-            self.pin_full_width(view);
+            self.span_width(view);
         }
 
         #[unsafe(method(insertArrangedSubview:atIndex:))]
@@ -410,7 +414,7 @@ define_class!(
             self.track(view);
             // SAFETY: forwards the arguments to the superclass.
             let _: () = unsafe { msg_send![super(self), insertArrangedSubview: view, atIndex: index] };
-            self.pin_full_width(view);
+            self.span_width(view);
         }
 
         #[unsafe(method(removeArrangedSubview:))]
@@ -434,18 +438,18 @@ define_class!(
                 .iter()
                 .any(|w| w.load().is_some_and(|v| std::ptr::eq(&*v, subview)));
             if tracked {
-                self.pin_full_width(subview);
+                self.span_width(subview);
             }
         }
     }
 
     // SAFETY: the subclass keeps NSObject's protocol semantics.
-    unsafe impl NSObjectProtocol for FullWidthStackView {}
+    unsafe impl NSObjectProtocol for FillStackView {}
 );
 
-impl FullWidthStackView {
-    fn new(mtm: MainThreadMarker) -> Retained<FullWidthStackView> {
-        let this = Self::alloc(mtm).set_ivars(FullWidthIvars {
+impl FillStackView {
+    fn new(mtm: MainThreadMarker) -> Retained<FillStackView> {
+        let this = Self::alloc(mtm).set_ivars(FillStackIvars {
             tracked: RefCell::new(Vec::new()),
         });
         // SAFETY: designated initializer of NSView.
@@ -463,7 +467,7 @@ impl FullWidthStackView {
         }
     }
 
-    fn pin_full_width(&self, view: &NSView) {
+    fn span_width(&self, view: &NSView) {
         // SAFETY: reading the superview of a live view on the main thread.
         let is_child = unsafe { view.superview() }.is_some_and(|s| std::ptr::eq(&*s, &***self));
         if !is_child {
@@ -480,25 +484,25 @@ impl FullWidthStackView {
 }
 
 /// Auto Layout pinning helpers.
-pub trait PinExt {
+pub trait Anchoring {
     /// Pins the four edges to `other` with insets.
-    fn pin_edges(&self, other: &NSView, top: f64, leading: f64, bottom: f64, trailing: f64);
+    fn inset_in(&self, other: &NSView, top: f64, leading: f64, bottom: f64, trailing: f64);
     /// Pins with horizontal and vertical insets.
-    fn pin_edges_hv(&self, other: &NSView, horizontal: f64, vertical: f64) {
-        self.pin_edges(other, vertical, horizontal, vertical, horizontal);
+    fn inset_hv(&self, other: &NSView, horizontal: f64, vertical: f64) {
+        self.inset_in(other, vertical, horizontal, vertical, horizontal);
     }
     /// Pins with one inset.
-    fn pin_edges_inset(&self, other: &NSView, inset: f64) {
-        self.pin_edges(other, inset, inset, inset, inset);
+    fn inset_all(&self, other: &NSView, inset: f64) {
+        self.inset_in(other, inset, inset, inset, inset);
     }
     /// Fixed width and/or height.
-    fn pin_size(&self, width: Option<f64>, height: Option<f64>);
+    fn fix_size(&self, width: Option<f64>, height: Option<f64>);
     /// Centers in `other`.
-    fn pin_center(&self, other: &NSView);
+    fn center_in(&self, other: &NSView);
 }
 
-impl PinExt for NSView {
-    fn pin_edges(&self, other: &NSView, top: f64, leading: f64, bottom: f64, trailing: f64) {
+impl Anchoring for NSView {
+    fn inset_in(&self, other: &NSView, top: f64, leading: f64, bottom: f64, trailing: f64) {
         let c = [
             self.leadingAnchor()
                 .constraintEqualToAnchor_constant(&other.leadingAnchor(), leading),
@@ -512,7 +516,7 @@ impl PinExt for NSView {
         NSLayoutConstraint::activateConstraints(&NSArray::from_retained_slice(&c));
     }
 
-    fn pin_size(&self, width: Option<f64>, height: Option<f64>) {
+    fn fix_size(&self, width: Option<f64>, height: Option<f64>) {
         if let Some(w) = width {
             self.widthAnchor()
                 .constraintEqualToConstant(w)
@@ -525,7 +529,7 @@ impl PinExt for NSView {
         }
     }
 
-    fn pin_center(&self, other: &NSView) {
+    fn center_in(&self, other: &NSView) {
         let c = [
             self.centerXAnchor()
                 .constraintEqualToAnchor(&other.centerXAnchor()),
@@ -536,18 +540,14 @@ impl PinExt for NSView {
     }
 }
 
-fn make_signal_bars_view(
-    mtm: MainThreadMarker,
-    is_relayed: bool,
-    latency_ms: Option<i64>,
-) -> Retained<CustomDrawView> {
-    CustomDrawView::new(
+fn bars_view(mtm: MainThreadMarker, via_derp: bool, ping_ms: Option<i64>) -> Retained<CanvasView> {
+    CanvasView::new(
         mtm,
         10.5,
         10.0,
         DrawContent::SignalBars {
-            active: layout::signal_bar_count(is_relayed, latency_ms),
-            is_relayed,
+            active: layout::lit_bars(via_derp, ping_ms),
+            via_derp,
         },
     )
 }
@@ -562,8 +562,8 @@ const DESKTOP_SYMBOL: &str = "display";
 const LAPTOP_SYMBOL: &str = "macbook|laptopcomputer";
 
 /// Symbol for a device type ("desktop", anything else is a laptop).
-pub(crate) fn device_symbol(device_type: &str) -> &'static str {
-    if device_type == "desktop" {
+pub(crate) fn device_symbol(mac_kind: &str) -> &'static str {
+    if mac_kind == "desktop" {
         DESKTOP_SYMBOL
     } else {
         LAPTOP_SYMBOL
@@ -576,19 +576,19 @@ fn set_tooltip(view: &NSView, tip: Option<&str>) {
 
 /// Segment of the share tab control.
 #[derive(Clone)]
-pub struct ShareTabButton {
+pub struct ShareModeButton {
     /// The control.
-    pub control: Retained<HubActionControl>,
-    dot: Retained<ThemedView>,
+    pub control: Retained<TapControl>,
+    dot: Retained<PaintedView>,
     label: Retained<NSTextField>,
 }
 
-impl ShareTabButton {
+impl ShareModeButton {
     /// Creates a tab segment.
-    pub fn new(mtm: MainThreadMarker, title: &str, on_select: Rc<dyn Fn()>) -> ShareTabButton {
-        let control = HubActionControl::new(mtm);
-        let dot = hub_theme::make_dot(mtm, 6.0, palette::mint());
-        let label = hub_theme::heading(mtm, title, 12.0, Weight::Medium, &palette::secondary());
+    pub fn new(mtm: MainThreadMarker, title: &str, on_select: Rc<dyn Fn()>) -> ShareModeButton {
+        let control = TapControl::new(mtm);
+        let dot = skin::round_dot(mtm, 6.0, palette::mint());
+        let label = skin::heading(mtm, title, 12.0, Weight::Medium, &palette::secondary());
         label.setContentHuggingPriority_forOrientation(
             REQUIRED,
             NSLayoutConstraintOrientation::Horizontal,
@@ -603,15 +603,15 @@ impl ShareTabButton {
         control.set_accessibility_role(unsafe { NSAccessibilityRadioButtonRole });
         control.set_accessibility_label_text(Some(title));
         control.set_accessibility_value_int(Some(0));
-        control.set_pill(true);
-        control.set_on_click(Some(on_select));
+        control.set_pill_shape(true);
+        control.set_click_action(Some(on_select));
 
-        let stack = hub_theme::hstack(mtm, &[&dot, &label], StackAlignment::CenterY, 6.0);
+        let stack = skin::hstack(mtm, &[&dot, &label], StackAlignment::CenterY, 6.0);
         control.addSubview(&stack);
-        stack.pin_edges_hv(&control, 12.0, 5.0);
+        stack.inset_hv(&control, 12.0, 5.0);
 
-        control.set_on_appearance(Some(Rc::new(
-            |ctrl: &HubActionControl, dark: bool, _hover: bool| {
+        control.set_restyle_hook(Some(Rc::new(
+            |ctrl: &TapControl, dark: bool, _hover: bool| {
                 let Some(layer) = ctrl.layer() else { return };
                 let bg = if ctrl.accessibility_value_int() == Some(1) {
                     with_alpha(&palette::accent(), if dark { 0.26 } else { 0.16 })
@@ -621,7 +621,7 @@ impl ShareTabButton {
                 layer.setBackgroundColor(Some(&cg(&bg)));
             },
         )));
-        ShareTabButton {
+        ShareModeButton {
             control,
             dot,
             label,
@@ -632,7 +632,7 @@ impl ShareTabButton {
     pub fn update(&self, selected: bool, active: bool) {
         self.control
             .set_accessibility_value_int(Some(if selected { 1 } else { 0 }));
-        self.label.setFont(Some(&hub_theme::rounded_font(
+        self.label.setFont(Some(&skin::rounded_font(
             12.0,
             if selected {
                 Weight::Semibold
@@ -651,23 +651,23 @@ impl ShareTabButton {
             palette::faint()
         };
         self.dot.set_style(Style::fill(dot_color, 1.0));
-        self.control.refresh_appearance();
+        self.control.apply_skin();
     }
 }
 
-struct PermissionRow {
+struct GrantRow {
     view: Retained<NSView>,
     state_icon: Retained<NSImageView>,
-    title_label: Retained<NSTextField>,
-    subtitle_label: Retained<NSTextField>,
-    granted_text: Retained<NSTextField>,
-    grant_button: ModernButton,
+    title_text: Retained<NSTextField>,
+    detail_text: Retained<NSTextField>,
+    allowed_text: Retained<NSTextField>,
+    allow_button: ActionButton,
 }
 
-impl PermissionRow {
-    fn new(mtm: MainThreadMarker, on_grant: Rc<dyn Fn()>) -> PermissionRow {
+impl GrantRow {
+    fn new(mtm: MainThreadMarker, on_grant: Rc<dyn Fn()>) -> GrantRow {
         let state_icon =
-            hub_theme::make_symbol_view(mtm, "circle", 16.0, Weight::Medium, &palette::amber());
+            skin::glyph_image_view(mtm, "circle", 16.0, Weight::Medium, &palette::amber());
         state_icon.setContentHuggingPriority_forOrientation(
             REQUIRED,
             NSLayoutConstraintOrientation::Horizontal,
@@ -676,71 +676,70 @@ impl PermissionRow {
             REQUIRED,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        let title_label = hub_theme::label(mtm, "", 13.0, Weight::Semibold, &palette::text());
-        let subtitle_label =
-            hub_theme::label(mtm, "", 11.5, Weight::Regular, &palette::secondary());
-        let granted_text = hub_theme::heading(mtm, "", 12.0, Weight::Semibold, &palette::mint());
-        let grant_button = ModernButton::new(
+        let title_text = skin::label(mtm, "", 13.0, Weight::Semibold, &palette::text());
+        let detail_text = skin::label(mtm, "", 11.5, Weight::Regular, &palette::secondary());
+        let allowed_text = skin::heading(mtm, "", 12.0, Weight::Semibold, &palette::mint());
+        let allow_button = ActionButton::new(
             mtm,
             Variant::Primary,
             true,
             None,
-            &AppLanguage::shared().t("perm.grant"),
+            &UiLanguage::shared().t("perm.grant"),
             None,
             None,
         );
-        granted_text.setContentHuggingPriority_forOrientation(
+        allowed_text.setContentHuggingPriority_forOrientation(
             REQUIRED,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        granted_text.setContentCompressionResistancePriority_forOrientation(
+        allowed_text.setContentCompressionResistancePriority_forOrientation(
             REQUIRED,
             NSLayoutConstraintOrientation::Horizontal,
         );
 
         let view = NSView::new(mtm);
         view.setTranslatesAutoresizingMaskIntoConstraints(false);
-        title_label.setContentCompressionResistancePriority_forOrientation(
-            DEFAULT_LOW,
+        title_text.setContentCompressionResistancePriority_forOrientation(
+            PRIORITY_LOW,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        subtitle_label.setContentCompressionResistancePriority_forOrientation(
-            DEFAULT_LOW,
+        detail_text.setContentCompressionResistancePriority_forOrientation(
+            PRIORITY_LOW,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        grant_button.set_on_click(Some(on_grant));
+        allow_button.set_click_action(Some(on_grant));
 
-        let text_stack = hub_theme::vstack(
+        let text_column = skin::vstack(
             mtm,
-            &[&title_label, &subtitle_label],
+            &[&title_text, &detail_text],
             StackAlignment::Leading,
             1.0,
         );
-        let spacer = hub_theme::make_spacer(mtm, 8.0, 1.0);
-        let row = hub_theme::hstack(
+        let spacer = skin::flex_spacer(mtm, 8.0, 1.0);
+        let row = skin::hstack(
             mtm,
             &[
                 &state_icon,
-                &text_stack,
+                &text_column,
                 &spacer,
-                &granted_text,
-                &grant_button.control,
+                &allowed_text,
+                &allow_button.control,
             ],
             StackAlignment::CenterY,
             10.0,
         );
         view.addSubview(&row);
-        row.pin_edges_hv(&view, 0.0, 9.0);
+        row.inset_hv(&view, 0.0, 9.0);
         view.heightAnchor()
             .constraintGreaterThanOrEqualToConstant(46.0)
             .setActive(true);
-        PermissionRow {
+        GrantRow {
             view,
             state_icon,
-            title_label,
-            subtitle_label,
-            granted_text,
-            grant_button,
+            title_text,
+            detail_text,
+            allowed_text,
+            allow_button,
         }
     }
 
@@ -749,12 +748,12 @@ impl PermissionRow {
         title: &str,
         subtitle: &str,
         granted: bool,
-        primary_cta: bool,
-        granted_label: &str,
-        grant_label: &str,
+        call_to_action: bool,
+        allowed_title: &str,
+        allow_title: &str,
     ) {
         self.state_icon.setImage(
-            hub_theme::symbol_image(
+            skin::glyph_image(
                 if granted {
                     "checkmark.circle.fill"
                 } else {
@@ -770,43 +769,40 @@ impl PermissionRow {
         } else {
             palette::amber()
         }));
-        set_text(&self.title_label, title);
-        self.title_label.setTextColor(Some(&*if granted {
+        set_text(&self.title_text, title);
+        self.title_text.setTextColor(Some(&*if granted {
             palette::secondary()
         } else {
             palette::text()
         }));
-        set_text(&self.subtitle_label, subtitle);
-        set_text(&self.granted_text, granted_label);
-        self.grant_button.set_variant(if primary_cta {
+        set_text(&self.detail_text, subtitle);
+        set_text(&self.allowed_text, allowed_title);
+        self.allow_button.set_variant(if call_to_action {
             Variant::Primary
         } else {
             Variant::Secondary
         });
-        self.grant_button.configure(grant_label, None, None);
-        self.granted_text.setHidden(!granted);
-        self.grant_button.set_hidden(granted);
+        self.allow_button.configure(allow_title, None, None);
+        self.allowed_text.setHidden(!granted);
+        self.allow_button.set_hidden(granted);
     }
 }
 
 /// Checklist asking for Screen Recording and Accessibility.
-pub struct PermissionsBanner {
+pub struct GrantsBanner {
     /// The banner view.
-    pub view: Retained<ThemedView>,
-    header_title: Retained<NSTextField>,
-    screen_row: PermissionRow,
-    access_row: PermissionRow,
+    pub view: Retained<PaintedView>,
+    banner_title: Retained<NSTextField>,
+    capture_grant: GrantRow,
+    control_grant: GrantRow,
 }
 
-impl PermissionsBanner {
-    /// Creates the banner; `on_request_permission` gets "screen" or "control".
-    pub fn new(
-        mtm: MainThreadMarker,
-        on_request_permission: Rc<dyn Fn(&str)>,
-    ) -> PermissionsBanner {
-        let view = hub_theme::make_card(mtm, true, 16.0, false);
-        let header_title = hub_theme::heading(mtm, "", 14.0, Weight::Semibold, &palette::text());
-        let header_icon = hub_theme::make_symbol_view(
+impl GrantsBanner {
+    /// Creates the banner; `grant_action` gets "screen" or "control".
+    pub fn new(mtm: MainThreadMarker, grant_action: Rc<dyn Fn(&str)>) -> GrantsBanner {
+        let view = skin::card_view(mtm, true, 16.0, false);
+        let banner_title = skin::heading(mtm, "", 14.0, Weight::Semibold, &palette::text());
+        let header_icon = skin::glyph_image_view(
             mtm,
             "lock.shield.fill",
             15.0,
@@ -817,58 +813,58 @@ impl PermissionsBanner {
             REQUIRED,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        let req = on_request_permission.clone();
-        let screen_row = PermissionRow::new(mtm, Rc::new(move || req("screen")));
-        let req = on_request_permission;
-        let access_row = PermissionRow::new(mtm, Rc::new(move || req("control")));
+        let req = grant_action.clone();
+        let capture_grant = GrantRow::new(mtm, Rc::new(move || req("screen")));
+        let req = grant_action;
+        let control_grant = GrantRow::new(mtm, Rc::new(move || req("control")));
 
-        let header_row = hub_theme::hstack(
+        let banner_head = skin::hstack(
             mtm,
-            &[&header_icon, &header_title],
+            &[&header_icon, &banner_title],
             StackAlignment::CenterY,
             8.0,
         );
-        let header_divider = hub_theme::make_divider(mtm, 0.5, 0.0);
-        let divider = hub_theme::make_divider(mtm, 0.5, 26.0);
-        let rows_stack = hub_theme::vstack(
+        let header_divider = skin::hairline_rule(mtm, 0.5, 0.0);
+        let divider = skin::hairline_rule(mtm, 0.5, 26.0);
+        let grant_rows = skin::vstack(
             mtm,
-            &[&screen_row.view, &divider, &access_row.view],
+            &[&capture_grant.view, &divider, &control_grant.view],
             StackAlignment::Width,
             0.0,
         );
-        let main_stack = hub_theme::vstack(
+        let banner_stack = skin::vstack(
             mtm,
-            &[&header_row, &header_divider, &rows_stack],
+            &[&banner_head, &header_divider, &grant_rows],
             StackAlignment::Width,
             10.0,
         );
-        main_stack.setCustomSpacing_afterView(2.0, &header_divider);
-        view.addSubview(&main_stack);
-        main_stack.pin_edges(&view, 14.0, 18.0, 6.0, 18.0);
-        PermissionsBanner {
+        banner_stack.setCustomSpacing_afterView(2.0, &header_divider);
+        view.addSubview(&banner_stack);
+        banner_stack.inset_in(&view, 14.0, 18.0, 6.0, 18.0);
+        GrantsBanner {
             view,
-            header_title,
-            screen_row,
-            access_row,
+            banner_title,
+            capture_grant,
+            control_grant,
         }
     }
 
     /// Updates texts and granted states.
-    pub fn update(&self, state: &HubState, lang: &AppLanguage) {
-        set_text(&self.header_title, &lang.t("perm.title"));
-        self.screen_row.update(
+    pub fn update(&self, state: &HomeState, lang: &UiLanguage) {
+        set_text(&self.banner_title, &lang.t("perm.title"));
+        self.capture_grant.update(
             &lang.t("perm.screenName"),
             &lang.t("perm.screenDesc"),
-            state.screen_recording,
-            !state.screen_recording,
+            state.can_capture,
+            !state.can_capture,
             &lang.t("perm.granted"),
             &lang.t("perm.grant"),
         );
-        self.access_row.update(
+        self.control_grant.update(
             &lang.t("perm.accessibilityName"),
             &lang.t("perm.accessibilityDesc"),
             state.accessibility,
-            state.screen_recording && !state.accessibility,
+            state.can_capture && !state.accessibility,
             &lang.t("perm.granted"),
             &lang.t("perm.grant"),
         );
@@ -877,233 +873,228 @@ impl PermissionsBanner {
 
 /// Which subtitle line a peer row shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubtitleMode {
+pub enum SubtitleKind {
     /// Dot + status text.
-    Status,
+    Plain,
     /// Amber relay bars + "DERP" + help icon.
-    Relay,
+    Derp,
     /// Signal bars + latency.
-    Direct,
+    Speed,
 }
 
 /// Texts computed for a peer row.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PeerSubtitle {
+pub struct MachineSubtitle {
     /// Main status text.
     pub base: String,
     /// Text of the relay line.
-    pub relay_text: String,
+    pub derp_caption: String,
     /// Connection is relayed.
-    pub is_relayed: bool,
+    pub via_derp: bool,
     /// This Mac is viewing the peer.
-    pub is_viewing: bool,
+    pub viewing_it: bool,
 }
 
 /// Computes the subtitle texts of a peer row.
-pub fn peer_subtitle(
-    peer: &DesktopPeer,
+pub fn machine_subtitle(
+    machine: &Machine,
     incoming: bool,
-    lang: &AppLanguage,
+    lang: &UiLanguage,
     now: SystemTime,
-) -> PeerSubtitle {
-    let is_viewing = peer.available && peer.viewing && !incoming;
-    let is_relayed = peer
-        .network_path
+) -> MachineSubtitle {
+    let viewing_it = machine.available && machine.viewing && !incoming;
+    let via_derp = machine
+        .path_kind
         .as_deref()
         .is_some_and(|p| p.starts_with("relay:"));
-    let relay_region = if is_relayed {
-        peer.network_path
+    let derp_region = if via_derp {
+        machine
+            .path_kind
             .as_deref()
             .map(|p| p[6..].trim().to_string())
             .unwrap_or_default()
     } else {
         String::new()
     };
-    let relay_tag = if relay_region.is_empty() {
+    let derp_tag = if derp_region.is_empty() {
         "DERP".to_string()
     } else {
-        format!("DERP ({relay_region})")
+        format!("DERP ({derp_region})")
     };
     let base = if incoming {
         lang.t("devices.controlling")
-    } else if !peer.available {
-        match peer.last_seen {
+    } else if !machine.available {
+        match machine.seen_at {
             Some(last) => format!(
                 "{} · {}",
                 lang.t("devices.offline"),
-                lang.relative_time(last, now)
+                lang.time_ago(last, now)
             ),
             None => lang.t("devices.offline"),
         }
-    } else if is_viewing {
-        match peer.latency_ms {
+    } else if viewing_it {
+        match machine.ping_ms {
             Some(ms) => format!("{} · {} ms", lang.t("devices.connected"), ms),
             None => lang.t("devices.connected"),
         }
-    } else if let Some(ms) = peer.latency_ms {
+    } else if let Some(ms) = machine.ping_ms {
         format!("{ms} ms")
-    } else if is_relayed {
+    } else if via_derp {
         String::new()
     } else {
         lang.t("devices.online")
     };
-    let relay_text = if base.is_empty() {
-        relay_tag
+    let derp_caption = if base.is_empty() {
+        derp_tag
     } else {
-        format!("{base} · {relay_tag}")
+        format!("{base} · {derp_tag}")
     };
-    PeerSubtitle {
+    MachineSubtitle {
         base,
-        relay_text,
-        is_relayed,
-        is_viewing,
+        derp_caption,
+        via_derp,
+        viewing_it,
     }
 }
 
 /// Per-peer state passed to a row.
 #[derive(Clone, Debug, Default)]
-pub struct PeerRowState {
+pub struct MachineRowState {
     /// Peer controls this Mac.
     pub incoming: bool,
     /// Viewer is being opened.
-    pub is_connecting: bool,
+    pub opening_now: bool,
     /// Wake is being sent.
-    pub is_waking: bool,
+    pub waking_now: bool,
     /// Feedback of the last wake.
-    pub wake_feedback: Option<WakeFeedback>,
+    pub wake_note: Option<WakeNote>,
     /// URL just copied.
-    pub copied_url: bool,
+    pub link_copied: bool,
 }
 
-struct PeerRowInner {
-    current_peer: RefCell<DesktopPeer>,
-    last_stable_width_lang: RefCell<Option<String>>,
+struct MachineRowCore {
+    shown_machine: RefCell<Machine>,
+    sized_for_language: RefCell<Option<String>>,
 }
 
 /// Peer callbacks of a row.
-pub struct PeerRowActions {
+pub struct MachineRowActions {
     /// Connect / Show.
-    pub on_connect: Rc<dyn Fn(&DesktopPeer)>,
+    pub open_action: Rc<dyn Fn(&Machine)>,
     /// Wake.
-    pub on_wake: Rc<dyn Fn(&DesktopPeer)>,
+    pub wake_action: Rc<dyn Fn(&Machine)>,
     /// Name clicked: copy URL.
-    pub on_copy_url: Rc<dyn Fn(&DesktopPeer)>,
+    pub copy_link_action: Rc<dyn Fn(&Machine)>,
     /// Relay help clicked.
-    pub on_open_troubleshooting: Rc<dyn Fn()>,
+    pub help_action: Rc<dyn Fn()>,
 }
 
 /// One device of the "My Devices" list.
-pub struct PeerRow {
+pub struct MachineRow {
     /// Row view.
     pub view: Retained<NSView>,
-    inner: Rc<PeerRowInner>,
-    badge: IconBadge,
-    name_label: Retained<NSTextField>,
-    status_dot: Retained<ThemedView>,
-    name_button: Retained<HubActionControl>,
-    status_label: Retained<NSTextField>,
-    status_subtitle_stack: Retained<NSStackView>,
-    relay_bars: Retained<CustomDrawView>,
-    relay_label: Retained<NSTextField>,
-    relay_subtitle_button: Retained<HubActionControl>,
-    direct_bars: Retained<CustomDrawView>,
-    direct_label: Retained<NSTextField>,
-    direct_subtitle_stack: Retained<NSStackView>,
-    connect_button: ModernButton,
-    wake_button: ModernButton,
+    inner: Rc<MachineRowCore>,
+    badge: GlyphBadge,
+    name_text: Retained<NSTextField>,
+    state_dot: Retained<PaintedView>,
+    name_control: Retained<TapControl>,
+    state_text: Retained<NSTextField>,
+    plain_line: Retained<NSStackView>,
+    derp_bars: Retained<CanvasView>,
+    derp_text: Retained<NSTextField>,
+    derp_line: Retained<TapControl>,
+    speed_bars: Retained<CanvasView>,
+    speed_text: Retained<NSTextField>,
+    speed_line: Retained<NSStackView>,
+    open_button: ActionButton,
+    rouse_button: ActionButton,
 }
 
-impl PeerRow {
+impl MachineRow {
     /// Creates a row and fills it.
     pub fn new(
         mtm: MainThreadMarker,
-        peer: &DesktopPeer,
-        row_state: &PeerRowState,
-        actions: PeerRowActions,
-    ) -> PeerRow {
-        let lang = AppLanguage::shared();
-        let inner = Rc::new(PeerRowInner {
-            current_peer: RefCell::new(peer.clone()),
-            last_stable_width_lang: RefCell::new(None),
+        machine: &Machine,
+        row_state: &MachineRowState,
+        actions: MachineRowActions,
+    ) -> MachineRow {
+        let lang = UiLanguage::shared();
+        let inner = Rc::new(MachineRowCore {
+            shown_machine: RefCell::new(machine.clone()),
+            sized_for_language: RefCell::new(None),
         });
-        let badge = IconBadge::new(
+        let badge = GlyphBadge::new(
             mtm,
             36.0,
             18.0,
             LAPTOP_SYMBOL,
             15.0,
             Weight::Medium,
-            if peer.available {
+            if machine.available {
                 Tone::Accent
             } else {
                 Tone::Muted
             },
         );
-        let name_label =
-            hub_theme::label(mtm, &peer.name, 14.0, Weight::Semibold, &palette::text());
-        let status_dot = hub_theme::make_dot(mtm, 6.0, palette::accent());
-        let status_label = hub_theme::label(mtm, "", 12.0, Weight::Regular, &palette::secondary());
-        let status_subtitle_stack = hub_theme::hstack(
+        let name_text = skin::label(mtm, &machine.name, 14.0, Weight::Semibold, &palette::text());
+        let state_dot = skin::round_dot(mtm, 6.0, palette::accent());
+        let state_text = skin::label(mtm, "", 12.0, Weight::Regular, &palette::secondary());
+        let plain_line = skin::hstack(
             mtm,
-            &[&status_dot, &status_label],
+            &[&state_dot, &state_text],
             StackAlignment::CenterY,
             5.0,
         );
 
-        let relay_bars = make_signal_bars_view(mtm, true, peer.latency_ms);
-        let relay_label = hub_theme::label(mtm, "DERP", 12.0, Weight::Regular, &palette::amber());
-        let q_icon = hub_theme::make_symbol_view(
-            mtm,
-            "info.circle",
-            11.0,
-            Weight::Medium,
-            &palette::amber(),
-        );
-        q_icon.setContentHuggingPriority_forOrientation(
+        let derp_bars = bars_view(mtm, true, machine.ping_ms);
+        let derp_text = skin::label(mtm, "DERP", 12.0, Weight::Regular, &palette::amber());
+        let help_glyph =
+            skin::glyph_image_view(mtm, "info.circle", 11.0, Weight::Medium, &palette::amber());
+        help_glyph.setContentHuggingPriority_forOrientation(
             REQUIRED,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        q_icon.setContentCompressionResistancePriority_forOrientation(
+        help_glyph.setContentCompressionResistancePriority_forOrientation(
             REQUIRED,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        let relay_subtitle_button = HubActionControl::new(mtm);
-        relay_subtitle_button.setTranslatesAutoresizingMaskIntoConstraints(false);
-        relay_subtitle_button.set_focus_ring_corner_radius(4.0);
-        relay_subtitle_button.set_pointing_hand_cursor(true);
-        relay_subtitle_button.set_on_click(Some(actions.on_open_troubleshooting.clone()));
-        let relay_stack = hub_theme::hstack(
+        let derp_line = TapControl::new(mtm);
+        derp_line.setTranslatesAutoresizingMaskIntoConstraints(false);
+        derp_line.set_ring_rounding(4.0);
+        derp_line.set_hand_cursor(true);
+        derp_line.set_click_action(Some(actions.help_action.clone()));
+        let derp_stack = skin::hstack(
             mtm,
-            &[&relay_bars, &relay_label, &q_icon],
+            &[&derp_bars, &derp_text, &help_glyph],
             StackAlignment::CenterY,
             5.0,
         );
-        relay_subtitle_button.addSubview(&relay_stack);
-        relay_stack.pin_edges_inset(&relay_subtitle_button, 0.0);
+        derp_line.addSubview(&derp_stack);
+        derp_stack.inset_all(&derp_line, 0.0);
 
-        let direct_bars = make_signal_bars_view(mtm, false, peer.latency_ms);
-        let direct_label = hub_theme::label(mtm, "", 12.0, Weight::Regular, &palette::secondary());
-        let direct_subtitle_stack = hub_theme::hstack(
+        let speed_bars = bars_view(mtm, false, machine.ping_ms);
+        let speed_text = skin::label(mtm, "", 12.0, Weight::Regular, &palette::secondary());
+        let speed_line = skin::hstack(
             mtm,
-            &[&direct_bars, &direct_label],
+            &[&speed_bars, &speed_text],
             StackAlignment::CenterY,
             5.0,
         );
 
-        let connect_button = ModernButton::new(
+        let open_button = ActionButton::new(
             mtm,
             Variant::Primary,
             true,
-            Some(ACTION_PILL_MIN_WIDTH),
+            Some(ROW_BUTTON_MIN_WIDTH),
             &lang.t("devices.connect"),
             None,
             None,
         );
-        let wake_button = ModernButton::new(
+        let rouse_button = ActionButton::new(
             mtm,
             Variant::Secondary,
             true,
-            Some(ACTION_PILL_MIN_WIDTH),
+            Some(ROW_BUTTON_MIN_WIDTH),
             &lang.t("devices.wake"),
             None,
             None,
@@ -1111,207 +1102,196 @@ impl PeerRow {
 
         let view = NSView::new(mtm);
         view.setTranslatesAutoresizingMaskIntoConstraints(false);
-        name_label.setContentCompressionResistancePriority_forOrientation(
-            DEFAULT_LOW,
+        name_text.setContentCompressionResistancePriority_forOrientation(
+            PRIORITY_LOW,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        let name_button = HubActionControl::new(mtm);
-        name_button.setTranslatesAutoresizingMaskIntoConstraints(false);
-        name_button.set_focus_ring_corner_radius(4.0);
-        name_button.addSubview(&name_label);
-        name_label.pin_edges_inset(&name_button, 0.0);
+        let name_control = TapControl::new(mtm);
+        name_control.setTranslatesAutoresizingMaskIntoConstraints(false);
+        name_control.set_ring_rounding(4.0);
+        name_control.addSubview(&name_text);
+        name_text.inset_all(&name_control, 0.0);
 
-        let weak: RcWeak<PeerRowInner> = Rc::downgrade(&inner);
-        let copy = actions.on_copy_url.clone();
-        name_button.set_on_click(Some(Rc::new(move || {
+        let weak: RcWeak<MachineRowCore> = Rc::downgrade(&inner);
+        let copy = actions.copy_link_action.clone();
+        name_control.set_click_action(Some(Rc::new(move || {
             if let Some(inner) = weak.upgrade() {
-                let peer = inner.current_peer.borrow().clone();
-                copy(&peer);
+                let machine = inner.shown_machine.borrow().clone();
+                copy(&machine);
             }
         })));
-        let weak: RcWeak<PeerRowInner> = Rc::downgrade(&inner);
-        let connect = actions.on_connect.clone();
-        connect_button.set_on_click(Some(Rc::new(move || {
+        let weak: RcWeak<MachineRowCore> = Rc::downgrade(&inner);
+        let connect = actions.open_action.clone();
+        open_button.set_click_action(Some(Rc::new(move || {
             if let Some(inner) = weak.upgrade() {
-                let peer = inner.current_peer.borrow().clone();
-                connect(&peer);
+                let machine = inner.shown_machine.borrow().clone();
+                connect(&machine);
             }
         })));
-        let weak: RcWeak<PeerRowInner> = Rc::downgrade(&inner);
-        let wake = actions.on_wake.clone();
-        wake_button.set_on_click(Some(Rc::new(move || {
+        let weak: RcWeak<MachineRowCore> = Rc::downgrade(&inner);
+        let wake = actions.wake_action.clone();
+        rouse_button.set_click_action(Some(Rc::new(move || {
             if let Some(inner) = weak.upgrade() {
-                let peer = inner.current_peer.borrow().clone();
-                wake(&peer);
+                let machine = inner.shown_machine.borrow().clone();
+                wake(&machine);
             }
         })));
 
-        let text_stack = hub_theme::vstack(
+        let text_column = skin::vstack(
             mtm,
-            &[
-                &name_button,
-                &status_subtitle_stack,
-                &relay_subtitle_button,
-                &direct_subtitle_stack,
-            ],
+            &[&name_control, &plain_line, &derp_line, &speed_line],
             StackAlignment::Leading,
             2.0,
         );
-        let spacer = hub_theme::make_spacer(mtm, 0.0, 1.0);
-        let row = hub_theme::hstack(
+        let spacer = skin::flex_spacer(mtm, 0.0, 1.0);
+        let row = skin::hstack(
             mtm,
             &[
                 &badge.view,
-                &text_stack,
+                &text_column,
                 &spacer,
-                &connect_button.control,
-                &wake_button.control,
+                &open_button.control,
+                &rouse_button.control,
             ],
             StackAlignment::CenterY,
             12.0,
         );
         view.addSubview(&row);
-        row.pin_edges_hv(&view, 18.0, 12.0);
+        row.inset_hv(&view, 18.0, 12.0);
 
-        let this = PeerRow {
+        let this = MachineRow {
             view,
             inner,
             badge,
-            name_label,
-            status_dot,
-            name_button,
-            status_label,
-            status_subtitle_stack,
-            relay_bars,
-            relay_label,
-            relay_subtitle_button,
-            direct_bars,
-            direct_label,
-            direct_subtitle_stack,
-            connect_button,
-            wake_button,
+            name_text,
+            state_dot,
+            name_control,
+            state_text,
+            plain_line,
+            derp_bars,
+            derp_text,
+            derp_line,
+            speed_bars,
+            speed_text,
+            speed_line,
+            open_button,
+            rouse_button,
         };
-        this.update(peer, row_state, &lang);
+        this.update(machine, row_state, &lang);
         this
     }
 
     /// Connect / Show button.
-    pub fn connect_button(&self) -> &ModernButton {
-        &self.connect_button
+    pub fn open_button(&self) -> &ActionButton {
+        &self.open_button
     }
 
     /// Wake button.
-    pub fn wake_button(&self) -> &ModernButton {
-        &self.wake_button
+    pub fn rouse_button(&self) -> &ActionButton {
+        &self.rouse_button
     }
 
     /// Refreshes the row for new peer data.
-    pub fn update(&self, peer: &DesktopPeer, rs: &PeerRowState, lang: &AppLanguage) {
-        *self.inner.current_peer.borrow_mut() = peer.clone();
-        let sub = peer_subtitle(peer, rs.incoming, lang, SystemTime::now());
+    pub fn update(&self, machine: &Machine, rs: &MachineRowState, lang: &UiLanguage) {
+        *self.inner.shown_machine.borrow_mut() = machine.clone();
+        let sub = machine_subtitle(machine, rs.incoming, lang, SystemTime::now());
 
         self.badge.configure(
-            device_symbol(peer.device_type.as_deref().unwrap_or("")),
-            if peer.available {
+            device_symbol(machine.mac_kind.as_deref().unwrap_or("")),
+            if machine.available {
                 Tone::Accent
             } else {
                 Tone::Muted
             },
         );
-        set_text(&self.name_label, &peer.name);
-        self.name_button.setEnabled(peer.url.is_some());
-        self.name_button
-            .set_pointing_hand_cursor(peer.url.is_some());
-        set_tooltip(&self.name_button, peer.url.as_deref());
-        self.name_button
-            .set_accessibility_label_text(Some(&peer.name));
+        set_text(&self.name_text, &machine.name);
+        self.name_control.setEnabled(machine.url.is_some());
+        self.name_control.set_hand_cursor(machine.url.is_some());
+        set_tooltip(&self.name_control, machine.url.as_deref());
+        self.name_control
+            .set_accessibility_label_text(Some(&machine.name));
 
         let mode;
-        let mut status_tooltip: Option<String> = None;
-        if rs.copied_url {
-            self.status_dot.set_style(Style::fill(palette::mint(), 1.0));
-            self.status_label.setTextColor(Some(&palette::mint()));
-            set_text(&self.status_label, &lang.t("share.copied"));
-            mode = SubtitleMode::Status;
-        } else if let (false, Some(fb)) = (peer.available, &rs.wake_feedback) {
-            let color = if fb.is_error {
+        let mut state_tip: Option<String> = None;
+        if rs.link_copied {
+            self.state_dot.set_style(Style::fill(palette::mint(), 1.0));
+            self.state_text.setTextColor(Some(&palette::mint()));
+            set_text(&self.state_text, &lang.t("share.copied"));
+            mode = SubtitleKind::Plain;
+        } else if let (false, Some(fb)) = (machine.available, &rs.wake_note) {
+            let color = if fb.is_failure {
                 palette::amber()
             } else {
                 palette::mint()
             };
-            self.status_dot.set_style(Style::fill(color.clone(), 1.0));
-            self.status_label.setTextColor(Some(&color));
-            set_text(&self.status_label, &fb.message);
-            status_tooltip = Some(fb.detail.clone().unwrap_or_else(|| fb.message.clone()));
-            mode = SubtitleMode::Status;
-        } else if rs.incoming || !peer.available {
+            self.state_dot.set_style(Style::fill(color.clone(), 1.0));
+            self.state_text.setTextColor(Some(&color));
+            set_text(&self.state_text, &fb.message);
+            state_tip = Some(fb.detail.clone().unwrap_or_else(|| fb.message.clone()));
+            mode = SubtitleKind::Plain;
+        } else if rs.incoming || !machine.available {
             let dot = if rs.incoming {
                 palette::accent()
             } else {
                 palette::faint()
             };
-            self.status_dot.set_style(Style::fill(dot, 1.0));
-            self.status_label.setTextColor(Some(&palette::secondary()));
-            set_text(&self.status_label, &sub.base);
-            mode = SubtitleMode::Status;
-        } else if sub.is_relayed {
-            self.relay_bars.set_content(DrawContent::SignalBars {
-                active: layout::signal_bar_count(true, peer.latency_ms),
-                is_relayed: true,
+            self.state_dot.set_style(Style::fill(dot, 1.0));
+            self.state_text.setTextColor(Some(&palette::secondary()));
+            set_text(&self.state_text, &sub.base);
+            mode = SubtitleKind::Plain;
+        } else if sub.via_derp {
+            self.derp_bars.redraw_with(DrawContent::SignalBars {
+                active: layout::lit_bars(true, machine.ping_ms),
+                via_derp: true,
             });
-            set_text(&self.relay_label, &sub.relay_text);
-            self.relay_subtitle_button
-                .set_accessibility_label_text(Some(&sub.relay_text));
-            mode = SubtitleMode::Relay;
+            set_text(&self.derp_text, &sub.derp_caption);
+            self.derp_line
+                .set_accessibility_label_text(Some(&sub.derp_caption));
+            mode = SubtitleKind::Derp;
         } else {
-            self.direct_bars.set_content(DrawContent::SignalBars {
-                active: layout::signal_bar_count(false, peer.latency_ms),
-                is_relayed: false,
+            self.speed_bars.redraw_with(DrawContent::SignalBars {
+                active: layout::lit_bars(false, machine.ping_ms),
+                via_derp: false,
             });
-            self.direct_label.setTextColor(Some(&*if sub.is_viewing {
+            self.speed_text.setTextColor(Some(&*if sub.viewing_it {
                 palette::mint()
             } else {
                 palette::secondary()
             }));
-            set_text(&self.direct_label, &sub.base);
-            mode = SubtitleMode::Direct;
+            set_text(&self.speed_text, &sub.base);
+            mode = SubtitleKind::Speed;
         }
-        set_tooltip(&self.status_label, status_tooltip.as_deref());
-        self.status_subtitle_stack
-            .setHidden(mode != SubtitleMode::Status);
-        self.relay_subtitle_button
-            .setHidden(mode != SubtitleMode::Relay);
-        self.direct_subtitle_stack
-            .setHidden(mode != SubtitleMode::Direct);
+        set_tooltip(&self.state_text, state_tip.as_deref());
+        self.plain_line.setHidden(mode != SubtitleKind::Plain);
+        self.derp_line.setHidden(mode != SubtitleKind::Derp);
+        self.speed_line.setHidden(mode != SubtitleKind::Speed);
 
-        let code = lang.resolved_code();
-        let needs_width =
-            self.inner.last_stable_width_lang.borrow().as_deref() != Some(code.as_str());
+        let code = lang.active_code();
+        let needs_width = self.inner.sized_for_language.borrow().as_deref() != Some(code.as_str());
         if needs_width {
-            *self.inner.last_stable_width_lang.borrow_mut() = Some(code);
+            *self.inner.sized_for_language.borrow_mut() = Some(code);
             let titles = [
                 lang.t("devices.connect"),
                 lang.t("devices.show"),
                 lang.t("devices.wake"),
             ];
-            let unified =
-                self.connect_button
-                    .set_stable_width(&titles, &[], &[], ACTION_PILL_MIN_WIDTH);
-            self.wake_button
-                .set_stable_width(&titles, &[], &[], unified);
+            let unified = self
+                .open_button
+                .reserve_width(&titles, &[], &[], ROW_BUTTON_MIN_WIDTH);
+            self.rouse_button.reserve_width(&titles, &[], &[], unified);
         }
 
-        let show_wake = !peer.available && peer.can_wake();
-        self.connect_button.set_hidden(!peer.available);
-        self.wake_button.set_hidden(!show_wake);
-        if peer.available {
-            self.connect_button.set_variant(if sub.is_viewing {
+        let offer_wake = !machine.available && machine.is_wakeable();
+        self.open_button.set_hidden(!machine.available);
+        self.rouse_button.set_hidden(!offer_wake);
+        if machine.available {
+            self.open_button.set_variant(if sub.viewing_it {
                 Variant::Secondary
             } else {
                 Variant::Primary
             });
-            self.connect_button.configure(
-                &lang.t(if sub.is_viewing {
+            self.open_button.configure(
+                &lang.t(if sub.viewing_it {
                     "devices.show"
                 } else {
                     "devices.connect"
@@ -1319,13 +1299,13 @@ impl PeerRow {
                 None,
                 None,
             );
-            self.connect_button.set_loading(rs.is_connecting);
-            self.connect_button.set_enabled(!rs.is_connecting);
-        } else if show_wake {
-            self.wake_button
+            self.open_button.set_loading(rs.opening_now);
+            self.open_button.set_enabled(!rs.opening_now);
+        } else if offer_wake {
+            self.rouse_button
                 .configure(&lang.t("devices.wake"), None, None);
-            self.wake_button.set_loading(rs.is_waking);
-            self.wake_button.set_enabled(!rs.is_waking);
+            self.rouse_button.set_loading(rs.waking_now);
+            self.rouse_button.set_enabled(!rs.waking_now);
         }
     }
 }

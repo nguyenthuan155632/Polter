@@ -1,140 +1,123 @@
-// Language selection and string lookup for the viewer.
-import { HOST_UPDATE_STRINGS, STRINGS } from './catalog.js';
+// The viewer's language: picked from the browser's preferences, applied to the page, and
+// used by t() to look up phrases.
+import de from './lang/de.js';
+import en from './lang/en.js';
+import es from './lang/es.js';
+import fr from './lang/fr.js';
+import ja from './lang/ja.js';
+import ko from './lang/ko.js';
+import pt from './lang/pt.js';
+import zhHans from './lang/zh-hans.js';
+import zhHant from './lang/zh-hant.js';
 
-for (const [language, entries] of Object.entries(HOST_UPDATE_STRINGS)) {
-  if (STRINGS[language]) Object.assign(STRINGS[language], entries);
-}
+const FALLBACK = 'en';
 
-const changeListeners = new Set();
-let activeLanguage = 'en';
-
-// Chinese variants are chosen by script or region; anything else by its base subtag.
-function chineseVariant(lower) {
-  if (lower.includes('hant') || lower.includes('tw') || lower.includes('hk') || lower.includes('mo')) {
-    return 'zh-Hant';
+/** Grouped phrases as one flat table keyed 'group.name'. */
+export function flattenPhrases(groups) {
+  const flat = new Map();
+  for (const [group, phrases] of Object.entries(groups)) {
+    for (const [name, text] of Object.entries(phrases)) flat.set(`${group}.${name}`, text);
   }
-  return 'zh-Hans';
+  return flat;
 }
 
-/** Maps any language tag to a supported language, defaulting to English. */
-export function normalizeLanguage(raw) {
-  if (!raw || typeof raw !== 'string') return 'en';
-  const tag = raw.trim();
-  if (STRINGS[tag]) return tag;
-  const lower = tag.toLowerCase();
-  if (lower.startsWith('zh')) return chineseVariant(lower);
-  const base = lower.split(/[-_]/)[0];
-  if (STRINGS[base]) return base;
-  return 'en';
-}
+/** Flat phrase tables by language tag, as used for the page's lang attribute. */
+export const PHRASEBOOK = new Map(
+  Object.entries({ en, 'zh-Hans': zhHans, 'zh-Hant': zhHant, ja, ko, de, fr, es, pt }).map(([tag, groups]) => [
+    tag,
+    flattenPhrases(groups),
+  ]),
+);
 
-// Like normalizeLanguage, but answers null for tags no table covers.
-function supportedLanguage(raw) {
-  if (!raw || typeof raw !== 'string') return null;
-  const tag = raw.trim();
+/** Script and region subtags that mean traditional Chinese. */
+const TRADITIONAL_MARKS = ['hant', 'tw', 'hk', 'mo'];
+
+/**
+ * The supported language for a BCP 47 tag, or null: an exact match first, then Chinese by
+ * script or region, then any other language by its primary subtag.
+ */
+export function matchLanguage(raw) {
+  const tag = typeof raw === 'string' ? raw.trim() : '';
   if (!tag) return null;
-  if (STRINGS[tag]) return tag;
+  if (PHRASEBOOK.has(tag)) return tag;
   const lower = tag.toLowerCase();
-  if (lower.startsWith('zh')) return chineseVariant(lower);
-  const base = lower.split(/[-_]/)[0];
-  return STRINGS[base] ? base : null;
+  if (lower.startsWith('zh')) return TRADITIONAL_MARKS.some((mark) => lower.includes(mark)) ? 'zh-Hant' : 'zh-Hans';
+  const primary = lower.split(/[-_]/)[0];
+  return PHRASEBOOK.has(primary) ? primary : null;
 }
 
-/** First supported language in the browser preference list, or English. */
-export function pickBrowserLanguage() {
-  if (typeof navigator === 'undefined') return 'en';
-  const preferred = Array.isArray(navigator.languages) && navigator.languages.length
-    ? navigator.languages
-    : (navigator.language ? [navigator.language] : []);
-  for (const raw of preferred) {
-    const match = supportedLanguage(raw);
+/** The first supported language among the browser's preferences, or English. */
+function browserLanguage() {
+  if (typeof navigator === 'undefined') return FALLBACK;
+  const wanted = navigator.languages?.length ? navigator.languages : [navigator.language];
+  for (const tag of wanted) {
+    const match = matchLanguage(tag);
     if (match) return match;
   }
-  return 'en';
+  return FALLBACK;
 }
 
-activeLanguage = pickBrowserLanguage();
+let language = browserLanguage();
+const listeners = new Set();
+let watching = false;
 
-/** Looks up a string in the active language (falling back to English, then to the key) and fills placeholders. */
-export function t(key, vars) {
-  const table = STRINGS[activeLanguage] || STRINGS.en;
-  let text = table[key] ?? STRINGS.en[key] ?? key;
-  if (vars) {
-    for (const [name, value] of Object.entries(vars)) {
-      text = text.replaceAll('{' + name + '}', String(value));
-    }
-  }
-  return text;
+/**
+ * The phrase for `key` in the current language (else English, else the key itself) with its
+ * {placeholders} filled from `values`.
+ */
+export function t(key, values) {
+  const text = PHRASEBOOK.get(language).get(key) ?? PHRASEBOOK.get(FALLBACK).get(key) ?? key;
+  if (!values) return text;
+  return text.replace(/\{(\w+)\}/g, (slot, name) => (name in values ? String(values[name]) : slot));
 }
 
-/** Translates every data-i18n, data-i18n-title, data-i18n-placeholder and data-i18n-aria attribute under root. */
+/** Where a data attribute's phrase goes: dataset name to a writer. */
+const TEXT_TARGETS = [
+  ['text', (node, phrase) => (node.textContent = phrase)],
+  ['textTitle', (node, phrase) => (node.title = phrase)],
+  ['textPlaceholder', (node, phrase) => (node.placeholder = phrase)],
+  ['textLabel', (node, phrase) => node.setAttribute('aria-label', phrase)],
+];
+const attributeOf = (field) => `data-${field.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
+
+/** Fills every element under `root` that names a phrase in a data-text* attribute. */
 export function translateTree(root = document) {
-  for (const node of root.querySelectorAll('[data-i18n]')) {
-    node.textContent = t(node.dataset.i18n);
-  }
-  for (const node of root.querySelectorAll('[data-i18n-title]')) {
-    node.title = t(node.dataset.i18nTitle);
-  }
-  for (const node of root.querySelectorAll('[data-i18n-placeholder]')) {
-    node.placeholder = t(node.dataset.i18nPlaceholder);
-  }
-  for (const node of root.querySelectorAll('[data-i18n-aria]')) {
-    node.setAttribute('aria-label', t(node.dataset.i18nAria));
+  for (const [field, write] of TEXT_TARGETS) {
+    for (const node of root.querySelectorAll(`[${attributeOf(field)}]`)) write(node, t(node.dataset[field]));
   }
 }
 
-/** The language currently used by t(). */
+/** The language t() answers in. */
 export function currentLanguage() {
-  return activeLanguage;
+  return language;
 }
 
-/** Registers a callback for language changes; returns a function that removes it. */
+/** Calls `listener(language)` after each language change; answers a function that stops it. */
 export function onLanguageChange(listener) {
-  changeListeners.add(listener);
-  return () => changeListeners.delete(listener);
+  listeners.add(listener);
+  return () => listeners.delete(listener);
 }
 
-let followingBrowser = false;
+function followBrowser() {
+  const next = browserLanguage();
+  const changed = next !== language;
+  language = next;
+  if (typeof document !== 'undefined') {
+    document.documentElement.lang = next;
+    translateTree(document);
+  }
+  if (!changed) return;
+  for (const listener of listeners) {
+    try {
+      listener(next);
+    } catch {}
+  }
+}
 
-/** Applies the browser language to the document now and again whenever the browser reports a change. */
+/** Applies the browser's language now and again whenever the browser reports a new one. */
 export function startLanguageTracking() {
-  const apply = () => {
-    const next = pickBrowserLanguage();
-    const changed = next !== activeLanguage;
-    activeLanguage = next;
-    if (typeof document !== 'undefined') {
-      document.documentElement.lang = next;
-      translateTree(document);
-    }
-    if (changed) {
-      for (const listener of changeListeners) {
-        try {
-          listener(next);
-        } catch {}
-      }
-    }
-  };
-  apply();
-  if (!followingBrowser && typeof window !== 'undefined') {
-    followingBrowser = true;
-    window.addEventListener('languagechange', apply);
-  }
-}
-
-/** Message for a failed host request, from its error text, error code and HTTP status. */
-export function describeHostError(raw, code, status) {
-  if (code === 'vdd-not-installed') {
-    return 'Virtual Display Driver is not installed. Click Add Virtual Display in the Polter panel on Windows to install it in one click.';
-  }
-  if (code === 'reverse-control') {
-    return 'Another device is already controlling this host.';
-  }
-  const message = typeof raw === 'string' ? raw.trim() : '';
-  if (!message) return status ? `Request failed (${status}).` : 'File upload failed.';
-  return message;
-}
-
-/** Message for a host response whose body is not JSON. */
-export function describeUnexpectedResponse(status) {
-  return `Host returned an unexpected response (${status}).`;
+  followBrowser();
+  if (watching || typeof window === 'undefined') return;
+  watching = true;
+  window.addEventListener('languagechange', followBrowser);
 }

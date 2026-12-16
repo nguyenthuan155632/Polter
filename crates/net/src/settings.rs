@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use polter_brand::{CLI_NAME, SETTINGS_DIR_NAME};
 use polter_json::{Object, WriteOptions};
 
-use crate::direct_network::DirectNetworkConfig;
+use crate::direct::LanAccess;
 
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -41,22 +41,22 @@ fn home_dir() -> PathBuf {
 }
 
 /// Direct-mode settings; defaults when missing or invalid, port 0 replaced by the default port.
-pub fn load_direct_network(path: &Path) -> DirectNetworkConfig {
-    let root = read_dictionary(path);
+pub fn read_direct(path: &Path) -> LanAccess {
+    let root = read_object(path);
     let Some(mut decoded) = root
         .object("directNetwork")
-        .and_then(DirectNetworkConfig::from_object)
+        .and_then(LanAccess::from_object)
     else {
-        return DirectNetworkConfig::default();
+        return LanAccess::default();
     };
     if decoded.port == 0 {
-        decoded.port = DirectNetworkConfig::DEFAULT_PORT;
+        decoded.port = LanAccess::STANDARD_PORT;
     }
     decoded
 }
 
 /// Stores direct-mode settings under `directNetwork`.
-pub fn save_direct_network(config: &DirectNetworkConfig, path: &Path) -> io::Result<()> {
+pub fn write_direct(config: &LanAccess, path: &Path) -> io::Result<()> {
     update(path, |root| {
         root.insert("directNetwork", config.to_object());
     })
@@ -65,31 +65,31 @@ pub fn save_direct_network(config: &DirectNetworkConfig, path: &Path) -> io::Res
 /// Reads, mutates and writes the settings object under the store lock.
 pub fn update(path: &Path, mutate: impl FnOnce(&mut Object)) -> io::Result<()> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut root = read_dictionary_unlocked(path);
+    let mut root = load_plist_raw(path);
     mutate(&mut root);
-    write_dictionary_unlocked(&root, path)
+    store_plist_raw(&root, path)
 }
 
 /// The settings object; empty if the file is missing or not a JSON object.
-pub fn read_dictionary(path: &Path) -> Object {
+pub fn read_object(path: &Path) -> Object {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    read_dictionary_unlocked(path)
+    load_plist_raw(path)
 }
 
 /// Replaces the settings object.
-pub fn write_dictionary(dict: &Object, path: &Path) -> io::Result<()> {
+pub fn store_plist(dict: &Object, path: &Path) -> io::Result<()> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    write_dictionary_unlocked(dict, path)
+    store_plist_raw(dict, path)
 }
 
-fn read_dictionary_unlocked(path: &Path) -> Object {
+fn load_plist_raw(path: &Path) -> Object {
     std::fs::read(path)
         .ok()
         .and_then(|data| polter_json::parse_object(&data))
         .unwrap_or_default()
 }
 
-fn write_dictionary_unlocked(dict: &Object, path: &Path) -> io::Result<()> {
+fn store_plist_raw(dict: &Object, path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -102,11 +102,11 @@ fn write_dictionary_unlocked(dict: &Object, path: &Path) -> io::Result<()> {
 }
 
 fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    let file_name = path
+    let leaf_text = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!(".{leaf_text}.{}.tmp", std::process::id()));
     if let Err(e) = std::fs::write(&tmp, data) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);

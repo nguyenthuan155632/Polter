@@ -7,15 +7,14 @@ import { SESSION_CHANNEL_NAME } from '../core/storage-keys.js';
  * tab claims one. Messages are { type: 'claim', tabId, displayId }.
  */
 export function createTabClaims(onClaimedElsewhere) {
-  const tabId = Math.random().toString(36).slice(2);
-  const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel(SESSION_CHANNEL_NAME) : null;
-  if (channel) {
-    channel.onmessage = ({ data }) => {
-      if (!data || data.type !== 'claim' || data.tabId === tabId) return;
-      onClaimedElsewhere(data.displayId);
-    };
-  }
+  if (typeof BroadcastChannel !== 'function') return { claim() {} };
+  const self = Math.random().toString(36).slice(2);
+  const channel = new BroadcastChannel(SESSION_CHANNEL_NAME);
+  channel.onmessage = ({ data }) => {
+    const fromOtherTab = data?.type === 'claim' && data.tabId !== self;
+    if (fromOtherTab) onClaimedElsewhere(data.displayId);
+  };
   return {
-    claim: (displayId) => channel?.postMessage({ type: 'claim', tabId, displayId }),
+    claim: (displayId) => channel.postMessage({ type: 'claim', tabId: self, displayId }),
   };
 }

@@ -30,25 +30,25 @@ use crate::transport::{Callback, VideoCodec, VideoFrame, VideoFrameSink};
 extern "C-unwind" {
     fn CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
         video_desc: &CMFormatDescription,
-        parameter_set_index: usize,
-        parameter_set_pointer_out: *mut *const u8,
-        parameter_set_size_out: *mut usize,
-        parameter_set_count_out: *mut usize,
-        nal_unit_header_length_out: *mut c_int,
+        set_index: usize,
+        set_ptr_out: *mut *const u8,
+        set_len_out: *mut usize,
+        total_out: *mut usize,
+        nal_len_size_out: *mut c_int,
     ) -> i32;
     fn CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
         video_desc: &CMFormatDescription,
-        parameter_set_index: usize,
-        parameter_set_pointer_out: *mut *const u8,
-        parameter_set_size_out: *mut usize,
-        parameter_set_count_out: *mut usize,
-        nal_unit_header_length_out: *mut c_int,
+        set_index: usize,
+        set_ptr_out: *mut *const u8,
+        set_len_out: *mut usize,
+        total_out: *mut usize,
+        nal_len_size_out: *mut c_int,
     ) -> i32;
 }
 
 /// Encoder statistics.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VideoStats {
+pub struct EncodeTally {
     /// Encoded width.
     pub width: i64,
     /// Encoded height.
@@ -56,32 +56,32 @@ pub struct VideoStats {
     /// Frames handed to the packetizer.
     pub frames_encoded: i64,
     /// Sum of encode durations.
-    pub total_encode_ns: u64,
+    pub encode_ns_sum: u64,
     /// Uptime of the first sent frame.
-    pub first_frame_uptime_ns: u64,
+    pub first_stamp_ns: u64,
     /// Uptime of the last sent frame.
-    pub last_frame_uptime_ns: u64,
+    pub prev_stamp_ns: u64,
     /// Encoder display name.
-    pub encoder_display_name: String,
+    pub encoder_label: String,
 }
 
-impl Default for VideoStats {
-    fn default() -> VideoStats {
-        VideoStats {
+impl Default for EncodeTally {
+    fn default() -> EncodeTally {
+        EncodeTally {
             width: 0,
             height: 0,
             frames_encoded: 0,
-            total_encode_ns: 0,
-            first_frame_uptime_ns: 0,
-            last_frame_uptime_ns: 0,
-            encoder_display_name: "VideoToolbox Low Latency".to_string(),
+            encode_ns_sum: 0,
+            first_stamp_ns: 0,
+            prev_stamp_ns: 0,
+            encoder_label: "VideoToolbox Low Latency".to_string(),
         }
     }
 }
 
 /// Derived encoder figures for snapshots and stats.
 #[derive(Debug, Clone, PartialEq)]
-pub struct EncoderSnapshot {
+pub struct EncoderReadout {
     /// Encoded width.
     pub width: i64,
     /// Encoded height.
@@ -98,33 +98,33 @@ pub struct EncoderSnapshot {
     pub name: String,
 }
 
-impl VideoStats {
+impl EncodeTally {
     /// Average rate and encode time derived from the counters.
-    pub fn snapshot(&self) -> EncoderSnapshot {
-        let elapsed_sec = if self.last_frame_uptime_ns > self.first_frame_uptime_ns {
-            (self.last_frame_uptime_ns - self.first_frame_uptime_ns) as f64 / 1_000_000_000.0
+    pub fn snapshot(&self) -> EncoderReadout {
+        let span_sec = if self.prev_stamp_ns > self.first_stamp_ns {
+            (self.prev_stamp_ns - self.first_stamp_ns) as f64 / 1_000_000_000.0
         } else {
             0.0
         };
-        let avg_fps = if elapsed_sec > 0.05 {
-            self.frames_encoded as f64 / elapsed_sec
+        let mean_fps = if span_sec > 0.05 {
+            self.frames_encoded as f64 / span_sec
         } else {
             0.0
         };
-        let total_encode_sec = self.total_encode_ns as f64 / 1_000_000_000.0;
+        let total_encode_sec = self.encode_ns_sum as f64 / 1_000_000_000.0;
         let avg_encode_ms = if self.frames_encoded > 0 {
-            (self.total_encode_ns as f64 / 1_000_000.0) / self.frames_encoded as f64
+            (self.encode_ns_sum as f64 / 1_000_000.0) / self.frames_encoded as f64
         } else {
             0.0
         };
-        EncoderSnapshot {
+        EncoderReadout {
             width: self.width,
             height: self.height,
             frames: self.frames_encoded,
-            fps: avg_fps,
+            fps: mean_fps,
             total_encode_sec,
             avg_encode_ms,
-            name: self.encoder_display_name.clone(),
+            name: self.encoder_label.clone(),
         }
     }
 }
@@ -190,20 +190,20 @@ fn profile_level_cf(profile: ProfileLevel) -> &'static CFString {
 
 /// Retained compression session usable from any thread.
 #[derive(Clone)]
-struct VtSession(CFRetained<VTCompressionSession>);
+struct VtHandle(CFRetained<VTCompressionSession>);
 
 // SAFETY: VideoToolbox compression sessions are internally synchronized; the encoder only sets
 // properties, encodes and invalidates, which VideoToolbox allows from any thread.
-unsafe impl Send for VtSession {}
+unsafe impl Send for VtHandle {}
 // SAFETY: See `Send`.
-unsafe impl Sync for VtSession {}
+unsafe impl Sync for VtHandle {}
 
 /// Target of the output callback: a weak, detachable link back to the encoder.
-struct CallbackBox {
+struct EncoderCookie {
     session: Mutex<Weak<EncoderInner>>,
 }
 
-impl CallbackBox {
+impl EncoderCookie {
     fn session(&self) -> Option<Arc<EncoderInner>> {
         lock(&self.session).upgrade()
     }
@@ -214,68 +214,68 @@ impl CallbackBox {
 }
 
 /// A live compression session with its callback box.
-struct OwnedVtEncoder {
-    session: VtSession,
-    callback_box: NonNull<CallbackBox>,
-    is_low_latency_rate_control: bool,
+struct CompressionHandle {
+    session: VtHandle,
+    cookie: NonNull<EncoderCookie>,
+    uses_ll_rate_control: bool,
 }
 
 // SAFETY: The callback box is a heap allocation owned by this value and only freed by
-// `invalidate_and_release`; its contents are behind a mutex.
-unsafe impl Send for OwnedVtEncoder {}
+// `shut_and_free`; its contents are behind a mutex.
+unsafe impl Send for CompressionHandle {}
 
-impl OwnedVtEncoder {
-    fn invalidate_and_release(self) {
+impl CompressionHandle {
+    fn shut_and_free(self) {
         // SAFETY: The box stays allocated until the end of this function.
-        unsafe { self.callback_box.as_ref() }.detach();
+        unsafe { self.cookie.as_ref() }.detach();
         // SAFETY: Invalidating a session we own is always allowed.
         unsafe { self.session.0.invalidate() };
         // SAFETY: The box came from `Box::into_raw` and the invalidated session no longer
         // delivers callbacks that could reference it.
-        drop(unsafe { Box::from_raw(self.callback_box.as_ptr()) });
+        drop(unsafe { Box::from_raw(self.cookie.as_ptr()) });
     }
 }
 
 struct EncodeState {
-    is_closed: bool,
-    vt_encoder: Option<OwnedVtEncoder>,
-    vt_width: i32,
-    vt_height: i32,
-    target_fps: i64,
-    last_encode_timestamp_ns: i64,
-    applied_expected_fps: i64,
-    applied_settle_active: bool,
-    is_post_stop_settle: bool,
-    is_hevc: bool,
-    profile_level: ProfileLevel,
+    is_shut: bool,
+    compressor: Option<CompressionHandle>,
+    coded_width: i32,
+    coded_height: i32,
+    goal_fps: i64,
+    prev_encode_ns: i64,
+    fps_hint_in_force: i64,
+    polish_in_force: bool,
+    in_wind_down: bool,
+    hevc: bool,
+    profile_tier: ProfileLevel,
 }
 
 struct KeyFrameState {
-    pending_key_frame: bool,
-    key_frame_drop_count: i64,
-    on_frame_dropped: Option<Callback>,
+    intra_due: bool,
+    intra_skip_run: i64,
+    skip_listener: Option<Callback>,
 }
 
 struct BitrateState {
     target_bitrate_bps: i64,
-    max_bitrate_cap_bps: i64,
+    rate_ceiling_bps: i64,
     fixed_benchmark_bitrate_bps: Option<i64>,
-    pending_bitrate_bps: Option<i64>,
+    queued_bps: Option<i64>,
 }
 
 struct PacketizeState {
     sink: Option<Arc<dyn VideoFrameSink>>,
-    contiguous_scratch: Vec<u8>,
+    flat_copy: Vec<u8>,
 }
 
 struct EncoderInner {
     weak_self: Weak<EncoderInner>,
     allow_software_encoder: bool,
     encode: Mutex<EncodeState>,
-    key_frame: Mutex<KeyFrameState>,
+    intra_gate: Mutex<KeyFrameState>,
     bitrate: Mutex<BitrateState>,
     packetize: Mutex<PacketizeState>,
-    stats: Mutex<VideoStats>,
+    stats: Mutex<EncodeTally>,
 }
 
 /// Hardware video encoder feeding a [`VideoFrameSink`]; cheap to clone, thread-safe.
@@ -290,7 +290,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn cf_bool(value: bool) -> &'static CFBoolean {
+fn cf_flag(value: bool) -> &'static CFBoolean {
     CFBoolean::new(value)
 }
 
@@ -310,64 +310,64 @@ impl VideoEncoder {
             weak_self: weak.clone(),
             allow_software_encoder,
             encode: Mutex::new(EncodeState {
-                is_closed: false,
-                vt_encoder: None,
-                vt_width: 0,
-                vt_height: 0,
-                target_fps: 30,
-                last_encode_timestamp_ns: 0,
-                applied_expected_fps: 30,
-                applied_settle_active: false,
-                is_post_stop_settle: false,
-                is_hevc: false,
-                profile_level: ProfileLevel::H264(H264Profile::High, H264Level::L5_0),
+                is_shut: false,
+                compressor: None,
+                coded_width: 0,
+                coded_height: 0,
+                goal_fps: 30,
+                prev_encode_ns: 0,
+                fps_hint_in_force: 30,
+                polish_in_force: false,
+                in_wind_down: false,
+                hevc: false,
+                profile_tier: ProfileLevel::H264(H264Profile::High, H264Level::L5_0),
             }),
-            key_frame: Mutex::new(KeyFrameState {
-                pending_key_frame: false,
-                key_frame_drop_count: 0,
-                on_frame_dropped: None,
+            intra_gate: Mutex::new(KeyFrameState {
+                intra_due: false,
+                intra_skip_run: 0,
+                skip_listener: None,
             }),
             bitrate: Mutex::new(BitrateState {
                 target_bitrate_bps: 4_000_000,
-                max_bitrate_cap_bps: 25_000_000,
+                rate_ceiling_bps: 25_000_000,
                 fixed_benchmark_bitrate_bps: None,
-                pending_bitrate_bps: None,
+                queued_bps: None,
             }),
             packetize: Mutex::new(PacketizeState {
                 sink,
-                contiguous_scratch: Vec::new(),
+                flat_copy: Vec::new(),
             }),
-            stats: Mutex::new(VideoStats::default()),
+            stats: Mutex::new(EncodeTally::default()),
         });
         VideoEncoder { inner }
     }
 
     /// Applies the negotiated codec, frame rate and profile/level.
-    pub fn configure_codec(&self, is_hevc: bool, fps: i64, profile_level: ProfileLevel) {
+    pub fn configure_codec(&self, hevc: bool, fps: i64, profile_tier: ProfileLevel) {
         let mut state = lock(&self.inner.encode);
-        state.is_hevc = is_hevc;
-        state.target_fps = fps.max(1);
-        state.profile_level = profile_level;
+        state.hevc = hevc;
+        state.goal_fps = fps.max(1);
+        state.profile_tier = profile_tier;
     }
 
     /// Applies the negotiated bitrate cap, fixed benchmark rate and initial target.
-    pub fn configure_bitrate(&self, cap_bps: i64, fixed_bps: Option<i64>, initial_bps: i64) {
+    pub fn configure_bitrate(&self, upper_bps: i64, fixed_bps: Option<i64>, initial_bps: i64) {
         let mut b = lock(&self.inner.bitrate);
-        b.max_bitrate_cap_bps = cap_bps;
+        b.rate_ceiling_bps = upper_bps;
         b.fixed_benchmark_bitrate_bps = fixed_bps;
         b.target_bitrate_bps = initial_bps;
-        b.pending_bitrate_bps = None;
+        b.queued_bps = None;
     }
 
     /// Sets the encoder name reported in stats.
     pub fn set_encoder_display_name(&self, name: &str) {
-        lock(&self.inner.stats).encoder_display_name = name.to_string();
+        lock(&self.inner.stats).encoder_label = name.to_string();
     }
 
     /// Sets the encoder's target frame rate (ignored unless positive).
     pub fn set_target_fps(&self, fps: i64) {
         if fps > 0 {
-            lock(&self.inner.encode).target_fps = fps;
+            lock(&self.inner.encode).goal_fps = fps;
         }
     }
 
@@ -375,17 +375,17 @@ impl VideoEncoder {
     /// (that is, unless a fixed benchmark rate is active).
     pub fn update_bitrate_cap(&self, max_bitrate_mbps: Option<i64>) -> Option<i64> {
         let mut b = lock(&self.inner.bitrate);
-        let new_cap_bps = policy::bitrate_cap_bps(max_bitrate_mbps);
-        b.max_bitrate_cap_bps = new_cap_bps;
-        let current_effective_bps = b.pending_bitrate_bps.unwrap_or(b.target_bitrate_bps);
-        if current_effective_bps > new_cap_bps {
-            b.target_bitrate_bps = new_cap_bps;
-            b.pending_bitrate_bps = Some(new_cap_bps);
-        } else if b.target_bitrate_bps > new_cap_bps {
-            b.target_bitrate_bps = new_cap_bps;
+        let ceiling_bps = policy::bitrate_cap_bps(max_bitrate_mbps);
+        b.rate_ceiling_bps = ceiling_bps;
+        let bps_in_force = b.queued_bps.unwrap_or(b.target_bitrate_bps);
+        if bps_in_force > ceiling_bps {
+            b.target_bitrate_bps = ceiling_bps;
+            b.queued_bps = Some(ceiling_bps);
+        } else if b.target_bitrate_bps > ceiling_bps {
+            b.target_bitrate_bps = ceiling_bps;
         }
         if b.fixed_benchmark_bitrate_bps.is_none() {
-            Some(new_cap_bps)
+            Some(ceiling_bps)
         } else {
             None
         }
@@ -406,11 +406,11 @@ impl VideoEncoder {
         if b.fixed_benchmark_bitrate_bps.is_some() {
             return false;
         }
-        let effective_prev = b.target_bitrate_bps.min(b.max_bitrate_cap_bps);
-        let clamped = policy::clamp_target_bitrate(bps, b.max_bitrate_cap_bps);
+        let prior_bps = b.target_bitrate_bps.min(b.rate_ceiling_bps);
+        let clamped = policy::clamp_target_bitrate(bps, b.rate_ceiling_bps);
         b.target_bitrate_bps = clamped;
-        b.pending_bitrate_bps = Some(clamped);
-        policy::bitrate_dropped(effective_prev, clamped)
+        b.queued_bps = Some(clamped);
+        policy::bitrate_dropped(prior_bps, clamped)
     }
 
     /// Requests a key frame for the next encoded frame.
@@ -419,23 +419,23 @@ impl VideoEncoder {
     }
 
     /// Requests a key frame after the encoder dropped a forced one.
-    pub fn arm_key_frame_after_drop(&self) {
-        self.inner.arm_key_frame_after_drop();
+    pub fn intra_after_skip(&self) {
+        self.inner.intra_after_skip();
     }
 
     /// Clears the dropped-key-frame counter.
-    pub fn clear_key_frame_drop_count(&self) {
-        lock(&self.inner.key_frame).key_frame_drop_count = 0;
+    pub fn reset_skip_run(&self) {
+        lock(&self.inner.intra_gate).intra_skip_run = 0;
     }
 
     /// Sets the callback fired when the encoder drops a frame.
     pub fn set_on_frame_dropped(&self, callback: Option<Callback>) {
-        lock(&self.inner.key_frame).on_frame_dropped = callback;
+        lock(&self.inner.intra_gate).skip_listener = callback;
     }
 
     /// Fires the frame-dropped callback.
-    pub fn notify_frame_dropped(&self) {
-        self.inner.notify_frame_dropped();
+    pub fn report_skip(&self) {
+        self.inner.report_skip();
     }
 
     /// Replaces the packetizer receiving encoded frames.
@@ -445,16 +445,16 @@ impl VideoEncoder {
 
     /// Marks the next frames as post-stop settle refinements (or live frames).
     pub fn set_post_stop_settle(&self, active: bool) {
-        lock(&self.inner.encode).is_post_stop_settle = active;
+        lock(&self.inner.encode).in_wind_down = active;
     }
 
     /// Encoder statistics.
-    pub fn stats(&self) -> VideoStats {
+    pub fn stats(&self) -> EncodeTally {
         lock(&self.inner.stats).clone()
     }
 
     /// Encoder figures derived from the statistics.
-    pub fn encoder_snapshot(&self) -> EncoderSnapshot {
+    pub fn encoder_snapshot(&self) -> EncoderReadout {
         lock(&self.inner.stats).snapshot()
     }
 
@@ -463,14 +463,14 @@ impl VideoEncoder {
     pub fn close(&self) {
         let encoder = {
             let mut state = lock(&self.inner.encode);
-            state.is_closed = true;
-            state.vt_encoder.take()
+            state.is_shut = true;
+            state.compressor.take()
         };
         if let Some(encoder) = encoder {
-            encoder.invalidate_and_release();
+            encoder.shut_and_free();
         }
         lock(&self.inner.packetize).sink = None;
-        lock(&self.inner.key_frame).on_frame_dropped = None;
+        lock(&self.inner.intra_gate).skip_listener = None;
     }
 
     /// Encodes one frame, (re)creating the compression session when the size changes.
@@ -486,58 +486,58 @@ impl VideoEncoder {
 }
 
 struct PushDecision {
-    session: Option<VtSession>,
-    old_encoder: Option<OwnedVtEncoder>,
-    low_latency: bool,
-    should_force_kf: bool,
-    frame_duration_ns: i64,
-    expected_fps_update: Option<i64>,
-    settle_active: bool,
+    session: Option<VtHandle>,
+    retired_encoder: Option<CompressionHandle>,
+    ll_mode: bool,
+    want_intra: bool,
+    frame_span_ns: i64,
+    fps_hint_change: Option<i64>,
+    polish_on: bool,
 }
 
 impl EncoderInner {
     fn arm_key_frame(&self) {
-        lock(&self.key_frame).pending_key_frame = true;
+        lock(&self.intra_gate).intra_due = true;
     }
 
-    fn arm_key_frame_after_drop(&self) {
-        let mut k = lock(&self.key_frame);
-        k.pending_key_frame = true;
-        k.key_frame_drop_count += 1;
+    fn intra_after_skip(&self) {
+        let mut k = lock(&self.intra_gate);
+        k.intra_due = true;
+        k.intra_skip_run += 1;
     }
 
-    fn notify_frame_dropped(&self) {
-        let callback = lock(&self.key_frame).on_frame_dropped.clone();
+    fn report_skip(&self) {
+        let callback = lock(&self.intra_gate).skip_listener.clone();
         if let Some(callback) = callback {
             callback();
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_bitrate_properties(
+    fn push_rate_limits(
         &self,
         session: &VTCompressionSession,
         bps: i64,
-        is_fixed: bool,
-        is_settle: bool,
-        is_key_frame: bool,
+        is_pinned: bool,
+        is_polish: bool,
+        is_intra: bool,
         pixels: i64,
-        low_latency: bool,
+        ll_mode: bool,
     ) {
-        let cap_bps = if !is_fixed && is_settle && !is_key_frame {
-            lock(&self.bitrate).max_bitrate_cap_bps
+        let upper_bps = if !is_pinned && is_polish && !is_intra {
+            lock(&self.bitrate).rate_ceiling_bps
         } else {
             0
         };
         let effective =
-            policy::effective_bitrate_bps(bps, is_fixed, is_settle, is_key_frame, pixels, cap_bps);
+            policy::effective_bitrate_bps(bps, is_pinned, is_polish, is_intra, pixels, upper_bps);
         let clamped = policy::MIN_BITRATE_BPS.max(effective);
         // SAFETY: Reading an immutable VideoToolbox key constant.
         let key = unsafe { kVTCompressionPropertyKey_AverageBitRate };
         set_property(session, key, &CFNumber::new_i64(clamped));
-        if !low_latency {
-            let bytes_limit = policy::data_rate_limit_bytes(clamped, is_settle);
-            let bytes = CFNumber::new_i64(bytes_limit);
+        if !ll_mode {
+            let window_bytes = policy::data_rate_limit_bytes(clamped, is_polish);
+            let bytes = CFNumber::new_i64(window_bytes);
             let window = CFNumber::new_f64(policy::DATA_RATE_WINDOW_SEC);
             let limits = CFArray::<CFNumber>::from_objects(&[&*bytes, &*window]);
             // SAFETY: Reading an immutable VideoToolbox key constant.
@@ -550,7 +550,7 @@ impl EncoderInner {
         &self,
         width: i32,
         height: i32,
-        codec_type: u32,
+        codec_fourcc: u32,
         spec: Option<&CFDictionary>,
         attrs: &CFDictionary,
         refcon: *mut c_void,
@@ -563,7 +563,7 @@ impl EncoderInner {
                 None,
                 width,
                 height,
-                codec_type,
+                codec_fourcc,
                 spec,
                 Some(attrs),
                 None,
@@ -579,32 +579,32 @@ impl EncoderInner {
         NonNull::new(out).map(|ptr| unsafe { CFRetained::from_raw(ptr) })
     }
 
-    fn ensure_encoder_locked(
+    fn encoder_ready(
         &self,
         state: &mut EncodeState,
         width: i32,
         height: i32,
-    ) -> (Option<VtSession>, Option<OwnedVtEncoder>, bool) {
-        if let Some(encoder) = &state.vt_encoder {
-            if state.vt_width == width && state.vt_height == height {
+    ) -> (Option<VtHandle>, Option<CompressionHandle>, bool) {
+        if let Some(encoder) = &state.compressor {
+            if state.coded_width == width && state.coded_height == height {
                 return (
                     Some(encoder.session.clone()),
                     None,
-                    encoder.is_low_latency_rate_control,
+                    encoder.uses_ll_rate_control,
                 );
             }
         }
-        let old_encoder = state.vt_encoder.take();
-        state.vt_width = 0;
-        state.vt_height = 0;
+        let retired_encoder = state.compressor.take();
+        state.coded_width = 0;
+        state.coded_height = 0;
 
-        let codec_type = if state.is_hevc {
+        let codec_fourcc = if state.hevc {
             kCMVideoCodecType_HEVC
         } else {
             kCMVideoCodecType_H264
         };
-        let is_4k = policy::is_4k(i64::from(width), i64::from(height));
-        let use_low_latency_rate_control = !state.is_hevc;
+        let is_uhd = policy::is_uhd(i64::from(width), i64::from(height));
+        let want_ll_rate_control = !state.hevc;
         // SAFETY: Reading immutable VideoToolbox / CoreVideo key constants.
         let (require_hw, low_latency_key, format_key, iosurface_key) = unsafe {
             (
@@ -614,68 +614,68 @@ impl EncoderInner {
                 kCVPixelBufferIOSurfacePropertiesKey,
             )
         };
-        let yes: &CFType = cf_bool(true);
-        let low_latency_spec = CFDictionary::<CFString, CFType>::from_slices(
+        let yes: &CFType = cf_flag(true);
+        let ll_spec = CFDictionary::<CFString, CFType>::from_slices(
             &[require_hw, low_latency_key],
             &[yes, yes],
         );
-        let fallback_spec = CFDictionary::<CFString, CFType>::from_slices(&[require_hw], &[yes]);
-        let pixel_format =
+        let plain_spec = CFDictionary::<CFString, CFType>::from_slices(&[require_hw], &[yes]);
+        let pixel_fourcc =
             CFNumber::new_i64(i64::from(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange));
         let iosurface = CFDictionary::<CFString, CFType>::empty();
         let attrs = CFDictionary::<CFString, CFType>::from_slices(
             &[format_key, iosurface_key],
-            &[&pixel_format, &iosurface],
+            &[&pixel_fourcc, &iosurface],
         );
 
-        let callback_box = Box::new(CallbackBox {
+        let cookie = Box::new(EncoderCookie {
             session: Mutex::new(self.weak_self.clone()),
         });
-        let callback_box = NonNull::from(Box::leak(callback_box));
-        let refcon = callback_box.as_ptr().cast::<c_void>();
-        let mut low_latency_rate_control = use_low_latency_rate_control;
+        let cookie = NonNull::from(Box::leak(cookie));
+        let refcon = cookie.as_ptr().cast::<c_void>();
+        let mut ll_rate_control = want_ll_rate_control;
         let mut created = None;
-        if use_low_latency_rate_control {
+        if want_ll_rate_control {
             created = self.create_session(
                 width,
                 height,
-                codec_type,
-                Some(low_latency_spec.as_opaque()),
+                codec_fourcc,
+                Some(ll_spec.as_opaque()),
                 attrs.as_opaque(),
                 refcon,
             );
         }
         if created.is_none() {
-            low_latency_rate_control = false;
+            ll_rate_control = false;
             created = self.create_session(
                 width,
                 height,
-                codec_type,
-                Some(fallback_spec.as_opaque()),
+                codec_fourcc,
+                Some(plain_spec.as_opaque()),
                 attrs.as_opaque(),
                 refcon,
             );
         }
         if created.is_none() && self.allow_software_encoder {
             created =
-                self.create_session(width, height, codec_type, None, attrs.as_opaque(), refcon);
+                self.create_session(width, height, codec_fourcc, None, attrs.as_opaque(), refcon);
         }
         let Some(created) = created else {
             // SAFETY: The box came from `Box::leak` and no session references it.
-            drop(unsafe { Box::from_raw(callback_box.as_ptr()) });
-            return (None, old_encoder, false);
+            drop(unsafe { Box::from_raw(cookie.as_ptr()) });
+            return (None, retired_encoder, false);
         };
 
-        let init_expected_fps = state.target_fps.max(1);
+        let starting_fps_hint = state.goal_fps.max(1);
         // SAFETY: Reading immutable VideoToolbox / CoreVideo constants.
         unsafe {
-            let no: &CFType = cf_bool(false);
-            let core_props: [(&CFString, &CFType); 9] = [
+            let no: &CFType = cf_flag(false);
+            let required_props: [(&CFString, &CFType); 9] = [
                 (kVTCompressionPropertyKey_RealTime, yes),
                 (kVTCompressionPropertyKey_AllowFrameReordering, no),
                 (
                     kVTCompressionPropertyKey_ProfileLevel,
-                    profile_level_cf(state.profile_level),
+                    profile_level_cf(state.profile_tier),
                 ),
                 (
                     kVTCompressionPropertyKey_ColorPrimaries,
@@ -691,7 +691,7 @@ impl EncoderInner {
                 ),
                 (
                     kVTCompressionPropertyKey_ExpectedFrameRate,
-                    &CFNumber::new_i64(init_expected_fps),
+                    &CFNumber::new_i64(starting_fps_hint),
                 ),
                 (
                     kVTCompressionPropertyKey_MaxKeyFrameInterval,
@@ -702,7 +702,7 @@ impl EncoderInner {
                     &CFNumber::new_i64(240),
                 ),
             ];
-            for (key, value) in core_props {
+            for (key, value) in required_props {
                 set_property(&created, key, value);
             }
         }
@@ -713,23 +713,23 @@ impl EncoderInner {
                 b.fixed_benchmark_bitrate_bps.is_some(),
             )
         };
-        self.apply_bitrate_properties(
+        self.push_rate_limits(
             &created,
             init_bps,
             init_fixed,
             false,
             false,
             0,
-            low_latency_rate_control,
+            ll_rate_control,
         );
 
-        let max_delay_count = if state.is_hevc && is_4k { 1 } else { 0 };
+        let reorder_depth = if state.hevc && is_uhd { 1 } else { 0 };
         // SAFETY: Reading immutable VideoToolbox constants.
         unsafe {
-            let optional_props: [(&CFString, &CFType); 3] = [
+            let tuning_props: [(&CFString, &CFType); 3] = [
                 (
                     kVTCompressionPropertyKey_MaxFrameDelayCount,
-                    &CFNumber::new_i64(max_delay_count),
+                    &CFNumber::new_i64(reorder_depth),
                 ),
                 (
                     kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
@@ -740,7 +740,7 @@ impl EncoderInner {
                     &CFNumber::new_i64(51),
                 ),
             ];
-            for (key, value) in optional_props {
+            for (key, value) in tuning_props {
                 set_property(&created, key, value);
             }
         }
@@ -748,23 +748,23 @@ impl EncoderInner {
         // SAFETY: Preparing a freshly created session has no other preconditions.
         let _ = unsafe { created.prepare_to_encode_frames() };
 
-        let session = VtSession(created);
-        state.vt_encoder = Some(OwnedVtEncoder {
+        let session = VtHandle(created);
+        state.compressor = Some(CompressionHandle {
             session: session.clone(),
-            callback_box,
-            is_low_latency_rate_control: low_latency_rate_control,
+            cookie,
+            uses_ll_rate_control: ll_rate_control,
         });
-        state.vt_width = width;
-        state.vt_height = height;
-        state.last_encode_timestamp_ns = 0;
-        state.applied_expected_fps = init_expected_fps;
-        state.applied_settle_active = false;
+        state.coded_width = width;
+        state.coded_height = height;
+        state.prev_encode_ns = 0;
+        state.fps_hint_in_force = starting_fps_hint;
+        state.polish_in_force = false;
         {
             let mut stats = lock(&self.stats);
             stats.width = i64::from(width);
             stats.height = i64::from(height);
         }
-        (Some(session), old_encoder, low_latency_rate_control)
+        (Some(session), retired_encoder, ll_rate_control)
     }
 
     fn decide_push(
@@ -777,79 +777,79 @@ impl EncoderInner {
         let mut state = lock(&self.encode);
         let none = PushDecision {
             session: None,
-            old_encoder: None,
-            low_latency: false,
-            should_force_kf: false,
-            frame_duration_ns: 0,
-            expected_fps_update: None,
-            settle_active: false,
+            retired_encoder: None,
+            ll_mode: false,
+            want_intra: false,
+            frame_span_ns: 0,
+            fps_hint_change: None,
+            polish_on: false,
         };
-        if state.is_closed {
+        if state.is_shut {
             return none;
         }
-        let (enc, old, is_ll) = self.ensure_encoder_locked(&mut state, width, height);
+        let (enc, old, is_ll) = self.encoder_ready(&mut state, width, height);
         let (kf, kf_dropped) = {
-            let mut k = lock(&self.key_frame);
-            let result = force_key_frame || k.pending_key_frame;
-            k.pending_key_frame = false;
-            (result, k.key_frame_drop_count > 0)
+            let mut k = lock(&self.intra_gate);
+            let result = force_key_frame || k.intra_due;
+            k.intra_due = false;
+            (result, k.intra_skip_run > 0)
         };
         let Some(enc) = enc else {
             return PushDecision {
-                old_encoder: old,
-                should_force_kf: kf,
+                retired_encoder: old,
+                want_intra: kf,
                 ..none
             };
         };
 
-        let settle_mode = state.is_post_stop_settle && !kf;
-        let enc_fps = state.target_fps.max(1);
-        let clamped_delta_ns = policy::clamped_frame_duration_ns(
-            state.last_encode_timestamp_ns,
+        let polish_mode = state.in_wind_down && !kf;
+        let encode_rate = state.goal_fps.max(1);
+        let bounded_step = policy::clamped_frame_duration_ns(
+            state.prev_encode_ns,
             timestamp_ns,
-            enc_fps,
-            settle_mode,
+            encode_rate,
+            polish_mode,
         );
-        if timestamp_ns > state.last_encode_timestamp_ns {
-            state.last_encode_timestamp_ns = timestamp_ns;
+        if timestamp_ns > state.prev_encode_ns {
+            state.prev_encode_ns = timestamp_ns;
         }
 
-        let is_4k = policy::is_4k(i64::from(width), i64::from(height));
-        let target_bps = if settle_mode || kf {
+        let is_uhd = policy::is_uhd(i64::from(width), i64::from(height));
+        let rate_bps = if polish_mode || kf {
             lock(&self.bitrate).target_bitrate_bps
         } else {
             0
         };
-        let (desired_expected_fps, settle_active) = policy::expected_frame_rate(
-            settle_mode,
+        let (desired_expected_fps, polish_on) = policy::expected_frame_rate(
+            polish_mode,
             kf,
-            state.is_post_stop_settle,
+            state.in_wind_down,
             kf_dropped,
-            enc_fps,
-            target_bps,
-            is_4k,
+            encode_rate,
+            rate_bps,
+            is_uhd,
         );
-        let next_expected_fps = if desired_expected_fps != state.applied_expected_fps {
-            state.applied_expected_fps = desired_expected_fps;
+        let fps_hint_next = if desired_expected_fps != state.fps_hint_in_force {
+            state.fps_hint_in_force = desired_expected_fps;
             Some(desired_expected_fps)
         } else {
             None
         };
-        if next_expected_fps.is_some() || settle_active != state.applied_settle_active {
-            state.applied_settle_active = settle_active;
+        if fps_hint_next.is_some() || polish_on != state.polish_in_force {
+            state.polish_in_force = polish_on;
             let mut b = lock(&self.bitrate);
-            if b.pending_bitrate_bps.is_none() {
-                b.pending_bitrate_bps = Some(b.target_bitrate_bps);
+            if b.queued_bps.is_none() {
+                b.queued_bps = Some(b.target_bitrate_bps);
             }
         }
         PushDecision {
             session: Some(enc),
-            old_encoder: old,
-            low_latency: is_ll,
-            should_force_kf: kf,
-            frame_duration_ns: clamped_delta_ns,
-            expected_fps_update: next_expected_fps,
-            settle_active,
+            retired_encoder: old,
+            ll_mode: is_ll,
+            want_intra: kf,
+            frame_span_ns: bounded_step,
+            fps_hint_change: fps_hint_next,
+            polish_on,
         }
     }
 
@@ -865,28 +865,28 @@ impl EncoderInner {
             return;
         }
         let decision = self.decide_push(width, height, timestamp_ns, force_key_frame);
-        if let Some(old) = decision.old_encoder {
-            old.invalidate_and_release();
+        if let Some(old) = decision.retired_encoder {
+            old.shut_and_free();
         }
         let Some(session) = decision.session else {
             return;
         };
 
         // Apply pending encoder property updates outside the encode lock.
-        let new_bps = lock(&self.bitrate).pending_bitrate_bps.take();
-        let frame_pixels = i64::from(width) * i64::from(height);
-        if let Some(new_bps) = new_bps {
-            self.apply_bitrate_properties(
+        let fresh_bps = lock(&self.bitrate).queued_bps.take();
+        let pixel_area = i64::from(width) * i64::from(height);
+        if let Some(fresh_bps) = fresh_bps {
+            self.push_rate_limits(
                 &session.0,
-                new_bps,
+                fresh_bps,
                 false,
-                decision.settle_active,
-                decision.should_force_kf,
-                frame_pixels,
-                decision.low_latency,
+                decision.polish_on,
+                decision.want_intra,
+                pixel_area,
+                decision.ll_mode,
             );
         }
-        if let Some(fps) = decision.expected_fps_update {
+        if let Some(fps) = decision.fps_hint_change {
             // SAFETY: Reading an immutable VideoToolbox key constant.
             let key = unsafe { kVTCompressionPropertyKey_ExpectedFrameRate };
             set_property(&session.0, key, &CFNumber::new_i64(fps));
@@ -896,15 +896,15 @@ impl EncoderInner {
         let (pts, duration) = unsafe {
             (
                 CMTime::new(timestamp_ns, 1_000_000_000),
-                CMTime::new(decision.frame_duration_ns, 1_000_000_000),
+                CMTime::new(decision.frame_span_ns, 1_000_000_000),
             )
         };
-        let encode_start_us = uptime_ns() / 1_000;
-        let refcon = policy::pack_source_refcon(encode_start_us, decision.should_force_kf);
-        let force_props = if decision.should_force_kf {
+        let submit_us = uptime_ns() / 1_000;
+        let refcon = policy::pack_source_refcon(submit_us, decision.want_intra);
+        let force_props = if decision.want_intra {
             // SAFETY: Reading an immutable VideoToolbox key constant.
             let key = unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame };
-            let yes: &CFType = cf_bool(true);
+            let yes: &CFType = cf_flag(true);
             Some(CFDictionary::<CFString, CFType>::from_slices(
                 &[key],
                 &[yes],
@@ -924,17 +924,12 @@ impl EncoderInner {
                 std::ptr::null_mut(),
             )
         };
-        if status != 0 && decision.should_force_kf {
+        if status != 0 && decision.want_intra {
             self.arm_key_frame();
         }
     }
 
-    fn handle_encoded_sample(
-        &self,
-        sample: &CMSampleBuffer,
-        rtp_ts_90k: u32,
-        encode_duration_ns: u64,
-    ) {
+    fn on_encoded(&self, sample: &CMSampleBuffer, rtp_ticks: u32, encode_cost_ns: u64) {
         // SAFETY: `sample` is a live sample buffer delivered by VideoToolbox.
         let (block, format) = unsafe { (sample.data_buffer(), sample.format_description()) };
         let (Some(block), Some(format)) = (block, format) else {
@@ -950,7 +945,7 @@ impl EncoderInner {
                 let key = unsafe { kCMSampleAttachmentKey_NotSync };
                 let key = (key as *const CFString).cast::<c_void>();
                 if dict.contains(key) {
-                    !dict.bool_value(key).unwrap_or(false)
+                    !dict.as_flag(key).unwrap_or(false)
                 } else {
                     true
                 }
@@ -958,14 +953,14 @@ impl EncoderInner {
         };
 
         // SAFETY: `format` is a live format description.
-        let sample_is_hevc = unsafe { format.media_sub_type() } == kCMVideoCodecType_HEVC;
+        let hevc_sample = unsafe { format.media_sub_type() } == kCMVideoCodecType_HEVC;
 
         let mut vps: Option<&[u8]> = None;
         let mut sps: Option<&[u8]> = None;
         let mut pps: Option<&[u8]> = None;
         if is_keyframe {
-            if sample_is_hevc {
-                let mut param_count: usize = 0;
+            if hevc_sample {
+                let mut set_count: usize = 0;
                 // SAFETY: Valid out-pointer; null outputs are allowed.
                 let _ = unsafe {
                     CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
@@ -973,12 +968,12 @@ impl EncoderInner {
                         0,
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
-                        &mut param_count,
+                        &mut set_count,
                         std::ptr::null_mut(),
                     )
                 };
                 let mut sets: Vec<&[u8]> = Vec::new();
-                for idx in 0..param_count.min(policy::MAX_HEVC_PARAMETER_SETS) {
+                for idx in 0..set_count.min(policy::MAX_HEVC_PARAMETER_SETS) {
                     let mut p: *const u8 = std::ptr::null();
                     let mut l: usize = 0;
                     // SAFETY: Valid out-pointers for one parameter set.
@@ -1004,54 +999,51 @@ impl EncoderInner {
             }
         }
 
-        let mut length_at_offset: usize = 0;
-        let mut total_len: usize = 0;
-        let mut data_ptr: *mut c_char = std::ptr::null_mut();
+        let mut piece_len: usize = 0;
+        let mut combined_len: usize = 0;
+        let mut bytes_ptr: *mut c_char = std::ptr::null_mut();
         // SAFETY: Valid out-pointers for the block buffer query.
-        let ptr_status =
-            unsafe { block.data_pointer(0, &mut length_at_offset, &mut total_len, &mut data_ptr) };
-        let is_contiguous = ptr_status == kCMBlockBufferNoErr
-            && !data_ptr.is_null()
-            && length_at_offset == total_len
-            && total_len > 0;
-        if !is_contiguous {
+        let ptr_rc =
+            unsafe { block.data_pointer(0, &mut piece_len, &mut combined_len, &mut bytes_ptr) };
+        let in_one_piece = ptr_rc == kCMBlockBufferNoErr
+            && !bytes_ptr.is_null()
+            && piece_len == combined_len
+            && combined_len > 0;
+        if !in_one_piece {
             // SAFETY: Reading the length of a live block buffer.
-            total_len = unsafe { block.data_length() };
-            if total_len == 0 {
+            combined_len = unsafe { block.data_length() };
+            if combined_len == 0 {
                 return;
             }
         }
 
-        let now_ns = uptime_ns();
-        let sent_ok = {
+        let instant_ns = uptime_ns();
+        let was_submitted = {
             let mut p = lock(&self.packetize);
-            let PacketizeState {
-                sink,
-                contiguous_scratch,
-            } = &mut *p;
+            let PacketizeState { sink, flat_copy } = &mut *p;
             match sink {
                 None => false,
                 Some(sink) => {
-                    let data: Option<&[u8]> = if is_contiguous {
-                        // SAFETY: The block buffer is contiguous for `total_len` bytes at
-                        // `data_ptr` and stays alive for this scope.
+                    let data: Option<&[u8]> = if in_one_piece {
+                        // SAFETY: The block buffer is contiguous for `combined_len` bytes at
+                        // `bytes_ptr` and stays alive for this scope.
                         Some(unsafe {
-                            std::slice::from_raw_parts(data_ptr.cast::<u8>(), total_len)
+                            std::slice::from_raw_parts(bytes_ptr.cast::<u8>(), combined_len)
                         })
                     } else {
-                        if contiguous_scratch.len() < total_len {
-                            *contiguous_scratch = vec![0u8; total_len];
+                        if flat_copy.len() < combined_len {
+                            *flat_copy = vec![0u8; combined_len];
                         }
-                        // SAFETY: The destination holds at least `total_len` bytes.
-                        let copy_status = unsafe {
+                        // SAFETY: The destination holds at least `combined_len` bytes.
+                        let copy_rc = unsafe {
                             block.copy_data_bytes(
                                 0,
-                                total_len,
-                                NonNull::new_unchecked(contiguous_scratch.as_mut_ptr().cast()),
+                                combined_len,
+                                NonNull::new_unchecked(flat_copy.as_mut_ptr().cast()),
                             )
                         };
-                        if copy_status == kCMBlockBufferNoErr {
-                            Some(&contiguous_scratch[..total_len])
+                        if copy_rc == kCMBlockBufferNoErr {
+                            Some(&flat_copy[..combined_len])
                         } else {
                             None
                         }
@@ -1060,15 +1052,15 @@ impl EncoderInner {
                         None => false,
                         Some(data) => {
                             let frame = VideoFrame {
-                                codec: if sample_is_hevc {
+                                codec: if hevc_sample {
                                     VideoCodec::H265
                                 } else {
                                     VideoCodec::H264
                                 },
                                 data,
-                                len: total_len,
+                                len: combined_len,
                                 is_avcc: 1,
-                                rtp_timestamp_90khz: rtp_ts_90k,
+                                rtp_timestamp_90khz: rtp_ticks,
                                 is_keyframe: i32::from(is_keyframe),
                                 vps,
                                 vps_len: vps.map_or(0, <[u8]>::len),
@@ -1077,9 +1069,9 @@ impl EncoderInner {
                                 pps,
                                 pps_len: pps.map_or(0, <[u8]>::len),
                             };
-                            let send_rc = sink.send_video_frame_ex(&frame);
-                            if send_rc <= 0 {
-                                lock(&self.key_frame).pending_key_frame = true;
+                            let submit_rc = sink.send_video_frame_ex(&frame);
+                            if submit_rc <= 0 {
+                                lock(&self.intra_gate).intra_due = true;
                                 false
                             } else {
                                 true
@@ -1089,16 +1081,16 @@ impl EncoderInner {
                 }
             }
         };
-        if sent_ok {
+        if was_submitted {
             if is_keyframe {
-                lock(&self.key_frame).key_frame_drop_count = 0;
+                lock(&self.intra_gate).intra_skip_run = 0;
             }
             let mut stats = lock(&self.stats);
-            if stats.first_frame_uptime_ns == 0 {
-                stats.first_frame_uptime_ns = now_ns;
+            if stats.first_stamp_ns == 0 {
+                stats.first_stamp_ns = instant_ns;
             }
-            stats.last_frame_uptime_ns = now_ns;
-            stats.total_encode_ns = stats.total_encode_ns.wrapping_add(encode_duration_ns);
+            stats.prev_stamp_ns = instant_ns;
+            stats.encode_ns_sum = stats.encode_ns_sum.wrapping_add(encode_cost_ns);
             stats.frames_encoded += 1;
         }
     }
@@ -1106,9 +1098,9 @@ impl EncoderInner {
 
 impl Drop for EncoderInner {
     fn drop(&mut self) {
-        let encoder = lock(&self.encode).vt_encoder.take();
+        let encoder = lock(&self.encode).compressor.take();
         if let Some(encoder) = encoder {
-            encoder.invalidate_and_release();
+            encoder.shut_and_free();
         }
     }
 }
@@ -1153,32 +1145,31 @@ pub fn rtp_timestamp_90khz(pts: CMTime) -> u32 {
 }
 
 unsafe extern "C-unwind" fn vt_output_callback(
-    output_callback_ref_con: *mut c_void,
-    source_frame_ref_con: *mut c_void,
+    callback_ctx: *mut c_void,
+    frame_ctx: *mut c_void,
     status: i32,
-    info_flags: VTEncodeInfoFlags,
-    sample_buffer: *mut CMSampleBuffer,
+    encode_flags: VTEncodeInfoFlags,
+    encoded_sample: *mut CMSampleBuffer,
 ) {
-    if output_callback_ref_con.is_null() {
+    if callback_ctx.is_null() {
         return;
     }
     // SAFETY: The refcon is the callback box of the session, alive until the session is
     // invalidated.
-    let callback_box = unsafe { &*output_callback_ref_con.cast::<CallbackBox>() };
-    let Some(session) = callback_box.session() else {
+    let cookie = unsafe { &*callback_ctx.cast::<EncoderCookie>() };
+    let Some(session) = cookie.session() else {
         return;
     };
-    let (was_forced_key_frame, encode_start_us) =
-        policy::unpack_source_refcon(source_frame_ref_con as usize);
-    if status == 0 && info_flags.contains(VTEncodeInfoFlags::FrameDropped) {
+    let (was_forced_key_frame, submit_us) = policy::unpack_source_refcon(frame_ctx as usize);
+    if status == 0 && encode_flags.contains(VTEncodeInfoFlags::FrameDropped) {
         if was_forced_key_frame {
-            session.arm_key_frame_after_drop();
+            session.intra_after_skip();
         }
-        session.notify_frame_dropped();
+        session.report_skip();
         return;
     }
     // SAFETY: VideoToolbox passes a valid sample buffer (or null) for the callback's duration.
-    let Some(sample) = (unsafe { sample_buffer.as_ref() }) else {
+    let Some(sample) = (unsafe { encoded_sample.as_ref() }) else {
         session.arm_key_frame();
         return;
     };
@@ -1186,12 +1177,12 @@ unsafe extern "C-unwind" fn vt_output_callback(
         session.arm_key_frame();
         return;
     }
-    let now_us = uptime_ns() / 1_000;
-    let encode_duration_ns = policy::encode_duration_ns(encode_start_us, now_us);
+    let stamp_us = uptime_ns() / 1_000;
+    let encode_cost_ns = policy::encode_cost_ns(submit_us, stamp_us);
     // SAFETY: `sample` is live for the callback.
     let pts = unsafe { sample.presentation_time_stamp() };
-    let rtp_ts_90k = rtp_timestamp_90khz(pts);
-    session.handle_encoded_sample(sample, rtp_ts_90k, encode_duration_ns);
+    let rtp_ticks = rtp_timestamp_90khz(pts);
+    session.on_encoded(sample, rtp_ticks, encode_cost_ns);
 }
 
 #[cfg(test)]
@@ -1233,18 +1224,18 @@ mod tests {
 
     #[test]
     fn stats_snapshot() {
-        let stats = VideoStats {
+        let stats = EncodeTally {
             frames_encoded: 30,
-            total_encode_ns: 60_000_000,
-            first_frame_uptime_ns: 1_000_000_000,
-            last_frame_uptime_ns: 2_000_000_000,
-            ..VideoStats::default()
+            encode_ns_sum: 60_000_000,
+            first_stamp_ns: 1_000_000_000,
+            prev_stamp_ns: 2_000_000_000,
+            ..EncodeTally::default()
         };
         let snap = stats.snapshot();
         assert_eq!(snap.fps, 30.0);
         assert_eq!(snap.avg_encode_ms, 2.0);
         assert_eq!(snap.name, "VideoToolbox Low Latency");
-        assert_eq!(VideoStats::default().snapshot().fps, 0.0);
+        assert_eq!(EncodeTally::default().snapshot().fps, 0.0);
     }
 
     #[test]

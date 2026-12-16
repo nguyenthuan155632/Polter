@@ -6,53 +6,65 @@ import { t } from '../i18n/translate.js';
 import { live } from '../transport/session-store.js';
 
 export function createAudioToggle({ video, getPrefs, save }) {
+  const button = byId('sound-button');
+  const audible = (prefs) => prefs.audio && !video.muted;
+
   /** Shows whether sound is on. */
   function refresh() {
-    if (!getPrefs()) return;
     const prefs = getPrefs();
-    const active = prefs.audio && !video.muted;
-    setButtonLabel('sound-button', t('toolbar.sound'));
-    byId('sound-button').setAttribute('aria-pressed', String(active));
-    byId('sound-button').title = active ? t('toolbar.mute') : t('toolbar.unmute');
+    if (!prefs) return;
+    const on = audible(prefs);
+    setButtonLabel('sound-button', t('bar.sound'));
+    button.setAttribute('aria-pressed', String(on));
+    button.title = t(on ? 'bar.mute' : 'bar.unmute');
   }
 
-  byId('sound-button').onclick = async () => {
-    const session = live.session;
-    const prefs = getPrefs();
-    if (!prefs || !session?.id) return;
-    const enable = !(prefs.audio && !video.muted);
-    prefs.audio = enable;
+  function setAudio(prefs, on) {
+    prefs.audio = on;
     save();
-    video.muted = !enable;
+    video.muted = !on;
     refresh();
-    if (!enable) return;
-    const button = byId('sound-button');
-    button.title = t('toolbar.sound');
-    const playing = video.play().then(() => null, (error) => error);
+  }
+
+  // Renegotiates with an audio transceiver; false when the session was replaced meanwhile.
+  async function addAudioTrack(session) {
+    const { pc } = session;
+    pc.addTransceiver('audio', { direction: 'recvonly' });
+    await pc.setLocalDescription(await pc.createOffer());
+    const route = `/api/sessions/${encodeURIComponent(session.id)}/audio`;
+    const { sdp } = await hostRequest(route, 'POST', { sdp: pc.localDescription.sdp });
+    if (live.session !== session) return false;
+    await pc.setRemoteDescription({ type: 'answer', sdp });
+    session.audio = true;
+    return true;
+  }
+
+  async function unmute(session, prefs) {
+    button.title = t('bar.sound');
+    const started = video.play().then(() => null, (reason) => reason);
     try {
       if (!session.audio) {
         button.disabled = true;
-        session.pc.addTransceiver('audio', { direction: 'recvonly' });
-        await session.pc.setLocalDescription(await session.pc.createOffer());
-        const answer = await hostRequest('/api/sessions/' + encodeURIComponent(session.id) + '/audio', 'POST', {
-          sdp: session.pc.localDescription.sdp,
-        });
-        if (live.session !== session) return;
-        await session.pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
-        session.audio = true;
+        if (!(await addAudioTrack(session))) return;
       }
-      const playbackError = await playing;
-      if (playbackError) throw playbackError;
-    } catch (error) {
+      const refusal = await started;
+      if (refusal) throw refusal;
+    } catch (failure) {
       if (live.session !== session) return;
-      video.muted = true;
-      prefs.audio = false;
-      save();
-      refresh();
-      button.title = error.message;
+      setAudio(prefs, false);
+      button.title = failure.message;
     } finally {
       if (live.session === session) button.disabled = false;
     }
+  }
+
+  button.onclick = () => {
+    const session = live.session;
+    const prefs = getPrefs();
+    if (!prefs || !session?.id) return;
+    const turnOn = !audible(prefs);
+    setAudio(prefs, turnOn);
+    if (turnOn) unmute(session, prefs);
   };
 
   return { refresh };

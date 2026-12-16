@@ -8,15 +8,19 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![forbid(unsafe_code)]
 
-mod rtp_rtcp;
+mod packetize;
+mod repair;
+mod rtcp;
 mod slab;
+mod stream;
 
-pub use rtp_rtcp::{
-    h264_packetize_frame, h265_packetize_frame, rtcp_build_sr, rtcp_build_sr_clock,
-    rtcp_parse_compound, rtp_build_rtx_packet, PacketSink, RtcpEvents, RtcpFirState, RtpSender,
-    MAX_NACK_SEQS, NTP_UNIX_EPOCH_DELTA, RTP_HDR_LEN,
+pub use packetize::{packetize_h264, packetize_h265};
+pub use repair::write_repair_packet;
+pub use rtcp::{
+    read_compound, write_sender_report, write_sender_report_at_rate, FirTracker, RtcpDigest,
 };
 pub use slab::{Slab, SlabReader, SlabSlot, SlabWriter, SLAB_MASK, SLAB_SLOTS, SLAB_SLOT_SIZE};
+pub use stream::{OutboundStream, PacketSink, FIXED_HEADER_LEN, MAX_NACK_SEQS, NTP_EPOCH_OFFSET};
 
 /// Error of an RTP / RTCP operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -18,22 +18,22 @@ pub mod policy;
 pub mod trace;
 pub mod transport;
 
-pub use capture::{CaptureStream, MediaCapture};
-pub use cursor::{current_cursor_shape, cursor_fingerprint, cursor_shape};
+pub use capture::{CaptureStream, ScreenFeed};
+pub use cursor::{cursor_digest, cursor_look, sample_cursor};
 pub use encoder::{
-    hardware_hevc_supported, rtp_timestamp_90khz, supported_codecs, EncoderSnapshot, VideoEncoder,
-    VideoStats,
+    hardware_hevc_supported, rtp_timestamp_90khz, supported_codecs, EncodeTally, EncoderReadout,
+    VideoEncoder,
 };
-pub use engine::{AnswerRequest, EngineConfig, EngineHooks, InputSession, MediaEngine, ViewerNode};
+pub use engine::{AnswerRequest, EngineConfig, EngineHooks, InputSession, StreamHub, ViewerNode};
 pub use error::MediaError;
 pub use limits::{
-    fitted_pixel_size, resolve_h264_profile_and_limits, resolve_hevc_limits, CaptureLimits,
-    H264HighLevel, H264Level, H264Profile, ProfileLevel,
+    fit_pixels, resolve_h264_profile_and_limits, resolve_hevc_limits, AvcLevel, CaptureLimits,
+    H264Level, H264Profile, ProfileLevel,
 };
 pub use pixel::PixelBuffer;
-pub use trace::FrameTrace;
+pub use trace::FrameJournal;
 pub use transport::{
-    BackendFactory, Callback, DataCallback, LabelCallback, MediaTransportAnswerResult,
+    BackendMaker, Callback, DataCallback, LabelCallback, MediaTransportAnswerResult,
     MediaTransportBackend, MediaTransportBackendKind, MediaTransportOfferOptions,
     MediaTransportRegistry, MediaTransportSession, MediaTransportSessionSnapshot, StatsMap, Value,
     VideoCodec, VideoFrame, VideoFrameSink,

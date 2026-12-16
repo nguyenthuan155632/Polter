@@ -152,7 +152,7 @@ impl VirtualMonitor {
         &self,
         width: usize,
         height: usize,
-        hi_dpi: bool,
+        retina: bool,
     ) -> Result<bool, VirtualMonitorError> {
         let settings_class = class(SETTINGS)?;
         let mode_class = class(MODE)?;
@@ -189,7 +189,7 @@ impl VirtualMonitor {
         // SAFETY: the selectors were checked above; `hiDPI` is an unsigned int property,
         // `modes` an NSArray, `applySettings:` returns BOOL.
         let applied: bool = unsafe {
-            let _: () = msg_send![&*settings, setHiDPI: u32::from(hi_dpi)];
+            let _: () = msg_send![&*settings, setHiDPI: u32::from(retina)];
             let _: () = msg_send![&*settings, setModes: &*modes];
             msg_send![&*self.display, applySettings: &*settings]
         };

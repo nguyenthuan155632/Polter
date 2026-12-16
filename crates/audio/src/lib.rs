@@ -12,13 +12,13 @@ mod encoder;
 mod pipeline;
 
 pub use capture::{SystemAudioCapture, QUEUE_LABEL};
-pub use convert::{convert_interleaved, convert_planar, float_to_int16, SystemAudioOutput};
+pub use convert::{convert_interleaved, convert_planar, float_to_int16, PcmExtractor};
 pub use encoder::{
-    opus_output_format, pcm_input_format, OpusEncoder, BIT_RATE, CHANNELS, FRAME_COUNT_PER_PACKET,
-    K_NO_MORE_AUDIO_DATA, OUTPUT_BUFFER_SIZE, SAMPLE_RATE,
+    opus_output_format, pcm_input_format, PacketEncoder, CHANNELS, INPUT_DRAINED, OPUS_BPS,
+    OUTPUT_BUFFER_SIZE, PACKET_FRAMES, RATE_HZ,
 };
 pub use objc2_core_media::CMSampleBuffer;
-pub use pipeline::{samples_48k, uptime_ns, AudioPipeline, OpusPacketSink, GAP_RESYNC_NS};
+pub use pipeline::{ticks_48k, uptime_ns, AudioPipeline, OpusPacketSink, GAP_RESYNC_NS};
 
 /// Errors of this crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

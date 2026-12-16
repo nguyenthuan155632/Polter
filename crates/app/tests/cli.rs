@@ -49,7 +49,7 @@ fn usage_errors_exit_one_without_contacting_the_host() {
         (&["direct", "maybe"], 1, "", "Error: Unknown direct subcommand: maybe\n"),
         (&["wake", "--help"], 0, "Usage: polter wake <peer|mac> [--broadcast <ip>]\n", ""),
         (&["wake"], 1, "", "Error: Usage: polter wake <peer|mac> [--broadcast <ip>]\n"),
-        (&["wake", "a", "--broadcast"], 1, "", "Error: Missing IPv4 address after --broadcast.\n"),
+        (&["wake", "a", "--broadcast"], 1, "", "Error: --broadcast needs an IPv4 address.\n"),
         (&["wake", "-x"], 1, "", "Error: Unknown flag: -x\n"),
         (&["wake", "a", "b"], 1, "", "Error: Unexpected argument: b\n"),
         (&["wake", "a", "--broadcast", "127.0.0.1"], 1, "", "Error: Invalid broadcast IPv4 address: 127.0.0.1\n"),

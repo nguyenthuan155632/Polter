@@ -15,7 +15,7 @@ use objc2_screen_capture_kit::{
     SCStreamOutputType, SCWindow,
 };
 
-use crate::convert::SystemAudioOutput;
+use crate::convert::PcmExtractor;
 
 /// Label of the serial queue that receives audio sample buffers.
 pub const QUEUE_LABEL: &str = "system-audio-capture";
@@ -24,7 +24,7 @@ type PcmCallback = Box<dyn FnMut(&[i16]) + Send>;
 
 /// Instance variables of the stream output object.
 pub struct OutputIvars {
-    state: Mutex<(SystemAudioOutput, PcmCallback)>,
+    state: Mutex<(PcmExtractor, PcmCallback)>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -48,24 +48,24 @@ define_class!(
         fn stream_did_output_sample_buffer(
             &self,
             _stream: &SCStream,
-            sample_buffer: &CMSampleBuffer,
+            media_sample: &CMSampleBuffer,
             output_type: SCStreamOutputType,
         ) {
             let mut guard = lock(&self.ivars().state);
-            let (output, on_pcm) = &mut *guard;
+            let (output, deliver_pcm) = &mut *guard;
             output.stream_did_output_sample_buffer(
-                sample_buffer,
+                media_sample,
                 output_type == SCStreamOutputType::Audio,
-                |pcm| on_pcm(pcm),
+                |pcm| deliver_pcm(pcm),
             );
         }
     }
 );
 
 impl StreamOutput {
-    pub(crate) fn new(on_pcm: PcmCallback) -> Retained<Self> {
+    pub(crate) fn new(deliver_pcm: PcmCallback) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputIvars {
-            state: Mutex::new((SystemAudioOutput::new(), on_pcm)),
+            state: Mutex::new((PcmExtractor::new(), deliver_pcm)),
         });
         // SAFETY: NSObject's designated initializer on a freshly allocated instance.
         unsafe { msg_send![super(this), init] }
@@ -118,7 +118,7 @@ fn stop_and_remove(stream: Retained<SCStream>, output: Retained<StreamOutput>) {
 }
 
 impl Task {
-    fn is_cancelled(&self) -> bool {
+    fn is_called_off(&self) -> bool {
         lock(&self.shared).cancelled
     }
 
@@ -136,7 +136,7 @@ impl Task {
     }
 
     fn on_content(&self, content: *mut SCShareableContent) {
-        if content.is_null() || self.is_cancelled() {
+        if content.is_null() || self.is_called_off() {
             self.finish(None);
             return;
         }
@@ -189,7 +189,7 @@ impl Task {
             self.finish(None);
             return;
         }
-        if self.is_cancelled() {
+        if self.is_called_off() {
             // SAFETY: valid stream and output; failure is ignored.
             let _ = unsafe {
                 stream.removeStreamOutput_type_error(
@@ -207,7 +207,7 @@ impl Task {
                 task.finish(None);
                 return;
             }
-            if task.is_cancelled() {
+            if task.is_called_off() {
                 stop_and_remove(started_stream.clone(), task.output.clone());
                 task.finish(None);
                 return;
@@ -225,9 +225,9 @@ pub struct SystemAudioCapture {
 }
 
 impl SystemAudioCapture {
-    /// Starts capture asynchronously; `on_pcm` receives 48 kHz stereo interleaved Int16 PCM on
+    /// Starts capture asynchronously; `deliver_pcm` receives 48 kHz stereo interleaved Int16 PCM on
     /// the capture queue. Failures (no permission, no display) leave the capture silent.
-    pub fn start(on_pcm: PcmCallback) -> Self {
+    pub fn start(deliver_pcm: PcmCallback) -> Self {
         let attr = DispatchQueueAttr::with_qos_class(
             DispatchQueueAttr::SERIAL,
             DispatchQoS::UserInitiated,
@@ -235,7 +235,7 @@ impl SystemAudioCapture {
         );
         let task = Task {
             shared: Arc::new(Mutex::new(Shared::default())),
-            output: StreamOutput::new(on_pcm),
+            output: StreamOutput::new(deliver_pcm),
             queue: DispatchQueue::new(QUEUE_LABEL, Some(&attr)),
         };
         let content_task = task.clone();

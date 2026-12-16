@@ -26,8 +26,8 @@ use p256::{PublicKey, SecretKey};
 use crate::crypto::{ct_eq, prf, random_bytes, sha256, wipe};
 use crate::record::{
     parse_record, Cipher, Record, ReplayWindow, CT_ALERT, CT_APPLICATION_DATA,
-    CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, DTLS12, EXPLICIT_NONCE_LEN, HS_HDR_LEN, REC_HDR_LEN,
-    TAG_LEN,
+    CT_CHANGE_CIPHER_SPEC, CT_HANDSHAKE, DTLS12, EXPLICIT_NONCE_LEN, GCM_TAG_LEN, HS_HDR_LEN,
+    REC_HDR_LEN,
 };
 
 /// DTLS-SRTP protection profile SRTP_AES128_CM_HMAC_SHA1_80 (RFC 5764).
@@ -35,15 +35,15 @@ pub const SRTP_AES128_CM_HMAC_SHA1_80: u16 = 0x0001;
 /// Datagram size limit (path MTU) used for every outgoing datagram.
 pub const MTU: usize = 1200;
 /// Largest application data payload one call to [`Dtls::write_app_data`] accepts.
-pub const MAX_APP_DATA_LEN: usize = MTU - REC_HDR_LEN - EXPLICIT_NONCE_LEN - TAG_LEN;
+pub const MAX_APP_DATA_LEN: usize = MTU - REC_HDR_LEN - EXPLICIT_NONCE_LEN - GCM_TAG_LEN;
 
 const RX_QUEUE_CAP: usize = 32;
 const RX_PKT_MAX: usize = 2048;
 const CH_REASM_MAX: usize = 8192;
 const HS_MSG_MAX: usize = 16384;
 const PENDING_TX_MAX: usize = 1500;
-const HS_TIMEOUT_MIN_MS: u64 = 250;
-const HS_TIMEOUT_MAX_MS: u64 = 16000;
+const HS_TIMEOUT_MIN_MILLIS: u64 = 250;
+const HS_TIMEOUT_MAX_MILLIS: u64 = 16000;
 const MAX_FUTURE_RECORDS: usize = 8;
 const MAX_FUTURE_MESSAGES: u16 = 16;
 
@@ -159,13 +159,13 @@ pub struct SrtpKeys {
     /// Negotiated profile, [`SRTP_AES128_CM_HMAC_SHA1_80`].
     pub profile: u16,
     /// Local master key (16 bytes) followed by local master salt (14 bytes).
-    pub local_key: [u8; 32],
-    /// Used length of `local_key` (key + salt).
-    pub local_key_len: usize,
+    pub near_key: [u8; 32],
+    /// Used length of `near_key` (key + salt).
+    pub near_key_len: usize,
     /// Remote master key (16 bytes) followed by remote master salt (14 bytes).
-    pub remote_key: [u8; 32],
-    /// Used length of `remote_key` (key + salt).
-    pub remote_key_len: usize,
+    pub far_key: [u8; 32],
+    /// Used length of `far_key` (key + salt).
+    pub far_key_len: usize,
 }
 
 impl fmt::Debug for SrtpKeys {
@@ -217,7 +217,7 @@ enum State {
 
 /// A handshake message being reassembled from fragments.
 struct Partial {
-    msg_type: u8,
+    handshake_kind: u8,
     total: usize,
     body: Vec<u8>,
     bitmap: Vec<u8>,
@@ -226,9 +226,9 @@ struct Partial {
 }
 
 impl Partial {
-    fn new(msg_type: u8, total: usize, epoch: u16) -> Partial {
+    fn new(handshake_kind: u8, total: usize, epoch: u16) -> Partial {
         Partial {
-            msg_type,
+            handshake_kind,
             total,
             body: vec![0; total],
             bitmap: vec![0; total.div_ceil(8)],
@@ -265,14 +265,14 @@ enum FlightMsg {
 struct Handshake {
     state: State,
     transcript: Vec<u8>,
-    client_random: [u8; 32],
-    server_random: [u8; 32],
+    client_nonce: [u8; 32],
+    server_nonce: [u8; 32],
     cookie: Vec<u8>,
     ems: bool,
     srtp_profile: u16,
     cert_requested: bool,
-    peer_cert: Option<Vec<u8>>,
-    peer_key: Option<VerifyingKey>,
+    far_certificate: Option<Vec<u8>>,
+    far_public_key: Option<VerifyingKey>,
     ecdh: Option<SecretKey>,
     peer_ecdh: Option<PublicKey>,
     master: [u8; 48],
@@ -284,7 +284,7 @@ struct Handshake {
     ccs_received: bool,
     future: Vec<Vec<u8>>,
     flight: Vec<FlightMsg>,
-    rto_ms: u64,
+    rto_millis: u64,
     deadline: Option<u64>,
 }
 
@@ -293,14 +293,14 @@ impl Handshake {
         Handshake {
             state: State::Idle,
             transcript: Vec::new(),
-            client_random: [0; 32],
-            server_random: [0; 32],
+            client_nonce: [0; 32],
+            server_nonce: [0; 32],
             cookie: Vec::new(),
             ems: false,
             srtp_profile: 0,
             cert_requested: false,
-            peer_cert: None,
-            peer_key: None,
+            far_certificate: None,
+            far_public_key: None,
             ecdh: None,
             peer_ecdh: None,
             master: [0; 48],
@@ -312,14 +312,14 @@ impl Handshake {
             ccs_received: false,
             future: Vec::new(),
             flight: Vec::new(),
-            rto_ms: HS_TIMEOUT_MIN_MS,
+            rto_millis: HS_TIMEOUT_MIN_MILLIS,
             deadline: None,
         }
     }
 
     /// Appends a message to the handshake transcript in its unfragmented form.
-    fn append(&mut self, msg_type: u8, seq: u16, body: &[u8]) {
-        let msg = hs_msg(msg_type, seq, body);
+    fn append(&mut self, handshake_kind: u8, seq: u16, body: &[u8]) {
+        let msg = hs_msg(handshake_kind, seq, body);
         self.transcript.extend_from_slice(&msg);
     }
 
@@ -327,7 +327,7 @@ impl Handshake {
     fn peer_flight_done(&mut self, seq: u16) {
         self.prev_flight_last = Some(seq);
         self.deadline = None;
-        self.rto_ms = HS_TIMEOUT_MIN_MS;
+        self.rto_millis = HS_TIMEOUT_MIN_MILLIS;
     }
 
     fn next_send_seq(&mut self) -> u16 {
@@ -354,7 +354,7 @@ struct RecordLayer {
 }
 
 impl RecordLayer {
-    fn next_seq(&mut self, epoch: u16) -> u64 {
+    fn upcoming_seqno(&mut self, epoch: u16) -> u64 {
         let e = usize::from(epoch.min(1));
         let s = self.write_seq[e];
         self.write_seq[e] += 1;
@@ -366,13 +366,13 @@ impl RecordLayer {
 pub struct Dtls {
     cert_der: Vec<u8>,
     key: SigningKey,
-    local_fp: String,
-    expected_remote_fp: String,
+    near_digest: String,
+    pinned_digest: String,
     started: bool,
-    is_server: bool,
+    as_server: bool,
     connected: bool,
     failed: bool,
-    rx_queue: VecDeque<Vec<u8>>,
+    inbound_queue: VecDeque<Vec<u8>>,
     rx_current: Vec<u8>,
     rx_off: usize,
     app_pending: Vec<u8>,
@@ -380,14 +380,14 @@ pub struct Dtls {
     tx_queue: VecDeque<Vec<u8>>,
     hs: Option<Box<Handshake>>,
     rl: RecordLayer,
-    now_ms: u64,
+    now_millis: u64,
 }
 
 impl fmt::Debug for Dtls {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dtls")
-            .field("fingerprint", &self.local_fp)
-            .field("is_server", &self.is_server)
+            .field("fingerprint", &self.near_digest)
+            .field("is_server", &self.as_server)
             .field("connected", &self.connected)
             .field("failed", &self.failed)
             .finish_non_exhaustive()
@@ -395,11 +395,11 @@ impl fmt::Debug for Dtls {
 }
 
 /// Builds a full, unfragmented DTLS handshake message.
-fn hs_msg(msg_type: u8, seq: u16, body: &[u8]) -> Vec<u8> {
+fn hs_msg(handshake_kind: u8, seq: u16, body: &[u8]) -> Vec<u8> {
     let len = u24(body.len());
     let s = seq.to_be_bytes();
     let mut m = Vec::with_capacity(HS_HDR_LEN + body.len());
-    m.push(msg_type);
+    m.push(handshake_kind);
     m.extend_from_slice(&len);
     m.extend_from_slice(&s);
     m.extend_from_slice(&[0, 0, 0]);
@@ -487,7 +487,7 @@ fn transmit(flight: &[FlightMsg], rl: &mut RecordLayer, out: &mut VecDeque<Vec<u
                 if dg.len() + REC_HDR_LEN + 1 > MTU {
                     out.push_back(std::mem::take(&mut dg));
                 }
-                let seq = rl.next_seq(0);
+                let seq = rl.upcoming_seqno(0);
                 record::write_plain(&mut dg, CT_CHANGE_CIPHER_SPEC, seq, &[1]);
                 rl.write_epoch = 1;
             }
@@ -496,7 +496,7 @@ fn transmit(flight: &[FlightMsg], rl: &mut RecordLayer, out: &mut VecDeque<Vec<u
                     + if *epoch == 0 {
                         0
                     } else {
-                        EXPLICIT_NONCE_LEN + TAG_LEN
+                        EXPLICIT_NONCE_LEN + GCM_TAG_LEN
                     };
                 let body = &msg[HS_HDR_LEN..];
                 let total = body.len();
@@ -516,7 +516,7 @@ fn transmit(flight: &[FlightMsg], rl: &mut RecordLayer, out: &mut VecDeque<Vec<u
                     frag.extend_from_slice(&u24(off));
                     frag.extend_from_slice(&u24(n));
                     frag.extend_from_slice(&body[off..off + n]);
-                    let seq = rl.next_seq(*epoch);
+                    let seq = rl.upcoming_seqno(*epoch);
                     if *epoch == 0 {
                         record::write_plain(&mut dg, CT_HANDSHAKE, seq, &frag);
                     } else if let Some(c) = &rl.cipher {
@@ -617,13 +617,13 @@ impl Dtls {
         Ok(Dtls {
             cert_der: c.der,
             key: c.key,
-            local_fp: c.fingerprint,
-            expected_remote_fp: String::new(),
+            near_digest: c.fingerprint,
+            pinned_digest: String::new(),
             started: false,
-            is_server: false,
+            as_server: false,
             connected: false,
             failed: false,
-            rx_queue: VecDeque::new(),
+            inbound_queue: VecDeque::new(),
             rx_current: Vec::new(),
             rx_off: 0,
             app_pending: Vec::new(),
@@ -631,13 +631,13 @@ impl Dtls {
             tx_queue: VecDeque::new(),
             hs: None,
             rl: RecordLayer::default(),
-            now_ms: 0,
+            now_millis: 0,
         })
     }
 
     /// SHA-256 fingerprint of the local certificate: 32 upper-case hex pairs joined by colons.
     pub fn fingerprint(&self) -> &str {
-        &self.local_fp
+        &self.near_digest
     }
 
     /// DER encoding of the local certificate.
@@ -646,12 +646,12 @@ impl Dtls {
     }
 
     /// Starts a handshake as server (passive) or client (active), pinning the peer certificate
-    /// to `expected_remote_fp` (case-insensitive, at most 95 characters are kept).
-    pub fn start(&mut self, is_server: bool, expected_remote_fp: &str) -> Result<(), DtlsError> {
-        self.is_server = is_server;
+    /// to `pinned_digest` (case-insensitive, at most 95 characters are kept).
+    pub fn start(&mut self, as_server: bool, pinned_digest: &str) -> Result<(), DtlsError> {
+        self.as_server = as_server;
         self.connected = false;
         self.failed = false;
-        self.rx_queue.clear();
+        self.inbound_queue.clear();
         self.rx_current.clear();
         self.rx_off = 0;
         self.app_pending.clear();
@@ -660,18 +660,18 @@ impl Dtls {
         self.rl = RecordLayer::default();
         self.hs = Some(Box::new(Handshake::new()));
 
-        let bytes = expected_remote_fp.as_bytes();
+        let bytes = pinned_digest.as_bytes();
         let n = bytes.len().min(95);
         let upper: Vec<u8> = bytes[..n].iter().map(u8::to_ascii_uppercase).collect();
-        self.expected_remote_fp = String::from_utf8_lossy(&upper).into_owned();
+        self.pinned_digest = String::from_utf8_lossy(&upper).into_owned();
 
         self.started = true;
         Ok(())
     }
 
     /// Feeds one received DTLS datagram. Empty or larger than 2048-byte datagrams are dropped.
-    pub fn feed_packet(&mut self, buf: &[u8], now_ms: u64) -> Result<FeedResult, DtlsError> {
-        self.now_ms = now_ms;
+    pub fn feed_packet(&mut self, buf: &[u8], now_millis: u64) -> Result<FeedResult, DtlsError> {
+        self.now_millis = now_millis;
         if !self.started || self.failed {
             return Err(DtlsError::InvalidState);
         }
@@ -679,13 +679,13 @@ impl Dtls {
             return Ok(FeedResult::Pending);
         }
         if self.connected {
-            if self.rx_queue.len() >= RX_QUEUE_CAP {
-                self.rx_queue.pop_front();
+            if self.inbound_queue.len() >= RX_QUEUE_CAP {
+                self.inbound_queue.pop_front();
             }
-            self.rx_queue.push_back(buf.to_vec());
+            self.inbound_queue.push_back(buf.to_vec());
             return Ok(FeedResult::AppData);
         }
-        match self.step_handshake(Some(buf), now_ms)? {
+        match self.step_handshake(Some(buf), now_millis)? {
             Some(keys) => Ok(FeedResult::Connected(keys)),
             None => Ok(FeedResult::Pending),
         }
@@ -693,8 +693,8 @@ impl Dtls {
 
     /// Runs handshake timers: the client sends its first ClientHello, and an expired timer
     /// retransmits the last flight (250 ms doubling to 16 s, then the handshake fails).
-    pub fn tick(&mut self, now_ms: u64) -> Result<(), DtlsError> {
-        self.now_ms = now_ms;
+    pub fn tick(&mut self, now_millis: u64) -> Result<(), DtlsError> {
+        self.now_millis = now_millis;
         if !self.started || self.connected || self.failed {
             return Ok(());
         }
@@ -702,15 +702,15 @@ impl Dtls {
             return Ok(());
         };
         let mut result = Ok(());
-        if !self.is_server && hs.state == State::Idle {
-            self.client_send_hello(&mut hs, now_ms);
+        if !self.as_server && hs.state == State::Idle {
+            self.client_send_hello(&mut hs, now_millis);
         } else if let Some(deadline) = hs.deadline {
-            if now_ms >= deadline {
-                if hs.rto_ms >= HS_TIMEOUT_MAX_MS {
+            if now_millis >= deadline {
+                if hs.rto_millis >= HS_TIMEOUT_MAX_MILLIS {
                     result = Err(DtlsError::Handshake);
                 } else {
-                    hs.rto_ms = (hs.rto_ms * 2).min(HS_TIMEOUT_MAX_MS);
-                    self.retransmit(&mut hs, now_ms);
+                    hs.rto_millis = (hs.rto_millis * 2).min(HS_TIMEOUT_MAX_MILLIS);
+                    self.retransmit(&mut hs, now_millis);
                 }
             }
         }
@@ -727,14 +727,14 @@ impl Dtls {
             return None;
         }
         let hs = self.hs.as_ref()?;
-        if !self.is_server && hs.state == State::Idle {
-            return Some(self.now_ms);
+        if !self.as_server && hs.state == State::Idle {
+            return Some(self.now_millis);
         }
         hs.deadline
     }
 
     /// True once the handshake completed and the peer fingerprint matched.
-    pub fn is_connected(&self) -> bool {
+    pub fn handshake_done(&self) -> bool {
         self.connected
     }
 
@@ -766,7 +766,7 @@ impl Dtls {
                 return Ok(n);
             }
             if self.rx_off >= self.rx_current.len() {
-                match self.rx_queue.pop_front() {
+                match self.inbound_queue.pop_front() {
                     Some(d) => {
                         self.rx_current = d;
                         self.rx_off = 0;
@@ -805,8 +805,8 @@ impl Dtls {
         if buf.len() > PENDING_TX_MAX || buf.len() > MAX_APP_DATA_LEN {
             return Err(DtlsError::TooLarge);
         }
-        let seq = self.rl.next_seq(1);
-        let mut dg = Vec::with_capacity(REC_HDR_LEN + EXPLICIT_NONCE_LEN + buf.len() + TAG_LEN);
+        let seq = self.rl.upcoming_seqno(1);
+        let mut dg = Vec::with_capacity(REC_HDR_LEN + EXPLICIT_NONCE_LEN + buf.len() + GCM_TAG_LEN);
         let sealed = match &self.rl.cipher {
             Some(c) => c.seal(&mut dg, CT_APPLICATION_DATA, 1, seq, buf),
             None => None,
@@ -830,7 +830,7 @@ impl Dtls {
 
     /// True when post-handshake datagrams wait in the receive queue.
     pub fn has_pending_rx(&self) -> bool {
-        !self.rx_queue.is_empty()
+        !self.inbound_queue.is_empty()
     }
 
     /// Takes the next datagram to send to the peer.
@@ -849,7 +849,7 @@ impl Dtls {
     fn send_alert(&mut self, level: u8, desc: u8) {
         let mut dg = Vec::new();
         if self.rl.write_epoch == 1 {
-            let seq = self.rl.next_seq(1);
+            let seq = self.rl.upcoming_seqno(1);
             match &self.rl.cipher {
                 Some(c) => {
                     if c.seal(&mut dg, CT_ALERT, 1, seq, &[level, desc]).is_none() {
@@ -859,7 +859,7 @@ impl Dtls {
                 None => return,
             }
         } else {
-            let seq = self.rl.next_seq(0);
+            let seq = self.rl.upcoming_seqno(0);
             record::write_plain(&mut dg, CT_ALERT, seq, &[level, desc]);
         }
         self.tx_queue.push_back(dg);
@@ -896,7 +896,7 @@ impl Dtls {
     }
 
     fn drive(&mut self, hs: &mut Handshake, dg: Option<&[u8]>, now: u64) -> HsResult<bool> {
-        if !self.is_server && hs.state == State::Idle {
+        if !self.as_server && hs.state == State::Idle {
             self.client_send_hello(hs, now);
         }
         if let Some(dg) = dg {
@@ -923,11 +923,11 @@ impl Dtls {
         let Some(hs) = self.hs.as_mut() else {
             return Err(DtlsError::InvalidState);
         };
-        let Some(peer_cert) = hs.peer_cert.as_ref() else {
+        let Some(far_certificate) = hs.far_certificate.as_ref() else {
             return Err(DtlsError::NoPeerCertificate);
         };
-        let actual_fp = cert::format_sha256_fp(peer_cert);
-        if self.expected_remote_fp.is_empty() || actual_fp != self.expected_remote_fp {
+        let seen_digest = cert::sha256_digest_text(far_certificate);
+        if self.pinned_digest.is_empty() || seen_digest != self.pinned_digest {
             return Err(DtlsError::FingerprintMismatch);
         }
         if hs.srtp_profile != SRTP_AES128_CM_HMAC_SHA1_80 {
@@ -935,36 +935,36 @@ impl Dtls {
         }
 
         let mut seed = [0u8; 64];
-        seed[..32].copy_from_slice(&hs.client_random);
-        seed[32..].copy_from_slice(&hs.server_random);
-        let mut key_mat = [0u8; 60];
-        let ok = prf(&hs.master, b"EXTRACTOR-dtls_srtp", &seed, &mut key_mat);
+        seed[..32].copy_from_slice(&hs.client_nonce);
+        seed[32..].copy_from_slice(&hs.server_nonce);
+        let mut key_block = [0u8; 60];
+        let ok = prf(&hs.master, b"EXTRACTOR-dtls_srtp", &seed, &mut key_block);
         wipe(&mut hs.master);
         if ok.is_none() {
-            wipe(&mut key_mat);
+            wipe(&mut key_block);
             return Err(DtlsError::Exporter);
         }
 
         let mut keys = SrtpKeys {
             profile: SRTP_AES128_CM_HMAC_SHA1_80,
-            local_key: [0; 32],
-            local_key_len: 30,
-            remote_key: [0; 32],
-            remote_key_len: 30,
+            near_key: [0; 32],
+            near_key_len: 30,
+            far_key: [0; 32],
+            far_key_len: 30,
         };
-        // key_mat = client_key(16) | server_key(16) | client_salt(14) | server_salt(14)
-        let (local_key, local_salt, remote_key, remote_salt) = if self.is_server {
+        // key_block = client_key(16) | server_key(16) | client_salt(14) | server_salt(14)
+        let (near_key, local_salt, far_key, remote_salt) = if self.as_server {
             (16..32, 46..60, 0..16, 32..46)
         } else {
             (0..16, 32..46, 16..32, 46..60)
         };
-        keys.local_key[..16].copy_from_slice(&key_mat[local_key]);
-        keys.local_key[16..30].copy_from_slice(&key_mat[local_salt]);
-        keys.remote_key[..16].copy_from_slice(&key_mat[remote_key]);
-        keys.remote_key[16..30].copy_from_slice(&key_mat[remote_salt]);
-        wipe(&mut key_mat);
+        keys.near_key[..16].copy_from_slice(&key_block[near_key]);
+        keys.near_key[16..30].copy_from_slice(&key_block[local_salt]);
+        keys.far_key[..16].copy_from_slice(&key_block[far_key]);
+        keys.far_key[16..30].copy_from_slice(&key_block[remote_salt]);
+        wipe(&mut key_block);
 
-        if !self.is_server {
+        if !self.as_server {
             self.hs = None;
         }
         self.connected = true;
@@ -973,7 +973,7 @@ impl Dtls {
 
     /// Handles one record received while the handshake runs.
     fn handshake_record(&mut self, hs: &mut Handshake, rec: &Record<'_>, now: u64) -> HsResult<()> {
-        if self.is_server && hs.state == State::Idle && hs.partial.is_empty() {
+        if self.as_server && hs.state == State::Idle && hs.partial.is_empty() {
             // The first record of an initial handshake must be an epoch 0 ClientHello record.
             if rec.ctype != CT_HANDSHAKE || rec.epoch != 0 {
                 return Err(NO_ALERT);
@@ -1024,24 +1024,32 @@ impl Dtls {
         hs: &mut Handshake,
         plain: &[u8],
         epoch: u16,
-        rec_seq: u64,
+        record_seqno: u64,
         now: u64,
     ) -> HsResult<()> {
         let mut p = 0usize;
         while plain.len() - p >= HS_HDR_LEN {
             let h = &plain[p..];
-            let msg_type = h[0];
+            let handshake_kind = h[0];
             let total = get_u24(&h[1..4]);
             let seq = u16::from_be_bytes([h[4], h[5]]);
-            let frag_off = get_u24(&h[6..9]);
-            let frag_len = get_u24(&h[9..12]);
-            if HS_HDR_LEN + frag_len > h.len() {
+            let fragment_at = get_u24(&h[6..9]);
+            let fragment_len = get_u24(&h[9..12]);
+            if HS_HDR_LEN + fragment_len > h.len() {
                 break;
             }
-            let frag = &h[HS_HDR_LEN..HS_HDR_LEN + frag_len];
-            p += HS_HDR_LEN + frag_len;
+            let frag = &h[HS_HDR_LEN..HS_HDR_LEN + fragment_len];
+            p += HS_HDR_LEN + fragment_len;
             self.handshake_fragment(
-                hs, msg_type, total, seq, frag_off, frag, epoch, rec_seq, now,
+                hs,
+                handshake_kind,
+                total,
+                seq,
+                fragment_at,
+                frag,
+                epoch,
+                record_seqno,
+                now,
             )?;
         }
         Ok(())
@@ -1051,18 +1059,18 @@ impl Dtls {
     fn handshake_fragment(
         &mut self,
         hs: &mut Handshake,
-        msg_type: u8,
+        handshake_kind: u8,
         total: usize,
         seq: u16,
-        frag_off: usize,
+        fragment_at: usize,
         frag: &[u8],
         epoch: u16,
-        rec_seq: u64,
+        record_seqno: u64,
         now: u64,
     ) -> HsResult<()> {
-        let fragmented = frag_off != 0 || frag.len() != total;
-        if self.is_server && hs.state == State::Idle {
-            if msg_type != HT_CLIENT_HELLO {
+        let fragmented = fragment_at != 0 || frag.len() != total;
+        if self.as_server && hs.state == State::Idle {
+            if handshake_kind != HT_CLIENT_HELLO {
                 return Err(NO_ALERT);
             }
             if fragmented && (total == 0 || total > CH_REASM_MAX) {
@@ -1075,14 +1083,14 @@ impl Dtls {
             if restart {
                 hs.partial.clear();
                 hs.recv_seq = seq;
-                hs.ch_min_rec_seq = rec_seq;
-            } else if rec_seq < hs.ch_min_rec_seq {
-                hs.ch_min_rec_seq = rec_seq;
+                hs.ch_min_rec_seq = record_seqno;
+            } else if record_seqno < hs.ch_min_rec_seq {
+                hs.ch_min_rec_seq = record_seqno;
             }
         } else {
             if seq < hs.recv_seq {
                 if Some(seq) == hs.prev_flight_last
-                    && msg_type != HT_HELLO_VERIFY_REQUEST
+                    && handshake_kind != HT_HELLO_VERIFY_REQUEST
                     && !hs.flight.is_empty()
                 {
                     self.retransmit(hs, now);
@@ -1093,17 +1101,17 @@ impl Dtls {
                 return Ok(());
             }
         }
-        if frag_off > total || frag.len() > total - frag_off {
+        if fragment_at > total || frag.len() > total - fragment_at {
             return Ok(());
         }
         let entry = hs
             .partial
             .entry(seq)
-            .or_insert_with(|| Partial::new(msg_type, total, epoch));
-        if entry.msg_type != msg_type || entry.total != total {
+            .or_insert_with(|| Partial::new(handshake_kind, total, epoch));
+        if entry.handshake_kind != handshake_kind || entry.total != total {
             return Ok(());
         }
-        entry.add(frag_off, frag);
+        entry.add(fragment_at, frag);
         entry.epoch = epoch;
         Ok(())
     }
@@ -1121,7 +1129,7 @@ impl Dtls {
                     return Ok(());
                 };
                 hs.recv_seq = hs.recv_seq.wrapping_add(1);
-                self.handle_message(hs, msg.msg_type, seq, &msg.body, msg.epoch, now)?;
+                self.handle_message(hs, msg.handshake_kind, seq, &msg.body, msg.epoch, now)?;
                 continue;
             }
             if hs.state == State::WaitCcs && hs.ccs_received {
@@ -1142,14 +1150,14 @@ impl Dtls {
     fn handle_message(
         &mut self,
         hs: &mut Handshake,
-        msg_type: u8,
+        handshake_kind: u8,
         seq: u16,
         body: &[u8],
         epoch: u16,
         now: u64,
     ) -> HsResult<()> {
-        match (hs.state, msg_type) {
-            (State::Idle, HT_CLIENT_HELLO) if self.is_server => {
+        match (hs.state, handshake_kind) {
+            (State::Idle, HT_CLIENT_HELLO) if self.as_server => {
                 self.server_client_hello(hs, seq, body, now)
             }
             (State::WaitServerHello, HT_HELLO_VERIFY_REQUEST) => {
@@ -1159,9 +1167,9 @@ impl Dtls {
             (State::WaitServerCert, HT_CERTIFICATE) => {
                 let leaf = parse_certificate_list(body)?.ok_or(ALERT_DECODE_ERROR)?;
                 let key = cert::peer_public_key(&leaf).ok_or(ALERT_BAD_CERTIFICATE)?;
-                hs.peer_cert = Some(leaf);
-                hs.peer_key = Some(key);
-                hs.append(msg_type, seq, body);
+                hs.far_certificate = Some(leaf);
+                hs.far_public_key = Some(key);
+                hs.append(handshake_kind, seq, body);
                 hs.state = State::WaitServerKeyExchange;
                 Ok(())
             }
@@ -1178,7 +1186,7 @@ impl Dtls {
                 r.vec16()?;
                 r.end()?;
                 hs.cert_requested = true;
-                hs.append(msg_type, seq, body);
+                hs.append(handshake_kind, seq, body);
                 hs.state = State::WaitServerHelloDone;
                 Ok(())
             }
@@ -1188,10 +1196,10 @@ impl Dtls {
             (State::WaitClientCert, HT_CERTIFICATE) => {
                 if let Some(leaf) = parse_certificate_list(body)? {
                     let key = cert::peer_public_key(&leaf).ok_or(ALERT_BAD_CERTIFICATE)?;
-                    hs.peer_cert = Some(leaf);
-                    hs.peer_key = Some(key);
+                    hs.far_certificate = Some(leaf);
+                    hs.far_public_key = Some(key);
                 }
-                hs.append(msg_type, seq, body);
+                hs.append(handshake_kind, seq, body);
                 hs.state = State::WaitClientKeyExchange;
                 Ok(())
             }
@@ -1205,21 +1213,21 @@ impl Dtls {
                 }
                 let sig = r.vec16()?;
                 r.end()?;
-                let key = hs.peer_key.as_ref().ok_or(ALERT_INTERNAL_ERROR)?;
+                let key = hs.far_public_key.as_ref().ok_or(ALERT_INTERNAL_ERROR)?;
                 verify(key, &hs.transcript, sig)?;
-                hs.append(msg_type, seq, body);
+                hs.append(handshake_kind, seq, body);
                 hs.state = State::WaitCcs;
                 Ok(())
             }
             (State::WaitFinished, HT_FINISHED) if epoch == 1 => {
-                if self.is_server {
+                if self.as_server {
                     self.server_finished(hs, seq, body, now)
                 } else {
                     let expected = finished_data(&hs.master, b"server finished", &hs.transcript)?;
                     if !ct_eq(body, &expected) {
                         return Err(ALERT_DECRYPT_ERROR);
                     }
-                    hs.append(msg_type, seq, body);
+                    hs.append(handshake_kind, seq, body);
                     hs.peer_flight_done(seq);
                     hs.flight.clear();
                     hs.state = State::Done;
@@ -1234,7 +1242,7 @@ impl Dtls {
     fn retransmit(&mut self, hs: &mut Handshake, now: u64) {
         transmit(&hs.flight, &mut self.rl, &mut self.tx_queue);
         if hs.deadline.is_some() {
-            hs.deadline = Some(now + hs.rto_ms);
+            hs.deadline = Some(now + hs.rto_millis);
         }
     }
 
@@ -1244,7 +1252,7 @@ impl Dtls {
         hs.deadline = if final_flight {
             None
         } else {
-            Some(now + hs.rto_ms)
+            Some(now + hs.rto_millis)
         };
     }
 
@@ -1252,11 +1260,11 @@ impl Dtls {
 
     fn client_send_hello(&mut self, hs: &mut Handshake, now: u64) {
         if hs.state == State::Idle {
-            random_bytes(&mut hs.client_random);
+            random_bytes(&mut hs.client_nonce);
         }
         let mut b = Vec::with_capacity(128);
         b.extend_from_slice(&DTLS12);
-        b.extend_from_slice(&hs.client_random);
+        b.extend_from_slice(&hs.client_nonce);
         b.push(0);
         b.push(hs.cookie.len() as u8);
         b.extend_from_slice(&hs.cookie);
@@ -1382,7 +1390,7 @@ impl Dtls {
         now: u64,
     ) -> HsResult<()> {
         let ch = parse_client_hello(body)?;
-        hs.client_random = ch.random;
+        hs.client_nonce = ch.random;
         hs.ems = ch.ems;
         hs.srtp_profile = ch.srtp_profile;
         hs.append(HT_CLIENT_HELLO, seq, body);
@@ -1393,14 +1401,14 @@ impl Dtls {
         let mut flight = Vec::with_capacity(5);
 
         // ServerHello
-        random_bytes(&mut hs.server_random);
-        let mut session_id = [0u8; 32];
-        random_bytes(&mut session_id);
+        random_bytes(&mut hs.server_nonce);
+        let mut session_token = [0u8; 32];
+        random_bytes(&mut session_token);
         let mut sh = Vec::with_capacity(96);
         sh.extend_from_slice(&DTLS12);
-        sh.extend_from_slice(&hs.server_random);
+        sh.extend_from_slice(&hs.server_nonce);
         sh.push(32);
-        sh.extend_from_slice(&session_id);
+        sh.extend_from_slice(&session_token);
         push_u16(&mut sh, SUITE_ECDHE_ECDSA_AES128_GCM_SHA256);
         sh.push(0);
         let mut ext = Vec::new();
@@ -1446,8 +1454,8 @@ impl Dtls {
         ske.push(point.len() as u8);
         ske.extend_from_slice(&point);
         let mut signed = Vec::with_capacity(64 + ske.len());
-        signed.extend_from_slice(&hs.client_random);
-        signed.extend_from_slice(&hs.server_random);
+        signed.extend_from_slice(&hs.client_nonce);
+        signed.extend_from_slice(&hs.server_nonce);
         signed.extend_from_slice(&ske);
         let sig = sign(&self.key, &signed)?;
         push_u16(&mut ske, SIG_ECDSA_SECP256R1_SHA256);
@@ -1496,7 +1504,7 @@ impl Dtls {
         let shared = eph.diffie_hellman(&peer);
         derive_master(hs, shared.raw_secret_bytes().as_slice())?;
         self.install_keys(hs, false)?;
-        hs.state = if hs.peer_key.is_some() {
+        hs.state = if hs.far_public_key.is_some() {
             State::WaitCertVerify
         } else {
             State::WaitCcs
@@ -1530,8 +1538,8 @@ impl Dtls {
     /// Derives the key block from the master secret and installs the epoch 1 cipher.
     fn install_keys(&mut self, hs: &Handshake, is_client: bool) -> HsResult<()> {
         let mut seed = [0u8; 64];
-        seed[..32].copy_from_slice(&hs.server_random);
-        seed[32..].copy_from_slice(&hs.client_random);
+        seed[..32].copy_from_slice(&hs.server_nonce);
+        seed[32..].copy_from_slice(&hs.client_nonce);
         let mut kb = [0u8; 40];
         prf(&hs.master, b"key expansion", &seed, &mut kb).ok_or(ALERT_INTERNAL_ERROR)?;
         let c = Cipher::from_key_block(&kb, is_client);
@@ -1581,7 +1589,7 @@ impl Dtls {
                             && plain[0] != HT_HELLO_VERIFY_REQUEST
                             && !hs.flight.is_empty()
                         {
-                            let now = self.now_ms;
+                            let now = self.now_millis;
                             self.retransmit(&mut hs, now);
                         }
                         self.hs = Some(hs);
@@ -1615,8 +1623,8 @@ fn derive_master(hs: &mut Handshake, pms: &[u8]) -> HsResult<()> {
         .ok_or(ALERT_INTERNAL_ERROR)
     } else {
         let mut seed = [0u8; 64];
-        seed[..32].copy_from_slice(&hs.client_random);
-        seed[32..].copy_from_slice(&hs.server_random);
+        seed[..32].copy_from_slice(&hs.client_nonce);
+        seed[32..].copy_from_slice(&hs.server_nonce);
         prf(pms, b"master secret", &seed, &mut hs.master).ok_or(ALERT_INTERNAL_ERROR)
     }
 }
@@ -1626,7 +1634,7 @@ fn client_server_hello(hs: &mut Handshake, seq: u16, body: &[u8]) -> HsResult<()
     if r.u16()? != 0xFEFD {
         return Err(ALERT_PROTOCOL_VERSION);
     }
-    hs.server_random.copy_from_slice(r.take(32)?);
+    hs.server_nonce.copy_from_slice(r.take(32)?);
     let sid = r.vec8()?;
     if sid.len() > 32 {
         return Err(ALERT_DECODE_ERROR);
@@ -1698,10 +1706,10 @@ fn client_server_key_exchange(hs: &mut Handshake, seq: u16, body: &[u8]) -> HsRe
     let sig = r.vec16()?;
     r.end()?;
     let mut signed = Vec::with_capacity(64 + params.len());
-    signed.extend_from_slice(&hs.client_random);
-    signed.extend_from_slice(&hs.server_random);
+    signed.extend_from_slice(&hs.client_nonce);
+    signed.extend_from_slice(&hs.server_nonce);
     signed.extend_from_slice(params);
-    let key = hs.peer_key.as_ref().ok_or(ALERT_INTERNAL_ERROR)?;
+    let key = hs.far_public_key.as_ref().ok_or(ALERT_INTERNAL_ERROR)?;
     verify(key, &signed, sig)?;
     hs.peer_ecdh = Some(peer);
     hs.append(HT_SERVER_KEY_EXCHANGE, seq, body);

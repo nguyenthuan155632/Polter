@@ -31,17 +31,17 @@ extern "C" {
 }
 
 struct PowerState {
-    display_sleep_assertion: IOPMAssertionID,
-    has_display_assertion: bool,
+    awake_hold: IOPMAssertionID,
+    holds_awake: bool,
 }
 
 static STATE: Mutex<PowerState> = Mutex::new(PowerState {
-    display_sleep_assertion: 0,
-    has_display_assertion: false,
+    awake_hold: 0,
+    holds_awake: false,
 });
 
 /// Declares local user activity to wake a dark or sleeping display immediately.
-pub fn wake_display() {
+pub fn rouse_display() {
     let name = CFString::from_str(&format!("{APP_NAME} remote desktop session"));
     let mut id: IOPMAssertionID = 0;
     // SAFETY: valid CFString and out pointer.
@@ -54,11 +54,11 @@ pub fn wake_display() {
 }
 
 /// Holds a display-sleep prevention assertion while at least one remote viewer is active.
-pub fn set_session_active(active: bool) {
+pub fn keep_awake(active: bool) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if active {
-        wake_display();
-        if state.has_display_assertion {
+        rouse_display();
+        if state.holds_awake {
             return;
         }
         let kind = CFString::from_str(K_IOPM_ASSERTION_TYPE_PREVENT_USER_IDLE_DISPLAY_SLEEP);
@@ -69,23 +69,20 @@ pub fn set_session_active(active: bool) {
             IOPMAssertionCreateWithName(&kind, K_IOPM_ASSERTION_LEVEL_ON, &name, &mut id)
         };
         if result == K_IO_RETURN_SUCCESS {
-            state.display_sleep_assertion = id;
-            state.has_display_assertion = true;
+            state.awake_hold = id;
+            state.holds_awake = true;
         }
-    } else if state.has_display_assertion {
+    } else if state.holds_awake {
         // SAFETY: the id was returned by a successful IOPMAssertionCreateWithName.
-        unsafe { IOPMAssertionRelease(state.display_sleep_assertion) };
-        state.display_sleep_assertion = 0;
-        state.has_display_assertion = false;
+        unsafe { IOPMAssertionRelease(state.awake_hold) };
+        state.awake_hold = 0;
+        state.holds_awake = false;
     }
 }
 
 /// Whether the display-sleep prevention assertion is held.
-pub fn has_display_assertion() -> bool {
-    STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .has_display_assertion
+pub fn holds_awake() -> bool {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).holds_awake
 }
 
 #[cfg(test)]
@@ -94,18 +91,18 @@ mod tests {
 
     #[test]
     fn session_assertion_is_taken_once_and_released() {
-        set_session_active(false);
-        assert!(!has_display_assertion());
-        set_session_active(true);
-        assert!(has_display_assertion());
-        let first = STATE.lock().map(|s| s.display_sleep_assertion).unwrap_or(0);
+        keep_awake(false);
+        assert!(!holds_awake());
+        keep_awake(true);
+        assert!(holds_awake());
+        let first = STATE.lock().map(|s| s.awake_hold).unwrap_or(0);
         assert_ne!(first, 0);
-        set_session_active(true);
-        let second = STATE.lock().map(|s| s.display_sleep_assertion).unwrap_or(0);
+        keep_awake(true);
+        let second = STATE.lock().map(|s| s.awake_hold).unwrap_or(0);
         assert_eq!(first, second);
-        set_session_active(false);
-        assert!(!has_display_assertion());
-        set_session_active(false);
-        assert!(!has_display_assertion());
+        keep_awake(false);
+        assert!(!holds_awake());
+        keep_awake(false);
+        assert!(!holds_awake());
     }
 }

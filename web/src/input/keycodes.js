@@ -1,33 +1,50 @@
-// Modifier and mouse button bit masks shared by the input modules and the host protocol.
+// Bit masks of the protocol's modifier byte and of the mouse `buttons` field.
 
-/** Modifier bit of each modifier key code: Shift 1, Control 2, Alt 4, Meta 8. */
-export const MODIFIER_BITS = {
-  ShiftLeft: 1,
-  ShiftRight: 1,
-  ControlLeft: 2,
-  ControlRight: 2,
-  AltLeft: 4,
-  AltRight: 4,
-  MetaLeft: 8,
-  MetaRight: 8,
-};
+const SHIFT = 1;
+export const CONTROL = 2;
+const ALT = 4;
+export const META = 8;
 
-/** Caps Lock flag in the modifier byte. */
-export const CAPS_LOCK_FLAG = 16;
+/** Caps Lock state travels in the modifier byte next to the four modifier keys. */
+export const CAPS_LOCK_MASK = 16;
 
-/** `buttons` bit of each DOM mouse button index (0 left, 1 middle, 2 right, 3 back, 4 forward). */
-export const BUTTON_BITS = [1, 4, 2, 8, 16];
+/** Modifier-byte mask of each modifier key code; the left and right key share one mask. */
+export const MODIFIER_MASKS = Object.freeze({
+  ShiftLeft: SHIFT,
+  ShiftRight: SHIFT,
+  ControlLeft: CONTROL,
+  ControlRight: CONTROL,
+  AltLeft: ALT,
+  AltRight: ALT,
+  MetaLeft: META,
+  MetaRight: META,
+});
 
-/** Modifier byte of a DOM keyboard or mouse event: Shift 1, Control 2, Alt 4, Meta 8, Caps Lock 16. */
+/** `buttons` mask indexed by DOM button number: left, middle, right, back, forward. */
+export const BUTTON_MASKS = Object.freeze([1, 4, 2, 8, 16]);
+
+/** Modifier byte describing a DOM keyboard or mouse event; 0 when there is no event. */
 export function eventModifierFlags(event) {
-  return (
-    (event?.shiftKey ? 1 : 0) |
-    (event?.ctrlKey ? 2 : 0) |
-    (event?.altKey ? 4 : 0) |
-    (event?.metaKey ? 8 : 0) |
-    (event?.getModifierState?.('CapsLock') ? CAPS_LOCK_FLAG : 0)
-  );
+  if (!event) return 0;
+  let flags = 0;
+  if (event.shiftKey) flags |= SHIFT;
+  if (event.ctrlKey) flags |= CONTROL;
+  if (event.altKey) flags |= ALT;
+  if (event.metaKey) flags |= META;
+  if (event.getModifierState?.('CapsLock')) flags |= CAPS_LOCK_MASK;
+  return flags;
 }
 
-/** Clamps a number to the unit interval. */
-export const clampUnit = (n) => Math.max(0, Math.min(1, n));
+/**
+ * Whether a modifier byte is one of the clipboard chords: Control (with anything but Alt),
+ * or Meta without Shift and without Alt.
+ */
+export function isClipboardChord(flags) {
+  if (flags & ALT) return false;
+  return Boolean(flags & CONTROL) || (flags & (META | SHIFT)) === META;
+}
+
+/** Limits a number to 0..1. */
+export function clampUnit(value) {
+  return Math.min(1, Math.max(0, value));
+}

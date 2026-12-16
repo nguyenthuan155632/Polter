@@ -9,18 +9,18 @@ use std::time::Duration;
 use polter_http::Response;
 use polter_json::{Object, Value};
 use polter_media::{
-    AnswerRequest, CaptureLimits, EngineConfig, EngineHooks, InputSession, MediaEngine, MediaError,
-    MediaTransportBackend, ViewerNode,
+    AnswerRequest, CaptureLimits, EngineConfig, EngineHooks, InputSession, MediaError,
+    MediaTransportBackend, StreamHub, ViewerNode,
 };
-use polter_net::wake_on_lan::{self, LanInterface, WakeContext, WakeResult};
-use polter_net::{direct_network, peer_discovery, ts_access, DirectNetworkConfig, TsAccess};
-use polter_transfer::{DropResult, DropTargetResult, PlatformTransfer, ResolvedClipboardFile};
+use polter_net::wol::{self, LanSegment, WakeContext, WakeOutcome};
+use polter_net::{desktops, direct, tailnet, LanAccess, TailnetAccess};
+use polter_transfer::{DropResult, DropTargetResult, PastedFile, PlatformTransfer};
 
 use crate::main_thread::{display_row_json, on_main, MainExecutor};
-use crate::server::{json_response, HostRequest};
+use crate::server::{json_response, ApiCall};
 
 /// Frame rates a viewer may ask for.
-pub const SUPPORTED_FRAME_RATES: [i64; 4] = [30, 60, 90, 120];
+pub const FRAME_RATE_CHOICES: [i64; 4] = [30, 60, 90, 120];
 /// Grace period before physical display modes are restored after the last session.
 pub const DISPLAY_RESTORE_DELAY: Duration = Duration::from_secs(3);
 /// Text recorded as the last session error when the viewer is controlling this host; also
@@ -73,8 +73,8 @@ impl From<polter_net::PlatformError> for HostError {
     }
 }
 
-impl From<polter_platform::PlatformError> for HostError {
-    fn from(e: polter_platform::PlatformError) -> Self {
+impl From<polter_platform::SystemError> for HostError {
+    fn from(e: polter_platform::SystemError) -> Self {
         HostError::new(e.message(), e.status())
     }
 }
@@ -96,7 +96,7 @@ impl From<MediaError> for HostError {
         let text = e.to_string();
         if text == REVERSE_CONTROL_TEXT {
             return HostError {
-                message: "Another device is already controlling this host.".to_string(),
+                message: "This host is already being controlled from another device.".to_string(),
                 status: 409,
                 code: Some("reverse-control"),
             };
@@ -119,30 +119,29 @@ pub struct HostSystem {
     /// App version.
     pub version: String,
     /// Computer name.
-    pub device_name: Arc<dyn Fn() -> String + Send + Sync>,
+    pub mac_name: Arc<dyn Fn() -> String + Send + Sync>,
     /// "laptop" or "desktop".
-    pub device_type: String,
+    pub mac_kind: String,
     /// (Screen Recording, Accessibility) granted.
     pub permissions: Arc<dyn Fn() -> (bool, bool) + Send + Sync>,
     /// Login item enabled.
-    pub launch_at_login: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub starts_at_login: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Lock Screen input helper enabled.
-    pub lock_screen_access: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub unlock_helper: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Wakes the display.
-    pub wake_display: Arc<dyn Fn() + Send + Sync>,
+    pub rouse_display: Arc<dyn Fn() + Send + Sync>,
     /// Active LAN interfaces.
-    pub lan_interfaces: Arc<dyn Fn() -> Vec<LanInterface> + Send + Sync>,
+    pub lan_interfaces: Arc<dyn Fn() -> Vec<LanSegment> + Send + Sync>,
     /// IPv4 interfaces of the direct listener.
-    pub direct_interfaces:
-        Arc<dyn Fn() -> Vec<direct_network::DirectNetworkInterface> + Send + Sync>,
+    pub gate_addresses: Arc<dyn Fn() -> Vec<direct::LanEndpoint> + Send + Sync>,
     /// Main display id.
     pub main_display_id: Arc<dyn Fn() -> u32 + Send + Sync>,
     /// Probes the drop target under a point.
     pub probe: Arc<dyn Fn(f64, f64, u32) -> DropTargetResult + Send + Sync>,
     /// Pastes at a point.
-    pub paste_at: Arc<dyn Fn(f64, f64, u32) -> bool + Send + Sync>,
+    pub paste_into: Arc<dyn Fn(f64, f64, u32) -> bool + Send + Sync>,
     /// Native file drop.
-    pub perform_drop: DropFn,
+    pub drop_files: DropFn,
 }
 
 impl HostSystem {
@@ -153,22 +152,22 @@ impl HostSystem {
         let drag = Arc::new(polter_transfer::NativeFileDrag::new());
         HostSystem {
             settings_path,
-            version: crate::system::app_version(),
-            device_name: Arc::new(crate::system::device_name),
-            device_type: crate::system::local_device_type().to_string(),
+            version: crate::system::host_version(),
+            mac_name: Arc::new(crate::system::mac_name),
+            mac_kind: crate::system::this_mac_kind().to_string(),
             permissions: Arc::new(|| {
                 let s = polter_platform::permissions::status();
                 (s.screen, s.control)
             }),
-            launch_at_login: Arc::new(crate::system::launch_at_login),
-            lock_screen_access: Arc::new(polter_input::PrivilegedDaemonService::is_enabled),
-            wake_display: Arc::new(polter_platform::power::wake_display),
-            lan_interfaces: Arc::new(wake_on_lan::active_lan_interfaces),
-            direct_interfaces: Arc::new(direct_network::interfaces),
+            starts_at_login: Arc::new(crate::system::starts_at_login),
+            unlock_helper: Arc::new(polter_input::PrivilegedDaemonService::is_enabled),
+            rouse_display: Arc::new(polter_platform::power::rouse_display),
+            lan_interfaces: Arc::new(wol::lan_segments),
+            gate_addresses: Arc::new(direct::interfaces),
             main_display_id: Arc::new(|| objc2_core_graphics::CGMainDisplayID()),
             probe: Arc::new(move |x, y, d| probe.probe(x, y, d)),
-            paste_at: Arc::new(move |x, y, d| paste_probe.paste_at(x, y, d)),
-            perform_drop: Arc::new(move |files, x, y, d, fallback| {
+            paste_into: Arc::new(move |x, y, d| paste_probe.paste_at(x, y, d)),
+            drop_files: Arc::new(move |files, x, y, d, fallback| {
                 let cancel = polter_transfer::CancelToken::new();
                 drag.perform_drop_with_fallback(files, x, y, d, &cancel, fallback)
             }),
@@ -179,16 +178,16 @@ impl HostSystem {
 /// Mutable host state.
 #[derive(Default)]
 struct HostState {
-    access: Option<TsAccess>,
-    network_error: Option<String>,
-    display_error: Option<String>,
-    direct_config: DirectNetworkConfig,
-    direct_listening: bool,
-    direct_error: Option<String>,
+    access: Option<TailnetAccess>,
+    tailnet_problem: Option<String>,
+    screen_problem: Option<String>,
+    gate_settings: LanAccess,
+    gate_bound: bool,
+    gate_problem: Option<String>,
 }
 
 /// Applies a direct configuration to the listener.
-pub type DirectApplier = Arc<dyn Fn(&DirectNetworkConfig) -> Result<(), String> + Send + Sync>;
+pub type GateApplier = Arc<dyn Fn(&LanAccess) -> Result<(), String> + Send + Sync>;
 
 /// The host: state, media engine and API handlers.
 pub struct Host {
@@ -196,10 +195,10 @@ pub struct Host {
     system: HostSystem,
     main: Arc<dyn MainExecutor>,
     transfer: PlatformTransfer,
-    media: MediaEngine,
+    media: StreamHub,
     state: Mutex<HostState>,
-    direct_update: Mutex<()>,
-    on_direct_config_changed: Mutex<Option<DirectApplier>>,
+    gate_change_lock: Mutex<()>,
+    gate_applier: Mutex<Option<GateApplier>>,
     restore_generation: AtomicU64,
 }
 
@@ -219,21 +218,17 @@ impl InputSession for InputAdapter {
     fn release_held(&mut self) {
         self.0.release_held();
     }
-    fn set_display(&mut self, display_id: u32) {
-        self.0.set_display(display_id);
+    fn set_display(&mut self, display: u32) {
+        self.0.set_display(display);
     }
 }
 
 impl EngineHooks for AppEngineHooks {
-    fn set_session_active(&self, active: bool) {
-        polter_platform::power::set_session_active(active);
+    fn keep_awake(&self, active: bool) {
+        polter_platform::power::keep_awake(active);
     }
 
-    fn check_control_direction(
-        &self,
-        viewer: &ViewerNode,
-        switch_direction: bool,
-    ) -> Result<(), MediaError> {
+    fn ensure_not_viewed_by(&self, viewer: &ViewerNode, takeover: bool) -> Result<(), MediaError> {
         let Some(node) = viewer
             .data
             .as_ref()
@@ -241,17 +236,17 @@ impl EngineHooks for AppEngineHooks {
         else {
             return Ok(());
         };
-        peer_discovery::check_control_direction(node, switch_direction)
+        desktops::ensure_not_viewed_by(node, takeover)
             .map_err(|_| MediaError::Message(REVERSE_CONTROL_TEXT.to_string()))
     }
 
-    fn connection_path(&self, viewer_id: &str) -> Option<String> {
-        ts_access::connection_path(viewer_id)
+    fn route_to(&self, viewer_id: &str) -> Option<String> {
+        tailnet::route_to(viewer_id)
     }
 
-    fn make_input_session(&self, display_id: u32) -> Box<dyn InputSession> {
+    fn make_input_session(&self, display: u32) -> Box<dyn InputSession> {
         Box::new(InputAdapter(polter_input::PlatformInputSession::new(
-            display_id,
+            display,
         )))
     }
 }
@@ -293,8 +288,8 @@ impl Host {
         backend: Arc<dyn MediaTransportBackend>,
         hooks: Arc<dyn EngineHooks>,
     ) -> Arc<Host> {
-        let direct_config = polter_net::settings::load_direct_network(&system.settings_path);
-        let media = MediaEngine::new(
+        let gate_settings = polter_net::settings::read_direct(&system.settings_path);
+        let media = StreamHub::new(
             backend,
             hooks,
             EngineConfig {
@@ -310,18 +305,18 @@ impl Host {
             transfer,
             media,
             state: Mutex::new(HostState {
-                direct_config,
+                gate_settings,
                 ..HostState::default()
             }),
-            direct_update: Mutex::new(()),
-            on_direct_config_changed: Mutex::new(None),
+            gate_change_lock: Mutex::new(()),
+            gate_applier: Mutex::new(None),
             restore_generation: AtomicU64::new(0),
         });
         let weak = host.me.clone();
         host.media
             .set_on_all_sessions_closed(Some(Arc::new(move || {
                 if let Some(host) = weak.upgrade() {
-                    host.schedule_display_restore();
+                    host.restore_modes_later();
                 }
             })));
         let main = host.main.clone();
@@ -340,7 +335,7 @@ impl Host {
     }
 
     /// The media engine.
-    pub fn media(&self) -> &MediaEngine {
+    pub fn media(&self) -> &StreamHub {
         &self.media
     }
 
@@ -359,73 +354,71 @@ impl Host {
         &self.transfer
     }
 
-    fn schedule_display_restore(&self) {
+    fn restore_modes_later(&self) {
         let generation = self.restore_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let weak = self.me.clone();
         std::thread::spawn(move || {
             std::thread::sleep(DISPLAY_RESTORE_DELAY);
             let Some(host) = weak.upgrade() else { return };
             if host.restore_generation.load(Ordering::SeqCst) != generation
-                || host.media.session_count() != 0
+                || host.media.live_sessions() != 0
             {
                 return;
             }
             host.main.post(Box::new(|s| {
-                s.displays.borrow_mut().restore_physical_modes();
+                s.displays.borrow_mut().revert_physical();
             }));
         });
     }
 
-    // MARK: State
-
     /// Tailscale access.
-    pub fn access(&self) -> Option<TsAccess> {
+    pub fn access(&self) -> Option<TailnetAccess> {
         lock(&self.state).access.clone()
     }
 
     /// Replaces Tailscale access.
-    pub fn set_access(&self, access: Option<TsAccess>) {
+    pub fn set_access(&self, access: Option<TailnetAccess>) {
         lock(&self.state).access = access;
     }
 
     /// Tailscale setup error.
-    pub fn network_error(&self) -> Option<String> {
-        lock(&self.state).network_error.clone()
+    pub fn tailnet_problem(&self) -> Option<String> {
+        lock(&self.state).tailnet_problem.clone()
     }
 
     /// Sets the Tailscale setup error.
-    pub fn set_network_error(&self, error: Option<String>) {
-        lock(&self.state).network_error = error;
+    pub fn set_tailnet_problem(&self, error: Option<String>) {
+        lock(&self.state).tailnet_problem = error;
     }
 
     /// Virtual display error.
-    pub fn display_error(&self) -> Option<String> {
-        lock(&self.state).display_error.clone()
+    pub fn screen_problem(&self) -> Option<String> {
+        lock(&self.state).screen_problem.clone()
     }
 
     /// Sets the virtual display error.
-    pub fn set_display_error(&self, error: Option<String>) {
-        lock(&self.state).display_error = error;
+    pub fn set_screen_problem(&self, error: Option<String>) {
+        lock(&self.state).screen_problem = error;
     }
 
     /// Direct network settings.
-    pub fn direct_config(&self) -> DirectNetworkConfig {
-        lock(&self.state).direct_config.clone()
+    pub fn gate_settings(&self) -> LanAccess {
+        lock(&self.state).gate_settings.clone()
     }
 
     /// Direct network error.
-    pub fn direct_error(&self) -> Option<String> {
-        lock(&self.state).direct_error.clone()
+    pub fn gate_problem(&self) -> Option<String> {
+        lock(&self.state).gate_problem.clone()
     }
 
     /// Sets how a direct configuration reaches the listener.
-    pub fn set_on_direct_config_changed(&self, applier: Option<DirectApplier>) {
-        *lock(&self.on_direct_config_changed) = applier;
+    pub fn set_gate_applier(&self, applier: Option<GateApplier>) {
+        *lock(&self.gate_applier) = applier;
     }
 
     /// Computer name.
-    pub fn device_name(&self) -> String {
-        (self.system.device_name)()
+    pub fn mac_name(&self) -> String {
+        (self.system.mac_name)()
     }
 
     fn run_main<R: Send + 'static>(
@@ -439,77 +432,73 @@ impl Host {
         self.run_main(move |s| s.displays.borrow().resolve(&id))
     }
 
-    // MARK: Direct network
-
     /// Changes the direct settings (one change at a time): validates the port, rotates the
     /// token when asked or when enabling without one, applies it to the listener, saves it
     /// (reverting the listener when saving fails) and ends direct viewers when access ends.
-    pub fn update_direct(
+    pub fn change_gate(
         &self,
         enabled: Option<bool>,
         port: Option<u16>,
-        rotate_token: bool,
-    ) -> HostResult<DirectNetworkConfig> {
-        let _serial = lock(&self.direct_update);
-        let current = self.direct_config();
+        renew_token: bool,
+    ) -> HostResult<LanAccess> {
+        let _serial = lock(&self.gate_change_lock);
+        let current = self.gate_settings();
         let mut next = current.clone();
         if let Some(enabled) = enabled {
             next.enabled = enabled;
         }
         let result = (|| {
             if let Some(port) = port {
-                if port < 1024 || port == ts_access::LOCAL_PORT || port == ts_access::REMOTE_PORT {
+                if port < 1024 || port == tailnet::LOOPBACK_PORT || port == tailnet::TAILNET_PORT {
                     return Err(HostError::new(
-                        "Direct port must be between 1024 and 65535 (excluding 7443 and 17581).",
+                        "Choose a direct port from 1024 to 65535, other than 7443 and 17581.",
                         400,
                     ));
                 }
                 next.port = port;
             }
-            if rotate_token || (next.enabled && next.token.is_empty()) {
-                next.token = DirectNetworkConfig::generate_token();
+            if renew_token || (next.enabled && next.token.is_empty()) {
+                next.token = LanAccess::fresh_token();
             }
-            let applier = lock(&self.on_direct_config_changed).clone();
+            let applier = lock(&self.gate_applier).clone();
             if let Some(apply) = &applier {
                 apply(&next).map_err(|e| HostError::new(e, 500))?;
             }
-            if let Err(e) =
-                polter_net::settings::save_direct_network(&next, &self.system.settings_path)
-            {
+            if let Err(e) = polter_net::settings::write_direct(&next, &self.system.settings_path) {
                 if let Some(apply) = &applier {
                     let _ = apply(&current);
                 }
                 return Err(HostError::new(crate::main_thread::io_text(&e), 500));
             }
             if !next.enabled || next.token != current.token {
-                self.media.end_direct_viewers();
+                self.media.drop_gate_viewers();
             }
             Ok(())
         })();
         let mut st = lock(&self.state);
         match result {
             Ok(()) => {
-                st.direct_listening = next.enabled;
-                st.direct_config = next.clone();
-                st.direct_error = None;
+                st.gate_bound = next.enabled;
+                st.gate_settings = next.clone();
+                st.gate_problem = None;
                 Ok(next)
             }
             Err(e) => {
-                st.direct_error = Some(e.message.clone());
+                st.gate_problem = Some(e.message.clone());
                 Err(e)
             }
         }
     }
 
     /// The `direct` object of `/api/status` and `/api/direct`.
-    pub fn direct_status_payload(&self, include_token: bool) -> Object {
-        let ifaces = (self.system.direct_interfaces)();
+    pub fn gate_report(&self, include_token: bool) -> Object {
+        let ifaces = (self.system.gate_addresses)();
         let (config, listening, error) = {
             let st = lock(&self.state);
             (
-                st.direct_config.clone(),
-                st.direct_listening,
-                st.direct_error.clone(),
+                st.gate_settings.clone(),
+                st.gate_bound,
+                st.gate_problem.clone(),
             )
         };
         let with_token = include_token && !config.token.is_empty();
@@ -520,12 +509,12 @@ impl Host {
                     "interface" => i.name.as_str(),
                     "address" => i.address.as_str(),
                     "label" => i.label.as_str(),
-                    "url" => direct_network::base_url(&i.address, config.port),
+                    "url" => direct::origin_url(&i.address, config.port),
                 };
                 if with_token {
                     row.insert(
                         "shareUrl",
-                        direct_network::share_url(&i.address, config.port, &config.token),
+                        direct::invite_url(&i.address, config.port, &config.token),
                     );
                 }
                 Value::Object(row)
@@ -544,162 +533,180 @@ impl Host {
             payload.insert("token", config.token.as_str());
             let urls: Vec<Value> = ifaces
                 .iter()
-                .map(|i| {
-                    Value::from(direct_network::share_url(
-                        &i.address,
-                        config.port,
-                        &config.token,
-                    ))
-                })
+                .map(|i| Value::from(direct::invite_url(&i.address, config.port, &config.token)))
                 .collect();
             payload.insert("urls", Value::Array(urls));
         }
         payload
     }
 
-    // MARK: API
-
     /// Answers one API request.
-    pub fn handle(&self, req: HostRequest) -> Response {
-        match self.route(&req) {
+    pub fn handle(&self, req: ApiCall) -> Response {
+        match self.dispatch(&req) {
             Ok(value) => json_response(value, 200, &[]),
             Err(e) => e.response(),
         }
     }
 
-    fn route(&self, req: &HostRequest) -> HostResult<Object> {
-        let method = req.method.as_str();
-        let path = req.path.as_str();
-        match (method, path) {
-            ("GET", "/api/device") => {
-                let mut o = polter_json::object! {
-                    "service" => peer_discovery::SERVICE_ID,
-                    "name" => self.device_name(),
-                    "deviceType" => self.system.device_type.as_str(),
-                    "viewing" => self.media.has_viewer(req.client_ip.as_deref()),
-                };
-                if !req.direct {
-                    o.insert("lan", lan_json(&(self.system.lan_interfaces)()));
-                }
-                Ok(o)
-            }
-            ("GET", "/api/control-state") => Ok(polter_json::object! {
-                "viewing" => self.media.has_viewer(req.client_ip.as_deref()),
-            }),
-            ("POST", "/api/control-state") => {
-                self.media.end_viewers(req.client_ip.as_deref());
-                Ok(polter_json::object! { "viewing" => false })
-            }
-            ("GET", "/api/status") => self.status(req),
-            ("POST", "/api/wake") => self.wake(req),
-            ("POST", "/api/update/check") => {
-                if !req.local {
-                    return Err(HostError::new("Local access required.", 403));
-                }
-                Ok(polter_json::object! {
-                    "ok" => true,
-                    "update" => update_payload(&self.system.version),
-                })
-            }
-            ("POST", "/api/update/install") => Err(HostError::new("No update available.", 409)),
-            ("POST", "/api/direct") => {
-                if !req.local {
-                    return Err(HostError::new("Local access required.", 403));
-                }
-                let body = decode(&req.body)?;
-                let enabled = body.opt_bool("enabled")?;
-                let rotate = body.opt_bool("rotateToken")? == Some(true);
-                let port = match body.opt_int("port")? {
-                    Some(p) if (1024..=65535).contains(&p) => Some(p as u16),
-                    Some(_) => {
-                        return Err(HostError::new(
-                            "Direct port must be between 1024 and 65535.",
-                            400,
-                        ))
-                    }
-                    None => None,
-                };
-                self.update_direct(enabled, port, rotate)?;
-                Ok(self.direct_status_payload(true))
-            }
-            ("POST", "/api/offer") => self.offer(req).inspect_err(|e| {
-                let text = if e.code.is_some() {
-                    REVERSE_CONTROL_TEXT.to_string()
-                } else {
-                    e.message.clone()
-                };
-                self.media.set_last_session_error(Some(text));
-            }),
-            ("POST", p) if p.starts_with("/api/sessions/") => self.session_action(req),
-            ("GET", p) if p.starts_with("/api/sessions/") && p.ends_with("/stats") => {
-                let segments = parts(p);
-                let stats = if segments.len() == 4 {
-                    self.media.stats(segments[2])
-                } else {
-                    None
-                };
-                stats
-                    .map(|s| stats_json(&s))
-                    .ok_or_else(|| HostError::new("Session closed.", 404))
-            }
-            ("DELETE", p) if p.starts_with("/api/sessions/") => {
-                self.media.close(&p["/api/sessions/".len()..]);
-                Ok(Object::new())
-            }
-            ("GET", "/api/drop-target") | ("POST", "/api/drop-target") => self.drop_target(req),
-            ("GET", "/api/clipboard") => {
-                let text = self.run_main(|s| s.clipboard.clipboard_text())?;
-                Ok(polter_json::object! { "text" => text })
-            }
-            ("POST", "/api/clipboard") => self.clipboard(req),
-            ("POST", "/api/displays") => {
-                let v = decode(&req.body)?;
-                let (Some(width), Some(height), Some(hi_dpi)) =
-                    (v.int("width"), v.int("height"), v.bool("hiDPI"))
-                else {
-                    return Err(HostError::new("Supply width, height and hiDPI.", 400));
-                };
-                self.run_main(move |s| {
-                    s.displays.borrow_mut().set_virtual(width, height, hi_dpi)
-                })??;
-                self.set_display_error(None);
-                let row = self.run_main(|s| {
-                    let d = s.displays.borrow();
-                    d.resolve("virtual").and_then(|id| d.row(id))
-                })?;
-                row.map(|r| display_row_json(&r))
-                    .ok_or_else(|| HostError::new("The virtual display is unavailable.", 500))
-            }
-            ("POST", p) if p.starts_with("/api/displays/") && p.ends_with("/mode") => {
-                self.display_mode(req)
-            }
-            ("DELETE", p) if p.starts_with("/api/displays/") => {
-                let id = p["/api/displays/".len()..].to_string();
-                let removed = self.run_main(move |s| {
-                    let mut d = s.displays.borrow_mut();
-                    if !d.list().iter().any(|r| r.is_virtual && r.id == id) {
-                        return Err(HostError::new("Virtual display not found.", 404));
-                    }
-                    d.remove_virtual().map_err(HostError::from)
-                })?;
-                removed.map(|()| Object::new())
-            }
-            _ => Err(HostError::new("Unknown endpoint.", 404)),
+    /// Finds the endpoint for the call: fixed paths first, then the per-session and
+    /// per-display families.
+    fn dispatch(&self, req: &ApiCall) -> HostResult<Object> {
+        let (method, path) = (req.method.as_str(), req.path.as_str());
+        if let Some((_, _, endpoint)) = ENDPOINTS
+            .iter()
+            .find(|(verb, fixed, _)| *verb == method && *fixed == path)
+        {
+            return endpoint(self, req);
         }
+        if let Some(tail) = path.strip_prefix(SESSIONS_PREFIX) {
+            match method {
+                "POST" => return self.session_action(req),
+                "GET" if tail.ends_with("/stats") => return self.session_stats(path),
+                "DELETE" => {
+                    self.media.close(tail);
+                    return Ok(Object::new());
+                }
+                _ => {}
+            }
+        }
+        if let Some(tail) = path.strip_prefix(DISPLAYS_PREFIX) {
+            match method {
+                "POST" if tail.ends_with("/mode") => return self.display_mode(req),
+                "DELETE" => return self.remove_display(tail.to_string()),
+                _ => {}
+            }
+        }
+        Err(HostError::new("No such API endpoint.", 404))
     }
 
-    fn status(&self, req: &HostRequest) -> HostResult<Object> {
+    fn describe_device(&self, req: &ApiCall) -> HostResult<Object> {
+        let mut device = polter_json::object! {
+            "service" => desktops::SERVICE_ID,
+            "name" => self.mac_name(),
+            "deviceType" => self.system.mac_kind.as_str(),
+            "viewing" => self.media.is_watched_from(req.client_ip.as_deref()),
+        };
+        if !req.direct {
+            device.insert("lan", lan_json(&(self.system.lan_interfaces)()));
+        }
+        Ok(device)
+    }
+
+    fn viewing_state(&self, req: &ApiCall) -> HostResult<Object> {
+        Ok(polter_json::object! {
+            "viewing" => self.media.is_watched_from(req.client_ip.as_deref()),
+        })
+    }
+
+    fn stop_viewing(&self, req: &ApiCall) -> HostResult<Object> {
+        self.media.drop_viewers(req.client_ip.as_deref());
+        Ok(polter_json::object! { "viewing" => false })
+    }
+
+    fn check_update(&self, req: &ApiCall) -> HostResult<Object> {
+        local_only(req)?;
+        Ok(polter_json::object! {
+            "ok" => true,
+            "update" => update_payload(&self.system.version),
+        })
+    }
+
+    fn install_update(&self, _req: &ApiCall) -> HostResult<Object> {
+        Err(HostError::new("There is no update to install.", 409))
+    }
+
+    fn configure_gate(&self, req: &ApiCall) -> HostResult<Object> {
+        local_only(req)?;
+        let wanted = decode(&req.body)?;
+        let enabled = wanted.opt_bool("enabled")?;
+        let renew = wanted.opt_bool("rotateToken")? == Some(true);
+        let port = wanted
+            .opt_int("port")?
+            .map(|port| {
+                u16::try_from(port)
+                    .ok()
+                    .filter(|port| *port >= 1024)
+                    .ok_or_else(|| HostError::new("Choose a direct port from 1024 to 65535.", 400))
+            })
+            .transpose()?;
+        self.change_gate(enabled, port, renew)?;
+        Ok(self.gate_report(true))
+    }
+
+    /// Answers an offer and keeps the reason of a failed one for `/api/status`.
+    fn answer_offer(&self, req: &ApiCall) -> HostResult<Object> {
+        self.offer(req).inspect_err(|e| {
+            let reason = if e.code.is_some() {
+                REVERSE_CONTROL_TEXT.to_string()
+            } else {
+                e.message.clone()
+            };
+            self.media.set_last_session_error(Some(reason));
+        })
+    }
+
+    fn session_stats(&self, path: &str) -> HostResult<Object> {
+        let closed = || HostError::new("The session has ended.", 404);
+        let [_, _, session, _] = parts(path)[..] else {
+            return Err(closed());
+        };
+        self.media
+            .stats(session)
+            .map(|stats| stats_json(&stats))
+            .ok_or_else(closed)
+    }
+
+    fn read_clipboard(&self, _req: &ApiCall) -> HostResult<Object> {
+        let text = self.run_main(|s| s.clipboard.clipboard_text())?;
+        Ok(polter_json::object! { "text" => text })
+    }
+
+    fn add_display(&self, req: &ApiCall) -> HostResult<Object> {
+        let wanted = decode(&req.body)?;
+        let (Some(width), Some(height), Some(hidpi)) = (
+            wanted.int("width"),
+            wanted.int("height"),
+            wanted.bool("hiDPI"),
+        ) else {
+            return Err(HostError::new("Send width, height and hiDPI.", 400));
+        };
+        self.run_main(move |s| s.displays.borrow_mut().ensure_virtual(width, height, hidpi))??;
+        self.set_screen_problem(None);
+        self.run_main(|s| {
+            let displays = s.displays.borrow();
+            displays.resolve("virtual").and_then(|id| displays.row(id))
+        })?
+        .map(|row| display_row_json(&row))
+        .ok_or_else(|| HostError::new("The virtual display is not available.", 500))
+    }
+
+    fn remove_display(&self, id: String) -> HostResult<Object> {
+        self.run_main(move |s| {
+            let mut displays = s.displays.borrow_mut();
+            if !displays
+                .list()
+                .iter()
+                .any(|row| row.synthetic && row.id == id)
+            {
+                return Err(HostError::new("There is no virtual display.", 404));
+            }
+            displays.drop_virtual().map_err(HostError::from)
+        })??;
+        Ok(Object::new())
+    }
+
+    fn status(&self, req: &ApiCall) -> HostResult<Object> {
         let (screen, control) = (self.system.permissions)();
-        let local_lans = (self.system.lan_interfaces)();
-        let (access, network_error, display_error) = {
+        let my_lans = (self.system.lan_interfaces)();
+        let (access, tailnet_problem, screen_problem) = {
             let st = lock(&self.state);
             (
                 st.access.clone(),
-                st.network_error.clone(),
-                st.display_error.clone(),
+                st.tailnet_problem.clone(),
+                st.screen_problem.clone(),
             )
         };
-        let same_device = req.local
+        let is_this_mac = req.local
             || (!req.direct
                 && req.client_ip.as_ref().is_some_and(|ip| {
                     access
@@ -708,7 +715,7 @@ impl Host {
                 }));
         let summaries: Vec<Value> = self
             .media
-            .session_summaries()
+            .session_reports()
             .iter()
             .map(|s| Value::Object(stats_json(s)))
             .collect();
@@ -724,252 +731,237 @@ impl Host {
             .map(Value::from)
             .collect();
         let mut status = polter_json::object! {
-            "name" => self.device_name(),
+            "name" => self.mac_name(),
             "platform" => "macos",
             "url" => access.as_ref().map(|a| a.url.clone()),
-            "sameDevice" => same_device,
-            "networkError" => network_error,
-            "displayError" => display_error,
+            "sameDevice" => is_this_mac,
+            "networkError" => tailnet_problem,
+            "displayError" => screen_problem,
             "screenRecording" => screen,
             "accessibility" => control,
-            "launchAtLogin" => (self.system.launch_at_login)(),
-            "connections" => self.media.session_count(),
+            "launchAtLogin" => (self.system.starts_at_login)(),
+            "connections" => self.media.live_sessions(),
             "sessions" => Value::Array(summaries),
             "displays" => Value::Array(displays),
             "codecs" => Value::Array(codecs),
             "localSettings" => req.local,
             "update" => update_payload(&self.system.version),
-            "direct" => self.direct_status_payload(req.local),
-            "lan" => lan_json(&local_lans),
+            "direct" => self.gate_report(req.local),
+            "lan" => lan_json(&my_lans),
         };
         if !req.direct {
-            let wakeable = self.wakeable_peers_payload(&local_lans, access.as_ref());
+            let wakeable = self.wakeable_report(&my_lans, access.as_ref());
             if !wakeable.is_empty() {
                 status.insert("wakeablePeers", Value::Array(wakeable));
             }
         }
-        if let Some(error) = self.media.last_session_error() {
+        if let Some(error) = self.media.latest_failure() {
             status.insert("lastSessionError", error);
         }
         Ok(status)
     }
 
-    fn wake(&self, req: &HostRequest) -> HostResult<Object> {
+    fn wake(&self, req: &ApiCall) -> HostResult<Object> {
         if req.direct {
-            return Err(HostError::new("Tailnet access required.", 403));
+            return Err(HostError::new(
+                "This needs a connection over the tailnet.",
+                403,
+            ));
         }
         let body = decode(&req.body)?;
-        let device_name = self.device_name();
-        let peer_query = if req.local {
-            body.opt_string("peer")?.filter(|q| !q.is_empty())
+        // Only this Mac may wake a peer by name; other callers pass the MAC address.
+        let wake_query = if req.local {
+            body.opt_string("peer")?.filter(|query| !query.is_empty())
         } else {
             None
         };
-        let result = if let Some(query) = peer_query {
-            let cached = wake_on_lan::find_cached_peer(&query, &self.system.settings_path);
-            let targets = wake_on_lan::resolve_interfaces(&query, cached.as_ref());
-            if !targets.is_empty() {
-                let local_lans = (self.system.lan_interfaces)();
-                let has_local_match = targets.iter().any(|i| {
-                    wake_on_lan::matches_subnet(&local_lans, Some(&i.subnet), Some(&i.ip))
-                });
-                let discovered = if has_local_match {
-                    Vec::new()
-                } else {
-                    let nodes = self.access().map(|a| a.peers);
-                    peer_discovery::discover(
-                        &HashMap::new(),
-                        nodes,
-                        &self.system.settings_path,
-                        None,
-                    )
-                    .unwrap_or_default()
+        let sent = match wake_query {
+            Some(query) => self.wake_named(&query)?,
+            None => {
+                let Some(mac) = body.str("mac").and_then(wol::canonical_mac) else {
+                    return Err(HostError::new(
+                        "A MAC address looks like XX:XX:XX:XX:XX:XX.",
+                        400,
+                    ));
                 };
-                let mut ctx = WakeContext::new(&discovered, &device_name);
-                ctx.local_lans = Some(&local_lans);
-                wake_on_lan::wake_interfaces(&targets, None, &ctx)?
-            } else if let Some(mac) = wake_on_lan::normalize_mac(&query) {
-                wake_on_lan::send_magic_packet(&mac, None, None)?;
-                WakeResult {
-                    mac,
-                    via: device_name,
-                    relayed: false,
-                }
-            } else {
-                return Err(HostError::new(
-                    format!("No cached MAC address found for '{query}'."),
-                    404,
-                ));
-            }
-        } else {
-            let Some(mac) = body.str("mac").and_then(wake_on_lan::normalize_mac) else {
-                return Err(HostError::new(
-                    "Invalid MAC address. Expected XX:XX:XX:XX:XX:XX.",
-                    400,
-                ));
-            };
-            let broadcast = body.opt_string("broadcast")?;
-            wake_on_lan::send_magic_packet(&mac, broadcast.as_deref(), None)?;
-            WakeResult {
-                mac,
-                via: device_name,
-                relayed: false,
+                let broadcast = body.opt_string("broadcast")?;
+                self.wake_mac(mac, broadcast.as_deref())?
             }
         };
         Ok(polter_json::object! {
             "ok" => true,
-            "mac" => result.mac,
-            "via" => result.via,
-            "relayed" => result.relayed,
+            "mac" => sent.mac,
+            "via" => sent.via,
+            "relayed" => sent.relayed,
         })
     }
 
-    fn offer(&self, req: &HostRequest) -> HostResult<Object> {
-        (self.system.wake_display)();
+    /// Sends the magic packet for `mac` from this Mac.
+    fn wake_mac(&self, mac: String, broadcast: Option<&str>) -> HostResult<WakeOutcome> {
+        wol::send_wake_frame(&mac, broadcast, None)?;
+        Ok(WakeOutcome {
+            mac,
+            via: self.mac_name(),
+            relayed: false,
+        })
+    }
+
+    /// Wakes the cached peer called `query`, through a relay when it sits on another subnet;
+    /// `query` may also be a bare MAC address.
+    fn wake_named(&self, query: &str) -> HostResult<WakeOutcome> {
+        let cached = wol::cached_record(query, &self.system.settings_path);
+        let targets = wol::segments_for(query, cached.as_ref());
+        if targets.is_empty() {
+            return match wol::canonical_mac(query) {
+                Some(mac) => self.wake_mac(mac, None),
+                None => Err(HostError::new(
+                    format!("No cached MAC address found for '{query}'."),
+                    404,
+                )),
+            };
+        }
+        let my_lans = (self.system.lan_interfaces)();
+        let on_my_subnet = targets
+            .iter()
+            .any(|nic| wol::in_subnet(&my_lans, Some(&nic.subnet), Some(&nic.ip)));
+        let relays = if on_my_subnet {
+            Vec::new()
+        } else {
+            let nodes = self.access().map(|access| access.peers);
+            desktops::discover(&HashMap::new(), nodes, &self.system.settings_path, None)
+                .unwrap_or_default()
+        };
+        let sender = self.mac_name();
+        let mut context = WakeContext::new(&relays, &sender);
+        context.own_segments = Some(&my_lans);
+        Ok(wol::wake_segments(&targets, None, &context)?)
+    }
+
+    fn offer(&self, req: &ApiCall) -> HostResult<Object> {
+        (self.system.rouse_display)();
         let o = decode(&req.body)?;
-        let (Some(sdp), Some(display_id), Some(fps), Some(audio)) = (
+        let (Some(sdp), Some(wanted_display), Some(fps), Some(audio)) = (
             o.str("sdp").map(str::to_string),
             o.str("displayID").map(str::to_string),
             o.int("fps"),
             o.bool("audio"),
         ) else {
-            return Err(HostError::new("Invalid offer payload.", 400));
+            return Err(HostError::new("The offer could not be read.", 400));
         };
-        let Some(display) = self.resolve_display(display_id)? else {
-            return Err(HostError::new("This display is unavailable.", 404));
+        let Some(display) = self.resolve_display(wanted_display)? else {
+            return Err(HostError::new("That display is not available.", 404));
         };
-        if !SUPPORTED_FRAME_RATES.contains(&fps) {
-            return Err(HostError::new("Unsupported frame rate.", 400));
-        }
-        let max_bitrate_mbps = o.opt_int("maxBitrateMbps")?;
-        let show_cursor = o.opt_bool("showCursor")? == Some(true);
-        let codec = o.opt_string("codec")?;
-        let preferred_codec = o.opt_string("preferredCodec")?;
-        let hevc_level = o
+        require_frame_rate(Some(fps))?;
+        let mut request = AnswerRequest::new(sdp, display, fps, Vec::new());
+        request.audio = audio;
+        request.direct = req.direct;
+        request.max_bitrate_mbps = o.opt_int("maxBitrateMbps")?;
+        request.show_cursor = o.opt_bool("showCursor")? == Some(true);
+        request.codec = o.opt_string("codec")?;
+        request.preferred_codec = o.opt_string("preferredCodec")?;
+        request.hevc_level = o
             .opt_int("hevcLevel")?
-            .filter(|l| CaptureLimits::hevc_level(*l).is_some());
-        let raw_max_width = o.opt_int("maxWidth")?;
-        let raw_max_height = o.opt_int("maxHeight")?;
-        let max_capture_size = match (raw_max_width, raw_max_height) {
+            .filter(|level| CaptureLimits::hevc_level(*level).is_some());
+        request.max_capture_size = match (o.opt_int("maxWidth")?, o.opt_int("maxHeight")?) {
             (Some(w), Some(h)) if w > 0 && h > 0 => Some((w.max(320), h.max(320))),
             _ => None,
         };
-        let trace = o.opt_bool("trace")? == Some(true);
-        let switch_direction = o.opt_bool("switchDirection")? == Some(true) && !req.direct;
-        let (host_ips, viewer) = if req.direct {
-            let config = self.direct_config();
-            if !config.enabled || req.direct_token.as_deref() != Some(config.token.as_str()) {
-                return Err(HostError::new("Direct access has expired.", 401));
-            }
-            let Some(ip) = direct_network::resolve_host_ip(
-                req.host_header.as_deref(),
-                req.client_ip.as_deref(),
-            ) else {
-                return Err(HostError::new(
-                    "No active IPv4 interface available for Direct Network.",
-                    500,
-                ));
-            };
-            (vec![ip], None)
+        request.trace = o.opt_bool("trace")? == Some(true);
+        request.take_over = o.opt_bool("switchDirection")? == Some(true) && !req.direct;
+        if req.direct {
+            request.local_ips = vec![self.gate_host_ip(req)?];
         } else {
-            let cached = match self.access() {
-                Some(access) => access.cached_link(req.client_ip.as_deref())?,
-                None => None,
-            };
-            let link = match cached {
-                Some(link) => link,
-                None => ts_access::link(req.client_ip.as_deref())?,
-            };
+            let link = self.tailnet_link(req.client_ip.as_deref())?;
             let node = link.viewer;
-            let viewer = ViewerNode {
+            request.local_ips = link.own_ips;
+            request.viewer = Some(ViewerNode {
                 id: node.id.clone(),
-                tailscale_ips: node.tailscale_ips.clone(),
+                ips: node.ips.clone(),
                 data: Some(Arc::new(node)),
-            };
-            (link.host_ips, Some(viewer))
-        };
-        let mut request = AnswerRequest::new(sdp, display, fps, host_ips);
-        request.max_bitrate_mbps = max_bitrate_mbps;
-        request.show_cursor = show_cursor;
-        request.codec = codec;
-        request.preferred_codec = preferred_codec;
-        request.hevc_level = hevc_level;
-        request.max_capture_size = max_capture_size;
-        request.audio = audio;
-        request.viewer = viewer;
-        request.direct = req.direct;
-        request.switch_direction = switch_direction;
-        request.trace = trace;
-        let (session_id, answer) = self.media.answer(request)?;
-        Ok(polter_json::object! { "sessionID" => session_id, "sdp" => answer })
+            });
+        }
+        let (session, answer) = self.media.answer(request)?;
+        Ok(polter_json::object! { "sessionID" => session, "sdp" => answer })
     }
 
-    fn session_action(&self, req: &HostRequest) -> HostResult<Object> {
-        let segments = parts(&req.path);
-        if segments.len() != 4 {
-            return Err(HostError::new("Unknown endpoint.", 404));
+    /// The address a gate viewer reached this Mac on, once its token is confirmed current.
+    fn gate_host_ip(&self, req: &ApiCall) -> HostResult<String> {
+        let settings = self.gate_settings();
+        if !settings.enabled || req.gate_token.as_deref() != Some(settings.token.as_str()) {
+            return Err(HostError::new("This direct link is no longer valid.", 401));
         }
-        let session_id = segments[2];
-        let action = segments[3];
+        direct::advertised_ip(req.host_header.as_deref(), req.client_ip.as_deref()).ok_or_else(
+            || {
+                HostError::new(
+                    "Direct Network needs a network interface with an IPv4 address.",
+                    500,
+                )
+            },
+        )
+    }
+
+    /// The tailnet link to the viewer at `viewer_ip`: the cached one, or a fresh lookup.
+    fn tailnet_link(&self, viewer_ip: Option<&str>) -> HostResult<tailnet::Link> {
+        let cached = match self.access() {
+            Some(access) => access.link_from_cache(viewer_ip)?,
+            None => None,
+        };
+        match cached {
+            Some(link) => Ok(link),
+            None => Ok(tailnet::link(viewer_ip)?),
+        }
+    }
+
+    fn session_action(&self, req: &ApiCall) -> HostResult<Object> {
+        let closed = || HostError::new("The session has ended.", 404);
+        let [_, _, session, action] = parts(&req.path)[..] else {
+            return Err(HostError::new("No such API endpoint.", 404));
+        };
         let body = decode(&req.body)?;
-        if action == "audio" {
-            let Some(sdp) = body.str("sdp") else {
-                return Err(HostError::new("Invalid audio offer.", 400));
-            };
-            let Some(answer) = self.media.enable_audio(session_id, sdp)? else {
-                return Err(HostError::new("Session closed.", 404));
-            };
-            return Ok(polter_json::object! { "sdp" => answer });
-        }
-        if action != "stream" && action != "display" {
-            return Err(HostError::new("Unknown endpoint.", 404));
-        }
-        let target = if action == "display" {
-            let requested = body.opt_string("displayId")?;
-            let resolved = match requested {
-                Some(id) => self.resolve_display(id)?,
-                None => None,
-            };
-            match resolved {
-                Some(id) => Some(id),
-                None => return Err(HostError::new("Display not found.", 404)),
+        let screen = match action {
+            "audio" => {
+                let Some(sdp) = body.str("sdp") else {
+                    return Err(HostError::new("The audio offer could not be read.", 400));
+                };
+                let answer = self.media.add_audio(session, sdp)?.ok_or_else(closed)?;
+                return Ok(polter_json::object! { "sdp" => answer });
             }
-        } else {
-            None
+            "stream" => None,
+            "display" => {
+                let found = match body.opt_string("displayId")? {
+                    Some(id) => self.resolve_display(id)?,
+                    None => None,
+                };
+                Some(found.ok_or_else(|| HostError::new("No such display.", 404))?)
+            }
+            _ => return Err(HostError::new("No such API endpoint.", 404)),
         };
-        let max_bitrate_mbps = body.opt_int("maxBitrateMbps")?;
-        let update_bitrate = body.opt_bool("updateBitrate")? == Some(true);
+        let bitrate_cap = body.opt_int("maxBitrateMbps")?;
+        let apply_bitrate = body.opt_bool("updateBitrate")? == Some(true);
         let fps = body.opt_int("fps")?;
-        let show_cursor = body.opt_bool("showCursor")?;
-        if let Some(fps) = fps {
-            if !SUPPORTED_FRAME_RATES.contains(&fps) {
-                return Err(HostError::new("Unsupported frame rate.", 400));
-            }
-        }
-        let ok = match target {
-            Some(display) => self.media.switch_display(
-                session_id,
-                display,
-                max_bitrate_mbps,
-                update_bitrate,
+        let cursor = body.opt_bool("showCursor")?;
+        require_frame_rate(fps)?;
+        let alive = match screen {
+            Some(screen) => self.media.switch_display(
+                session,
+                screen,
+                bitrate_cap,
+                apply_bitrate,
                 fps,
-                show_cursor,
+                cursor,
             )?,
-            None => self.media.update_stream(
-                session_id,
-                max_bitrate_mbps,
-                update_bitrate,
-                fps,
-                show_cursor,
-            )?,
+            None => self
+                .media
+                .update_stream(session, bitrate_cap, apply_bitrate, fps, cursor)?,
         };
-        if !ok {
-            return Err(HostError::new("Session closed.", 404));
+        if alive {
+            Ok(Object::new())
+        } else {
+            Err(closed())
         }
-        Ok(Object::new())
     }
 
-    fn drop_target(&self, req: &HostRequest) -> HostResult<Object> {
+    fn drop_target(&self, req: &ApiCall) -> HostResult<Object> {
         let (x, y, display) = if req.method == "POST" {
             let payload = decode(&req.body)?;
             (
@@ -985,16 +977,16 @@ impl Host {
             )
         };
         let (Some(x), Some(y)) = (x, y) else {
-            return Err(HostError::new("Supply finite x and y coordinates.", 400));
+            return Err(HostError::new("x and y must be finite numbers.", 400));
         };
         if !x.is_finite() || !y.is_finite() {
-            return Err(HostError::new("Supply finite x and y coordinates.", 400));
+            return Err(HostError::new("x and y must be finite numbers.", 400));
         }
-        let display_id = self.display_or_main(display)?;
-        let probed = (self.system.probe)(x, y, display_id);
+        let display = self.display_or_main(display)?;
+        let probed = (self.system.probe)(x, y, display);
         if probed.kind == "folder" {
             if let Some(path) = &probed.path {
-                self.transfer.register_probed_folder(path);
+                self.transfer.note_probe_folder(path);
             }
         }
         polter_json::parse_object(probed.to_json().as_bytes())
@@ -1009,7 +1001,7 @@ impl Host {
         Ok(resolved.unwrap_or_else(|| (self.system.main_display_id)()))
     }
 
-    fn clipboard(&self, req: &HostRequest) -> HostResult<Object> {
+    fn clipboard(&self, req: &ApiCall) -> HostResult<Object> {
         let payload = decode(&req.body)?;
         let html = payload.str("html").map(str::to_string);
         let text = payload.str("text").map(str::to_string);
@@ -1022,7 +1014,7 @@ impl Host {
         }
         let Some(files) = payload.string_array("files") else {
             return Err(HostError::new(
-                "Expected clipboard text, html, or files.",
+                "The clipboard payload needs text, html or files.",
                 400,
             ));
         };
@@ -1035,17 +1027,17 @@ impl Host {
             self.run_main(move |s| s.clipboard.set_clipboard_files(&files))??;
             return Ok(Object::new());
         };
-        let resolved: Vec<ResolvedClipboardFile> = self.transfer.resolve_clipboard_files(&files)?;
-        let display_id = self.display_or_main(payload.str("display").map(str::to_string))?;
+        let resolved: Vec<PastedFile> = self.transfer.pasted_files(&files)?;
+        let screen = self.display_or_main(payload.str("display").map(str::to_string))?;
         let paths: Vec<PathBuf> = resolved.iter().map(|r| r.path.clone()).collect();
         let main = self.main.clone();
-        let paste_at = self.system.paste_at.clone();
+        let paste_into = self.system.paste_into.clone();
         let mut fallback = move || {
             let items = resolved.clone();
             let _ = on_main(&*main, move |s| s.clipboard.write_clipboard_files(&items));
-            paste_at(x, y, display_id)
+            paste_into(x, y, screen)
         };
-        let result = (self.system.perform_drop)(&paths, x, y, display_id, &mut fallback);
+        let result = (self.system.drop_files)(&paths, x, y, screen, &mut fallback);
         if result.pending {
             return Ok(polter_json::object! {
                 "pasted" => false,
@@ -1056,9 +1048,9 @@ impl Host {
         Ok(polter_json::object! { "pasted" => result.pasted, "dropped" => result.dropped })
     }
 
-    fn display_mode(&self, req: &HostRequest) -> HostResult<Object> {
+    fn display_mode(&self, req: &ApiCall) -> HostResult<Object> {
         let segments = parts(&req.path);
-        let unavailable = || HostError::new("This display is unavailable.", 404);
+        let unavailable = || HostError::new("That display is not available.", 404);
         if segments.len() != 4 {
             return Err(unavailable());
         }
@@ -1067,43 +1059,39 @@ impl Host {
         };
         let mode = decode(&req.body)?;
         if mode.opt_bool("restore")? == Some(true) {
-            self.run_main(move |s| s.displays.borrow_mut().restore_mode(id))??;
+            self.run_main(move |s| s.displays.borrow_mut().revert_mode(id))??;
         } else {
             let width = mode.opt_int("width")?;
             let height = match width {
                 Some(_) => mode.opt_int("height")?,
                 None => None,
             };
-            let hi_dpi = match height {
+            let hidpi = match height {
                 Some(_) => mode.opt_bool("hiDPI")?,
                 None => None,
             };
-            let (Some(width), Some(height), Some(hi_dpi)) = (width, height, hi_dpi) else {
+            let (Some(width), Some(height), Some(hidpi)) = (width, height, hidpi) else {
                 return Err(HostError::new(
-                    "Supply width, height and hiDPI, or request restore.",
+                    "Send width, height and hiDPI, or ask for a restore.",
                     400,
                 ));
             };
-            self.run_main(move |s| {
-                s.displays
-                    .borrow_mut()
-                    .match_mode(id, width, height, hi_dpi)
-            })??;
+            self.run_main(move |s| s.displays.borrow_mut().match_mode(id, width, height, hidpi))??;
         }
-        self.media.refresh_display_geometry(id);
+        self.media.reread_display(id);
         let row = self.run_main(move |s| s.displays.borrow().row(id))?;
         row.map(|r| display_row_json(&r)).ok_or_else(unavailable)
     }
 
-    fn wakeable_peers_payload(
+    fn wakeable_report(
         &self,
-        local_lans: &[LanInterface],
-        access: Option<&TsAccess>,
+        my_lans: &[LanSegment],
+        access: Option<&TailnetAccess>,
     ) -> Vec<Value> {
-        if local_lans.is_empty() {
+        if my_lans.is_empty() {
             return Vec::new();
         }
-        let cached = wake_on_lan::load_cached_peers(&self.system.settings_path);
+        let cached = wol::read_wake_cache(&self.system.settings_path);
         if cached.is_empty() {
             return Vec::new();
         }
@@ -1117,9 +1105,10 @@ impl Host {
                 if node.is_some_and(|n| n.online) {
                     return None;
                 }
-                let matched = entry.lan.iter().find(|l| {
-                    wake_on_lan::matches_subnet(local_lans, Some(&l.subnet), Some(&l.ip))
-                })?;
+                let matched = entry
+                    .lan
+                    .iter()
+                    .find(|l| wol::in_subnet(my_lans, Some(&l.subnet), Some(&l.ip)))?;
                 let mut item = polter_json::object! {
                     "id" => entry.id.as_str(),
                     "name" => entry.name.as_str(),
@@ -1127,24 +1116,67 @@ impl Host {
                     "broadcast" => matched.broadcast.as_str(),
                     "subnet" => matched.subnet.as_str(),
                 };
-                if let Some(dt) = entry.device_type.as_deref().filter(|d| !d.is_empty()) {
+                if let Some(dt) = entry.device_kind.as_deref().filter(|d| !d.is_empty()) {
                     item.insert("deviceType", dt);
                 }
-                if let Some(raw) = node.and_then(|n| n.last_seen.as_deref()) {
-                    if peer_discovery::parse_rfc3339(Some(raw)).is_some() {
+                if let Some(raw) = node.and_then(|n| n.seen_at.as_deref()) {
+                    if desktops::epoch_seconds(Some(raw)).is_some() {
                         item.insert("lastSeen", raw);
                     }
                 }
                 Some(item)
             })
             .collect();
-        polter_net::insertion_sorted(&items, |a, b| {
+        polter_net::stable_sorted(&items, |a, b| {
             polter_json::compare_keys(a.str("name").unwrap_or(""), b.str("name").unwrap_or(""))
                 == std::cmp::Ordering::Less
         })
         .into_iter()
         .map(Value::Object)
         .collect()
+    }
+}
+
+/// The endpoints with a fixed path: method, path and handler.
+const ENDPOINTS: [(&str, &str, Endpoint); 14] = [
+    ("GET", "/api/device", Host::describe_device),
+    ("GET", "/api/control-state", Host::viewing_state),
+    ("POST", "/api/control-state", Host::stop_viewing),
+    ("GET", "/api/status", Host::status),
+    ("POST", "/api/wake", Host::wake),
+    ("POST", "/api/update/check", Host::check_update),
+    ("POST", "/api/update/install", Host::install_update),
+    ("POST", "/api/direct", Host::configure_gate),
+    ("POST", "/api/offer", Host::answer_offer),
+    ("GET", "/api/drop-target", Host::drop_target),
+    ("POST", "/api/drop-target", Host::drop_target),
+    ("GET", "/api/clipboard", Host::read_clipboard),
+    ("POST", "/api/clipboard", Host::clipboard),
+    ("POST", "/api/displays", Host::add_display),
+];
+
+/// Handles one API call.
+type Endpoint = fn(&Host, &ApiCall) -> HostResult<Object>;
+
+const SESSIONS_PREFIX: &str = "/api/sessions/";
+const DISPLAYS_PREFIX: &str = "/api/displays/";
+
+/// Refuses a call that did not come from this Mac over loopback.
+fn local_only(req: &ApiCall) -> HostResult<()> {
+    if req.local {
+        Ok(())
+    } else {
+        Err(HostError::new("Only this Mac can do that.", 403))
+    }
+}
+
+/// Rejects a frame rate the encoder does not offer; no rate is fine.
+fn require_frame_rate(fps: Option<i64>) -> HostResult<()> {
+    match fps {
+        Some(fps) if !FRAME_RATE_CHOICES.contains(&fps) => {
+            Err(HostError::new("That frame rate is not supported.", 400))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1156,6 +1188,22 @@ pub fn parse_double(raw: &str) -> Option<f64> {
     raw.parse::<f64>().ok()
 }
 
-fn lan_json(lans: &[LanInterface]) -> Value {
+fn lan_json(lans: &[LanSegment]) -> Value {
     Value::Array(lans.iter().map(|l| Value::Object(l.to_object())).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_rates_outside_the_choices_are_refused() {
+        assert!(require_frame_rate(None).is_ok());
+        for fps in FRAME_RATE_CHOICES {
+            assert!(require_frame_rate(Some(fps)).is_ok());
+        }
+        for fps in [0, 24, 59, 240] {
+            assert!(require_frame_rate(Some(fps)).is_err());
+        }
+    }
 }

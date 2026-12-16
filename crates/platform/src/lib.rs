@@ -12,22 +12,22 @@ mod virtual_monitor;
 
 use std::fmt;
 
-pub use cg::{online_displays, CGDirectDisplayID};
-pub use display_mode::{ModeChoice, PlatformDisplayMode};
+pub use cg::{connected_screens, CGDirectDisplayID};
+pub use display_mode::{ModeChoice, ScreenMode};
 pub use displays::{
     screen_display_ids, DisplayRow, DisplaySettings, DisplaySettingsStore, MemorySettingsStore,
-    PlatformDisplays, VirtualSpec, VIRTUAL_DISPLAY_KEY,
+    ScreenSet, VirtualSize, VIRTUAL_DISPLAY_KEY,
 };
 pub use virtual_monitor::{VirtualMonitor, VirtualMonitorError};
 
 /// Error with a user-visible message and the HTTP status the API answers with.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlatformError {
+pub struct SystemError {
     message: String,
     status: u16,
 }
 
-impl PlatformError {
+impl SystemError {
     /// Creates an error with the given message and HTTP status.
     pub fn new(message: impl Into<String>, status: u16) -> Self {
         Self {
@@ -52,10 +52,10 @@ impl PlatformError {
     }
 }
 
-impl fmt::Display for PlatformError {
+impl fmt::Display for SystemError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for PlatformError {}
+impl std::error::Error for SystemError {}

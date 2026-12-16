@@ -20,15 +20,15 @@ use objc2_core_graphics::{
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRectEdge, NSString, NSURL};
 use objc2_quartz_core::{kCAFilterLinear, kCAFilterTrilinear, kCAGravityResizeAspect};
 
-use crate::components::{hub_theme, PinExt, StackAlignment, Weight, DEFAULT_LOW, REQUIRED};
+use crate::components::{skin, Anchoring, StackAlignment, Weight, PRIORITY_LOW, REQUIRED};
 use crate::controls::{
-    cg, ActionTarget, HubActionControl, IconBadge, ModernButton, Style, ThemedView, Tone, Variant,
+    cg, ActionButton, ActionTarget, GlyphBadge, PaintedView, Style, TapControl, Tone, Variant,
 };
-use crate::language::AppLanguage;
-use crate::layout::{self, OuterCorner, QR_BADGE_SIZE, QR_CANVAS_SIZE, QR_PLATE_INSET};
+use crate::language::UiLanguage;
+use crate::layout::{self, CardCorner, QR_BADGE_SIZE, QR_CANVAS_SIZE, QR_PLATE_INSET};
 use crate::model::{
-    is_simple_tailscale_prerequisite, AiCopyTarget, DirectNetworkInterface, Done, HubState,
-    QrEncoder, QrMatrix, DEFAULT_DIRECT_PORT, LOCAL_PORT, REMOTE_PORT,
+    is_tailnet_setup_step, BriefTopic, Done, GateAddress, HomeState, QrEncoder, QrMatrix,
+    GATE_DEFAULT_PORT, LOOPBACK_PORT, SERVE_PORT,
 };
 use crate::palette;
 
@@ -40,30 +40,30 @@ fn set_text(label: &NSTextField, text: &str) {
 }
 
 /// Opens `url` with the default handler.
-pub fn open_url(url: &str) {
+pub fn open_link(url: &str) {
     if let Some(u) = NSURL::URLWithString(&NSString::from_str(url)) {
         NSWorkspace::sharedWorkspace().openURL(&u);
     }
 }
 
-fn one_corner_path(
+fn corner_cut_path(
     rect: (f64, f64, f64, f64),
-    corner: OuterCorner,
+    corner: CardCorner,
     radius: f64,
 ) -> CFRetained<CGMutablePath> {
     let (x, y, w, h) = rect;
     let (min_x, min_y, max_x, max_y) = (x, y, x + w, y + h);
-    let tl = if corner == OuterCorner::TopLeft {
+    let tl = if corner == CardCorner::TopLeft {
         radius
     } else {
         0.0
     };
-    let tr = if corner == OuterCorner::TopRight {
+    let tr = if corner == CardCorner::TopRight {
         radius
     } else {
         0.0
     };
-    let bl = if corner == OuterCorner::BottomLeft {
+    let bl = if corner == CardCorner::BottomLeft {
         radius
     } else {
         0.0
@@ -140,10 +140,10 @@ pub fn make_qr_image(matrix: &QrMatrix) -> Option<CFRetained<CGImage>> {
     for (fx, fy, corner) in layout::qr_finders(q) {
         let (ring, core) = layout::qr_finder_rects(fx, fy, q);
         CGContext::set_line_width(c, m);
-        let ring_path = one_corner_path(ring, corner, 2.0 * m);
+        let ring_path = corner_cut_path(ring, corner, 2.0 * m);
         CGContext::add_path(c, Some(as_path(&ring_path)));
         CGContext::stroke_path(c);
-        let core_path = one_corner_path(core, corner, m);
+        let core_path = corner_cut_path(core, corner, m);
         CGContext::add_path(c, Some(as_path(&core_path)));
         CGContext::fill_path(c);
     }
@@ -155,7 +155,7 @@ fn as_path(p: &CGMutablePath) -> &CGPath {
 }
 
 /// Layer-backed view that shows an image crisply scaled.
-pub fn make_crisp_view(mtm: MainThreadMarker) -> Retained<NSView> {
+pub fn pixel_view(mtm: MainThreadMarker) -> Retained<NSView> {
     let view = NSView::new(mtm);
     view.setWantsLayer(true);
     view.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -171,7 +171,7 @@ pub fn make_crisp_view(mtm: MainThreadMarker) -> Retained<NSView> {
 }
 
 /// Sets (or clears) the layer contents of a crisp view.
-pub fn set_crisp_image(image: Option<&CGImage>, view: &NSView) {
+pub fn show_pixels(image: Option<&CGImage>, view: &NSView) {
     if let Some(layer) = view.layer() {
         // SAFETY: CGImage is a CF type, toll-free bridged to an Objective-C object, which is
         // what CALayer.contents expects.
@@ -183,31 +183,31 @@ pub fn set_crisp_image(image: Option<&CGImage>, view: &NSView) {
 }
 
 /// QR code of a share URL on a rounded light plate.
-pub struct QrCodeBadge {
+pub struct QrTile {
     /// Badge view.
-    pub view: Retained<ThemedView>,
-    qr_view: Retained<NSView>,
-    current_url: RefCell<Option<String>>,
+    pub view: Retained<PaintedView>,
+    qr_canvas: Retained<NSView>,
+    shown_link: RefCell<Option<String>>,
     encoder: QrEncoder,
 }
 
-impl QrCodeBadge {
+impl QrTile {
     /// Creates an empty badge; `encoder` turns a URL into a QR matrix.
-    pub fn new(mtm: MainThreadMarker, encoder: QrEncoder) -> QrCodeBadge {
-        let view = ThemedView::with_style(mtm, Style::fill(palette::qr_plate(), 1.0));
-        let qr_view = make_crisp_view(mtm);
-        view.pin_size(Some(QR_BADGE_SIZE), Some(QR_BADGE_SIZE));
+    pub fn new(mtm: MainThreadMarker, encoder: QrEncoder) -> QrTile {
+        let view = PaintedView::with_style(mtm, Style::fill(palette::qr_plate(), 1.0));
+        let qr_canvas = pixel_view(mtm);
+        view.fix_size(Some(QR_BADGE_SIZE), Some(QR_BADGE_SIZE));
         if let Some(layer) = view.layer() {
             layer.setCornerRadius(16.0);
             // SAFETY: reading an immutable QuartzCore constant.
             layer.setCornerCurve(unsafe { objc2_quartz_core::kCACornerCurveContinuous });
             layer.setBorderWidth(1.0);
         }
-        view.addSubview(&qr_view);
-        qr_view.pin_center(&view);
+        view.addSubview(&qr_canvas);
+        qr_canvas.center_in(&view);
         let side = QR_BADGE_SIZE - 2.0 * QR_PLATE_INSET;
-        qr_view.pin_size(Some(side), Some(side));
-        view.set_on_appearance(Some(Rc::new(|plate: &ThemedView, dark: bool| {
+        qr_canvas.fix_size(Some(side), Some(side));
+        view.set_restyle_hook(Some(Rc::new(|plate: &PaintedView, dark: bool| {
             if let Some(layer) = plate.layer() {
                 let border = if dark {
                     NSColor::clearColor()
@@ -217,10 +217,10 @@ impl QrCodeBadge {
                 layer.setBorderColor(Some(&cg(&border)));
             }
         })));
-        QrCodeBadge {
+        QrTile {
             view,
-            qr_view,
-            current_url: RefCell::new(None),
+            qr_canvas,
+            shown_link: RefCell::new(None),
             encoder,
         }
     }
@@ -229,16 +229,16 @@ impl QrCodeBadge {
     pub fn update(&self, url: Option<&str>) {
         match url {
             Some(url) => {
-                if self.current_url.borrow().as_deref() != Some(url) {
-                    *self.current_url.borrow_mut() = Some(url.to_string());
+                if self.shown_link.borrow().as_deref() != Some(url) {
+                    *self.shown_link.borrow_mut() = Some(url.to_string());
                     let image = (self.encoder)(url).and_then(|m| make_qr_image(&m));
-                    set_crisp_image(image.as_deref(), &self.qr_view);
+                    show_pixels(image.as_deref(), &self.qr_canvas);
                     self.view.setHidden(image.is_none());
                 }
             }
             None => {
-                *self.current_url.borrow_mut() = None;
-                set_crisp_image(None, &self.qr_view);
+                *self.shown_link.borrow_mut() = None;
+                show_pixels(None, &self.qr_canvas);
                 self.view.setHidden(true);
             }
         }
@@ -248,11 +248,11 @@ impl QrCodeBadge {
 /// Symbol of the copy-link buttons.
 const COPY_SYMBOL: &str = "square.on.square";
 /// Symbol of the direct network.
-const DIRECT_SYMBOL: &str = "point.3.connected.trianglepath.dotted|network";
+const GATE_SYMBOL: &str = "point.3.connected.trianglepath.dotted|network";
 
 /// Secondary line of a share card; wraps onto up to three lines within `max_width`.
 fn wrapping_subtitle(mtm: MainThreadMarker, max_width: f64) -> Retained<NSTextField> {
-    let label = hub_theme::make_label(
+    let label = skin::text_label(
         mtm,
         "",
         12.5,
@@ -268,8 +268,8 @@ fn wrapping_subtitle(mtm: MainThreadMarker, max_width: f64) -> Retained<NSTextFi
 
 /// Pill-shaped on/off control.
 struct PillToggle {
-    control: Retained<HubActionControl>,
-    knob: Retained<ThemedView>,
+    control: Retained<TapControl>,
+    knob: Retained<PaintedView>,
     knob_leading: Retained<NSLayoutConstraint>,
 }
 
@@ -279,19 +279,19 @@ impl PillToggle {
     const KNOB: f64 = 18.0;
 
     fn new(mtm: MainThreadMarker) -> PillToggle {
-        let control = HubActionControl::new(mtm);
+        let control = TapControl::new(mtm);
         control.setWantsLayer(true);
         control.setTranslatesAutoresizingMaskIntoConstraints(false);
-        control.set_pill(true);
+        control.set_pill_shape(true);
         // SAFETY: reading an immutable AppKit constant.
         control.set_accessibility_role(unsafe { objc2_app_kit::NSAccessibilityCheckBoxRole });
         control.set_accessibility_value_int(Some(0));
-        control.pin_size(Some(Self::WIDTH), Some(Self::HEIGHT));
+        control.fix_size(Some(Self::WIDTH), Some(Self::HEIGHT));
         control.setContentHuggingPriority_forOrientation(
             REQUIRED,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        let knob = ThemedView::new(
+        let knob = PaintedView::new(
             mtm,
             objc2_foundation::NSRect::ZERO,
             false,
@@ -299,7 +299,7 @@ impl PillToggle {
             false,
             Style::fill(palette::secondary(), 1.0),
         );
-        knob.pin_size(Some(Self::KNOB), Some(Self::KNOB));
+        knob.fix_size(Some(Self::KNOB), Some(Self::KNOB));
         control.addSubview(&knob);
         let inset = (Self::HEIGHT - Self::KNOB) / 2.0;
         let knob_leading = knob
@@ -309,8 +309,8 @@ impl PillToggle {
         knob.centerYAnchor()
             .constraintEqualToAnchor(&control.centerYAnchor())
             .setActive(true);
-        control.set_on_appearance(Some(Rc::new(
-            |ctrl: &HubActionControl, _dark: bool, _hovering: bool| {
+        control.set_restyle_hook(Some(Rc::new(
+            |ctrl: &TapControl, _dark: bool, _hovering: bool| {
                 let Some(layer) = ctrl.layer() else { return };
                 let track = if ctrl.accessibility_value_int() == Some(1) {
                     palette::accent()
@@ -348,17 +348,17 @@ impl PillToggle {
             },
             1.0,
         ));
-        self.control.refresh_appearance();
+        self.control.apply_skin();
     }
 }
 
-fn configure_share_copy_button(button: &ModernButton, copied: bool, lang: &AppLanguage) {
+fn style_link_button(button: &ActionButton, copied: bool, lang: &UiLanguage) {
     button.set_variant(if copied {
         Variant::Success
     } else {
         Variant::Primary
     });
-    button.set_stable_width(
+    button.reserve_width(
         &[lang.t("share.copyLink"), lang.t("share.copied")],
         &[COPY_SYMBOL, "checkmark"],
         &[],
@@ -376,7 +376,7 @@ fn configure_share_copy_button(button: &ModernButton, copied: bool, lang: &AppLa
 }
 
 /// Shows "Copy for AI" or "Copied" on an AI troubleshooting button.
-pub fn configure_ai_copy_button(button: &ModernButton, copied: bool, lang: &AppLanguage) {
+pub fn style_brief_button(button: &ActionButton, copied: bool, lang: &UiLanguage) {
     button.set_variant(if copied {
         Variant::Success
     } else {
@@ -396,7 +396,7 @@ pub fn configure_ai_copy_button(button: &ModernButton, copied: bool, lang: &AppL
 /// Parses a port typed in the editor; `None` when invalid or reserved.
 pub fn validate_port(text: &str) -> Option<u16> {
     let num: i64 = text.trim().parse().ok()?;
-    if !(1024..=65535).contains(&num) || num == LOCAL_PORT as i64 || num == REMOTE_PORT as i64 {
+    if !(1024..=65535).contains(&num) || num == LOOPBACK_PORT as i64 || num == SERVE_PORT as i64 {
         return None;
     }
     Some(num as u16)
@@ -410,13 +410,13 @@ pub struct PortEditor {
     pub controller: Retained<NSViewController>,
     me: RcWeak<PortEditor>,
     view: Retained<NSView>,
-    text_field: Retained<NSTextField>,
-    apply_button: ModernButton,
-    footnote_label: Retained<NSTextField>,
-    is_applying: Cell<bool>,
+    port_field: Retained<NSTextField>,
+    save_button: ActionButton,
+    hint_text: Retained<NSTextField>,
+    save_running: Cell<bool>,
     apply_gen: Cell<u64>,
-    on_apply_port: ApplyPort,
-    on_dismiss: Rc<dyn Fn()>,
+    port_saver: ApplyPort,
+    close_action: Rc<dyn Fn()>,
     _target: Retained<ActionTarget>,
 }
 
@@ -424,15 +424,15 @@ impl PortEditor {
     /// Builds the editor.
     pub fn new(
         mtm: MainThreadMarker,
-        initial_port: u16,
-        on_apply_port: ApplyPort,
-        on_dismiss: Rc<dyn Fn()>,
+        starting_port: u16,
+        port_saver: ApplyPort,
+        close_action: Rc<dyn Fn()>,
     ) -> Rc<PortEditor> {
-        let lang = AppLanguage::shared();
+        let lang = UiLanguage::shared();
         Rc::new_cyclic(|me: &RcWeak<PortEditor>| {
             let container = NSView::new(mtm);
             container.setTranslatesAutoresizingMaskIntoConstraints(false);
-            let title_label = hub_theme::heading(
+            let title_text = skin::heading(
                 mtm,
                 &lang.t("direct.portTitle"),
                 13.0,
@@ -440,41 +440,41 @@ impl PortEditor {
                 &palette::text(),
             );
 
-            let text_field = NSTextField::new(mtm);
-            text_field.setTranslatesAutoresizingMaskIntoConstraints(false);
-            text_field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
-            text_field.setFont(Some(&hub_theme::digits_font(12.5, Weight::Regular)));
-            text_field
-                .setPlaceholderString(Some(&NSString::from_str(&DEFAULT_DIRECT_PORT.to_string())));
-            text_field.setStringValue(&NSString::from_str(&initial_port.to_string()));
+            let port_field = NSTextField::new(mtm);
+            port_field.setTranslatesAutoresizingMaskIntoConstraints(false);
+            port_field.setBezelStyle(NSTextFieldBezelStyle::RoundedBezel);
+            port_field.setFont(Some(&skin::digits_font(12.5, Weight::Regular)));
+            port_field
+                .setPlaceholderString(Some(&NSString::from_str(&GATE_DEFAULT_PORT.to_string())));
+            port_field.setStringValue(&NSString::from_str(&starting_port.to_string()));
             let weak = me.clone();
             let target = ActionTarget::new(mtm, move |_| {
                 if let Some(this) = weak.upgrade() {
-                    this.submit_draft();
+                    this.commit_draft();
                 }
             });
-            target.attach(&text_field);
-            if let Some(cell) = text_field.cell() {
+            target.attach(&port_field);
+            if let Some(cell) = port_field.cell() {
                 cell.setSendsActionOnEndEditing(false);
             }
-            text_field.pin_size(Some(96.0), None);
+            port_field.fix_size(Some(96.0), None);
 
-            let apply_button = ModernButton::new(mtm, Variant::Primary, true, None, "", None, None);
-            apply_button.configure(&lang.t("direct.portApply"), None, None);
+            let save_button = ActionButton::new(mtm, Variant::Primary, true, None, "", None, None);
+            save_button.configure(&lang.t("direct.portApply"), None, None);
             let weak = me.clone();
-            apply_button.set_on_click(Some(Rc::new(move || {
+            save_button.set_click_action(Some(Rc::new(move || {
                 if let Some(this) = weak.upgrade() {
-                    this.submit_draft();
+                    this.commit_draft();
                 }
             })));
 
-            let input_row = hub_theme::hstack(
+            let entry_row = skin::hstack(
                 mtm,
-                &[&text_field, &apply_button.control],
+                &[&port_field, &save_button.control],
                 StackAlignment::CenterY,
                 8.0,
             );
-            let footnote_label = hub_theme::make_label(
+            let hint_text = skin::text_label(
                 mtm,
                 &lang.t("direct.portHint"),
                 11.0,
@@ -483,17 +483,17 @@ impl PortEditor {
                 &palette::secondary(),
                 false,
             );
-            footnote_label.setPreferredMaxLayoutWidth(196.0);
+            hint_text.setPreferredMaxLayoutWidth(196.0);
 
-            let stack = hub_theme::vstack(
+            let stack = skin::vstack(
                 mtm,
-                &[&title_label, &input_row, &footnote_label],
+                &[&title_text, &entry_row, &hint_text],
                 StackAlignment::Leading,
                 10.0,
             );
             container.addSubview(&stack);
-            container.pin_size(Some(224.0), None);
-            stack.pin_edges_inset(&container, 14.0);
+            container.fix_size(Some(224.0), None);
+            stack.inset_all(&container, 14.0);
 
             let controller = NSViewController::new(mtm);
             controller.setView(&container);
@@ -501,13 +501,13 @@ impl PortEditor {
                 controller,
                 me: me.clone(),
                 view: container,
-                text_field,
-                apply_button,
-                footnote_label,
-                is_applying: Cell::new(false),
+                port_field,
+                save_button,
+                hint_text,
+                save_running: Cell::new(false),
                 apply_gen: Cell::new(0),
-                on_apply_port,
-                on_dismiss,
+                port_saver,
+                close_action,
                 _target: target,
             }
         })
@@ -519,52 +519,48 @@ impl PortEditor {
     }
 
     /// Shows an error under the field, or the hint when `None`.
-    pub fn set_error(&self, message: Option<&str>) {
+    pub fn show_problem(&self, message: Option<&str>) {
         match message {
             Some(m) => {
-                set_text(&self.footnote_label, m);
-                self.footnote_label.setTextColor(Some(&palette::amber()));
+                set_text(&self.hint_text, m);
+                self.hint_text.setTextColor(Some(&palette::amber()));
             }
             None => {
-                set_text(
-                    &self.footnote_label,
-                    &AppLanguage::shared().t("direct.portHint"),
-                );
-                self.footnote_label
-                    .setTextColor(Some(&palette::secondary()));
+                set_text(&self.hint_text, &UiLanguage::shared().t("direct.portHint"));
+                self.hint_text.setTextColor(Some(&palette::secondary()));
             }
         }
     }
 
     /// Validates the typed port and applies it.
-    pub fn submit_draft(&self) {
-        if self.is_applying.get() {
+    pub fn commit_draft(&self) {
+        if self.save_running.get() {
             return;
         }
-        let lang = AppLanguage::shared();
-        let Some(port) = validate_port(&self.text_field.stringValue().to_string()) else {
-            self.set_error(Some(&lang.t("direct.portInvalid")));
+        let lang = UiLanguage::shared();
+        let Some(port) = validate_port(&self.port_field.stringValue().to_string()) else {
+            self.show_problem(Some(&lang.t("direct.portInvalid")));
             return;
         };
-        self.is_applying.set(true);
-        self.apply_button.set_enabled(false);
+        self.save_running.set(true);
+        self.save_button.set_enabled(false);
         self.cancel();
         let gen = self.apply_gen.get();
         let weak = self.me.clone();
-        (self.on_apply_port)(
+        (self.port_saver)(
             port,
             Box::new(move |err| {
                 let Some(this) = weak.upgrade() else { return };
-                this.is_applying.set(false);
-                this.apply_button.set_enabled(true);
+                this.save_running.set(false);
+                this.save_button.set_enabled(true);
                 if this.apply_gen.get() != gen || this.view.window().is_none() {
                     return;
                 }
                 match err {
-                    Some(e) => this.set_error(Some(&e)),
+                    Some(e) => this.show_problem(Some(&e)),
                     None => {
-                        this.set_error(None);
-                        (this.on_dismiss)();
+                        this.show_problem(None);
+                        (this.close_action)();
                     }
                 }
             }),
@@ -573,30 +569,26 @@ impl PortEditor {
 }
 
 /// Card sharing the Tailscale URL.
-pub struct TailscaleShareCard {
+pub struct TailnetCard {
     /// Card view.
     pub view: Retained<NSView>,
-    device_name_label: Retained<NSTextField>,
-    subtitle_label: Retained<NSTextField>,
-    address_well: Retained<ThemedView>,
+    mac_name_text: Retained<NSTextField>,
+    detail_text: Retained<NSTextField>,
+    address_well: Retained<PaintedView>,
     address_label: Retained<NSTextField>,
-    console_button: ModernButton,
-    ai_copy_button: ModernButton,
-    copy_button: ModernButton,
-    qr_badge: QrCodeBadge,
+    admin_button: ActionButton,
+    brief_button: ActionButton,
+    link_button: ActionButton,
+    qr_tile: QrTile,
 }
 
-impl TailscaleShareCard {
-    /// Builds the card; `local_device_type` picks the desktop or laptop icon.
-    pub fn new(
-        mtm: MainThreadMarker,
-        local_device_type: &str,
-        encoder: QrEncoder,
-    ) -> TailscaleShareCard {
-        let lang = AppLanguage::shared();
-        let device_icon = hub_theme::make_symbol_view(
+impl TailnetCard {
+    /// Builds the card; `this_mac_kind` picks the desktop or laptop icon.
+    pub fn new(mtm: MainThreadMarker, this_mac_kind: &str, encoder: QrEncoder) -> TailnetCard {
+        let lang = UiLanguage::shared();
+        let device_icon = skin::glyph_image_view(
             mtm,
-            crate::components::device_symbol(local_device_type),
+            crate::components::device_symbol(this_mac_kind),
             14.0,
             Weight::Semibold,
             &palette::accent(),
@@ -611,10 +603,9 @@ impl TailscaleShareCard {
         );
         let view = NSView::new(mtm);
         view.setTranslatesAutoresizingMaskIntoConstraints(false);
-        let device_name_label =
-            hub_theme::heading(mtm, "", 17.0, Weight::Semibold, &palette::text());
-        let subtitle_label = wrapping_subtitle(mtm, 284.0);
-        let address_well = ThemedView::new(
+        let mac_name_text = skin::heading(mtm, "", 17.0, Weight::Semibold, &palette::text());
+        let detail_text = wrapping_subtitle(mtm, 284.0);
+        let address_well = PaintedView::new(
             mtm,
             objc2_foundation::NSRect::ZERO,
             false,
@@ -622,20 +613,20 @@ impl TailscaleShareCard {
             false,
             Style::fill(palette::raised(), 1.0),
         );
-        let address_label = hub_theme::label(mtm, "", 12.0, Weight::Medium, &palette::text());
-        address_label.setFont(Some(&hub_theme::digits_font(12.0, Weight::Medium)));
+        let address_label = skin::label(mtm, "", 12.0, Weight::Medium, &palette::text());
+        address_label.setFont(Some(&skin::digits_font(12.0, Weight::Medium)));
         address_label.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingMiddle);
         address_well.addSubview(&address_label);
-        address_label.pin_edges_hv(&address_well, 11.0, 5.0);
-        device_name_label.setContentCompressionResistancePriority_forOrientation(
-            DEFAULT_LOW,
+        address_label.inset_hv(&address_well, 11.0, 5.0);
+        mac_name_text.setContentCompressionResistancePriority_forOrientation(
+            PRIORITY_LOW,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        subtitle_label.setContentCompressionResistancePriority_forOrientation(
-            DEFAULT_LOW,
+        detail_text.setContentCompressionResistancePriority_forOrientation(
+            PRIORITY_LOW,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        let console_button = ModernButton::new(
+        let admin_button = ActionButton::new(
             mtm,
             Variant::Secondary,
             true,
@@ -644,7 +635,7 @@ impl TailscaleShareCard {
             None,
             None,
         );
-        let ai_copy_button = ModernButton::new(
+        let brief_button = ActionButton::new(
             mtm,
             Variant::Secondary,
             true,
@@ -653,257 +644,257 @@ impl TailscaleShareCard {
             None,
             None,
         );
-        let copy_button = ModernButton::new(mtm, Variant::Primary, false, None, "", None, None);
-        let qr_badge = QrCodeBadge::new(mtm, encoder);
+        let link_button = ActionButton::new(mtm, Variant::Primary, false, None, "", None, None);
+        let qr_tile = QrTile::new(mtm, encoder);
 
-        let name_row = hub_theme::hstack(
+        let name_row = skin::hstack(
             mtm,
-            &[&device_icon, &device_name_label],
+            &[&device_icon, &mac_name_text],
             StackAlignment::CenterY,
             7.0,
         );
 
-        console_button.set_on_click(Some(Rc::new(|| open_url(TAILSCALE_DNS_CONSOLE_URL))));
-        ai_copy_button.set_hidden(true);
+        admin_button.set_click_action(Some(Rc::new(|| open_link(TAILSCALE_DNS_CONSOLE_URL))));
+        brief_button.set_hidden(true);
 
-        let text_stack = hub_theme::vstack(
+        let text_column = skin::vstack(
             mtm,
             &[
                 &name_row,
-                &subtitle_label,
+                &detail_text,
                 &address_well,
-                &console_button.control,
-                &ai_copy_button.control,
-                &copy_button.control,
+                &admin_button.control,
+                &brief_button.control,
+                &link_button.control,
             ],
             StackAlignment::Leading,
             12.0,
         );
-        text_stack.setCustomSpacing_afterView(3.0, &name_row);
-        let spacer = hub_theme::make_spacer(mtm, 0.0, 1.0);
-        let main_row = hub_theme::hstack(
+        text_column.setCustomSpacing_afterView(3.0, &name_row);
+        let spacer = skin::flex_spacer(mtm, 0.0, 1.0);
+        let gate_row = skin::hstack(
             mtm,
-            &[&qr_badge.view, &text_stack, &spacer],
+            &[&qr_tile.view, &text_column, &spacer],
             StackAlignment::CenterY,
             18.0,
         );
-        view.addSubview(&main_row);
-        main_row.pin_edges_inset(&view, 0.0);
-        TailscaleShareCard {
+        view.addSubview(&gate_row);
+        gate_row.inset_all(&view, 0.0);
+        TailnetCard {
             view,
-            device_name_label,
-            subtitle_label,
+            mac_name_text,
+            detail_text,
             address_well,
             address_label,
-            console_button,
-            ai_copy_button,
-            copy_button,
-            qr_badge,
+            admin_button,
+            brief_button,
+            link_button,
+            qr_tile,
         }
     }
 
     /// Copy Link handler.
     pub fn set_on_copy_link(&self, f: Option<Rc<dyn Fn()>>) {
-        self.copy_button.set_on_click(f);
+        self.link_button.set_click_action(f);
     }
 
     /// Copy for AI handler.
     pub fn set_on_copy_error_for_ai(&self, f: Option<Rc<dyn Fn()>>) {
-        self.ai_copy_button.set_on_click(f);
+        self.brief_button.set_click_action(f);
     }
 
     /// Refreshes the card.
-    pub fn update(&self, state: &HubState, lang: &AppLanguage) {
-        let https_required = state
-            .network_error
+    pub fn update(&self, state: &HomeState, lang: &UiLanguage) {
+        let needs_https = state
+            .tailnet_problem
             .as_deref()
             .is_some_and(|e| e.contains("login.tailscale.com/admin/dns"));
-        let show_ai = state
-            .network_error
+        let offer_brief = state
+            .tailnet_problem
             .as_deref()
-            .map(|e| !is_simple_tailscale_prerequisite(e))
+            .map(|e| !is_tailnet_setup_step(e))
             .unwrap_or(false);
 
-        set_text(&self.device_name_label, &state.device_name);
-        if let Some(error) = &state.network_error {
-            let text = if https_required {
+        set_text(&self.mac_name_text, &state.mac_name);
+        if let Some(error) = &state.tailnet_problem {
+            let text = if needs_https {
                 lang.t("tailscale.httpsRequired")
-            } else if show_ai {
+            } else if offer_brief {
                 lang.t("ai.tailscaleFailed")
             } else {
                 error.clone()
             };
-            set_text(&self.subtitle_label, &text);
-            self.subtitle_label.setTextColor(Some(&palette::amber()));
-        } else if state.remote_url.is_some() {
-            set_text(&self.subtitle_label, &lang.t("share.scanOrCopy"));
-            self.subtitle_label
-                .setTextColor(Some(&palette::secondary()));
+            set_text(&self.detail_text, &text);
+            self.detail_text.setTextColor(Some(&palette::amber()));
+        } else if state.tailnet_link.is_some() {
+            set_text(&self.detail_text, &lang.t("share.scanOrCopy"));
+            self.detail_text.setTextColor(Some(&palette::secondary()));
         } else {
-            set_text(&self.subtitle_label, &lang.t("share.connecting"));
-            self.subtitle_label
-                .setTextColor(Some(&palette::secondary()));
+            set_text(&self.detail_text, &lang.t("share.connecting"));
+            self.detail_text.setTextColor(Some(&palette::secondary()));
         }
 
-        self.console_button.set_hidden(!https_required);
-        if https_required {
-            self.console_button.configure(
+        self.admin_button.set_hidden(!needs_https);
+        if needs_https {
+            self.admin_button.configure(
                 &lang.t("tailscale.openConsole"),
                 Some("arrow.up.forward"),
                 None,
             );
         }
 
-        self.ai_copy_button.set_hidden(!show_ai);
-        if show_ai {
-            configure_ai_copy_button(
-                &self.ai_copy_button,
-                state.ai_copied_target == Some(AiCopyTarget::Tailscale),
+        self.brief_button.set_hidden(!offer_brief);
+        if offer_brief {
+            style_brief_button(
+                &self.brief_button,
+                state.brief_copied == Some(BriefTopic::Tailnet),
                 lang,
             );
         }
 
-        let has_url = state.remote_url.is_some();
+        let has_link = state.tailnet_link.is_some();
         set_text(
             &self.address_label,
-            state.remote_url.as_deref().unwrap_or(""),
+            state.tailnet_link.as_deref().unwrap_or(""),
         );
         self.address_well
-            .setHidden(!has_url || state.network_error.is_some());
-        self.copy_button.set_hidden(!has_url);
-        if has_url {
-            configure_share_copy_button(&self.copy_button, state.copied, lang);
+            .setHidden(!has_link || state.tailnet_problem.is_some());
+        self.link_button.set_hidden(!has_link);
+        if has_link {
+            style_link_button(&self.link_button, state.copied, lang);
         }
-        self.qr_badge.update(state.remote_url.as_deref());
+        self.qr_tile.update(state.tailnet_link.as_deref());
     }
 }
 
 /// Callbacks of the direct share card.
 #[derive(Default)]
-pub struct DirectCardCallbacks {
+pub struct GateCardActions {
     /// Switch toggled.
-    pub on_toggle_enabled: Option<Rc<dyn Fn(bool)>>,
+    pub switch_action: Option<Rc<dyn Fn(bool)>>,
     /// Interface picked.
-    pub on_select_address: Option<Rc<dyn Fn(String)>>,
+    pub address_action: Option<Rc<dyn Fn(String)>>,
     /// Copy Link.
-    pub on_copy_link: Option<Rc<dyn Fn()>>,
+    pub copy_action: Option<Rc<dyn Fn()>>,
     /// Rotate token.
-    pub on_rotate_token: Option<Rc<dyn Fn()>>,
+    pub renew_action: Option<Rc<dyn Fn()>>,
     /// Apply a new port; completion gets an error message or `None`.
-    pub on_set_port: Option<ApplyPort>,
+    pub port_action: Option<ApplyPort>,
 }
 
 /// Card for the direct (LAN / VPN) network.
-pub struct DirectShareCard {
+pub struct GateCard {
     /// Card view.
     pub view: Retained<NSView>,
     /// Port pill (opens the port editor).
-    pub port_pill: Retained<HubActionControl>,
-    me: RcWeak<DirectShareCard>,
+    pub port_chip: Retained<TapControl>,
+    me: RcWeak<GateCard>,
     mtm: MainThreadMarker,
-    icon_badge: IconBadge,
-    title_label: Retained<NSTextField>,
-    port_label: Retained<NSTextField>,
-    subtitle_label: Retained<NSTextField>,
-    enable_switch: Retained<NSSwitch>,
+    glyph_badge: GlyphBadge,
+    title_text: Retained<NSTextField>,
+    port_text: Retained<NSTextField>,
+    detail_text: Retained<NSTextField>,
+    gate_switch: Retained<NSSwitch>,
     enable_toggle: PillToggle,
-    expanded_stack: Retained<NSStackView>,
-    no_interface_label: Retained<NSTextField>,
-    interface_picker: Retained<HubActionControl>,
-    interface_label: Retained<NSTextField>,
-    interface_chevron: Retained<NSImageView>,
-    copy_button: ModernButton,
-    rotate_button: ModernButton,
-    ai_copy_button: ModernButton,
-    ai_row: Retained<NSStackView>,
-    qr_badge: QrCodeBadge,
-    callbacks: RefCell<DirectCardCallbacks>,
-    current_interfaces: RefCell<Vec<DirectNetworkInterface>>,
-    selected_interface_address: RefCell<Option<String>>,
-    current_port: Cell<u16>,
-    port_popover: RefCell<Option<(Retained<NSPopover>, Rc<PortEditor>)>>,
+    details_stack: Retained<NSStackView>,
+    no_address_text: Retained<NSTextField>,
+    address_picker: Retained<TapControl>,
+    address_text: Retained<NSTextField>,
+    address_chevron: Retained<NSImageView>,
+    link_button: ActionButton,
+    renew_button: ActionButton,
+    brief_button: ActionButton,
+    brief_row: Retained<NSStackView>,
+    qr_tile: QrTile,
+    callbacks: RefCell<GateCardActions>,
+    known_addresses: RefCell<Vec<GateAddress>>,
+    picked_address: RefCell<Option<String>>,
+    shown_port: Cell<u16>,
+    open_editor: RefCell<Option<(Retained<NSPopover>, Rc<PortEditor>)>>,
     _switch_target: Retained<ActionTarget>,
     menu_target: Retained<ActionTarget>,
 }
 
-impl DirectShareCard {
+impl GateCard {
     /// Builds the card.
-    pub fn new(mtm: MainThreadMarker, encoder: QrEncoder) -> Rc<DirectShareCard> {
-        let lang = AppLanguage::shared();
-        Rc::new_cyclic(|me: &RcWeak<DirectShareCard>| {
+    pub fn new(mtm: MainThreadMarker, encoder: QrEncoder) -> Rc<GateCard> {
+        let lang = UiLanguage::shared();
+        Rc::new_cyclic(|me: &RcWeak<GateCard>| {
             let view = NSView::new(mtm);
             view.setTranslatesAutoresizingMaskIntoConstraints(false);
-            let icon_badge = IconBadge::new(
+            let glyph_badge = GlyphBadge::new(
                 mtm,
                 36.0,
                 18.0,
-                DIRECT_SYMBOL,
+                GATE_SYMBOL,
                 15.0,
                 Weight::Medium,
                 Tone::Accent,
             );
-            let title_label = hub_theme::heading(mtm, "", 15.0, Weight::Semibold, &palette::text());
-            let port_pill = HubActionControl::new(mtm);
-            let port_label = hub_theme::label(mtm, "", 11.5, Weight::Medium, &palette::secondary());
-            port_label.setFont(Some(&hub_theme::digits_font(11.5, Weight::Medium)));
-            let subtitle_label = wrapping_subtitle(mtm, 300.0);
-            let enable_switch = NSSwitch::new(mtm);
+            let title_text = skin::heading(mtm, "", 15.0, Weight::Semibold, &palette::text());
+            let port_chip = TapControl::new(mtm);
+            let port_text = skin::label(mtm, "", 11.5, Weight::Medium, &palette::secondary());
+            port_text.setFont(Some(&skin::digits_font(11.5, Weight::Medium)));
+            let detail_text = wrapping_subtitle(mtm, 300.0);
+            let gate_switch = NSSwitch::new(mtm);
 
-            port_pill.setWantsLayer(true);
-            port_pill.setTranslatesAutoresizingMaskIntoConstraints(false);
-            port_pill.set_pill(true);
-            port_pill.set_tracks_hover(true);
-            port_pill.set_accessibility_label_text(Some(&lang.t("direct.portTitle")));
-            port_label.setContentCompressionResistancePriority_forOrientation(
+            port_chip.setWantsLayer(true);
+            port_chip.setTranslatesAutoresizingMaskIntoConstraints(false);
+            port_chip.set_pill_shape(true);
+            port_chip.set_tracks_hover(true);
+            port_chip.set_accessibility_label_text(Some(&lang.t("direct.portTitle")));
+            port_text.setContentCompressionResistancePriority_forOrientation(
                 REQUIRED,
                 NSLayoutConstraintOrientation::Horizontal,
             );
-            port_pill.addSubview(&port_label);
-            port_label.pin_edges_hv(&port_pill, 9.0, 3.0);
-            port_pill.set_hover_label(Some(&port_label));
-            port_pill.set_hover_fill(Some((palette::accent(), 0.14, 0.28)));
+            port_chip.addSubview(&port_text);
+            port_text.inset_hv(&port_chip, 9.0, 3.0);
+            port_chip.set_hover_label(Some(&port_text));
+            port_chip.set_hover_fill(Some((palette::accent(), 0.14, 0.28)));
             let weak = me.clone();
-            port_pill.set_on_click(Some(Rc::new(move || {
+            port_chip.set_click_action(Some(Rc::new(move || {
                 if let Some(this) = weak.upgrade() {
-                    this.toggle_port_popover();
+                    this.toggle_port_editor();
                 }
             })));
 
-            let title_row = hub_theme::hstack(
+            let title_line = skin::hstack(
                 mtm,
-                &[&title_label, &port_pill],
+                &[&title_text, &port_chip],
                 StackAlignment::CenterY,
                 6.0,
             );
-            subtitle_label.setContentCompressionResistancePriority_forOrientation(
-                DEFAULT_LOW,
+            detail_text.setContentCompressionResistancePriority_forOrientation(
+                PRIORITY_LOW,
                 NSLayoutConstraintOrientation::Horizontal,
             );
-            let header_text_stack = hub_theme::vstack(
+            let head_texts = skin::vstack(
                 mtm,
-                &[&title_row, &subtitle_label],
+                &[&title_line, &detail_text],
                 StackAlignment::Leading,
                 2.0,
             );
 
-            enable_switch.setControlSize(NSControlSize::Small);
-            enable_switch.setTranslatesAutoresizingMaskIntoConstraints(false);
+            gate_switch.setControlSize(NSControlSize::Small);
+            gate_switch.setTranslatesAutoresizingMaskIntoConstraints(false);
             let enable_toggle = PillToggle::new(mtm);
             let weak = me.clone();
-            enable_toggle.control.set_on_click(Some(Rc::new(move || {
-                let Some(this) = weak.upgrade() else { return };
-                let on = !this.enable_toggle.is_on();
-                this.enable_toggle.set_on(on);
-                this.enable_switch.setState(if on {
-                    NSControlStateValueOn
-                } else {
-                    NSControlStateValueOff
-                });
-                let cb = this.callbacks.borrow().on_toggle_enabled.clone();
-                if let Some(cb) = cb {
-                    cb(on);
-                }
-            })));
+            enable_toggle
+                .control
+                .set_click_action(Some(Rc::new(move || {
+                    let Some(this) = weak.upgrade() else { return };
+                    let on = !this.enable_toggle.is_on();
+                    this.enable_toggle.set_on(on);
+                    this.gate_switch.setState(if on {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    let cb = this.callbacks.borrow().switch_action.clone();
+                    if let Some(cb) = cb {
+                        cb(on);
+                    }
+                })));
             let weak = me.clone();
             let switch_target = ActionTarget::new(mtm, move |sender| {
                 let Some(this) = weak.upgrade() else { return };
@@ -911,19 +902,19 @@ impl DirectShareCard {
                     .and_then(|s| s.downcast_ref::<NSSwitch>())
                     .map(|s| s.state() == NSControlStateValueOn)
                     .unwrap_or(false);
-                let cb = this.callbacks.borrow().on_toggle_enabled.clone();
+                let cb = this.callbacks.borrow().switch_action.clone();
                 if let Some(cb) = cb {
                     cb(on);
                 }
             });
-            switch_target.attach(&enable_switch);
+            switch_target.attach(&gate_switch);
 
-            let spacer = hub_theme::make_spacer(mtm, 8.0, DEFAULT_LOW);
-            let top_row = hub_theme::hstack(
+            let spacer = skin::flex_spacer(mtm, 8.0, PRIORITY_LOW);
+            let upper_row = skin::hstack(
                 mtm,
                 &[
-                    &icon_badge.view,
-                    &header_text_stack,
+                    &glyph_badge.view,
+                    &head_texts,
                     &spacer,
                     &enable_toggle.control,
                 ],
@@ -931,53 +922,53 @@ impl DirectShareCard {
                 12.0,
             );
 
-            let interface_picker = HubActionControl::new(mtm);
-            let interface_label =
-                hub_theme::make_label(mtm, "", 12.5, Weight::Medium, true, &palette::text(), true);
-            let interface_chevron = hub_theme::make_symbol_view(
+            let address_picker = TapControl::new(mtm);
+            let address_text =
+                skin::text_label(mtm, "", 12.5, Weight::Medium, true, &palette::text(), true);
+            let address_chevron = skin::glyph_image_view(
                 mtm,
                 "chevron.down",
                 10.0,
                 Weight::Semibold,
                 &palette::secondary(),
             );
-            interface_picker.setWantsLayer(true);
-            interface_picker.setTranslatesAutoresizingMaskIntoConstraints(false);
-            interface_picker.set_tracks_hover(true);
+            address_picker.setWantsLayer(true);
+            address_picker.setTranslatesAutoresizingMaskIntoConstraints(false);
+            address_picker.set_tracks_hover(true);
             // SAFETY: reading an immutable AppKit constant.
-            interface_picker
+            address_picker
                 .set_accessibility_role(unsafe { objc2_app_kit::NSAccessibilityPopUpButtonRole });
-            if let Some(layer) = interface_picker.layer() {
+            if let Some(layer) = address_picker.layer() {
                 layer.setCornerRadius(12.0);
                 // SAFETY: reading an immutable QuartzCore constant.
                 layer.setCornerCurve(unsafe { objc2_quartz_core::kCACornerCurveContinuous });
                 layer.setBorderWidth(1.0);
             }
-            interface_picker.set_focus_ring_corner_radius(12.0);
-            interface_label.setFont(Some(&hub_theme::digits_font(12.5, Weight::Medium)));
-            interface_label.setContentCompressionResistancePriority_forOrientation(
-                DEFAULT_LOW,
+            address_picker.set_ring_rounding(12.0);
+            address_text.setFont(Some(&skin::digits_font(12.5, Weight::Medium)));
+            address_text.setContentCompressionResistancePriority_forOrientation(
+                PRIORITY_LOW,
                 NSLayoutConstraintOrientation::Horizontal,
             );
-            interface_chevron.setContentHuggingPriority_forOrientation(
+            address_chevron.setContentHuggingPriority_forOrientation(
                 REQUIRED,
                 NSLayoutConstraintOrientation::Horizontal,
             );
-            let picker_spacer = hub_theme::make_spacer(mtm, 8.0, 1.0);
-            let picker_stack = hub_theme::hstack(
+            let picker_spacer = skin::flex_spacer(mtm, 8.0, 1.0);
+            let picker_row = skin::hstack(
                 mtm,
-                &[&interface_label, &picker_spacer, &interface_chevron],
+                &[&address_text, &picker_spacer, &address_chevron],
                 StackAlignment::CenterY,
                 6.0,
             );
-            interface_picker.addSubview(&picker_stack);
-            picker_stack.pin_edges_hv(&interface_picker, 13.0, 0.0);
-            interface_picker
+            address_picker.addSubview(&picker_row);
+            picker_row.inset_hv(&address_picker, 13.0, 0.0);
+            address_picker
                 .heightAnchor()
                 .constraintEqualToConstant(34.0)
                 .setActive(true);
-            interface_picker.set_on_appearance(Some(Rc::new(
-                |ctrl: &HubActionControl, _dark: bool, hovering: bool| {
+            address_picker.set_restyle_hook(Some(Rc::new(
+                |ctrl: &TapControl, _dark: bool, hovering: bool| {
                     let Some(layer) = ctrl.layer() else { return };
                     let bg = if hovering {
                         palette::raised_hover()
@@ -989,14 +980,14 @@ impl DirectShareCard {
                 },
             )));
             let weak = me.clone();
-            interface_picker.set_on_click(Some(Rc::new(move || {
+            address_picker.set_click_action(Some(Rc::new(move || {
                 if let Some(this) = weak.upgrade() {
-                    this.show_interface_menu();
+                    this.pop_address_menu();
                 }
             })));
 
-            let copy_button = ModernButton::new(mtm, Variant::Primary, false, None, "", None, None);
-            let rotate_button = ModernButton::new(
+            let link_button = ActionButton::new(mtm, Variant::Primary, false, None, "", None, None);
+            let renew_button = ActionButton::new(
                 mtm,
                 Variant::Icon,
                 false,
@@ -1005,7 +996,7 @@ impl DirectShareCard {
                 Some("arrow.triangle.2.circlepath"),
                 None,
             );
-            let ai_copy_button = ModernButton::new(
+            let brief_button = ActionButton::new(
                 mtm,
                 Variant::Secondary,
                 true,
@@ -1015,81 +1006,81 @@ impl DirectShareCard {
                 None,
             );
             let weak = me.clone();
-            copy_button.set_on_click(Some(Rc::new(move || {
+            link_button.set_click_action(Some(Rc::new(move || {
                 let Some(this) = weak.upgrade() else { return };
-                let cb = this.callbacks.borrow().on_copy_link.clone();
+                let cb = this.callbacks.borrow().copy_action.clone();
                 if let Some(cb) = cb {
                     cb();
                 }
             })));
-            copy_button
+            link_button
                 .control
                 .setContentHuggingPriority_forOrientation(
-                    DEFAULT_LOW,
+                    PRIORITY_LOW,
                     NSLayoutConstraintOrientation::Horizontal,
                 );
-            rotate_button
+            renew_button
                 .control
                 .set_accessibility_label_text(Some(&lang.t("direct.rotateHelp")));
-            rotate_button
+            renew_button
                 .control
                 .setContentHuggingPriority_forOrientation(
                     REQUIRED,
                     NSLayoutConstraintOrientation::Horizontal,
                 );
             let weak = me.clone();
-            rotate_button.set_on_click(Some(Rc::new(move || {
+            renew_button.set_click_action(Some(Rc::new(move || {
                 let Some(this) = weak.upgrade() else { return };
-                let cb = this.callbacks.borrow().on_rotate_token.clone();
+                let cb = this.callbacks.borrow().renew_action.clone();
                 if let Some(cb) = cb {
                     cb();
                 }
             })));
 
-            let no_interface_label =
-                hub_theme::label(mtm, "", 12.0, Weight::Regular, &palette::secondary());
-            let button_row = hub_theme::hstack(
+            let no_address_text =
+                skin::label(mtm, "", 12.0, Weight::Regular, &palette::secondary());
+            let button_line = skin::hstack(
                 mtm,
-                &[&copy_button.control, &rotate_button.control],
+                &[&link_button.control, &renew_button.control],
                 StackAlignment::CenterY,
                 8.0,
             );
-            let left_controls = hub_theme::vstack(
+            let gate_controls = skin::vstack(
                 mtm,
-                &[&no_interface_label, &interface_picker, &button_row],
+                &[&no_address_text, &address_picker, &button_line],
                 StackAlignment::Width,
                 12.0,
             );
-            left_controls.setHuggingPriority_forOrientation(
-                DEFAULT_LOW,
+            gate_controls.setHuggingPriority_forOrientation(
+                PRIORITY_LOW,
                 NSLayoutConstraintOrientation::Horizontal,
             );
-            let qr_badge = QrCodeBadge::new(mtm, encoder);
-            let body_row = hub_theme::hstack(
+            let qr_tile = QrTile::new(mtm, encoder);
+            let card_body = skin::hstack(
                 mtm,
-                &[&qr_badge.view, &left_controls],
+                &[&qr_tile.view, &gate_controls],
                 StackAlignment::CenterY,
                 18.0,
             );
-            body_row.setDistribution(objc2_app_kit::NSStackViewDistribution::Fill);
+            card_body.setDistribution(objc2_app_kit::NSStackViewDistribution::Fill);
 
-            let expanded_stack = hub_theme::vstack(mtm, &[], StackAlignment::Width, 16.0);
-            expanded_stack.addArrangedSubview(&hub_theme::make_divider(mtm, 0.5, 0.0));
-            expanded_stack.addArrangedSubview(&body_row);
+            let details_stack = skin::vstack(mtm, &[], StackAlignment::Width, 16.0);
+            details_stack.addArrangedSubview(&skin::hairline_rule(mtm, 0.5, 0.0));
+            details_stack.addArrangedSubview(&card_body);
 
-            let ai_row = hub_theme::hstack(mtm, &[], StackAlignment::CenterY, 8.0);
-            ai_row.addArrangedSubview(&ai_copy_button.control);
-            ai_row.addArrangedSubview(&hub_theme::make_spacer(mtm, 0.0, 1.0));
-            ai_row.setHidden(true);
+            let brief_row = skin::hstack(mtm, &[], StackAlignment::CenterY, 8.0);
+            brief_row.addArrangedSubview(&brief_button.control);
+            brief_row.addArrangedSubview(&skin::flex_spacer(mtm, 0.0, 1.0));
+            brief_row.setHidden(true);
 
-            let root_stack = hub_theme::vstack(
+            let outer_stack = skin::vstack(
                 mtm,
-                &[&top_row, &ai_row, &expanded_stack],
+                &[&upper_row, &brief_row, &details_stack],
                 StackAlignment::Width,
                 14.0,
             );
-            view.addSubview(&root_stack);
-            root_stack.pin_edges_inset(&view, 0.0);
+            view.addSubview(&outer_stack);
+            outer_stack.inset_all(&view, 0.0);
 
             let weak = me.clone();
             let menu_target = ActionTarget::new(mtm, move |sender| {
@@ -1103,38 +1094,38 @@ impl DirectShareCard {
                 let Some(address) = obj.downcast_ref::<NSString>().map(|s| s.to_string()) else {
                     return;
                 };
-                let cb = this.callbacks.borrow().on_select_address.clone();
+                let cb = this.callbacks.borrow().address_action.clone();
                 if let Some(cb) = cb {
                     cb(address);
                 }
             });
 
-            DirectShareCard {
+            GateCard {
                 view,
-                port_pill,
+                port_chip,
                 me: me.clone(),
                 mtm,
-                icon_badge,
-                title_label,
-                port_label,
-                subtitle_label,
-                enable_switch,
+                glyph_badge,
+                title_text,
+                port_text,
+                detail_text,
+                gate_switch,
                 enable_toggle,
-                expanded_stack,
-                no_interface_label,
-                interface_picker,
-                interface_label,
-                interface_chevron,
-                copy_button,
-                rotate_button,
-                ai_copy_button,
-                ai_row,
-                qr_badge,
-                callbacks: RefCell::new(DirectCardCallbacks::default()),
-                current_interfaces: RefCell::new(Vec::new()),
-                selected_interface_address: RefCell::new(None),
-                current_port: Cell::new(DEFAULT_DIRECT_PORT),
-                port_popover: RefCell::new(None),
+                details_stack,
+                no_address_text,
+                address_picker,
+                address_text,
+                address_chevron,
+                link_button,
+                renew_button,
+                brief_button,
+                brief_row,
+                qr_tile,
+                callbacks: RefCell::new(GateCardActions::default()),
+                known_addresses: RefCell::new(Vec::new()),
+                picked_address: RefCell::new(None),
+                shown_port: Cell::new(GATE_DEFAULT_PORT),
+                open_editor: RefCell::new(None),
                 _switch_target: switch_target,
                 menu_target,
             }
@@ -1142,136 +1133,135 @@ impl DirectShareCard {
     }
 
     /// Installs the callbacks.
-    pub fn set_callbacks(&self, callbacks: DirectCardCallbacks) {
+    pub fn set_callbacks(&self, callbacks: GateCardActions) {
         *self.callbacks.borrow_mut() = callbacks;
     }
 
     /// Copy for AI handler.
     pub fn set_on_copy_error_for_ai(&self, f: Option<Rc<dyn Fn()>>) {
-        self.ai_copy_button.set_on_click(f);
+        self.brief_button.set_click_action(f);
     }
 
     /// Switch object that mirrors the enabled state; the card shows a pill toggle bound to it.
-    pub fn enable_switch(&self) -> &NSSwitch {
-        &self.enable_switch
+    pub fn gate_switch(&self) -> &NSSwitch {
+        &self.gate_switch
     }
 
     /// True while the port popover is shown.
     pub fn is_port_popover_shown(&self) -> bool {
-        self.port_popover
+        self.open_editor
             .borrow()
             .as_ref()
             .is_some_and(|(p, _)| p.isShown())
     }
 
     /// Refreshes the card.
-    pub fn update(&self, state: &HubState, lang: &AppLanguage) {
-        set_text(&self.title_label, &lang.t("direct.title"));
-        self.current_port.set(state.direct_port);
-        set_text(&self.port_label, &format!(":{}", state.direct_port));
-        self.port_pill.set_accessibility_label_text(Some(&format!(
+    pub fn update(&self, state: &HomeState, lang: &UiLanguage) {
+        set_text(&self.title_text, &lang.t("direct.title"));
+        self.shown_port.set(state.gate_port);
+        set_text(&self.port_text, &format!(":{}", state.gate_port));
+        self.port_chip.set_accessibility_label_text(Some(&format!(
             "{} :{}",
             lang.t("direct.portTitle"),
-            state.direct_port
+            state.gate_port
         )));
-        self.port_pill
+        self.port_chip
             .setToolTip(Some(&NSString::from_str(&lang.t("direct.portTooltip"))));
-        self.port_pill.setHidden(!state.direct_enabled);
-        self.icon_badge.configure(
-            DIRECT_SYMBOL,
-            if state.direct_enabled {
+        self.port_chip.setHidden(!state.gate_on);
+        self.glyph_badge.configure(
+            GATE_SYMBOL,
+            if state.gate_on {
                 Tone::Accent
             } else {
                 Tone::Muted
             },
         );
 
-        if state.direct_error.is_some() {
-            set_text(&self.subtitle_label, &lang.t("ai.directFailed"));
-            self.subtitle_label.setTextColor(Some(&palette::amber()));
-            self.ai_row.setHidden(false);
-            configure_ai_copy_button(
-                &self.ai_copy_button,
-                state.ai_copied_target == Some(AiCopyTarget::Direct),
+        if state.gate_problem.is_some() {
+            set_text(&self.detail_text, &lang.t("ai.directFailed"));
+            self.detail_text.setTextColor(Some(&palette::amber()));
+            self.brief_row.setHidden(false);
+            style_brief_button(
+                &self.brief_button,
+                state.brief_copied == Some(BriefTopic::Gate),
                 lang,
             );
         } else {
-            self.ai_row.setHidden(true);
-            let key = if state.direct_enabled {
+            self.brief_row.setHidden(true);
+            let key = if state.gate_on {
                 "direct.active"
             } else {
                 "direct.inactive"
             };
-            set_text(&self.subtitle_label, &lang.t(key));
-            self.subtitle_label
-                .setTextColor(Some(&palette::secondary()));
+            set_text(&self.detail_text, &lang.t(key));
+            self.detail_text.setTextColor(Some(&palette::secondary()));
         }
 
-        self.enable_switch.setState(if state.direct_enabled {
+        self.gate_switch.setState(if state.gate_on {
             NSControlStateValueOn
         } else {
             NSControlStateValueOff
         });
-        self.enable_toggle.set_on(state.direct_enabled);
+        self.enable_toggle.set_on(state.gate_on);
         self.enable_toggle
             .control
             .set_accessibility_label_text(Some(&lang.t("direct.title")));
-        self.expanded_stack.setHidden(!state.direct_enabled);
+        self.details_stack.setHidden(!state.gate_on);
 
-        if !state.direct_enabled {
+        if !state.gate_on {
             self.close_port_popover();
             return;
         }
 
-        *self.current_interfaces.borrow_mut() = state.direct_interfaces.clone();
-        if state.direct_interfaces.is_empty() {
-            set_text(&self.no_interface_label, &lang.t("direct.noInterface"));
-            self.no_interface_label.setHidden(false);
-            self.interface_picker.setHidden(true);
-            *self.selected_interface_address.borrow_mut() = None;
+        *self.known_addresses.borrow_mut() = state.gate_addresses.clone();
+        if state.gate_addresses.is_empty() {
+            set_text(&self.no_address_text, &lang.t("direct.noInterface"));
+            self.no_address_text.setHidden(false);
+            self.address_picker.setHidden(true);
+            *self.picked_address.borrow_mut() = None;
         } else {
-            self.no_interface_label.setHidden(true);
-            self.interface_picker.setHidden(false);
+            self.no_address_text.setHidden(true);
+            self.address_picker.setHidden(false);
             let selected = state
-                .direct_interfaces
+                .gate_addresses
                 .iter()
-                .find(|i| i.address == state.selected_direct_address)
-                .unwrap_or(&state.direct_interfaces[0]);
-            *self.selected_interface_address.borrow_mut() = Some(selected.address.clone());
-            set_text(&self.interface_label, &selected.label);
-            self.interface_picker
+                .find(|i| i.address == state.gate_choice)
+                .unwrap_or(&state.gate_addresses[0]);
+            *self.picked_address.borrow_mut() = Some(selected.address.clone());
+            set_text(&self.address_text, &selected.label);
+            self.address_picker
                 .set_accessibility_label_text(Some(&selected.label));
-            self.interface_chevron
-                .setHidden(state.direct_interfaces.len() <= 1);
+            self.address_chevron
+                .setHidden(state.gate_addresses.len() <= 1);
         }
 
-        let share_url = state.direct_share_url();
-        configure_share_copy_button(&self.copy_button, state.direct_copied, lang);
-        self.copy_button.set_enabled(share_url.is_some());
-        let rotate_help = lang.t("direct.rotateHelp");
-        self.rotate_button
+        let share_link = state.gate_link();
+        style_link_button(&self.link_button, state.gate_copied, lang);
+        self.link_button.set_enabled(share_link.is_some());
+        let renew_tip = lang.t("direct.rotateHelp");
+        self.renew_button
             .control
-            .setToolTip(Some(&NSString::from_str(&rotate_help)));
-        self.rotate_button
+            .setToolTip(Some(&NSString::from_str(&renew_tip)));
+        self.renew_button
             .control
-            .set_accessibility_label_text(Some(&rotate_help));
-        self.qr_badge.update(share_url.as_deref());
+            .set_accessibility_label_text(Some(&renew_tip));
+        self.qr_tile.update(share_link.as_deref());
     }
 
     fn close_port_popover(&self) {
-        let current = self.port_popover.borrow().clone();
+        let current = self.open_editor.borrow().clone();
         if let Some((popover, editor)) = current {
             editor.cancel();
             popover.close();
         }
     }
 
-    fn show_interface_menu(&self) {
-        let interfaces = self.current_interfaces.borrow().clone();
+    fn pop_address_menu(&self) {
+        let interfaces = self.known_addresses.borrow().clone();
         if interfaces.is_empty() {
             return;
         }
-        let selected = self.selected_interface_address.borrow().clone();
+        let selected = self.picked_address.borrow().clone();
         let menu = NSMenu::new(self.mtm);
         for iface in &interfaces {
             // SAFETY: the action selector is implemented by the menu target, which this card retains.
@@ -1295,17 +1285,17 @@ impl DirectShareCard {
             });
             menu.addItem(&item);
         }
-        let b = self.interface_picker.bounds();
+        let b = self.address_picker.bounds();
         menu.popUpMenuPositioningItem_atLocation_inView(
             None,
             NSPoint::new(0.0, b.origin.y + b.size.height + 4.0),
-            Some(&self.interface_picker),
+            Some(&self.address_picker),
         );
     }
 
     /// Opens the port editor, or closes it when shown.
-    pub fn toggle_port_popover(&self) {
-        let current = self.port_popover.borrow().clone();
+    pub fn toggle_port_editor(&self) {
+        let current = self.open_editor.borrow().clone();
         if let Some((popover, editor)) = &current {
             if popover.isShown() {
                 editor.cancel();
@@ -1319,25 +1309,25 @@ impl DirectShareCard {
         let on_apply: ApplyPort = Rc::new(move |port, done| {
             let handler = weak_card
                 .upgrade()
-                .and_then(|c| c.callbacks.borrow().on_set_port.clone());
+                .and_then(|c| c.callbacks.borrow().port_action.clone());
             match handler {
                 Some(h) => h(port, done),
                 None => done(None),
             }
         });
         let weak_popover = objc2::rc::Weak::from_retained(&popover);
-        let on_dismiss: Rc<dyn Fn()> = Rc::new(move || {
+        let close_action: Rc<dyn Fn()> = Rc::new(move || {
             if let Some(p) = weak_popover.load() {
                 p.close();
             }
         });
-        let editor = PortEditor::new(self.mtm, self.current_port.get(), on_apply, on_dismiss);
+        let editor = PortEditor::new(self.mtm, self.shown_port.get(), on_apply, close_action);
         popover.setContentViewController(Some(&editor.controller));
         popover.showRelativeToRect_ofView_preferredEdge(
-            self.port_pill.bounds(),
-            &self.port_pill,
+            self.port_chip.bounds(),
+            &self.port_chip,
             NSRectEdge::MaxY,
         );
-        *self.port_popover.borrow_mut() = Some((popover, editor));
+        *self.open_editor.borrow_mut() = Some((popover, editor));
     }
 }

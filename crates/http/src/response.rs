@@ -85,17 +85,17 @@ impl Response {
     }
 
     /// Response with a content type and the standard no-store / DENY / nosniff fields;
-    /// `extra_headers` are lowercased and replace or extend them.
+    /// `added_fields` are lowercased and replace or extend them.
     pub fn with_type(
         status: u16,
-        content_type: &str,
+        media_type: &str,
         body: Vec<u8>,
-        extra_headers: &[(&str, &str)],
+        added_fields: &[(&str, &str)],
     ) -> Response {
         let mut response = Response {
             status,
             headers: vec![
-                ("content-type".to_string(), content_type.to_string()),
+                ("content-type".to_string(), media_type.to_string()),
                 ("cache-control".to_string(), "no-store".to_string()),
                 ("x-frame-options".to_string(), "DENY".to_string()),
                 ("x-content-type-options".to_string(), "nosniff".to_string()),
@@ -103,7 +103,7 @@ impl Response {
             body,
             file: None,
         };
-        for (key, value) in extra_headers {
+        for (key, value) in added_fields {
             response.set_header(&key.to_lowercase(), value);
         }
         response
@@ -119,7 +119,7 @@ impl Response {
         message: &str,
         status: u16,
         code: Option<&str>,
-        auth_required: bool,
+        login_missing: bool,
     ) -> Response {
         let mut body = String::from("{\"error\":");
         push_json_string(&mut body, message);
@@ -127,7 +127,7 @@ impl Response {
             body.push_str(",\"code\":");
             push_json_string(&mut body, code);
         }
-        if auth_required {
+        if login_missing {
             body.push_str(",\"authRequired\":true");
         }
         body.push('}');
@@ -226,12 +226,12 @@ pub fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
-fn append_sanitized(s: &str, out: &mut Vec<u8>) {
+fn push_scrubbed(s: &str, out: &mut Vec<u8>) {
     out.extend(s.bytes().filter(|&b| b != b'\r' && b != b'\n'));
 }
 
 /// Status line and header block for `response`; `close` adds `connection: close`.
-pub fn format_header(response: &Response, close: bool) -> Vec<u8> {
+pub fn render_field(response: &Response, close: bool) -> Vec<u8> {
     let length = match &response.file {
         Some(file) => file.count,
         None => response.body.len(),
@@ -251,9 +251,9 @@ pub fn format_header(response: &Response, close: bool) -> Vec<u8> {
         if lower == "content-length" || (close && lower == "connection") {
             continue;
         }
-        append_sanitized(key, &mut out);
+        push_scrubbed(key, &mut out);
         out.extend_from_slice(b": ");
-        append_sanitized(value, &mut out);
+        push_scrubbed(value, &mut out);
         out.extend_from_slice(b"\r\n");
     }
     out.extend_from_slice(b"\r\n");
@@ -278,12 +278,12 @@ mod tests {
 
     #[test]
     fn error_body_and_header_bytes() {
-        let response = Response::error("Invalid HTTP request.", 431);
-        assert_eq!(response.body, b"{\"error\":\"Invalid HTTP request.\"}");
-        let wire = format_header(&response, true);
+        let response = Response::error("Malformed HTTP request.", 431);
+        assert_eq!(response.body, b"{\"error\":\"Malformed HTTP request.\"}");
+        let wire = render_field(&response, true);
         assert_eq!(
             String::from_utf8(wire).unwrap(),
-            "HTTP/1.1 431 client error\r\ncontent-length: 33\r\nconnection: close\r\ncontent-type: application/json\r\ncache-control: no-store\r\nx-frame-options: DENY\r\nx-content-type-options: nosniff\r\n\r\n"
+            "HTTP/1.1 431 client error\r\ncontent-length: 35\r\nconnection: close\r\ncontent-type: application/json\r\ncache-control: no-store\r\nx-frame-options: DENY\r\nx-content-type-options: nosniff\r\n\r\n"
         );
         let flagged = Response::error_with("x", 401, Some("c"), true);
         assert_eq!(
@@ -305,11 +305,11 @@ mod tests {
             None,
         );
         assert_eq!(
-            format_header(&response, false),
+            render_field(&response, false),
             b"HTTP/1.1 200 no error\r\ncontent-length: 2\r\nConnection: keep-alive\r\nX-Evil: ab\r\n\r\n"
         );
         assert_eq!(
-            format_header(&response, true),
+            render_field(&response, true),
             b"HTTP/1.1 200 no error\r\ncontent-length: 2\r\nconnection: close\r\nX-Evil: ab\r\n\r\n"
         );
     }

@@ -1,231 +1,239 @@
 // Pinch-zoomable view of the remote video for touch screens. Only the video element moves
 // (by CSS transform); `frame` is its on-screen rectangle, which input code uses to map touches
 // to remote coordinates. The view also leaves room for the on-screen keyboard.
+import { watchLayout } from './layout-watch.js';
 
-/** How long the keyboard-driven pan animation class stays on the video. */
+/** Class that animates the video while it slides for the keyboard, and how long it stays on. */
+const SLIDE_CLASS = 'keys-pan';
 const KEYBOARD_PAN_MS = 240;
 /** Gap kept between the pointer and the top of the keyboard. */
 const KEYBOARD_ANCHOR_GAP = 36;
+/** Pinch range offered on every screen, also landscape phones and 1x streams. */
+const MIN_ZOOM_LIMIT = 5;
 
-export function createTouchViewport(stage, video) {
-  let viewport;
-  let frame;
-  let baseWidth;
-  let baseHeight;
-  let savedZoom = null;
-  let scale = 1;
-  let maxScale = 1;
-  let dpr = 1;
-  let sourceWidth = 0;
-  let sourceHeight = 0;
-  let keyboardInset = 0;
-  let keyboardShiftY = 0;
-  let pannedWithKeyboard = false;
-  let keyboardPanTimer = null;
-  let onChange = null;
+const midpoint = (box) => ({ x: box.left + box.width / 2, y: box.top + box.height / 2 });
 
-  function stopKeyboardPan() {
-    if (keyboardPanTimer) {
-      clearTimeout(keyboardPanTimer);
-      keyboardPanTimer = null;
+/**
+ * Where an image of `size` may sit along one axis of a view with `room`: centred when it fits,
+ * otherwise anywhere that leaves no gap. `slack` lets it travel that much further towards the
+ * start, which is how the picture rises above the keyboard.
+ */
+function settleOffset(wanted, room, size, slack) {
+  if (size > room) return Math.max(room - size - slack, Math.min(0, wanted));
+  const centred = (room - size) / 2;
+  return slack > 0 ? Math.max(centred - slack, Math.min(centred, wanted)) : centred;
+}
+
+class TouchViewport {
+  #stage;
+  #video;
+  #bounds;
+  #frame = null;
+  #fitted = { width: 0, height: 0 };
+  #source = { width: 0, height: 0 };
+  #density = 1;
+  #zoom = 1;
+  #zoomLimit = 1;
+  /** What a zoomed view showed, kept so the zoom survives the video briefly losing its size. */
+  #remembered = null;
+  #keyboardInset = 0;
+  /** How far the picture was slid automatically to reveal the pointer above the keyboard. */
+  #keyboardSlide = 0;
+  #movedByUser = false;
+  #slideTimer = null;
+  #listener = null;
+
+  constructor(stage, video) {
+    this.#stage = stage;
+    this.#video = video;
+    watchLayout(stage, video, () => this.#refit());
+    this.#refit();
+  }
+
+  /** Stage rectangle in client coordinates, as of the last layout. */
+  get viewport() {
+    return this.#bounds;
+  }
+
+  /** On-screen rectangle of the picture, or null while the stage or video has no size. */
+  get frame() {
+    return this.#frame;
+  }
+
+  get scale() {
+    return this.#zoom;
+  }
+
+  get isZoomed() {
+    return this.#zoom > 1;
+  }
+
+  get keyboardInset() {
+    return this.#keyboardInset;
+  }
+
+  set onChange(listener) {
+    this.#listener = listener;
+  }
+
+  /** Zooms so that the image point now under `anchor` ends up under `target`. */
+  zoomAt(requested, anchor, target = anchor) {
+    if (!this.#frame) return;
+    this.#takeOver();
+    this.#show(requested, this.#fractionAt(anchor), target);
+  }
+
+  /** Moves a zoomed (or keyboard-raised) picture by a client distance. */
+  panBy(dx, dy) {
+    const frame = this.#frame;
+    if (!frame) return;
+    if (this.#zoom > 1 || this.#keyboardInset > 0) {
+      this.#takeOver();
+      this.#moveTo(frame.left + dx, frame.top + dy);
     }
-    video.classList?.remove('keyboard-pan');
   }
 
-  function startKeyboardPan() {
-    stopKeyboardPan();
-    video.classList?.add('keyboard-pan');
-    keyboardPanTimer = setTimeout(() => {
-      keyboardPanTimer = null;
-      video.classList?.remove('keyboard-pan');
-    }, KEYBOARD_PAN_MS);
-    keyboardPanTimer?.unref?.();
-  }
+  /**
+   * Reserves `px` at the bottom for the keyboard. When it opens, the image slides up so the
+   * point at anchorClientY stays visible; when it closes, that automatic slide is undone unless
+   * the user panned meanwhile.
+   */
+  setKeyboardInset(px, anchorClientY) {
+    const inset = Math.max(0, Number(px) || 0);
+    const before = this.#keyboardInset;
+    if (anchorClientY == null && inset === before) return;
+    this.#keyboardInset = inset;
+    const frame = this.#frame;
+    const bounds = this.#bounds;
+    if (!frame || !bounds) return;
 
-  // Offset along one axis: centred when the image is smaller than the view, else clamped.
-  function clampOffset(start, viewLength, imageLength) {
-    return imageLength <= viewLength
-      ? (viewLength - imageLength) / 2
-      : Math.max(viewLength - imageLength, Math.min(0, start));
-  }
-
-  // Vertical offset, which may also slide up by the keyboard inset.
-  function clampOffsetY(start, viewLength, imageLength) {
-    if (imageLength <= viewLength) {
-      const centered = (viewLength - imageLength) / 2;
-      return keyboardInset > 0
-        ? Math.max(centered - keyboardInset, Math.min(centered, start))
-        : centered;
-    }
-    return Math.max(viewLength - imageLength - keyboardInset, Math.min(0, start));
-  }
-
-  const centerOf = (rect) => ({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });
-
-  // Applies a zoom level with the image point (u, v) under the client point `point`.
-  function place(requested, u, v, point) {
-    scale = Math.max(1, Math.min(maxScale, requested));
-    const width = baseWidth * scale;
-    const height = baseHeight * scale;
-    const x = clampOffset(point.x - viewport.left - u * width, viewport.width, width);
-    const y = clampOffsetY(point.y - viewport.top - v * height, viewport.height, height);
-    frame = { left: viewport.left + x, top: viewport.top + y, width, height };
-    video.style.transform = 'translate3d(' + x + 'px,' + y + 'px,0) scale(' + scale + ')';
-    if (scale > 1) {
-      const middle = centerOf(viewport);
-      savedZoom = {
-        pixelRatio: (frame.width / sourceWidth) * dpr,
-        u: (middle.x - frame.left) / frame.width,
-        v: (middle.y - frame.top) / frame.height,
-        sourceWidth,
-        sourceHeight,
-      };
+    let wantedTop = frame.top;
+    if (inset === 0) {
+      if (before > 0 && !this.#movedByUser) wantedTop -= this.#keyboardSlide;
+      this.#forgetSlide();
     } else {
-      savedZoom = null;
+      if (before === 0) this.#forgetSlide();
+      if (!this.#movedByUser && Number.isFinite(anchorClientY)) {
+        const covered = anchorClientY - (bounds.top + bounds.height - inset - KEYBOARD_ANCHOR_GAP);
+        if (covered > 0) wantedTop -= covered;
+      }
     }
-    onChange?.();
+
+    const offsetNow = frame.top - bounds.top;
+    const offset = settleOffset(wantedTop - bounds.top, bounds.height, frame.height, inset);
+    const travel = offset - offsetNow;
+    if (Math.abs(travel) > 0.5) {
+      if (inset > 0 && !this.#movedByUser) this.#keyboardSlide += travel;
+      this.#animateSlide();
+      this.#moveTo(frame.left, bounds.top + offset);
+    }
   }
 
-  // Re-fits after stage, video or density changes, keeping the zoomed spot when possible.
-  function measure() {
-    const next = stage.getBoundingClientRect();
-    if (!next.width || !next.height || !video.videoWidth || !video.videoHeight) {
-      frame = null;
-      scale = maxScale = 1;
-      onChange?.();
+  // A zoom or pan by the user: from here on the keyboard no longer moves the picture back.
+  #takeOver() {
+    this.#endSlideAnimation();
+    this.#keyboardSlide = 0;
+    this.#movedByUser = this.#keyboardInset > 0;
+  }
+
+  #forgetSlide() {
+    this.#keyboardSlide = 0;
+    this.#movedByUser = false;
+  }
+
+  #animateSlide() {
+    this.#endSlideAnimation();
+    const { classList } = this.#video;
+    classList?.add(SLIDE_CLASS);
+    this.#slideTimer = setTimeout(() => {
+      this.#slideTimer = null;
+      classList?.remove(SLIDE_CLASS);
+    }, KEYBOARD_PAN_MS);
+    this.#slideTimer?.unref?.();
+  }
+
+  #endSlideAnimation() {
+    clearTimeout(this.#slideTimer);
+    this.#slideTimer = null;
+    this.#video.classList?.remove(SLIDE_CLASS);
+  }
+
+  /** Position of a client point inside the picture, as fractions of its width and height. */
+  #fractionAt(point) {
+    const frame = this.#frame;
+    return { u: (point.x - frame.left) / frame.width, v: (point.y - frame.top) / frame.height };
+  }
+
+  // Sharpness (video pixels per device pixel) and image point at the middle of the view.
+  #sightline() {
+    return {
+      sharpness: (this.#frame.width / this.#source.width) * this.#density,
+      ...this.#fractionAt(midpoint(this.#bounds)),
+      sourceWidth: this.#source.width,
+      sourceHeight: this.#source.height,
+    };
+  }
+
+  // The sightline a new layout should keep: the current one, or the remembered one when the
+  // same video comes back after a spell without a size.
+  #sightlineToKeep(videoWidth, videoHeight) {
+    if (this.#frame) {
+      const current = this.#sightline();
+      return this.#zoom > 1 ? current : { ...current, sharpness: 0 };
+    }
+    const kept = this.#remembered;
+    if (kept?.sourceWidth === videoWidth && kept.sourceHeight === videoHeight) return kept;
+    this.#remembered = null;
+    return { u: 0.5, v: 0.5, sharpness: 0 };
+  }
+
+  // Lays the picture out again after the stage, video or density changed.
+  #refit() {
+    const bounds = this.#stage.getBoundingClientRect();
+    const { videoWidth, videoHeight } = this.#video;
+    if (!(bounds.width && bounds.height && videoWidth && videoHeight)) {
+      this.#frame = null;
+      this.#zoom = 1;
+      this.#zoomLimit = 1;
+      this.#listener?.();
       return;
     }
-    let u = 0.5;
-    let v = 0.5;
-    let pixelRatio = 0;
-    if (frame) {
-      const oldCenter = centerOf(viewport);
-      u = (oldCenter.x - frame.left) / frame.width;
-      v = (oldCenter.y - frame.top) / frame.height;
-      pixelRatio = scale > 1 ? (frame.width / sourceWidth) * dpr : 0;
-    } else if (
-      savedZoom &&
-      savedZoom.sourceWidth === video.videoWidth &&
-      savedZoom.sourceHeight === video.videoHeight
-    ) {
-      ({ u, v, pixelRatio } = savedZoom);
-    } else {
-      savedZoom = null;
-    }
-    viewport = next;
-    dpr = window.devicePixelRatio;
-    sourceWidth = video.videoWidth;
-    sourceHeight = video.videoHeight;
-    const fit = Math.min(next.width / sourceWidth, next.height / sourceHeight);
-    // Generous pinch range, also on landscape phones and 1x streams.
-    maxScale = Math.max(5, 2 / (fit * dpr));
-    baseWidth = sourceWidth * fit;
-    baseHeight = sourceHeight * fit;
-    video.style.width = baseWidth + 'px';
-    video.style.height = baseHeight + 'px';
-    stopKeyboardPan();
-    place(pixelRatio ? pixelRatio / (fit * dpr) : 1, u, v, centerOf(next));
+    const keep = this.#sightlineToKeep(videoWidth, videoHeight);
+    const density = window.devicePixelRatio;
+    const fit = Math.min(bounds.width / videoWidth, bounds.height / videoHeight);
+    this.#bounds = bounds;
+    this.#density = density;
+    this.#source = { width: videoWidth, height: videoHeight };
+    this.#fitted = { width: videoWidth * fit, height: videoHeight * fit };
+    this.#zoomLimit = Math.max(MIN_ZOOM_LIMIT, 2 / (fit * density));
+    const { style } = this.#video;
+    style.width = `${this.#fitted.width}px`;
+    style.height = `${this.#fitted.height}px`;
+    this.#endSlideAnimation();
+    this.#show(keep.sharpness ? keep.sharpness / (fit * density) : 1, keep, midpoint(bounds));
   }
 
-  function zoomAt(requested, anchor, target = anchor) {
-    if (!frame) return;
-    stopKeyboardPan();
-    keyboardShiftY = 0;
-    pannedWithKeyboard = keyboardInset > 0;
-    place(
-      requested,
-      (anchor.x - frame.left) / frame.width,
-      (anchor.y - frame.top) / frame.height,
-      target,
-    );
+  #moveTo(left, top) {
+    this.#show(this.#zoom, { u: 0, v: 0 }, { x: left, y: top });
   }
 
-  // Reserves `px` at the bottom for the keyboard. When it opens, the image slides up so the
-  // point at anchorClientY stays visible; when it closes, that automatic slide is undone unless
-  // the user panned meanwhile.
-  function setKeyboardInset(px, anchorClientY) {
-    const next = Math.max(0, Number(px) || 0);
-    const previous = keyboardInset;
-    if (next === previous && anchorClientY == null) return;
-    keyboardInset = next;
-    if (!frame || !viewport) return;
-
-    const currentY = frame.top - viewport.top;
-    let targetTop = frame.top;
-    if (next === 0) {
-      if (previous > 0 && keyboardShiftY !== 0 && !pannedWithKeyboard) {
-        targetTop = frame.top - keyboardShiftY;
-      }
-      keyboardShiftY = 0;
-      pannedWithKeyboard = false;
-    } else {
-      if (previous === 0) {
-        keyboardShiftY = 0;
-        pannedWithKeyboard = false;
-      }
-      if (!pannedWithKeyboard && Number.isFinite(anchorClientY)) {
-        const safeBottom = viewport.top + viewport.height - next - KEYBOARD_ANCHOR_GAP;
-        if (anchorClientY > safeBottom) {
-          targetTop -= anchorClientY - safeBottom;
-        }
-      }
-    }
-    const nextY = clampOffsetY(targetTop - viewport.top, viewport.height, frame.height);
-    if (Math.abs(nextY - currentY) > 0.5) {
-      if (next > 0 && !pannedWithKeyboard) {
-        keyboardShiftY += nextY - currentY;
-      }
-      startKeyboardPan();
-      place(scale, 0, 0, { x: frame.left, y: viewport.top + nextY });
-    }
+  // Applies a zoom level with the image point (u, v) under the client point `at`, as far as
+  // the limits allow.
+  #show(requested, { u, v }, at) {
+    const bounds = this.#bounds;
+    const zoom = Math.max(1, Math.min(this.#zoomLimit, requested));
+    const width = this.#fitted.width * zoom;
+    const height = this.#fitted.height * zoom;
+    const x = settleOffset(at.x - bounds.left - u * width, bounds.width, width, 0);
+    const y = settleOffset(at.y - bounds.top - v * height, bounds.height, height, this.#keyboardInset);
+    this.#zoom = zoom;
+    this.#frame = { left: bounds.left + x, top: bounds.top + y, width, height };
+    this.#video.style.transform = `translate3d(${x}px,${y}px,0) scale(${zoom})`;
+    this.#remembered = zoom > 1 ? this.#sightline() : null;
+    this.#listener?.();
   }
+}
 
-  const view = {
-    get viewport() {
-      return viewport;
-    },
-    get frame() {
-      return frame;
-    },
-    get scale() {
-      return scale;
-    },
-    get isZoomed() {
-      return scale > 1;
-    },
-    get keyboardInset() {
-      return keyboardInset;
-    },
-    zoomAt,
-    setKeyboardInset,
-    panBy(dx, dy) {
-      if (frame && (scale > 1 || keyboardInset > 0)) {
-        stopKeyboardPan();
-        keyboardShiftY = 0;
-        pannedWithKeyboard = keyboardInset > 0;
-        place(scale, 0, 0, { x: frame.left + dx, y: frame.top + dy });
-      }
-    },
-    set onChange(listener) {
-      onChange = listener;
-    },
-  };
-  new ResizeObserver(measure).observe(stage);
-  video.addEventListener('resize', measure);
-  video.addEventListener('emptied', measure);
-  window.addEventListener('resize', measure);
-  function watchDensity() {
-    const query = matchMedia('(resolution: ' + window.devicePixelRatio + 'dppx)');
-    query.addEventListener(
-      'change',
-      () => {
-        measure();
-        watchDensity();
-      },
-      { once: true },
-    );
-  }
-  watchDensity();
-  measure();
-  return view;
+export function createTouchViewport(stage, video) {
+  return new TouchViewport(stage, video);
 }

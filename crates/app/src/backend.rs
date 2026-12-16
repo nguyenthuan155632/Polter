@@ -1,4 +1,4 @@
-//! The hub window's view of the host ([`HubBackend`]).
+//! The hub window's view of the host ([`HomeBackend`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -6,70 +6,71 @@ use std::time::{Duration, SystemTime};
 
 use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::MainThreadMarker;
-use polter_net::wake_on_lan::{self, WakeContext};
-use polter_ui::model::{DirectChange, Done};
+use polter_net::wol::{self, WakeContext};
+use polter_ui::model::{Done, GateChange};
 use polter_ui::{
-    AppLanguage, DesktopPeer, DirectConfig, DirectNetworkInterface, HostSnapshot, HubBackend,
-    LanInterface, QrMatrix,
+    GateAddress, GateSettings, HomeBackend, HostSnapshot, Machine, QrMatrix, UiLanguage, WakeNic,
 };
 
 use crate::host::Host;
 
 /// Converts a discovered peer to the window's form.
-pub fn ui_peer(p: &polter_net::DesktopPeer) -> DesktopPeer {
-    DesktopPeer {
-        id: p.id.clone(),
-        name: p.name.clone(),
-        available: p.available,
-        latency_ms: p.latency_ms,
-        network_path: p.network_path.clone(),
-        viewing: p.viewing,
-        device_type: p.device_type.clone(),
-        url: p.url.clone(),
-        lan: p.lan.iter().map(ui_lan).collect(),
-        last_seen: p
-            .last_seen
-            .and_then(|s| u64::try_from(s).ok())
-            .map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
+pub fn to_machine(peer: &polter_net::PeerHost) -> Machine {
+    let seen_at = peer
+        .seen_at
+        .and_then(|secs| u64::try_from(secs).ok())
+        .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+    Machine {
+        id: peer.id.clone(),
+        name: peer.name.clone(),
+        available: peer.available,
+        ping_ms: peer.probe_ms,
+        path_kind: peer.route.clone(),
+        viewing: peer.viewing,
+        mac_kind: peer.device_kind.clone(),
+        url: peer.url.clone(),
+        lan: peer.lan.iter().map(to_wake_nic).collect(),
+        seen_at,
     }
 }
 
-/// Converts the window's peer back.
-pub fn net_peer(p: &DesktopPeer) -> polter_net::DesktopPeer {
-    polter_net::DesktopPeer {
-        id: p.id.clone(),
-        name: p.name.clone(),
-        available: p.available,
-        latency_ms: p.latency_ms,
-        network_path: p.network_path.clone(),
-        viewing: p.viewing,
-        device_type: p.device_type.clone(),
-        url: p.url.clone(),
-        lan: p.lan.iter().map(net_lan).collect(),
-        last_seen: p
-            .last_seen
-            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .and_then(|d| i64::try_from(d.as_secs()).ok()),
+/// Converts the window's machine back to a discovered peer.
+pub fn to_net_peer(machine: &Machine) -> polter_net::PeerHost {
+    let seen_at = machine
+        .seen_at
+        .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .and_then(|age| i64::try_from(age.as_secs()).ok());
+    polter_net::PeerHost {
+        id: machine.id.clone(),
+        name: machine.name.clone(),
+        available: machine.available,
+        probe_ms: machine.ping_ms,
+        route: machine.path_kind.clone(),
+        viewing: machine.viewing,
+        device_kind: machine.mac_kind.clone(),
+        url: machine.url.clone(),
+        lan: machine.lan.iter().map(to_net_lan).collect(),
+        seen_at,
     }
 }
 
-fn ui_lan(l: &polter_net::LanInterface) -> LanInterface {
-    LanInterface {
-        name: l.name.clone(),
-        mac: l.mac.clone(),
-        ip: l.ip.clone(),
-        broadcast: l.broadcast.clone(),
-        subnet: l.subnet.clone(),
+fn to_wake_nic(lan: &polter_net::LanSegment) -> WakeNic {
+    WakeNic {
+        name: lan.name.clone(),
+        mac: lan.mac.clone(),
+        ip: lan.ip.clone(),
+        broadcast: lan.broadcast.clone(),
+        subnet: lan.subnet.clone(),
     }
 }
 
-fn net_lan(l: &LanInterface) -> polter_net::LanInterface {
-    polter_net::LanInterface {
-        name: l.name.clone(),
-        mac: l.mac.clone(),
-        ip: l.ip.clone(),
-        broadcast: l.broadcast.clone(),
-        subnet: l.subnet.clone(),
+fn to_net_lan(nic: &WakeNic) -> polter_net::LanSegment {
+    polter_net::LanSegment {
+        name: nic.name.clone(),
+        mac: nic.mac.clone(),
+        ip: nic.ip.clone(),
+        broadcast: nic.broadcast.clone(),
+        subnet: nic.subnet.clone(),
     }
 }
 
@@ -91,21 +92,21 @@ pub fn qr_matrix(text: &str) -> Option<QrMatrix> {
 }
 
 /// Receives the current peer list.
-pub type PeersUpdated = Box<dyn Fn(&[DesktopPeer])>;
+pub type MachinesChanged = Box<dyn Fn(&[Machine])>;
 
 /// Hooks the window shares with the status item.
 pub struct BackendHooks {
     /// Re-checks Tailscale, then calls the completion.
     pub sync_tailnet: Box<dyn Fn(Done<()>)>,
     /// Opens a peer's viewer.
-    pub open_peer: Box<dyn Fn(&DesktopPeer)>,
+    pub open_machine: Box<dyn Fn(&Machine)>,
     /// Peer list changed.
-    pub peers_updated: PeersUpdated,
+    pub machines_changed: MachinesChanged,
     /// Recently opened peer names by id.
-    pub read_recent: Box<dyn Fn() -> HashMap<String, String>>,
+    pub recent_names: Box<dyn Fn() -> HashMap<String, String>>,
 }
 
-/// The live [`HubBackend`]: host state plus background work whose completions return to the
+/// The live [`HomeBackend`]: host state plus background work whose completions return to the
 /// main thread.
 pub struct AppBackend {
     host: Arc<Host>,
@@ -141,30 +142,30 @@ impl AppBackend {
     }
 }
 
-impl HubBackend for AppBackend {
+impl HomeBackend for AppBackend {
     fn snapshot(&self) -> HostSnapshot {
         let system = self.host.system();
         let (screen, control) = (system.permissions)();
-        let config = self.host.direct_config();
+        let config = self.host.gate_settings();
         HostSnapshot {
-            device_name: self.host.device_name(),
-            remote_url: self.host.access().map(|a| a.url),
-            network_error: self.host.network_error(),
-            display_error: self.host.display_error(),
-            screen_recording: screen,
+            mac_name: self.host.mac_name(),
+            tailnet_link: self.host.access().map(|a| a.url),
+            tailnet_problem: self.host.tailnet_problem(),
+            screen_problem: self.host.screen_problem(),
+            can_capture: screen,
             accessibility: control,
-            launch_at_login: (system.launch_at_login)(),
-            lock_screen_access: (system.lock_screen_access)(),
-            connections: self.host.media().session_count(),
-            direct_config: DirectConfig {
+            starts_at_login: (system.starts_at_login)(),
+            unlock_helper: (system.unlock_helper)(),
+            connections: self.host.media().live_sessions(),
+            gate_settings: GateSettings {
                 enabled: config.enabled,
                 port: config.port,
                 token: config.token,
             },
-            direct_error: self.host.direct_error(),
-            direct_interfaces: (system.direct_interfaces)()
+            gate_problem: self.host.gate_problem(),
+            gate_addresses: (system.gate_addresses)()
                 .into_iter()
-                .map(|i| DirectNetworkInterface {
+                .map(|i| GateAddress {
                     name: i.name,
                     address: i.address,
                     label: i.label,
@@ -177,23 +178,23 @@ impl HubBackend for AppBackend {
         self.host.access().is_some()
     }
 
-    fn network_error(&self) -> Option<String> {
-        self.host.network_error()
+    fn tailnet_problem(&self) -> Option<String> {
+        self.host.tailnet_problem()
     }
 
-    fn is_controlled_by(&self, peer_id: &str) -> bool {
-        self.host.media().is_controlled(peer_id)
+    fn is_controller(&self, machine_id: &str) -> bool {
+        self.host.media().is_driven_by(machine_id)
     }
 
-    fn local_device_type(&self) -> String {
-        self.host.system().device_type.clone()
+    fn this_mac_kind(&self) -> String {
+        self.host.system().mac_kind.clone()
     }
 
-    fn stored_share_tab(&self) -> Option<String> {
+    fn stored_share_mode(&self) -> Option<String> {
         crate::system::default_string("ShareTab")
     }
 
-    fn store_share_tab(&self, tab: &str) {
+    fn store_share_mode(&self, tab: &str) {
         crate::system::set_default_string("ShareTab", tab);
     }
 
@@ -201,69 +202,66 @@ impl HubBackend for AppBackend {
         (self.hooks.sync_tailnet)(done);
     }
 
-    fn discover_peers(
+    fn scan_machines(
         &self,
-        on_partial: Option<Box<dyn Fn(Vec<DesktopPeer>)>>,
-        done: Done<Result<Vec<DesktopPeer>, String>>,
+        early_results: Option<Box<dyn Fn(Vec<Machine>)>>,
+        done: Done<Result<Vec<Machine>, String>>,
     ) {
-        let recent = (self.hooks.read_recent)();
+        let recent = (self.hooks.recent_names)();
         let nodes = self.host.access().map(|a| a.peers);
         let path = self.host.system().settings_path.clone();
-        let partial = match (on_partial, self.mtm) {
+        let partial = match (early_results, self.mtm) {
             (Some(f), Some(mtm)) => Some(Arc::new(MainThreadBound::new(f, mtm))),
             _ => None,
         };
         self.background(
             move || {
-                let report = |found: Vec<polter_net::DesktopPeer>| {
+                let report = |found: Vec<polter_net::PeerHost>| {
                     let Some(partial) = partial.clone() else {
                         return;
                     };
-                    let peers: Vec<DesktopPeer> = found.iter().map(ui_peer).collect();
+                    let machines: Vec<Machine> = found.iter().map(to_machine).collect();
                     DispatchQueue::main().exec_async(move || {
                         if let Some(mtm) = MainThreadMarker::new() {
-                            (partial.get(mtm))(peers);
+                            (partial.get(mtm))(machines);
                         }
                     });
                 };
-                polter_net::peer_discovery::discover(&recent, nodes, &path, Some(&report))
-                    .map(|found| found.iter().map(ui_peer).collect())
+                polter_net::desktops::discover(&recent, nodes, &path, Some(&report))
+                    .map(|found| found.iter().map(to_machine).collect())
                     .map_err(|e| e.message().to_string())
             },
             done,
         );
     }
 
-    fn peers_updated(&self, peers: &[DesktopPeer]) {
-        (self.hooks.peers_updated)(peers);
+    fn machines_changed(&self, machines: &[Machine]) {
+        (self.hooks.machines_changed)(machines);
     }
 
-    fn open_peer(&self, peer: &DesktopPeer) {
-        (self.hooks.open_peer)(peer);
+    fn open_machine(&self, machine: &Machine) {
+        (self.hooks.open_machine)(machine);
     }
 
-    fn probe_viewing(&self, url: &str, done: Done<Option<bool>>) {
+    fn ask_viewing(&self, url: &str, done: Done<Option<bool>>) {
         let url = url.to_string();
-        self.background(
-            move || polter_net::peer_discovery::probe_viewing(&url),
-            done,
-        );
+        self.background(move || polter_net::desktops::is_being_viewed(&url), done);
     }
 
-    fn wake_peer(
+    fn wake_machine(
         &self,
-        lan: &[LanInterface],
-        online_peers: &[DesktopPeer],
-        local_device_name: &str,
+        lan: &[WakeNic],
+        online_machines: &[Machine],
+        own_name: &str,
         done: Done<Result<String, String>>,
     ) {
-        let lan: Vec<polter_net::LanInterface> = lan.iter().map(net_lan).collect();
-        let online: Vec<polter_net::DesktopPeer> = online_peers.iter().map(net_peer).collect();
-        let name = local_device_name.to_string();
+        let lan: Vec<polter_net::LanSegment> = lan.iter().map(to_net_lan).collect();
+        let online: Vec<polter_net::PeerHost> = online_machines.iter().map(to_net_peer).collect();
+        let name = own_name.to_string();
         self.background(
             move || {
                 let ctx = WakeContext::new(&online, &name);
-                wake_on_lan::wake_interfaces(&lan, None, &ctx)
+                wol::wake_segments(&lan, None, &ctx)
                     .map(|r| r.via)
                     .map_err(|e| e.message().to_string())
             },
@@ -271,16 +269,14 @@ impl HubBackend for AppBackend {
         );
     }
 
-    fn update_direct(&self, change: DirectChange, done: Done<Result<(), String>>) {
+    fn change_gate(&self, change: GateChange, done: Done<Result<(), String>>) {
         let host = self.host.clone();
         self.background(
             move || {
                 let result = match change {
-                    DirectChange::Enabled(enabled) => {
-                        host.update_direct(Some(enabled), None, false)
-                    }
-                    DirectChange::RotateToken => host.update_direct(None, None, true),
-                    DirectChange::Port(port) => host.update_direct(None, Some(port), false),
+                    GateChange::Switch(enabled) => host.change_gate(Some(enabled), None, false),
+                    GateChange::RenewToken => host.change_gate(None, None, true),
+                    GateChange::Port(port) => host.change_gate(None, Some(port), false),
                 };
                 result.map(|_| ()).map_err(|e| e.message)
             },
@@ -288,16 +284,16 @@ impl HubBackend for AppBackend {
         );
     }
 
-    fn request_permission(&self, kind: &str) {
+    fn ask_grant(&self, kind: &str) {
         if let Some(mtm) = self.mtm {
             polter_platform::permissions::request(mtm, kind);
         }
     }
 
-    fn set_launch_at_login(&self, enabled: bool, done: Done<Result<(), String>>) {
+    fn set_starts_at_login(&self, enabled: bool, done: Done<Result<(), String>>) {
         self.background(
             move || {
-                let result = crate::system::set_launch_at_login(enabled);
+                let result = crate::system::set_starts_at_login(enabled);
                 if let Err(e) = &result {
                     eprintln!("{} login item: {e}", polter_brand::APP_NAME);
                 }
@@ -307,7 +303,7 @@ impl HubBackend for AppBackend {
         );
     }
 
-    fn set_lock_screen_access(&self, enabled: bool, done: Done<Result<(), String>>) {
+    fn set_unlock_helper(&self, enabled: bool, done: Done<Result<(), String>>) {
         self.background(
             move || {
                 let result = polter_input::PrivilegedDaemonService::set_enabled(enabled)
@@ -325,25 +321,70 @@ impl HubBackend for AppBackend {
         crate::system::copy_to_general_pasteboard(text);
     }
 
-    fn copy_troubleshooting_prompt(&self, context: &str, error: &str, status: &str) {
-        let prompt = crate::troubleshoot::build_prompt(
+    fn put_brief_on_clipboard(&self, context: &str, error: &str, status: &str) {
+        let prompt = crate::troubleshoot::compose_brief(
             context,
             error,
             status,
-            &AppLanguage::shared().resolved_code(),
-            &crate::troubleshoot::platform_description(),
-            &crate::troubleshoot::app_version(),
+            &UiLanguage::shared().active_code(),
+            &crate::troubleshoot::os_summary(),
+            &crate::troubleshoot::host_version(),
         );
         crate::system::copy_to_general_pasteboard(&prompt);
     }
 
     fn open_troubleshooting(&self, _language_code: &str) {
-        if let Some(url) = crate::troubleshoot::SKILL_URL {
-            crate::system::open_url(url);
+        if let Some(url) = crate::troubleshoot::GUIDE_URL {
+            crate::system::open_link(url);
         }
     }
 
     fn qr_matrix(&self, text: &str) -> Option<QrMatrix> {
         qr_matrix(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peers_survive_the_trip_through_the_window_model() {
+        let peer = polter_net::PeerHost {
+            id: "n7".into(),
+            name: "Studio".into(),
+            available: true,
+            probe_ms: Some(12),
+            route: Some("relay:fra".into()),
+            viewing: true,
+            device_kind: Some("Mac14,13".into()),
+            url: Some("https://studio.example.ts.net:7443".into()),
+            lan: vec![polter_net::LanSegment {
+                name: "en0".into(),
+                mac: "3C:22:FB:10:6A:01".into(),
+                ip: "10.20.30.50".into(),
+                broadcast: "10.20.30.255".into(),
+                subnet: "10.20.30.0/24".into(),
+            }],
+            seen_at: Some(1_700_000_000),
+        };
+        let machine = to_machine(&peer);
+        assert_eq!(machine.ping_ms, Some(12));
+        assert_eq!(machine.path_kind.as_deref(), Some("relay:fra"));
+        assert_eq!(machine.lan[0].mac, "3C:22:FB:10:6A:01");
+        assert_eq!(
+            machine.seen_at,
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        );
+        assert_eq!(to_net_peer(&machine), peer);
+    }
+
+    #[test]
+    fn negative_last_seen_is_dropped() {
+        let peer = polter_net::PeerHost {
+            seen_at: Some(-5),
+            ..Default::default()
+        };
+        assert_eq!(to_machine(&peer).seen_at, None);
     }
 }

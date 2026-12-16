@@ -1,25 +1,31 @@
 // Human-readable sizes, rates and remaining times for the transfer UI.
 import { t } from '../i18n/translate.js';
 
+/** Binary units from the largest down, with the decimals each one is shown with. */
+const BYTE_UNITS = [
+  { suffix: 'GB', factor: 1024 ** 3, decimals: 2 },
+  { suffix: 'MB', factor: 1024 ** 2, decimals: 1 },
+  { suffix: 'KB', factor: 1024, decimals: 1 },
+];
+
 /** '512 B', '1.5 KB', '2.0 MB', '1.25 GB'. */
 export function formatByteSize(bytes) {
-  const n = Number(bytes) || 0;
-  if (n < 1024) return n + ' B';
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
-  if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
-  return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+  const amount = Number(bytes) || 0;
+  const unit = BYTE_UNITS.find(({ factor }) => amount >= factor);
+  return unit ? `${(amount / unit.factor).toFixed(unit.decimals)} ${unit.suffix}` : `${amount} B`;
 }
 
+const isPositive = (value) => Number.isFinite(value) && value > 0;
+
 /** '1.5 MB/s', or '' when the rate is unknown. */
-export function formatRate(bytesPerSecond) {
-  if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return '';
-  return formatByteSize(bytesPerSecond) + '/s';
-}
+export const formatRate = (bytesPerSecond) => (isPositive(bytesPerSecond) ? `${formatByteSize(bytesPerSecond)}/s` : '');
 
 /** Localized remaining time ('12s left', '3m 5s left'), or '' when unknown. */
 export function formatRemaining(seconds) {
-  if (!Number.isFinite(seconds) || seconds <= 0) return '';
-  const s = Math.max(1, Math.round(seconds));
-  if (s < 60) return t('transfer.etaSeconds', { s });
-  return t('transfer.etaMinutes', { m: Math.floor(s / 60), s: s % 60 });
+  if (!isPositive(seconds)) return '';
+  const whole = Math.max(1, Math.round(seconds));
+  const minutes = Math.trunc(whole / 60);
+  return minutes > 0
+    ? t('files.minutesLeft', { m: minutes, s: whole - minutes * 60 })
+    : t('files.secondsLeft', { s: whole });
 }

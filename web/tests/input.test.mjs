@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInputSender } from '../src/input/channel-sender.js';
 import { createInputController } from '../src/input/controller.js';
-import { trackpadAcceleration } from '../src/input/touch-gestures.js';
+import { trackpadAcceleration } from '../src/input/touch-pointer.js';
 import { installTouchControls } from '../src/ui/touch-controls/index.js';
 
 function createStageHarness(extraOpts = {}) {

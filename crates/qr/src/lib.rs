@@ -14,479 +14,600 @@ pub const VERSION_MAX: usize = 10;
 /// Largest payload in bytes (Version 10, ECC level L).
 pub const MAX_DATA_LEN: usize = 271;
 /// Largest side length in modules (Version 10).
-pub const MAX_SIZE: usize = VERSION_MAX * 4 + 17;
+pub const MAX_SIDE: usize = VERSION_MAX * 4 + 17;
 /// Length of a packed QR buffer.
-pub const BUF_LEN: usize = (MAX_SIZE * MAX_SIZE).div_ceil(8) + 1;
+pub const BUF_LEN: usize = (MAX_SIDE * MAX_SIDE).div_ceil(8) + 1;
 
-const NUM_ECL: usize = 4;
+/// Modules in the largest symbol.
+const CELLS: usize = MAX_SIDE * MAX_SIDE;
+/// Codewords (data plus parity) in a version 10 symbol.
+const STREAM_BYTES: usize = 346;
+/// Most parity codewords any block carries.
+const PARITY_MAX: usize = 30;
+/// Byte-mode indicator, written in four bits ahead of the length.
+const BYTE_MODE: u32 = 0b0100;
 
-const ECC_PER_BLOCK: [[u8; VERSION_MAX]; NUM_ECL] = [
-    [7, 10, 15, 20, 26, 18, 20, 24, 30, 18],  // L
-    [10, 16, 26, 18, 24, 16, 18, 22, 22, 26], // M
-    [13, 22, 18, 26, 18, 24, 18, 22, 20, 24], // Q
-    [17, 28, 22, 16, 22, 28, 26, 26, 24, 28], // H
-];
+/// Error-correction strength, weakest first.
+#[derive(Clone, Copy)]
+enum Level {
+    L,
+    M,
+    Q,
+    H,
+}
 
-const NUM_BLOCKS: [[u8; VERSION_MAX]; NUM_ECL] = [
-    [1, 1, 1, 1, 1, 2, 2, 2, 2, 4], // L
-    [1, 1, 1, 2, 2, 4, 4, 4, 5, 5], // M
-    [1, 1, 2, 2, 4, 4, 6, 6, 8, 8], // Q
-    [1, 1, 2, 4, 4, 4, 5, 6, 8, 8], // H
-];
+impl Level {
+    /// Stronger levels than L, strongest first.
+    const UPGRADES: [Level; 3] = [Level::H, Level::Q, Level::M];
 
-const ECL_FORMAT_BITS: [i32; NUM_ECL] = [1, 0, 3, 2];
-
-fn raw_codewords(ver: i32) -> i32 {
-    let mut bits = (16 * ver + 128) * ver + 64;
-    if ver >= 2 {
-        let na = ver / 7 + 2;
-        bits -= (25 * na - 10) * na - 55;
-        if ver >= 7 {
-            bits -= 36;
+    /// Parity codewords per block, indexed by version - 1.
+    fn parity_table(self) -> &'static [u8; VERSION_MAX] {
+        match self {
+            Level::L => &[7, 10, 15, 20, 26, 18, 20, 24, 30, 18],
+            Level::M => &[10, 16, 26, 18, 24, 16, 18, 22, 22, 26],
+            Level::Q => &[13, 22, 18, 26, 18, 24, 18, 22, 20, 24],
+            Level::H => &[17, 28, 22, 16, 22, 28, 26, 26, 24, 28],
         }
     }
-    bits >> 3
-}
 
-fn gf_mul(x: u8, y: u8) -> u8 {
-    let mut z: u8 = 0;
-    for i in (0..8).rev() {
-        z = (z << 1) ^ ((z >> 7) * 0x1D);
-        z ^= ((y >> i) & 1) * x;
-    }
-    z
-}
-
-fn rs_divisor(deg: usize, gen: &mut [u8]) {
-    gen[..deg].fill(0);
-    gen[deg - 1] = 1;
-    let mut root: u8 = 1;
-    for _ in 0..deg {
-        for j in 0..deg {
-            gen[j] = gf_mul(gen[j], root);
-            if j + 1 < deg {
-                gen[j] ^= gen[j + 1];
-            }
+    /// Number of blocks, indexed by version - 1.
+    fn block_table(self) -> &'static [u8; VERSION_MAX] {
+        match self {
+            Level::L => &[1, 1, 1, 1, 1, 2, 2, 2, 2, 4],
+            Level::M => &[1, 1, 1, 2, 2, 4, 4, 4, 5, 5],
+            Level::Q => &[1, 1, 2, 2, 4, 4, 6, 6, 8, 8],
+            Level::H => &[1, 1, 2, 4, 4, 4, 5, 6, 8, 8],
         }
-        root = gf_mul(root, 0x02);
     }
-}
 
-fn rs_remainder(data: &[u8], gen: &[u8], deg: usize, rem: &mut [u8]) {
-    rem[..deg].fill(0);
-    for &d in data {
-        let factor = d ^ rem[0];
-        rem.copy_within(1..deg, 0);
-        rem[deg - 1] = 0;
-        for j in 0..deg {
-            rem[j] ^= gf_mul(gen[j], factor);
+    /// Two-bit level indicator carried in the format information.
+    fn indicator(self) -> u32 {
+        match self {
+            Level::L => 1,
+            Level::M => 0,
+            Level::Q => 3,
+            Level::H => 2,
         }
     }
 }
 
-struct Grid {
-    size: i32,
-    grid: [u8; MAX_SIZE * MAX_SIZE],
-    is_func: [u8; MAX_SIZE * MAX_SIZE],
+/// Codewords (data and parity together) a symbol of `version` can hold.
+fn codeword_total(version: usize) -> usize {
+    let mut modules = (16 * version + 128) * version + 64;
+    if version >= 2 {
+        let aligners = version / 7 + 2;
+        modules -= (25 * aligners - 10) * aligners - 55;
+    }
+    if version >= 7 {
+        modules -= 36;
+    }
+    modules / 8
 }
 
-impl Grid {
-    fn set_func(&mut self, x: i32, y: i32, dark: bool) {
-        let idx = (y * self.size + x) as usize;
-        self.grid[idx] = dark as u8;
-        self.is_func[idx] = 1;
-    }
-
-    fn draw_format(&mut self, ecl_fmt: i32, mask: i32) {
-        let size = self.size;
-        let data = (ecl_fmt << 3) | mask;
-        let mut rem = data;
-        for _ in 0..10 {
-            rem = (rem << 1) ^ ((rem >> 9) * 0x537);
-        }
-        let bits = ((data << 10) | rem) ^ 0x5412;
-        let bit = |i: i32| ((bits >> i) & 1) != 0;
-
-        for i in 0..=5 {
-            self.set_func(8, i, bit(i));
-        }
-        self.set_func(8, 7, bit(6));
-        self.set_func(8, 8, bit(7));
-        self.set_func(7, 8, bit(8));
-        for i in 9..15 {
-            self.set_func(14 - i, 8, bit(i));
-        }
-
-        for i in 0..8 {
-            self.set_func(size - 1 - i, 8, bit(i));
-        }
-        for i in 8..15 {
-            self.set_func(8, size - 15 + i, bit(i));
-        }
-        self.set_func(8, size - 8, true);
-    }
-
-    fn toggle_mask(&mut self, mask: i32) {
-        let size = self.size;
-        for y in 0..size {
-            for x in 0..size {
-                let idx = (y * size + x) as usize;
-                if self.is_func[idx] == 0 && mask_bit(mask, x, y) {
-                    self.grid[idx] ^= 1;
-                }
-            }
-        }
-    }
+/// A version and level together with the block structure they imply.
+#[derive(Clone, Copy)]
+struct Layout {
+    version: usize,
+    level: Level,
+    codewords: usize,
+    parity: usize,
+    blocks: usize,
 }
 
-fn mask_bit(mask: i32, x: i32, y: i32) -> bool {
-    match mask {
-        0 => ((x + y) & 1) == 0,
-        1 => (y & 1) == 0,
-        2 => (x % 3) == 0,
-        3 => ((x + y) % 3) == 0,
-        4 => (((x / 3) + (y / 2)) & 1) == 0,
-        5 => ((x * y) % 2 + (x * y) % 3) == 0,
-        6 => (((x * y) % 2 + (x * y) % 3) & 1) == 0,
-        _ => (((x + y) % 2 + (x * y) % 3) & 1) == 0,
+impl Layout {
+    fn new(version: usize, level: Level) -> Layout {
+        Layout {
+            version,
+            level,
+            codewords: codeword_total(version),
+            parity: usize::from(level.parity_table()[version - 1]),
+            blocks: usize::from(level.block_table()[version - 1]),
+        }
     }
-}
 
-fn add_run_history(mut len: i32, hist: &mut [i32; 7], size: i32) {
-    if hist[0] == 0 {
-        len += size;
+    /// Smallest version that holds `len` bytes at level L, upgraded to the
+    /// strongest level the same version still has room for.
+    fn pick(len: usize) -> Option<Layout> {
+        let base = (1..=VERSION_MAX)
+            .map(|version| Layout::new(version, Level::L))
+            .find(|layout| layout.holds(len))?;
+        let upgraded = Level::UPGRADES
+            .into_iter()
+            .map(|level| Layout::new(base.version, level))
+            .find(|layout| layout.holds(len));
+        Some(upgraded.unwrap_or(base))
     }
-    hist.copy_within(0..6, 1);
-    hist[0] = len;
-}
 
-fn count_finder_pattern(h: &[i32; 7]) -> i32 {
-    let n = h[1];
-    if n <= 0 {
-        return 0;
+    fn side(&self) -> usize {
+        self.version * 4 + 17
     }
-    let core = h[2] == n && h[3] == 3 * n && h[4] == n && h[5] == n;
-    if !core {
-        return 0;
+
+    /// Codewords left for the data stream once parity is set aside.
+    fn data_capacity(&self) -> usize {
+        self.codewords - self.parity * self.blocks
     }
-    (h[0] >= 4 * n && h[6] >= n) as i32 + (h[6] >= 4 * n && h[0] >= n) as i32
-}
 
-fn terminate_run(color: bool, mut run_len: i32, hist: &mut [i32; 7], size: i32) -> i32 {
-    if color {
-        add_run_history(run_len, hist, size);
-        run_len = 0;
+    /// Width in bits of the byte-count field.
+    fn count_width(&self) -> u32 {
+        if self.version <= 9 {
+            8
+        } else {
+            16
+        }
     }
-    run_len += size;
-    add_run_history(run_len, hist, size);
-    count_finder_pattern(hist)
-}
 
-fn penalty_score(grid: &[u8], size: i32) -> i32 {
-    let mut score = 0;
-    let mut dark = 0;
-    let at = |x: i32, y: i32| grid[(y * size + x) as usize];
+    fn holds(&self, len: usize) -> bool {
+        (4 + self.count_width() as usize + len * 8).div_ceil(8) <= self.data_capacity()
+    }
 
-    // N1 + N3 (rows and columns)
-    for pass in 0..2 {
-        for a in 0..size {
-            let mut hist = [0i32; 7];
-            let mut run_color = false;
-            let mut run_len = 0;
-            for b in 0..size {
-                let c = if pass == 0 {
-                    at(b, a) != 0
+    /// Builds the padded data stream and interleaves it, block by block,
+    /// with its Reed-Solomon parity.
+    fn codewords_for(&self, payload: &[u8]) -> [u8; STREAM_BYTES] {
+        let mut stream = BitStream::new();
+        stream.push(BYTE_MODE, 4);
+        stream.push(payload.len() as u32, self.count_width());
+        for &byte in payload {
+            stream.push(u32::from(byte), 8);
+        }
+        stream.close(self.data_capacity());
+
+        let coder = ParityCoder::new(self.parity);
+        let data_capacity = self.data_capacity();
+        let short_count = self.blocks - self.codewords % self.blocks;
+        let short_len = self.codewords / self.blocks - self.parity;
+
+        let mut interleaved = [0u8; STREAM_BYTES];
+        let mut parity = [0u8; PARITY_MAX];
+        let mut taken = 0;
+        for block in 0..self.blocks {
+            let len = short_len + usize::from(block >= short_count);
+            let chunk = &stream.bytes[taken..taken + len];
+            coder.remainder(chunk, &mut parity);
+            for (i, &byte) in chunk.iter().enumerate() {
+                // Long blocks carry one extra byte, placed after every
+                // block's shared columns.
+                let slot = if i < short_len {
+                    i * self.blocks + block
                 } else {
-                    at(a, b) != 0
+                    short_len * self.blocks + (block - short_count)
                 };
-                if pass == 0 && c {
-                    dark += 1;
-                }
-                if c == run_color {
-                    run_len += 1;
-                    if run_len == 5 {
-                        score += 3;
-                    } else if run_len > 5 {
-                        score += 1;
-                    }
-                } else {
-                    add_run_history(run_len, &mut hist, size);
-                    if !run_color {
-                        score += count_finder_pattern(&hist) * 40;
-                    }
-                    run_color = c;
-                    run_len = 1;
-                }
+                interleaved[slot] = byte;
             }
-            score += terminate_run(run_color, run_len, &mut hist, size) * 40;
+            for (i, &byte) in parity[..self.parity].iter().enumerate() {
+                interleaved[data_capacity + i * self.blocks + block] = byte;
+            }
+            taken += len;
+        }
+        interleaved
+    }
+}
+
+/// Most-significant-bit-first writer over a fixed codeword buffer.
+struct BitStream {
+    bytes: [u8; STREAM_BYTES],
+    used: usize,
+}
+
+impl BitStream {
+    fn new() -> BitStream {
+        BitStream {
+            bytes: [0; STREAM_BYTES],
+            used: 0,
         }
     }
 
-    // N2: 2x2 blocks
-    for y in 0..size - 1 {
-        for x in 0..size - 1 {
-            let c = at(x, y);
-            if c == at(x + 1, y) && c == at(x, y + 1) && c == at(x + 1, y + 1) {
-                score += 3;
+    fn push(&mut self, value: u32, width: u32) {
+        for shift in (0..width).rev() {
+            if (value >> shift) & 1 != 0 {
+                self.bytes[self.used / 8] |= 0x80 >> (self.used % 8);
+            }
+            self.used += 1;
+        }
+    }
+
+    /// Appends the terminator, aligns to a byte and fills the rest of the
+    /// `capacity` bytes with the alternating pad codewords.
+    fn close(&mut self, capacity: usize) {
+        let terminator = (capacity * 8 - self.used).min(4);
+        self.used = (self.used + terminator).next_multiple_of(8);
+        for (filler, byte) in [0xEC, 0x11]
+            .into_iter()
+            .cycle()
+            .zip(&mut self.bytes[self.used / 8..capacity])
+        {
+            *byte = filler;
+        }
+    }
+}
+
+/// Multiplies two elements of GF(2^8) modulo x^8 + x^4 + x^3 + x^2 + 1.
+fn field_product(a: u8, b: u8) -> u8 {
+    (0..8).rev().fold(0u8, |acc, bit| {
+        let doubled = (acc << 1) ^ ((acc >> 7) * 0x1D);
+        doubled ^ (((b >> bit) & 1) * a)
+    })
+}
+
+/// Reed-Solomon parity generator for one block size.
+struct ParityCoder {
+    divisor: [u8; PARITY_MAX],
+    degree: usize,
+}
+
+impl ParityCoder {
+    fn new(degree: usize) -> ParityCoder {
+        let mut divisor = [0u8; PARITY_MAX];
+        divisor[degree - 1] = 1;
+        let mut root = 1u8;
+        for _ in 0..degree {
+            for j in 0..degree {
+                divisor[j] = field_product(divisor[j], root);
+                if j + 1 < degree {
+                    divisor[j] ^= divisor[j + 1];
+                }
+            }
+            root = field_product(root, 2);
+        }
+        ParityCoder { divisor, degree }
+    }
+
+    /// Writes the parity of `block` into the first `degree` bytes of `out`.
+    fn remainder(&self, block: &[u8], out: &mut [u8; PARITY_MAX]) {
+        let out = &mut out[..self.degree];
+        out.fill(0);
+        for &byte in block {
+            let factor = byte ^ out[0];
+            out.rotate_left(1);
+            out[self.degree - 1] = 0;
+            for (cell, &coefficient) in out.iter_mut().zip(&self.divisor) {
+                *cell ^= field_product(coefficient, factor);
+            }
+        }
+    }
+}
+
+/// The eight data mask predicates of ISO/IEC 18004.
+fn pattern_hits(pattern: u32, x: i32, y: i32) -> bool {
+    let (sum, product) = (x + y, x * y);
+    let residue = match pattern {
+        0 => sum % 2,
+        1 => y % 2,
+        2 => x % 3,
+        3 => sum % 3,
+        4 => (x / 3 + y / 2) % 2,
+        5 => product % 2 + product % 3,
+        6 => (product % 2 + product % 3) % 2,
+        _ => (sum % 2 + product % 3) % 2,
+    };
+    residue == 0
+}
+
+/// Where bit `index` of the format information goes: once around the
+/// top-left finder and once split between the other two.
+fn format_cells(index: i32, side: i32) -> [(i32, i32); 2] {
+    let near = match index {
+        0..=5 => (8, index),
+        6 => (8, 7),
+        7 => (8, 8),
+        8 => (7, 8),
+        _ => (14 - index, 8),
+    };
+    let far = if index < 8 {
+        (side - 1 - index, 8)
+    } else {
+        (8, side - 15 + index)
+    };
+    [near, far]
+}
+
+/// Lengths of the most recent runs along one line, newest first, used to
+/// spot the 1:1:3:1:1 finder-like pattern.
+struct RunLog {
+    runs: [i32; 7],
+    side: i32,
+}
+
+impl RunLog {
+    fn new(side: i32) -> RunLog {
+        RunLog { runs: [0; 7], side }
+    }
+
+    /// Records a finished run; the first one is widened by the light border.
+    fn record(&mut self, mut len: i32) {
+        if self.runs[0] == 0 {
+            len += self.side;
+        }
+        self.runs.copy_within(0..6, 1);
+        self.runs[0] = len;
+    }
+
+    /// Finder-like patterns ending at the newest (light) run: 0, 1 or 2.
+    fn finder_like(&self) -> i32 {
+        let [after, unit, a, core, b, c, before] = self.runs;
+        if unit <= 0 || a != unit || core != 3 * unit || b != unit || c != unit {
+            return 0;
+        }
+        i32::from(after >= 4 * unit && before >= unit)
+            + i32::from(before >= 4 * unit && after >= unit)
+    }
+
+    /// Ends the line, counting the light border after it as part of the
+    /// final light run.
+    fn finish(mut self, dark: bool, len: i32) -> i32 {
+        let trailing = if dark {
+            self.record(len);
+            0
+        } else {
+            len
+        };
+        self.record(trailing + self.side);
+        self.finder_like()
+    }
+}
+
+/// Penalty rules N1 (long runs) and N3 (finder-like patterns) for one row
+/// or column.
+fn line_penalty(cells: impl Iterator<Item = bool>, side: i32) -> i32 {
+    let mut log = RunLog::new(side);
+    let mut penalty = 0;
+    let mut dark = false;
+    let mut len = 0;
+    for cell in cells {
+        if cell == dark {
+            len += 1;
+            penalty += match len {
+                5 => 3,
+                n if n > 5 => 1,
+                _ => 0,
+            };
+            continue;
+        }
+        log.record(len);
+        if !dark {
+            penalty += 40 * log.finder_like();
+        }
+        dark = cell;
+        len = 1;
+    }
+    penalty + 40 * log.finish(dark, len)
+}
+
+/// The module matrix while it is being drawn.
+struct Symbol {
+    side: i32,
+    dark: [bool; CELLS],
+    /// Modules that belong to function patterns and take no data or mask.
+    fixed: [bool; CELLS],
+}
+
+impl Symbol {
+    /// Draws everything that does not depend on the payload or the mask.
+    fn blank(layout: &Layout) -> Symbol {
+        let mut symbol = Symbol {
+            side: layout.side() as i32,
+            dark: [false; CELLS],
+            fixed: [false; CELLS],
+        };
+        symbol.draw_timing();
+        symbol.draw_finders();
+        symbol.draw_alignment(layout.version);
+        symbol.stamp_format(layout.level, 0);
+        symbol.draw_version(layout.version);
+        symbol
+    }
+
+    fn index(&self, x: i32, y: i32) -> usize {
+        (y * self.side + x) as usize
+    }
+
+    fn fix(&mut self, x: i32, y: i32, dark: bool) {
+        let at = self.index(x, y);
+        self.dark[at] = dark;
+        self.fixed[at] = true;
+    }
+
+    fn draw_timing(&mut self) {
+        for i in 0..self.side {
+            self.fix(6, i, i % 2 == 0);
+            self.fix(i, 6, i % 2 == 0);
+        }
+    }
+
+    /// Three finder patterns, each with its light separator ring.
+    fn draw_finders(&mut self) {
+        let far = self.side - 4;
+        for (cx, cy) in [(3, 3), (far, 3), (3, far)] {
+            for dy in -4..=4i32 {
+                for dx in -4..=4i32 {
+                    let (x, y) = (cx + dx, cy + dy);
+                    if (0..self.side).contains(&x) && (0..self.side).contains(&y) {
+                        let ring = dx.abs().max(dy.abs());
+                        self.fix(x, y, ring != 2 && ring != 4);
+                    }
+                }
             }
         }
     }
 
-    // N4: dark/light balance
-    let total = size * size;
-    let diff = (dark * 20 - total * 10).abs();
-    let k = (diff + total - 1) / total - 1;
-    score += k * 10;
-    score
+    /// Alignment patterns on the centre grid, except where a finder sits.
+    fn draw_alignment(&mut self, version: usize) {
+        if version < 2 {
+            return;
+        }
+        let (first, last) = (6, self.side - 7);
+        let centres: &[i32] = if version < 7 {
+            &[first, last]
+        } else {
+            &[first, (self.side - 13) / 2 + 6, last]
+        };
+        for &cx in centres {
+            for &cy in centres {
+                let on_finder = (cx == first && cy == first)
+                    || (cx == first && cy == last)
+                    || (cx == last && cy == first);
+                if on_finder {
+                    continue;
+                }
+                for dy in -2..=2i32 {
+                    for dx in -2..=2i32 {
+                        self.fix(cx + dx, cy + dy, dx.abs().max(dy.abs()) != 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes both copies of the BCH-protected format information.
+    fn stamp_format(&mut self, level: Level, pattern: u32) {
+        let word = (level.indicator() << 3) | pattern;
+        let check = (0..10).fold(word, |rem, _| (rem << 1) ^ ((rem >> 9) * 0x537));
+        let bits = ((word << 10) | check) ^ 0x5412;
+        for i in 0..15 {
+            let dark = (bits >> i) & 1 != 0;
+            for (x, y) in format_cells(i, self.side) {
+                self.fix(x, y, dark);
+            }
+        }
+        self.fix(8, self.side - 8, true);
+    }
+
+    /// Version information blocks, present from version 7 upward.
+    fn draw_version(&mut self, version: usize) {
+        if version < 7 {
+            return;
+        }
+        let version = version as u32;
+        let check = (0..12).fold(version, |rem, _| (rem << 1) ^ ((rem >> 11) * 0x1F25));
+        let bits = (version << 12) | check;
+        for i in 0..18 {
+            let dark = (bits >> i) & 1 != 0;
+            let (long, short) = (self.side - 11 + i % 3, i / 3);
+            self.fix(long, short, dark);
+            self.fix(short, long, dark);
+        }
+    }
+
+    /// Lays the codeword bits along the two-column zigzag, skipping fixed
+    /// modules; positions past the last codeword stay light.
+    fn place_codewords(&mut self, codewords: &[u8]) {
+        let mut cursor = 0usize;
+        for lane in (1..self.side).rev().step_by(2) {
+            // The vertical timing column is not part of any lane.
+            let right = if lane <= 6 { lane - 1 } else { lane };
+            let upward = (right + 1) & 2 == 0;
+            for step in 0..self.side {
+                let y = if upward { self.side - 1 - step } else { step };
+                for x in [right, right - 1] {
+                    let at = self.index(x, y);
+                    if self.fixed[at] {
+                        continue;
+                    }
+                    self.dark[at] = codewords
+                        .get(cursor / 8)
+                        .is_some_and(|byte| (byte >> (7 - cursor % 8)) & 1 != 0);
+                    cursor += 1;
+                }
+            }
+        }
+    }
+
+    /// XORs a mask pattern over the data modules; applying it twice undoes it.
+    fn flip_pattern(&mut self, pattern: u32) {
+        for y in 0..self.side {
+            for x in 0..self.side {
+                let at = self.index(x, y);
+                if !self.fixed[at] && pattern_hits(pattern, x, y) {
+                    self.dark[at] = !self.dark[at];
+                }
+            }
+        }
+    }
+
+    /// Total of the four ISO/IEC 18004 penalty rules.
+    fn penalty(&self) -> i32 {
+        let side = self.side;
+        let cell = |x: i32, y: i32| self.dark[self.index(x, y)];
+
+        let mut penalty = 0;
+        for a in 0..side {
+            penalty += line_penalty((0..side).map(|b| cell(b, a)), side);
+        }
+        for a in 0..side {
+            penalty += line_penalty((0..side).map(|b| cell(a, b)), side);
+        }
+
+        // N2: 2x2 blocks of one colour.
+        for y in 0..side - 1 {
+            for x in 0..side - 1 {
+                let colour = cell(x, y);
+                if colour == cell(x + 1, y)
+                    && colour == cell(x, y + 1)
+                    && colour == cell(x + 1, y + 1)
+                {
+                    penalty += 3;
+                }
+            }
+        }
+
+        // N4: distance of the dark share from one half, in 5% steps.
+        let area = side * side;
+        let dark = self.modules().filter(|&dark| dark).count() as i32;
+        let imbalance = (dark * 20 - area * 10).abs();
+        penalty + ((imbalance + area - 1) / area - 1) * 10
+    }
+
+    /// Applies the mask pattern with the lowest penalty; the first one wins a tie.
+    fn apply_best_pattern(&mut self, level: Level) {
+        let mut best = (i32::MAX, 0);
+        for pattern in 0..8 {
+            self.flip_pattern(pattern);
+            self.stamp_format(level, pattern);
+            best = best.min((self.penalty(), pattern));
+            self.flip_pattern(pattern);
+        }
+        self.flip_pattern(best.1);
+        self.stamp_format(level, best.1);
+    }
+
+    /// Modules in row-major order.
+    fn modules(&self) -> impl Iterator<Item = bool> + '_ {
+        self.dark[..(self.side * self.side) as usize]
+            .iter()
+            .copied()
+    }
+
+    fn pack(&self, out: &mut [u8; BUF_LEN]) {
+        out.fill(0);
+        out[0] = self.side as u8;
+        for (n, _) in self.modules().enumerate().filter(|&(_, dark)| dark) {
+            out[1 + n / 8] |= 1 << (n % 8);
+        }
+    }
 }
 
 /// Encodes `data` into `out`; returns false (with `out[0] = 0`) if it exceeds 271 bytes.
 pub fn encode(data: &[u8], out: &mut [u8; BUF_LEN]) -> bool {
     out[0] = 0;
-    let len = data.len();
-    if len > MAX_DATA_LEN {
+    if data.len() > MAX_DATA_LEN {
         return false;
     }
-
-    // Smallest version 1..10 at ECC-L.
-    let mut ver: i32 = 0;
-    for v in 1..=VERSION_MAX as i32 {
-        let vi = (v - 1) as usize;
-        let raw = raw_codewords(v);
-        let data_cap = raw - ECC_PER_BLOCK[0][vi] as i32 * NUM_BLOCKS[0][vi] as i32;
-        let header_bits = 4 + if v <= 9 { 8 } else { 16 };
-        let needed_bytes = (header_bits + len * 8).div_ceil(8);
-        if needed_bytes <= data_cap as usize {
-            ver = v;
-            break;
-        }
-    }
-    if ver == 0 {
+    let Some(layout) = Layout::pick(data.len()) else {
         return false;
-    }
-    let vi = (ver - 1) as usize;
-
-    // Boost the ECC level within the same version while the payload still fits.
-    let raw_cw = raw_codewords(ver);
-    let hdr_bits = 4 + if ver <= 9 { 8 } else { 16 };
-    let need_bytes = (hdr_bits + len * 8).div_ceil(8);
-    let mut ecl = 0;
-    for e in 1..NUM_ECL {
-        let cap = raw_cw - ECC_PER_BLOCK[e][vi] as i32 * NUM_BLOCKS[e][vi] as i32;
-        if need_bytes <= cap as usize {
-            ecl = e;
-        }
-    }
-
-    let ecc_len = ECC_PER_BLOCK[ecl][vi] as usize;
-    let n_blocks = NUM_BLOCKS[ecl][vi] as i32;
-    let ecl_fmt = ECL_FORMAT_BITS[ecl];
-    let data_cap = raw_cw - ecc_len as i32 * n_blocks;
-
-    // Data bit stream.
-    let mut bb = [0u8; 346];
-    let mut bit_pos: i32 = 0;
-    let mut append_bits = |val: u32, nbits: i32, bb: &mut [u8; 346]| {
-        for b in (0..nbits).rev() {
-            if (val >> b) & 1 != 0 {
-                bb[(bit_pos >> 3) as usize] |= 1u8 << (7 - (bit_pos & 7));
-            }
-            bit_pos += 1;
-        }
     };
-    append_bits(0x4, 4, &mut bb); // Byte mode
-    append_bits(len as u32, if ver <= 9 { 8 } else { 16 }, &mut bb);
-    for &d in data {
-        append_bits(d as u32, 8, &mut bb);
-    }
+    let codewords = layout.codewords_for(data);
 
-    // Terminator (up to 4 zero bits) and pad to a byte boundary.
-    let cap_bits = data_cap * 8;
-    let term = (cap_bits - bit_pos).min(4);
-    bit_pos += term;
-    bit_pos = (bit_pos + 7) & !7;
-
-    // Pad bytes 0xEC, 0x11.
-    let mut pad: u8 = 0xEC;
-    for idx in (bit_pos >> 3)..data_cap {
-        bb[idx as usize] = pad;
-        pad ^= 0xEC ^ 0x11;
-    }
-
-    // Reed-Solomon ECC and block interleaving.
-    let mut gen = [0u8; 30];
-    let mut ecc = [0u8; 30];
-    let mut all_cw = [0u8; 346];
-    rs_divisor(ecc_len, &mut gen);
-
-    let num_short = n_blocks - (raw_cw % n_blocks);
-    let short_block_len = raw_cw / n_blocks;
-    let short_data_len = short_block_len - ecc_len as i32;
-    let mut data_off: i32 = 0;
-
-    for b in 0..n_blocks {
-        let b_data_len = short_data_len + if b >= num_short { 1 } else { 0 };
-        let start = data_off as usize;
-        rs_remainder(
-            &bb[start..start + b_data_len as usize],
-            &gen,
-            ecc_len,
-            &mut ecc,
-        );
-        for i in 0..b_data_len {
-            let dst = if i < short_data_len {
-                i * n_blocks + b
-            } else {
-                short_data_len * n_blocks + (b - num_short)
-            };
-            all_cw[dst as usize] = bb[(data_off + i) as usize];
-        }
-        for (i, &e) in ecc[..ecc_len].iter().enumerate() {
-            all_cw[(data_cap + i as i32 * n_blocks + b) as usize] = e;
-        }
-        data_off += b_data_len;
-    }
-
-    // Function patterns.
-    let size = ver * 4 + 17;
-    let mut g = Grid {
-        size,
-        grid: [0u8; MAX_SIZE * MAX_SIZE],
-        is_func: [0u8; MAX_SIZE * MAX_SIZE],
-    };
-
-    // Timing patterns.
-    for i in 0..size {
-        g.set_func(6, i, (i & 1) == 0);
-        g.set_func(i, 6, (i & 1) == 0);
-    }
-
-    // Three finder patterns with separators.
-    let fx = [3, size - 4, 3];
-    let fy = [3, 3, size - 4];
-    for f in 0..3 {
-        for dy in -4..=4i32 {
-            for dx in -4..=4i32 {
-                let x = fx[f] + dx;
-                let y = fy[f] + dy;
-                if x >= 0 && x < size && y >= 0 && y < size {
-                    let d = dx.abs().max(dy.abs());
-                    g.set_func(x, y, d != 2 && d != 4);
-                }
-            }
-        }
-    }
-
-    // Alignment patterns (versions 2..10).
-    if ver >= 2 {
-        let mut pos = [0i32; 3];
-        let n_pos: usize = if ver < 7 {
-            pos[0] = 6;
-            pos[1] = size - 7;
-            2
-        } else {
-            pos[0] = 6;
-            pos[1] = (size - 13) / 2 + 6;
-            pos[2] = size - 7;
-            3
-        };
-        for i in 0..n_pos {
-            for j in 0..n_pos {
-                if (i == 0 && j == 0) || (i == 0 && j == n_pos - 1) || (i == n_pos - 1 && j == 0) {
-                    continue;
-                }
-                for dy in -2..=2i32 {
-                    for dx in -2..=2i32 {
-                        let d = dx.abs().max(dy.abs());
-                        g.set_func(pos[i] + dx, pos[j] + dy, d != 1);
-                    }
-                }
-            }
-        }
-    }
-
-    // Reserve format bits (dummy mask 0).
-    g.draw_format(ecl_fmt, 0);
-
-    // Version information (versions 7..10).
-    if ver >= 7 {
-        let mut rem = ver;
-        for _ in 0..12 {
-            rem = (rem << 1) ^ ((rem >> 11) * 0x1F25);
-        }
-        let bits = (ver << 12) | rem;
-        for i in 0..18 {
-            let bit = ((bits >> i) & 1) != 0;
-            let a = size - 11 + (i % 3);
-            let b = i / 3;
-            g.set_func(a, b, bit);
-            g.set_func(b, a, bit);
-        }
-    }
-
-    // Codewords in zigzag order.
-    let mut cw_bit: i32 = 0;
-    let total_bits = raw_cw * 8;
-    let mut right = size - 1;
-    while right >= 1 {
-        if right == 6 {
-            right = 5;
-        }
-        for vert in 0..size {
-            let y = if ((right + 1) & 2) == 0 {
-                size - 1 - vert
-            } else {
-                vert
-            };
-            for j in 0..2 {
-                let x = right - j;
-                let idx = (y * size + x) as usize;
-                if g.is_func[idx] == 0 {
-                    let mut bit = false;
-                    if cw_bit < total_bits {
-                        bit = ((all_cw[(cw_bit >> 3) as usize] >> (7 - (cw_bit & 7))) & 1) != 0;
-                    }
-                    g.grid[idx] = bit as u8;
-                    cw_bit += 1;
-                }
-            }
-        }
-        right -= 2;
-    }
-
-    // Evaluate all 8 masks and keep the lowest penalty.
-    let mut best_mask = 0;
-    let mut best_penalty = i32::MAX;
-    for m in 0..8 {
-        g.toggle_mask(m);
-        g.draw_format(ecl_fmt, m);
-        let pen = penalty_score(&g.grid, size);
-        if pen < best_penalty {
-            best_penalty = pen;
-            best_mask = m;
-        }
-        g.toggle_mask(m);
-    }
-
-    g.toggle_mask(best_mask);
-    g.draw_format(ecl_fmt, best_mask);
-
-    // Pack: out[0] = size, then one bit per module.
-    out.fill(0);
-    out[0] = size as u8;
-    for k in 0..(size * size) as usize {
-        if g.grid[k] != 0 {
-            out[1 + (k >> 3)] |= 1u8 << (k & 7);
-        }
-    }
+    let mut symbol = Symbol::blank(&layout);
+    symbol.place_codewords(&codewords[..layout.codewords]);
+    symbol.apply_best_pattern(layout.level);
+    symbol.pack(out);
     true
 }
 
 /// Returns the side length in modules (21..=57), or 0 if the buffer holds no code.
 pub fn get_size(buf: &[u8; BUF_LEN]) -> i32 {
-    let size = buf[0] as i32;
-    if (21..=MAX_SIZE as i32).contains(&size) {
-        size
+    let side = i32::from(buf[0]);
+    if (21..=MAX_SIDE as i32).contains(&side) {
+        side
     } else {
         0
     }
@@ -494,10 +615,57 @@ pub fn get_size(buf: &[u8; BUF_LEN]) -> i32 {
 
 /// Returns true if module (x, y) is dark; false if light or out of bounds.
 pub fn get_module(buf: &[u8; BUF_LEN], x: i32, y: i32) -> bool {
-    let size = get_size(buf);
-    if size == 0 || x < 0 || y < 0 || x >= size || y >= size {
+    let side = get_size(buf);
+    if !(0..side).contains(&x) || !(0..side).contains(&y) {
         return false;
     }
-    let k = (y * size + x) as usize;
-    ((buf[1 + (k >> 3)] >> (k & 7)) & 1) != 0
+    let n = (y * side + x) as usize;
+    (buf[1 + n / 8] >> (n % 8)) & 1 != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_prefers_small_versions_then_strong_levels() {
+        let tiny = Layout::pick(1).unwrap();
+        assert_eq!(tiny.version, 1);
+        assert!(matches!(tiny.level, Level::H));
+        // 17 bytes fill version 1 at level L exactly.
+        let full = Layout::pick(17).unwrap();
+        assert_eq!(full.version, 1);
+        assert!(matches!(full.level, Level::L));
+        assert_eq!(Layout::pick(18).unwrap().version, 2);
+        let largest = Layout::pick(MAX_DATA_LEN).unwrap();
+        assert_eq!(largest.version, VERSION_MAX);
+        assert!(matches!(largest.level, Level::L));
+    }
+
+    #[test]
+    fn codeword_totals_match_the_standard() {
+        let totals: Vec<usize> = (1..=VERSION_MAX).map(codeword_total).collect();
+        assert_eq!(totals, [26, 44, 70, 100, 134, 172, 196, 242, 292, 346]);
+    }
+
+    #[test]
+    fn bit_stream_pads_with_alternating_fillers() {
+        let mut stream = BitStream::new();
+        stream.push(0b101, 3);
+        stream.close(4);
+        assert_eq!(stream.bytes[..4], [0b1010_0000, 0xEC, 0x11, 0xEC]);
+    }
+
+    #[test]
+    fn mask_patterns_are_involutions() {
+        let layout = Layout::pick(40).unwrap();
+        let mut symbol = Symbol::blank(&layout);
+        symbol.place_codewords(&layout.codewords_for(&[0x5A; 40])[..layout.codewords]);
+        let before = symbol.dark;
+        for pattern in 0..8 {
+            symbol.flip_pattern(pattern);
+            symbol.flip_pattern(pattern);
+        }
+        assert!(symbol.dark == before);
+    }
 }

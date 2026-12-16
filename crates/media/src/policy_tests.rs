@@ -1,0 +1,199 @@
+use super::*;
+
+#[test]
+fn pacer_drop_matches_c_tests() {
+    assert!(!bitrate_dropped(0, 0));
+    assert!(!bitrate_dropped(100_000_000, 95_000_001));
+    assert!(bitrate_dropped(100_000_000, 95_000_000));
+}
+
+#[test]
+fn bitrate_rules() {
+    assert_eq!(
+        effective_bitrate_bps(1_000_000, true, true, false, 0, 0),
+        1_000_000
+    );
+    assert_eq!(
+        effective_bitrate_bps(4_000_000, false, false, false, 0, 0),
+        3_200_000
+    );
+    assert_eq!(
+        effective_bitrate_bps(1_000_000, false, true, false, 3840 * 2160, 25_000_000),
+        5_000_000
+    );
+    assert_eq!(
+        effective_bitrate_bps(1_000_000, false, true, false, 2560 * 1440, 25_000_000),
+        3_500_000
+    );
+    assert_eq!(
+        effective_bitrate_bps(1_000_000, false, true, false, 1920 * 1080, 2_000_000),
+        2_000_000
+    );
+    assert_eq!(
+        effective_bitrate_bps(1_000_000, false, true, true, 0, 0),
+        1_000_000
+    );
+    assert_eq!(data_rate_limit_bytes(300_000, false), 30_000);
+    assert_eq!(data_rate_limit_bytes(4_000_000, false), 375_000);
+    assert_eq!(data_rate_limit_bytes(4_000_000, true), 500_000);
+    assert_eq!(clamp_target_bitrate(10, 25_000_000), 300_000);
+    assert_eq!(clamp_target_bitrate(30_000_000, 25_000_000), 25_000_000);
+    assert_eq!(bitrate_cap_bps(None), 25_000_000);
+    assert_eq!(bitrate_cap_bps(Some(0)), 1_000_000);
+    assert_eq!(bitrate_cap_bps(Some(80)), 50_000_000);
+}
+
+#[test]
+fn cadence_rules() {
+    assert_eq!(polish_fps(1_000_000, true), Some(4));
+    assert_eq!(polish_fps(2_000_000, true), Some(5));
+    assert_eq!(polish_fps(5_000_000, true), Some(6));
+    assert_eq!(polish_fps(6_000_000, true), None);
+    assert_eq!(polish_fps(1_000_000, false), Some(3));
+    assert_eq!(polish_fps(1_500_000, false), Some(5));
+    assert_eq!(polish_fps(3_000_000, false), Some(6));
+    assert_eq!(polish_fps(4_000_000, false), None);
+    assert_eq!(
+        expected_frame_rate(true, false, true, false, 60, 1_000_000, false),
+        (3, true)
+    );
+    assert_eq!(
+        expected_frame_rate(true, false, true, false, 60, 9_000_000, false),
+        (60, true)
+    );
+    assert_eq!(
+        expected_frame_rate(false, true, false, false, 60, 1_000_000, false),
+        (6, true)
+    );
+    assert_eq!(
+        expected_frame_rate(false, true, false, true, 60, 3_000_000, false),
+        (12, true)
+    );
+    assert_eq!(
+        expected_frame_rate(false, true, false, false, 60, 3_000_000, false),
+        (60, false)
+    );
+    assert_eq!(
+        expected_frame_rate(false, false, true, false, 30, 100, true),
+        (30, false)
+    );
+    assert_eq!(clamped_frame_duration_ns(0, 5, 60, false), 16_666_666);
+    assert_eq!(
+        clamped_frame_duration_ns(1_000, 1_000_000_000, 60, false),
+        33_333_332
+    );
+    assert_eq!(
+        clamped_frame_duration_ns(1_000, 1_000_000_000, 60, true),
+        250_000_000
+    );
+    assert_eq!(
+        clamped_frame_duration_ns(1_000, 2_000_000, 60, true),
+        16_666_666
+    );
+    assert_eq!(
+        clamped_frame_duration_ns(5_000, 1_000, 0, false),
+        1_000_000_000
+    );
+}
+
+#[test]
+fn refcon_and_timestamps() {
+    let packed = pack_source_refcon(123_456, true);
+    assert_eq!(unpack_source_refcon(packed), (true, 123_456));
+    assert_eq!(
+        unpack_source_refcon(pack_source_refcon(7, false)),
+        (false, 7)
+    );
+    assert_eq!(encode_cost_ns(10, 15), 5_000);
+    assert_eq!(encode_cost_ns(0, 15), 0);
+    assert_eq!(encode_cost_ns(20, 15), 0);
+    assert_eq!(rtp_timestamp_90khz_from_ns(1_000_000_000), 90_000);
+    assert_eq!(
+        rtp_timestamp_90khz_from_ns(100_000_000_000_000),
+        9_000_000_000u64 as u32
+    );
+}
+
+#[test]
+fn hevc_parameter_sets() {
+    let vps = [0x40u8, 0x01, 0xAA];
+    let sps = [0x42u8, 0x01, 0xBB];
+    let sps2 = [0x42u8, 0x01, 0xCC];
+    let pps = [0x44u8, 0x01];
+    let sei = [0x4Eu8, 0x01];
+    let short = [0x40u8];
+    let sets: Vec<&[u8]> = vec![&short, &sei, &sps, &vps, &sps2, &pps];
+    let (v, s, p) = select_hevc_parameter_sets(&sets);
+    assert_eq!(v, Some(&vps[..]));
+    assert_eq!(s, Some(&sps[..]));
+    assert_eq!(p, Some(&pps[..]));
+    assert_eq!(hevc_nal_type(0x26), 19);
+}
+
+#[test]
+fn avcc_units() {
+    let data = [0, 0, 0, 2, 0x65, 0x88, 0, 0, 0, 1, 0x41];
+    assert_eq!(
+        avcc_nal_units(&data),
+        Some(vec![&data[4..6], &data[10..11]])
+    );
+    assert_eq!(avcc_nal_units(&data[..9]), None);
+    assert_eq!(avcc_nal_units(&[]), Some(vec![]));
+}
+
+#[test]
+fn data_channel_classes() {
+    assert_eq!(
+        classify_data_channel_message(&[0x01, 0x00]),
+        DataChannelMessage::Control
+    );
+    assert_eq!(
+        classify_data_channel_message(&[0x06]),
+        DataChannelMessage::Control
+    );
+    assert_eq!(
+        classify_data_channel_message(b"video-ready"),
+        DataChannelMessage::PictureReady
+    );
+    assert_eq!(
+        classify_data_channel_message(b"request-keyframe"),
+        DataChannelMessage::RequestKeyframe
+    );
+    assert_eq!(
+        classify_data_channel_message(b"{\"a\":1}"),
+        DataChannelMessage::Control
+    );
+    assert_eq!(
+        classify_data_channel_message(b""),
+        DataChannelMessage::Control
+    );
+    assert_eq!(
+        cursor_shape_message("ew-resize"),
+        "{\"type\":\"cursor-shape\",\"cursor\":\"ew-resize\"}"
+    );
+}
+
+#[test]
+fn display_flags() {
+    assert!(!display_change_needs_restart(
+        DISPLAY_BEGIN_CONFIGURATION | (1 << 4)
+    ));
+    assert!(display_change_needs_restart(1 << 5));
+    assert!(!display_change_needs_restart(1 << 3));
+    assert!(display_change_needs_restart((1 << 11) | (1 << 3)));
+}
+
+#[test]
+fn capture_timing() {
+    assert_eq!(active_frame_interval_ms(60, 0), 17);
+    assert_eq!(active_frame_interval_ms(0, 0), 1000);
+    assert_eq!(active_frame_interval_ms(60, 40), 40);
+    assert_eq!(post_stop_quiet_delay_ms(17, true), 46);
+    assert_eq!(post_stop_quiet_delay_ms(5, true), 30);
+    assert_eq!(post_stop_quiet_delay_ms(17, false), 30);
+    assert_eq!(settle_delay_ms(0, 46), 46);
+    assert_eq!(settle_delay_ms(0, 10), 28);
+    assert_eq!(settle_delay_ms(8, 99), 120);
+    assert_eq!(submission_timestamp_ns(10_000_000, 5), 11_000_000);
+    assert_eq!(submission_timestamp_ns(0, 50_000_000), 50_000_000);
+}

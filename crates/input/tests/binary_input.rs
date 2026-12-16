@@ -76,14 +76,14 @@ fn make_button_frame(down: bool, mods: u8, button: u8, x: u16, y: u16, seq: u32)
 #[allow(clippy::too_many_arguments)]
 fn make_wheel_frame(
     mods: u8,
-    is_pixel: bool,
-    has_coords: bool,
+    pixel_units: bool,
+    has_position: bool,
     x: u16,
     y: u16,
     dx: f32,
     dy: f32,
 ) -> Vec<u8> {
-    let flags = u8::from(is_pixel) | (u8::from(has_coords) << 1);
+    let flags = u8::from(pixel_units) | (u8::from(has_position) << 1);
     let mut data = vec![0x04, mods, flags];
     data.extend_from_slice(&x.to_le_bytes());
     data.extend_from_slice(&y.to_le_bytes());
@@ -92,11 +92,11 @@ fn make_wheel_frame(
     data
 }
 
-fn make_key_frame(down: bool, mods: u8, is_repeat: bool, code: &str) -> Vec<u8> {
+fn make_key_frame(down: bool, mods: u8, auto_repeat: bool, code: &str) -> Vec<u8> {
     let mut data = vec![
         if down { 0x05 } else { 0x06 },
         mods,
-        u8::from(is_repeat),
+        u8::from(auto_repeat),
         code.len() as u8,
     ];
     data.extend_from_slice(code.as_bytes());
@@ -118,8 +118,8 @@ fn parse_json(text: &str) -> JsonInputMessage {
 fn decode_mouse_move() {
     let bytes = [0x01, 0x05, 0x00, 0x80, 0xFF, 0xFF, 0x04, 0x03, 0x02, 0x01];
     assert_eq!(
-        BinaryInputFrame::decode(&bytes),
-        Some(BinaryInputFrame::MouseMove {
+        PackedInput::decode(&bytes),
+        Some(PackedInput::MouseMove {
             modifiers: 0x05,
             x: 32768,
             y: 65535,
@@ -134,8 +134,8 @@ fn decode_mouse_down_and_up() {
         0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0x40, 0x2A, 0x00, 0x00, 0x00,
     ];
     assert_eq!(
-        BinaryInputFrame::decode(&down),
-        Some(BinaryInputFrame::MouseButton {
+        PackedInput::decode(&down),
+        Some(PackedInput::MouseButton {
             down: true,
             modifiers: 0x08,
             button: 2,
@@ -148,8 +148,8 @@ fn decode_mouse_down_and_up() {
         0x03, 0x00, 0x00, 0x34, 0x12, 0x78, 0x56, 0x2B, 0x00, 0x00, 0x00,
     ];
     assert_eq!(
-        BinaryInputFrame::decode(&up),
-        Some(BinaryInputFrame::MouseButton {
+        PackedInput::decode(&up),
+        Some(PackedInput::MouseButton {
             down: false,
             modifiers: 0x00,
             button: 0,
@@ -165,11 +165,11 @@ fn decode_wheel_fractional_and_flags() {
     let pixel = make_wheel_frame(0x02, true, true, 0x8000, 0x4000, -12.5, 3.25);
     assert_eq!(pixel.len(), 15);
     assert_eq!(
-        BinaryInputFrame::decode(&pixel),
-        Some(BinaryInputFrame::Wheel {
+        PackedInput::decode(&pixel),
+        Some(PackedInput::Wheel {
             modifiers: 0x02,
-            is_pixel: true,
-            has_coords: true,
+            pixel_units: true,
+            has_position: true,
             x: 0x8000,
             y: 0x4000,
             dx: -12.5,
@@ -179,11 +179,11 @@ fn decode_wheel_fractional_and_flags() {
     let mut line = pixel.clone();
     line[2] = 0x00;
     assert_eq!(
-        BinaryInputFrame::decode(&line),
-        Some(BinaryInputFrame::Wheel {
+        PackedInput::decode(&line),
+        Some(PackedInput::Wheel {
             modifiers: 0x02,
-            is_pixel: false,
-            has_coords: false,
+            pixel_units: false,
+            has_position: false,
             x: 0x8000,
             y: 0x4000,
             dx: -12.5,
@@ -195,11 +195,11 @@ fn decode_wheel_fractional_and_flags() {
 #[test]
 fn decode_wheel_rejects_non_finite_floats() {
     assert_eq!(
-        BinaryInputFrame::decode(&make_wheel_frame(0, true, true, 0, 0, f32::NAN, 0.0)),
+        PackedInput::decode(&make_wheel_frame(0, true, true, 0, 0, f32::NAN, 0.0)),
         None
     );
     assert_eq!(
-        BinaryInputFrame::decode(&make_wheel_frame(0, true, true, 0, 0, 0.0, f32::INFINITY)),
+        PackedInput::decode(&make_wheel_frame(0, true, true, 0, 0, 0.0, f32::INFINITY)),
         None
     );
 }
@@ -209,22 +209,22 @@ fn decode_key_down_and_up() {
     let mut down = vec![0x05, 0x09, 0x01, 4];
     down.extend_from_slice(b"KeyA");
     assert_eq!(
-        BinaryInputFrame::decode(&down),
-        Some(BinaryInputFrame::Key {
+        PackedInput::decode(&down),
+        Some(PackedInput::Key {
             down: true,
             modifiers: 0x09,
-            is_repeat: true,
+            auto_repeat: true,
             code: "KeyA".into()
         })
     );
     let mut up = vec![0x06, 0x00, 0x00, 9];
     up.extend_from_slice(b"ShiftLeft");
     assert_eq!(
-        BinaryInputFrame::decode(&up),
-        Some(BinaryInputFrame::Key {
+        PackedInput::decode(&up),
+        Some(PackedInput::Key {
             down: false,
             modifiers: 0x00,
-            is_repeat: false,
+            auto_repeat: false,
             code: "ShiftLeft".into()
         })
     );
@@ -253,24 +253,24 @@ fn decode_rejects_invalid_and_json_payloads() {
         &[0x03; 10],
     ];
     for bytes in rejected {
-        assert_eq!(BinaryInputFrame::decode(bytes), None, "{bytes:?}");
+        assert_eq!(PackedInput::decode(bytes), None, "{bytes:?}");
     }
 }
 
 #[test]
 fn stale_move_rejected_while_button_held() {
     let (mut s, log) = session(0.0, 0.0, 1001.0, 1001.0);
-    s.handle_direct(&make_button_frame(true, 0, 0, 0x8000, 0x8000, 11));
+    s.apply_locally(&make_button_frame(true, 0, 0, 0x8000, 0x8000, 11));
     assert_eq!(posted(&log).len(), 1);
     assert_eq!(posted(&log)[0].ty, CGEventType::LeftMouseDown);
 
-    s.handle_direct(&make_move_frame(0, 0x1000, 0x1000, 10));
+    s.apply_locally(&make_move_frame(0, 0x1000, 0x1000, 10));
     assert_eq!(posted(&log).len(), 1);
 
-    s.handle_direct(&make_move_frame(0, 0x2000, 0x2000, 11));
+    s.apply_locally(&make_move_frame(0, 0x2000, 0x2000, 11));
     assert_eq!(posted(&log).len(), 1);
 
-    s.handle_direct(&make_move_frame(0, 0xC000, 0xC000, 12));
+    s.apply_locally(&make_move_frame(0, 0xC000, 0xC000, 12));
     let p = posted(&log);
     assert_eq!(p.len(), 2);
     assert_eq!(p[1].ty, CGEventType::LeftMouseDragged);
@@ -281,24 +281,24 @@ fn stale_move_rejected_while_button_held() {
 #[test]
 fn pointer_seq_wraparound() {
     let (mut s, log) = session(0.0, 0.0, 1001.0, 1001.0);
-    s.handle_direct(&make_move_frame(0, 0x1000, 0x1000, 0xFFFF_FFFF));
+    s.apply_locally(&make_move_frame(0, 0x1000, 0x1000, 0xFFFF_FFFF));
     assert_eq!(posted(&log).len(), 1);
-    s.handle_direct(&make_move_frame(0, 0x2000, 0x2000, 1));
+    s.apply_locally(&make_move_frame(0, 0x2000, 0x2000, 1));
     assert_eq!(posted(&log).len(), 2);
-    s.handle_direct(&make_move_frame(0, 0x3000, 0x3000, 0xFFFF_FFFF));
+    s.apply_locally(&make_move_frame(0, 0x3000, 0x3000, 0xFFFF_FFFF));
     assert_eq!(posted(&log).len(), 2);
-    s.handle_direct(&make_button_frame(true, 0, 0, 0x2000, 0x2000, 0xFFFF_FFFE));
+    s.apply_locally(&make_button_frame(true, 0, 0, 0x2000, 0x2000, 0xFFFF_FFFE));
     assert_eq!(posted(&log).len(), 3);
     assert_eq!(posted(&log)[2].ty, CGEventType::LeftMouseDown);
-    s.handle_direct(&make_move_frame(0, 0x4000, 0x4000, 1));
+    s.apply_locally(&make_move_frame(0, 0x4000, 0x4000, 1));
     assert_eq!(posted(&log).len(), 3);
-    s.handle_direct(&make_move_frame(0, 0x5000, 0x5000, 2));
+    s.apply_locally(&make_move_frame(0, 0x5000, 0x5000, 2));
     assert_eq!(posted(&log).len(), 4);
     assert_eq!(posted(&log)[3].ty, CGEventType::LeftMouseDragged);
 
     let (mut s2, log2) = session(0.0, 0.0, 1001.0, 1001.0);
-    s2.handle_direct(&make_button_frame(true, 0, 0, 0x1000, 0x1000, 0xFFFF_FFFF));
-    s2.handle_direct(&make_move_frame(0, 0x2000, 0x2000, 1));
+    s2.apply_locally(&make_button_frame(true, 0, 0, 0x1000, 0x1000, 0xFFFF_FFFF));
+    s2.apply_locally(&make_move_frame(0, 0x2000, 0x2000, 1));
     assert_eq!(posted(&log2).len(), 2);
     assert_eq!(posted(&log2)[1].ty, CGEventType::LeftMouseDragged);
 }
@@ -306,7 +306,7 @@ fn pointer_seq_wraparound() {
 #[test]
 fn binary_wheel_applies_coordinates() {
     let (mut s, log) = session(100.0, 200.0, 1001.0, 501.0);
-    s.handle_direct(&make_wheel_frame(
+    s.apply_locally(&make_wheel_frame(
         0x01, true, true, 0x8000, 0x4000, -12.5, 3.25,
     ));
     let p = posted(&log);
@@ -317,7 +317,7 @@ fn binary_wheel_applies_coordinates() {
     assert_close(p[0].location.x, expected_x, 0.5);
     assert_close(p[0].location.y, expected_y, 0.5);
 
-    s.handle_direct(&make_wheel_frame(0x00, false, false, 0, 0, 0.0, 5.0));
+    s.apply_locally(&make_wheel_frame(0x00, false, false, 0, 0, 0.0, 5.0));
     let p = posted(&log);
     assert_eq!(p.len(), 2);
     assert_eq!(p[1].ty, CGEventType::ScrollWheel);
@@ -338,8 +338,8 @@ fn arrow_key_preserves_native_classification_flags_on_binary_and_json_paths() {
         CGEventFlags::MaskControl | CGEventFlags::MaskNumericPad | CGEventFlags::MaskSecondaryFn;
     for (code, key) in arrows {
         clear(&log);
-        s.handle_direct(&make_key_frame(true, 0x02, false, code));
-        s.handle_direct(&make_key_frame(false, 0x02, false, code));
+        s.apply_locally(&make_key_frame(true, 0x02, false, code));
+        s.apply_locally(&make_key_frame(false, 0x02, false, code));
         let p = posted(&log);
         assert_eq!(p.len(), 2);
         assert_eq!(p[0].ty, CGEventType::KeyDown);
@@ -350,10 +350,10 @@ fn arrow_key_preserves_native_classification_flags_on_binary_and_json_paths() {
         assert_eq!(p[1].flags, ctrl_arrow);
 
         clear(&log);
-        s.handle_direct(
+        s.apply_locally(
             format!(r#"{{"type":"key","action":"down","code":"{code}","modifiers":2}}"#).as_bytes(),
         );
-        s.handle_direct(
+        s.apply_locally(
             format!(r#"{{"type":"key","action":"up","code":"{code}","modifiers":2}}"#).as_bytes(),
         );
         let p = posted(&log);
@@ -367,8 +367,8 @@ fn arrow_key_preserves_native_classification_flags_on_binary_and_json_paths() {
     }
 
     clear(&log);
-    s.handle_direct(&make_key_frame(true, 0x00, false, "ArrowLeft"));
-    s.handle_direct(&make_key_frame(true, 0x03, false, "ArrowRight"));
+    s.apply_locally(&make_key_frame(true, 0x00, false, "ArrowLeft"));
+    s.apply_locally(&make_key_frame(true, 0x03, false, "ArrowRight"));
     let p = posted(&log);
     assert_eq!(p.len(), 2);
     assert_eq!(
@@ -387,13 +387,13 @@ fn arrow_key_preserves_native_classification_flags_on_binary_and_json_paths() {
 #[test]
 fn key_classification_ordinary_modifiers_and_untrusted_bits() {
     let (mut s, log) = session(0.0, 0.0, 1001.0, 1001.0);
-    s.handle_direct(&make_key_frame(true, 0x00, false, "KeyA"));
-    s.handle_direct(&make_key_frame(true, 0x02, false, "KeyA"));
-    s.handle_direct(&make_key_frame(true, 0x00, false, "F11"));
-    s.handle_direct(&make_key_frame(true, 0x00, false, "Numpad0"));
-    s.handle_direct(&make_key_frame(true, 0x00, false, "Insert"));
-    s.handle_direct(&make_key_frame(true, 0xE0, false, "KeyA"));
-    s.handle_direct(br#"{"type":"key","action":"down","code":"KeyA","modifiers":8388608}"#);
+    s.apply_locally(&make_key_frame(true, 0x00, false, "KeyA"));
+    s.apply_locally(&make_key_frame(true, 0x02, false, "KeyA"));
+    s.apply_locally(&make_key_frame(true, 0x00, false, "F11"));
+    s.apply_locally(&make_key_frame(true, 0x00, false, "Numpad0"));
+    s.apply_locally(&make_key_frame(true, 0x00, false, "Insert"));
+    s.apply_locally(&make_key_frame(true, 0xE0, false, "KeyA"));
+    s.apply_locally(br#"{"type":"key","action":"down","code":"KeyA","modifiers":8388608}"#);
     let p = posted(&log);
     assert_eq!(p.len(), 7);
     assert_eq!(p[0].flags, CGEventFlags::empty());
@@ -408,10 +408,10 @@ fn key_classification_ordinary_modifiers_and_untrusted_bits() {
     assert_eq!(p[6].flags, CGEventFlags::empty());
 
     clear(&log);
-    s.handle_direct(&make_key_frame(true, 0x02, false, "ControlLeft"));
-    s.handle_direct(&make_key_frame(false, 0x00, false, "ControlLeft"));
-    s.handle_direct(&make_key_frame(true, 0x00, false, "Fn"));
-    s.handle_direct(&make_key_frame(false, 0x00, false, "Fn"));
+    s.apply_locally(&make_key_frame(true, 0x02, false, "ControlLeft"));
+    s.apply_locally(&make_key_frame(false, 0x00, false, "ControlLeft"));
+    s.apply_locally(&make_key_frame(true, 0x00, false, "Fn"));
+    s.apply_locally(&make_key_frame(false, 0x00, false, "Fn"));
     let p = posted(&log);
     assert_eq!(p.len(), 4);
     assert_eq!(p[0].ty, CGEventType::FlagsChanged);
@@ -428,9 +428,9 @@ fn key_classification_ordinary_modifiers_and_untrusted_bits() {
 /// its JSON text and the binary payload.
 fn parse_dual_envelope(
     frame: &[u8],
-    state: &mut PointerSessionState,
+    state: &mut PointerTrack,
 ) -> (JsonInputMessage, Vec<u8>, Vec<u8>) {
-    let line = build_forward_line("s1", 1, frame, state, system_uptime()).unwrap();
+    let line = relay_line("s1", 1, frame, state, uptime_seconds()).unwrap();
     assert!(line.ends_with('\n'));
     let body = line.trim_end_matches('\n');
     let binary = match parse_request_line(body.as_bytes()).unwrap() {
@@ -464,15 +464,15 @@ fn pointer_fields(
             buttons,
             seq,
             button,
-            click_count,
+            click_run,
             modifiers,
-        } => (x, y, action, buttons, seq, button, click_count, modifiers),
+        } => (x, y, action, buttons, seq, button, click_run, modifiers),
         ref other => panic!("not a pointer message: {other:?}"),
     }
 }
 
-fn frame_json(frame: &[u8], state: &mut PointerSessionState, now: f64) -> Option<String> {
-    binary_frame_to_json(
+fn frame_json(frame: &[u8], state: &mut PointerTrack, now: f64) -> Option<String> {
+    frame_as_json(
         frame,
         state,
         CGRect::new(CGPoint::ZERO, CGSize::new(1920.0, 1080.0)),
@@ -484,7 +484,7 @@ fn frame_json(frame: &[u8], state: &mut PointerSessionState, now: f64) -> Option
 fn binary_frame_to_json_all_opcodes_and_session_round_trip() {
     let (mut json_session, json_log) = session(10.0, 20.0, 1001.0, 501.0);
     let (mut binary_session, binary_log) = session(10.0, 20.0, 1001.0, 501.0);
-    let mut state = PointerSessionState::default();
+    let mut state = PointerTrack::default();
 
     // Coordinate-free wheel before any pointer event resolves the cursor into the bounds.
     let initial_wheel = make_wheel_frame(0x00, false, false, 0, 0, 0.0, 5.0);
@@ -497,8 +497,8 @@ fn binary_frame_to_json_all_opcodes_and_session_round_trip() {
         }
         other => panic!("{other:?}"),
     }
-    json_session.handle_direct(&json_payload);
-    binary_session.handle_direct(&binary);
+    json_session.apply_locally(&json_payload);
+    binary_session.apply_locally(&binary);
     assert_eq!(
         posted(&json_log).last().unwrap().ty,
         CGEventType::ScrollWheel
@@ -523,8 +523,8 @@ fn binary_frame_to_json_all_opcodes_and_session_round_trip() {
     assert_eq!(seq, 101);
     let json_text = String::from_utf8(json_payload.clone()).unwrap();
     assert!(json_text.contains(r#""type":"pointer""#));
-    json_session.handle_direct(&json_payload);
-    binary_session.handle_direct(&binary);
+    json_session.apply_locally(&json_payload);
+    binary_session.apply_locally(&binary);
     let lp = posted(&json_log);
     assert_eq!(lp.len(), 1);
     assert_eq!(lp[0].ty, CGEventType::MouseMoved);
@@ -556,8 +556,8 @@ fn binary_frame_to_json_all_opcodes_and_session_round_trip() {
     let (_, _, action, _, _, button, _, _) = pointer_fields(&obj);
     assert_eq!(action, PointerAction::Down);
     assert_eq!(button, Some(0));
-    json_session.handle_direct(&json_payload);
-    binary_session.handle_direct(&binary);
+    json_session.apply_locally(&json_payload);
+    binary_session.apply_locally(&binary);
     assert_eq!(
         posted(&json_log).last().unwrap().ty,
         CGEventType::LeftMouseDown
@@ -570,8 +570,8 @@ fn binary_frame_to_json_all_opcodes_and_session_round_trip() {
     let (obj, json_payload, binary) =
         parse_dual_envelope(&make_move_frame(0x00, 0x6000, 0xC000, 103), &mut state);
     assert_eq!(pointer_fields(&obj).3, 1);
-    json_session.handle_direct(&json_payload);
-    binary_session.handle_direct(&binary);
+    json_session.apply_locally(&json_payload);
+    binary_session.apply_locally(&binary);
     assert_eq!(
         posted(&json_log).last().unwrap().ty,
         CGEventType::LeftMouseDragged
@@ -585,12 +585,12 @@ fn binary_frame_to_json_all_opcodes_and_session_round_trip() {
         &make_button_frame(false, 0x00, 0, 0x6000, 0xC000, 104),
         &mut state,
     );
-    let (_, _, action, _, _, button, click_count, _) = pointer_fields(&obj);
+    let (_, _, action, _, _, button, click_run, _) = pointer_fields(&obj);
     assert_eq!(action, PointerAction::Up);
     assert_eq!(button, Some(0));
-    assert_eq!(click_count, Some(1));
-    json_session.handle_direct(&json_payload);
-    binary_session.handle_direct(&binary);
+    assert_eq!(click_run, Some(1));
+    json_session.apply_locally(&json_payload);
+    binary_session.apply_locally(&binary);
     assert_eq!(
         posted(&json_log).last().unwrap().ty,
         CGEventType::LeftMouseUp
@@ -601,7 +601,7 @@ fn binary_frame_to_json_all_opcodes_and_session_round_trip() {
     );
 
     // Multi-click: a quick second press at the same point counts 2 on down and up.
-    let mut click_state = PointerSessionState::default();
+    let mut click_state = PointerTrack::default();
     let c1_down = frame_json(
         &make_button_frame(true, 0, 0, 0x5000, 0x5000, 200),
         &mut click_state,
@@ -630,7 +630,7 @@ fn binary_frame_to_json_all_opcodes_and_session_round_trip() {
     .unwrap();
     assert_eq!(pointer_fields(&parse_json(&c2_up)).6, Some(2));
     let (mut click_session, click_log) = session(10.0, 20.0, 1001.0, 501.0);
-    click_session.handle_direct(c2_down.as_bytes());
+    click_session.apply_locally(c2_down.as_bytes());
     assert_eq!(posted(&click_log).last().unwrap().click_state, 2);
 
     // Right (button 2, mask 2) and middle (button 1, mask 4) drags.
@@ -641,7 +641,7 @@ fn binary_frame_to_json_all_opcodes_and_session_round_trip() {
     let (obj, json_payload, _) =
         parse_dual_envelope(&make_move_frame(0, 0x3000, 0x2000, 106), &mut state);
     assert_eq!(pointer_fields(&obj).3, 2);
-    json_session.handle_direct(&json_payload);
+    json_session.apply_locally(&json_payload);
     assert_eq!(
         posted(&json_log).last().unwrap().ty,
         CGEventType::RightMouseDragged
@@ -658,7 +658,7 @@ fn binary_frame_to_json_all_opcodes_and_session_round_trip() {
     let (obj, json_payload, _) =
         parse_dual_envelope(&make_move_frame(0, 0x5000, 0x6000, 109), &mut state);
     assert_eq!(pointer_fields(&obj).3, 4);
-    json_session.handle_direct(&json_payload);
+    json_session.apply_locally(&json_payload);
     assert_eq!(
         posted(&json_log).last().unwrap().ty,
         CGEventType::OtherMouseDragged
@@ -689,8 +689,8 @@ fn binary_frame_to_json_all_opcodes_and_session_round_trip() {
         }
         other => panic!("{other:?}"),
     }
-    json_session.handle_direct(&json_payload);
-    binary_session.handle_direct(&binary);
+    json_session.apply_locally(&json_payload);
+    binary_session.apply_locally(&binary);
     let lp = posted(&json_log);
     assert_eq!(lp.len(), 1);
     assert_eq!(lp[0].ty, CGEventType::ScrollWheel);
@@ -708,8 +708,8 @@ fn binary_frame_to_json_all_opcodes_and_session_round_trip() {
         }
         other => panic!("{other:?}"),
     }
-    json_session.handle_direct(&json_payload);
-    binary_session.handle_direct(&binary);
+    json_session.apply_locally(&json_payload);
+    binary_session.apply_locally(&binary);
     assert_eq!(posted(&json_log).len(), 2);
     assert_eq!(posted(&binary_log).len(), 2);
 
@@ -724,14 +724,14 @@ fn binary_frame_to_json_all_opcodes_and_session_round_trip() {
             code: "KeyA".into(),
             down: true,
             modifiers: 0x09,
-            is_repeat: true
+            auto_repeat: true
         }
     );
     assert!(String::from_utf8(json_payload.clone())
         .unwrap()
         .contains(r#""repeat":true"#));
-    json_session.handle_direct(&json_payload);
-    binary_session.handle_direct(&binary);
+    json_session.apply_locally(&json_payload);
+    binary_session.apply_locally(&binary);
     let lp = posted(&json_log);
     assert_eq!(lp.len(), 1);
     assert_eq!(lp[0].ty, CGEventType::KeyDown);
@@ -756,14 +756,14 @@ fn binary_frame_to_json_all_opcodes_and_session_round_trip() {
             code: "Enter".into(),
             down: false,
             modifiers: 0,
-            is_repeat: false
+            auto_repeat: false
         }
     );
     assert!(String::from_utf8(json_payload.clone())
         .unwrap()
         .contains(r#""repeat":false"#));
-    json_session.handle_direct(&json_payload);
-    binary_session.handle_direct(&binary);
+    json_session.apply_locally(&json_payload);
+    binary_session.apply_locally(&binary);
     let lp = posted(&json_log);
     assert_eq!(lp.len(), 1);
     assert_eq!(lp[0].ty, CGEventType::KeyUp);
@@ -773,12 +773,12 @@ fn binary_frame_to_json_all_opcodes_and_session_round_trip() {
     assert_eq!(bp[0].ty, CGEventType::KeyUp);
 
     // Unknown or invalid frames have no JSON form and travel as payloadB64 only.
-    let mut unused = PointerSessionState::default();
+    let mut unused = PointerTrack::default();
     assert_eq!(frame_json(&[], &mut unused, 0.0), None);
     assert_eq!(frame_json(&[0x07, 0, 0, 0, 0], &mut unused, 0.0), None);
     assert_eq!(frame_json(&[0x01, 0, 0], &mut unused, 0.0), None);
     let unknown = [0x07, 0x01, 0x02];
-    let fallback = build_forward_line("s1", 1, &unknown, &mut unused, 0.0).unwrap();
+    let fallback = relay_line("s1", 1, &unknown, &mut unused, 0.0).unwrap();
     assert_eq!(
         fallback,
         "{\"session\":\"s1\",\"display\":1,\"payloadB64\":\"BwEC\"}\n"
@@ -790,9 +790,9 @@ fn side_mouse_buttons_binary_json_drag_release_and_privileged_mask() {
     let (mut s, log) = session(0.0, 0.0, 1001.0, 1001.0);
     for button in [3u8, 4] {
         clear(&log);
-        s.handle_direct(&make_button_frame(true, 0, button, 0x8000, 0x8000, 0));
-        s.handle_direct(&make_move_frame(0, 0x9000, 0x9000, 0));
-        s.handle_direct(&make_button_frame(false, 0, button, 0x9000, 0x9000, 0));
+        s.apply_locally(&make_button_frame(true, 0, button, 0x8000, 0x8000, 0));
+        s.apply_locally(&make_move_frame(0, 0x9000, 0x9000, 0));
+        s.apply_locally(&make_button_frame(false, 0, button, 0x9000, 0x9000, 0));
         let p = posted(&log);
         assert_eq!(p.len(), 3);
         assert_eq!(p[0].ty, CGEventType::OtherMouseDown);
@@ -805,15 +805,15 @@ fn side_mouse_buttons_binary_json_drag_release_and_privileged_mask() {
 
     for (button, mask) in [(3, 8), (4, 16)] {
         clear(&log);
-        s.handle_direct(
+        s.apply_locally(
             format!(r#"{{"type":"pointer","action":"down","x":0.5,"y":0.5,"button":{button},"buttons":{mask}}}"#)
                 .as_bytes(),
         );
-        s.handle_direct(
+        s.apply_locally(
             format!(r#"{{"type":"pointer","action":"move","x":0.6,"y":0.6,"buttons":{mask}}}"#)
                 .as_bytes(),
         );
-        s.handle_direct(
+        s.apply_locally(
             format!(r#"{{"type":"pointer","action":"up","x":0.6,"y":0.6,"button":{button},"buttons":0}}"#)
                 .as_bytes(),
         );
@@ -828,12 +828,12 @@ fn side_mouse_buttons_binary_json_drag_release_and_privileged_mask() {
     }
 
     clear(&log);
-    s.handle_direct(&make_button_frame(true, 0, 5, 0x8000, 0x8000, 0));
-    s.handle_direct(br#"{"type":"pointer","action":"down","x":0.5,"y":0.5,"button":5}"#);
+    s.apply_locally(&make_button_frame(true, 0, 5, 0x8000, 0x8000, 0));
+    s.apply_locally(br#"{"type":"pointer","action":"down","x":0.5,"y":0.5,"button":5}"#);
     assert!(posted(&log).is_empty());
 
-    s.handle_direct(&make_button_frame(true, 0, 3, 0x8000, 0x8000, 0));
-    s.handle_direct(&make_button_frame(true, 0, 4, 0x8000, 0x8000, 0));
+    s.apply_locally(&make_button_frame(true, 0, 3, 0x8000, 0x8000, 0));
+    s.apply_locally(&make_button_frame(true, 0, 4, 0x8000, 0x8000, 0));
     clear(&log);
     s.release_held();
     let p = posted(&log);
@@ -843,34 +843,34 @@ fn side_mouse_buttons_binary_json_drag_release_and_privileged_mask() {
     assert_eq!(p[1].ty, CGEventType::OtherMouseUp);
     assert_eq!(p[1].button_number, 4);
 
-    let mut state = PointerSessionState::default();
+    let mut state = PointerTrack::default();
     for (button, mask) in [(3u8, 8), (4u8, 16)] {
         let down = frame_json(
             &make_button_frame(true, 0, button, 0x8000, 0x8000, 0),
             &mut state,
-            system_uptime(),
+            uptime_seconds(),
         )
         .unwrap();
         assert_eq!(
             pointer_fields(&parse_json(&down)).5,
             Some(i64::from(button))
         );
-        assert_eq!(state.buttons, mask);
+        assert_eq!(state.down_mask(), mask);
         let mv = frame_json(
             &make_move_frame(0, 0x9000, 0x9000, 0),
             &mut state,
-            system_uptime(),
+            uptime_seconds(),
         )
         .unwrap();
         assert_eq!(pointer_fields(&parse_json(&mv)).3, mask);
         let up = frame_json(
             &make_button_frame(false, 0, button, 0x9000, 0x9000, 0),
             &mut state,
-            system_uptime(),
+            uptime_seconds(),
         )
         .unwrap();
         assert_eq!(pointer_fields(&parse_json(&up)).5, Some(i64::from(button)));
-        assert_eq!(state.buttons, 0);
+        assert_eq!(state.down_mask(), 0);
     }
 }
 
@@ -889,7 +889,7 @@ fn json_messages_decode_as_the_viewer_sends_them() {
             buttons: 1,
             seq: 0,
             button: Some(0),
-            click_count: Some(2),
+            click_run: Some(2),
             modifiers: 8
         }
     );
@@ -914,7 +914,7 @@ fn json_messages_decode_as_the_viewer_sends_them() {
             code: "KeyA".into(),
             down: true,
             modifiers: 0,
-            is_repeat: true
+            auto_repeat: true
         }
     );
     // Integers serve as doubles, and seq must be positive.
@@ -989,43 +989,43 @@ fn data_channel_routing() {
 #[test]
 fn json_pointer_seq_rules() {
     let (mut s, log) = session(0.0, 0.0, 1001.0, 1001.0);
-    s.handle_direct(br#"{"type":"pointer","action":"move","x":0.1,"y":0.1,"seq":5}"#);
-    s.handle_direct(br#"{"type":"pointer","action":"move","x":0.2,"y":0.2,"seq":5}"#);
+    s.apply_locally(br#"{"type":"pointer","action":"move","x":0.1,"y":0.1,"seq":5}"#);
+    s.apply_locally(br#"{"type":"pointer","action":"move","x":0.2,"y":0.2,"seq":5}"#);
     assert_eq!(posted(&log).len(), 1);
     // An older press still runs, without moving the sequence back.
-    s.handle_direct(br#"{"type":"pointer","action":"down","x":0.2,"y":0.2,"seq":3,"button":0}"#);
+    s.apply_locally(br#"{"type":"pointer","action":"down","x":0.2,"y":0.2,"seq":3,"button":0}"#);
     assert_eq!(posted(&log).len(), 2);
     assert_eq!(posted(&log)[1].click_state, 1);
-    s.handle_direct(br#"{"type":"pointer","action":"move","x":0.3,"y":0.3,"seq":4,"buttons":1}"#);
+    s.apply_locally(br#"{"type":"pointer","action":"move","x":0.3,"y":0.3,"seq":4,"buttons":1}"#);
     assert_eq!(posted(&log).len(), 2);
-    s.handle_direct(br#"{"type":"pointer","action":"move","x":0.3,"y":0.3,"seq":6,"buttons":1}"#);
+    s.apply_locally(br#"{"type":"pointer","action":"move","x":0.3,"y":0.3,"seq":6,"buttons":1}"#);
     assert_eq!(posted(&log).len(), 3);
     assert_eq!(posted(&log)[2].ty, CGEventType::LeftMouseDragged);
     // An unknown action is dropped.
-    s.handle_direct(br#"{"type":"pointer","action":"hover","x":0.3,"y":0.3,"button":0}"#);
+    s.apply_locally(br#"{"type":"pointer","action":"hover","x":0.3,"y":0.3,"button":0}"#);
     assert_eq!(posted(&log).len(), 3);
 }
 
 #[test]
 fn empty_bounds_drop_pointer_input() {
     let (mut s, log) = session(0.0, 0.0, 0.0, 0.0);
-    s.handle_direct(&make_move_frame(0, 1, 1, 1));
-    s.handle_direct(&make_button_frame(true, 0, 0, 1, 1, 2));
-    s.handle_direct(&make_wheel_frame(0, true, true, 1, 1, 1.0, 1.0));
-    s.handle_direct(br#"{"type":"wheel","x":0.5,"y":0.5,"dx":1,"dy":1}"#);
+    s.apply_locally(&make_move_frame(0, 1, 1, 1));
+    s.apply_locally(&make_button_frame(true, 0, 0, 1, 1, 2));
+    s.apply_locally(&make_wheel_frame(0, true, true, 1, 1, 1.0, 1.0));
+    s.apply_locally(br#"{"type":"wheel","x":0.5,"y":0.5,"dx":1,"dy":1}"#);
     assert!(posted(&log).is_empty());
     // Keys need no coordinates.
-    s.handle_direct(&make_key_frame(true, 0, false, "KeyB"));
-    s.handle_direct(&make_key_frame(false, 0, false, "KeyB"));
+    s.apply_locally(&make_key_frame(true, 0, false, "KeyB"));
+    s.apply_locally(&make_key_frame(false, 0, false, "KeyB"));
     assert_eq!(posted(&log).len(), 2);
-    s.handle_direct(&make_key_frame(true, 0, false, "NoSuchKey"));
+    s.apply_locally(&make_key_frame(true, 0, false, "NoSuchKey"));
     assert_eq!(posted(&log).len(), 2);
 }
 
 #[test]
 fn json_wheel_and_binary_multi_click() {
     let (mut s, log) = session(0.0, 0.0, 1001.0, 1001.0);
-    s.handle_direct(br#"{"type":"wheel","x":0.5,"y":0.5,"dx":-2.5,"dy":40,"modifiers":4}"#);
+    s.apply_locally(br#"{"type":"wheel","x":0.5,"y":0.5,"dx":-2.5,"dy":40,"modifiers":4}"#);
     let p = posted(&log);
     assert_eq!(p[0].ty, CGEventType::ScrollWheel);
     assert_eq!(p[0].scroll_axis1, -40);
@@ -1034,13 +1034,13 @@ fn json_wheel_and_binary_multi_click() {
 
     clear(&log);
     for _ in 0..4 {
-        s.handle_direct(&make_button_frame(true, 0, 0, 0x8000, 0x8000, 0));
-        s.handle_direct(&make_button_frame(false, 0, 0, 0x8000, 0x8000, 0));
+        s.apply_locally(&make_button_frame(true, 0, 0, 0x8000, 0x8000, 0));
+        s.apply_locally(&make_button_frame(false, 0, 0, 0x8000, 0x8000, 0));
     }
     let counts: Vec<i64> = posted(&log).iter().map(|p| p.click_state).collect();
     assert_eq!(counts, vec![1, 1, 2, 2, 3, 3, 3, 3]);
     clear(&log);
-    s.handle_direct(&make_button_frame(true, 0, 2, 0x8000, 0x8000, 0));
+    s.apply_locally(&make_button_frame(true, 0, 2, 0x8000, 0x8000, 0));
     assert_eq!(posted(&log)[0].click_state, 1);
     assert_eq!(posted(&log)[0].ty, CGEventType::RightMouseDown);
 }

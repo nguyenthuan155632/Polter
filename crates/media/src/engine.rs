@@ -25,12 +25,12 @@ use objc2_foundation::{
     NSActivityOptions, NSNotification, NSObjectProtocol, NSProcessInfo, NSString, NSUUID,
 };
 
-use crate::capture::{CaptureStream, MediaCapture};
-use crate::cursor::current_cursor_shape;
+use crate::capture::{CaptureStream, ScreenFeed};
+use crate::cursor::sample_cursor;
 use crate::error::MediaError;
 use crate::limits::CaptureLimits;
 use crate::policy::{self, DataChannelMessage};
-use crate::trace::FrameTrace;
+use crate::trace::FrameJournal;
 use crate::transport::{
     Callback, MediaTransportBackend, MediaTransportOfferOptions, MediaTransportSession, StatsMap,
     Value,
@@ -48,7 +48,7 @@ pub struct ViewerNode {
     /// Stable node ID.
     pub id: String,
     /// The node's tailnet addresses.
-    pub tailscale_ips: Option<Vec<String>>,
+    pub ips: Option<Vec<String>>,
     /// The app's own node record, handed back to the hooks.
     pub data: Option<Arc<dyn Any + Send + Sync>>,
 }
@@ -66,15 +66,11 @@ pub trait InputSession: Send {
 /// Services of the app the engine relies on.
 pub trait EngineHooks: Send + Sync {
     /// Wakes the display and holds (or releases) the display-sleep assertion.
-    fn set_session_active(&self, active: bool);
+    fn keep_awake(&self, active: bool);
     /// Reserves the control direction with the viewer's host before capture starts.
-    fn check_control_direction(
-        &self,
-        viewer: &ViewerNode,
-        switch_direction: bool,
-    ) -> Result<(), MediaError>;
+    fn ensure_not_viewed_by(&self, viewer: &ViewerNode, take_over: bool) -> Result<(), MediaError>;
     /// Network path (`direct`, relay name, …) to a tailnet node, if known.
-    fn connection_path(&self, viewer_id: &str) -> Option<String>;
+    fn route_to(&self, viewer_id: &str) -> Option<String>;
     /// Creates the input session for a display.
     fn make_input_session(&self, display_id: u32) -> Box<dyn InputSession>;
 }
@@ -114,20 +110,20 @@ pub struct AnswerRequest {
     /// Send audio.
     pub audio: bool,
     /// Host addresses for ICE.
-    pub host_ips: Vec<String>,
+    pub local_ips: Vec<String>,
     /// The tailnet viewer, if any.
     pub viewer: Option<ViewerNode>,
     /// Direct (non-tailnet) connection.
     pub direct: bool,
     /// Take over control from the viewer's host if it controls this one.
-    pub switch_direction: bool,
+    pub take_over: bool,
     /// Write frame traces for this session.
     pub trace: bool,
 }
 
 impl AnswerRequest {
     /// A request with defaults for the optional settings.
-    pub fn new(sdp: String, display_id: u32, fps: i64, host_ips: Vec<String>) -> AnswerRequest {
+    pub fn new(sdp: String, display_id: u32, fps: i64, local_ips: Vec<String>) -> AnswerRequest {
         AnswerRequest {
             sdp,
             display_id,
@@ -139,10 +135,10 @@ impl AnswerRequest {
             hevc_level: None,
             max_capture_size: None,
             audio: false,
-            host_ips,
+            local_ips,
             viewer: None,
             direct: false,
-            switch_direction: false,
+            take_over: false,
             trace: false,
         }
     }
@@ -186,13 +182,13 @@ impl SerialGate {
 }
 
 /// Result of a background prepare, awaitable from any thread.
-struct PrepareTask {
+struct WarmupJob {
     cancel: AtomicBool,
     result: Mutex<Option<Result<(), MediaError>>>,
     done: Condvar,
 }
 
-impl PrepareTask {
+impl WarmupJob {
     fn wait(&self) -> Result<(), MediaError> {
         let mut result = lock(&self.result);
         loop {
@@ -224,30 +220,30 @@ fn observer_object(token: &ObjcToken) -> &objc2::runtime::AnyObject {
 }
 
 struct SessionCallbacks {
-    did_finish: Callback,
-    did_capture_stop: Callback,
-    did_start: Callback,
-    did_fail: Arc<dyn Fn(&MediaError) + Send + Sync>,
+    finished_ok: Callback,
+    feed_ended: Callback,
+    started_ok: Callback,
+    has_failed: Arc<dyn Fn(&MediaError) + Send + Sync>,
 }
 
-struct SessionState {
+struct ViewerPhase {
     display_id: u32,
     connected: bool,
-    capture_started: bool,
+    feed_running: bool,
     closed: bool,
-    prepare: Option<Arc<PrepareTask>>,
+    prepare: Option<Arc<WarmupJob>>,
     cursor_cancel: Option<Arc<AtomicBool>>,
-    last_cursor_shape: String,
+    cursor_sent: String,
 }
 
-struct ActiveSession {
-    weak_self: Weak<ActiveSession>,
+struct LiveViewer {
+    weak_self: Weak<LiveViewer>,
     transport: Arc<dyn MediaTransportSession>,
-    capture: MediaCapture,
+    capture: ScreenFeed,
     viewer: Option<ViewerNode>,
     direct: bool,
     controls: Mutex<Box<dyn InputSession>>,
-    st: Mutex<SessionState>,
+    st: Mutex<ViewerPhase>,
     gate: SerialGate,
     callbacks: SessionCallbacks,
     hop: DispatchRetained<DispatchQueue>,
@@ -260,8 +256,8 @@ const CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(75);
 /// Delay before restarting capture after a display change.
 const CAPTURE_RESTART_DELAY: Duration = Duration::from_millis(300);
 
-impl ActiveSession {
-    fn is_closed(&self) -> bool {
+impl LiveViewer {
+    fn is_shut(&self) -> bool {
         lock(&self.st).closed
     }
 
@@ -274,22 +270,22 @@ impl ActiveSession {
         lock(&self.controls).set_display(display_id);
     }
 
-    fn serialized_switch<T>(
+    fn switch_in_turn<T>(
         &self,
         body: impl FnOnce() -> Result<T, MediaError>,
     ) -> Result<T, MediaError> {
         self.gate.run(body)
     }
 
-    fn start_preparing(
+    fn begin_warmup(
         &self,
         display_id: u32,
         fps: i64,
         limits: CaptureLimits,
-        max_size: Option<(i64, i64)>,
+        size_limit: Option<(i64, i64)>,
         show_cursor: bool,
     ) {
-        let task = Arc::new(PrepareTask {
+        let task = Arc::new(WarmupJob {
             cancel: AtomicBool::new(false),
             result: Mutex::new(None),
             done: Condvar::new(),
@@ -299,7 +295,7 @@ impl ActiveSession {
         std::thread::spawn(move || {
             let outcome = match weak.upgrade() {
                 Some(session) => {
-                    session.prepare_body(&task, display_id, fps, limits, max_size, show_cursor)
+                    session.prepare_body(&task, display_id, fps, limits, size_limit, show_cursor)
                 }
                 None => Err(MediaError::SessionClosed),
             };
@@ -309,14 +305,14 @@ impl ActiveSession {
 
     fn prepare_body(
         &self,
-        task: &PrepareTask,
+        task: &WarmupJob,
         display_id: u32,
         fps: i64,
         limits: CaptureLimits,
-        max_size: Option<(i64, i64)>,
+        size_limit: Option<(i64, i64)>,
         show_cursor: bool,
     ) -> Result<(), MediaError> {
-        if self.is_closed() {
+        if self.is_shut() {
             return Err(MediaError::SessionClosed);
         }
         let result = (|| {
@@ -324,48 +320,48 @@ impl ActiveSession {
                 display_id,
                 fps,
                 limits,
-                max_size,
+                size_limit,
                 show_cursor,
                 Some(&task.cancel),
             )?;
             let stream = match self.capture.stream() {
-                Some(stream) if !self.is_closed() => stream,
+                Some(stream) if !self.is_shut() => stream,
                 _ => {
-                    if let Some(orphan) = self.capture.detach_stream() {
-                        self.capture.remove_output(&orphan);
+                    if let Some(orphan) = self.capture.unhook_feed() {
+                        self.capture.drop_output(&orphan);
                     }
                     return Err(MediaError::SessionClosed);
                 }
             };
-            stream.start_capture()?;
-            if self.is_closed() {
-                let _ = stream.stop_capture();
-                let detached = self.capture.detach_stream().unwrap_or(stream);
-                self.capture.remove_output(&detached);
+            stream.begin_feed()?;
+            if self.is_shut() {
+                let _ = stream.end_feed();
+                let detached = self.capture.unhook_feed().unwrap_or(stream);
+                self.capture.drop_output(&detached);
                 return Err(MediaError::SessionClosed);
             }
             let connected = {
                 let mut st = lock(&self.st);
-                st.capture_started = true;
+                st.feed_running = true;
                 st.connected
             };
             if connected {
                 self.capture.request_keyframe();
-                (self.callbacks.did_start)();
+                (self.callbacks.started_ok)();
             }
             Ok(())
         })();
         if let Err(error) = &result {
-            if !self.is_closed() {
-                (self.callbacks.did_fail)(error);
+            if !self.is_shut() {
+                (self.callbacks.has_failed)(error);
                 eprintln!("Capture start failed: {error}");
-                (self.callbacks.did_finish)();
+                (self.callbacks.finished_ok)();
             }
         }
         result
     }
 
-    fn wait_until_prepared(&self) -> Result<(), MediaError> {
+    fn await_warmup(&self) -> Result<(), MediaError> {
         let task = lock(&self.st).prepare.clone();
         match task {
             Some(task) => task.wait(),
@@ -377,108 +373,108 @@ impl ActiveSession {
         lock(&self.st).prepare.is_some()
     }
 
-    fn restart_capture(&self) {
-        if self.is_closed() || !self.has_prepare_task() {
+    fn restart_feed(&self) {
+        if self.is_shut() || !self.has_prepare_task() {
             return;
         }
-        let _ = self.serialized_switch(|| {
-            if self.is_closed() || !self.has_prepare_task() {
+        let _ = self.switch_in_turn(|| {
+            if self.is_shut() || !self.has_prepare_task() {
                 return Ok(());
             }
-            self.wait_until_prepared()?;
-            if self.is_closed() {
+            self.await_warmup()?;
+            if self.is_shut() {
                 return Ok(());
             }
-            self.recreate_capture_stream();
+            self.rebuild_feed();
             Ok(())
         });
     }
 
-    fn start_missing_stream(
+    fn fill_missing_feed(
         &self,
         display_id: u32,
         fps: Option<i64>,
         show_cursor: Option<bool>,
     ) -> Result<(), MediaError> {
-        if self.is_closed() {
+        if self.is_shut() {
             return Err(MediaError::SessionClosed);
         }
         if fps.is_some() || show_cursor.is_some() {
             self.capture.update(fps, show_cursor)?;
         }
-        self.capture.reset_frame_state_for_restart();
-        self.create_and_start_stream(display_id)
+        self.capture.clear_frame_state();
+        self.launch_feed(display_id)
     }
 
-    fn create_and_start_stream(&self, display_id: u32) -> Result<(), MediaError> {
+    fn launch_feed(&self, display_id: u32) -> Result<(), MediaError> {
         let result = (|| {
             self.capture.reprepare(display_id)?;
-            let new_stream = match self.capture.stream() {
-                Some(stream) if !self.is_closed() => stream,
+            let fresh_feed = match self.capture.stream() {
+                Some(stream) if !self.is_shut() => stream,
                 _ => {
-                    if let Some(orphan) = self.capture.detach_stream() {
-                        self.capture.remove_output(&orphan);
+                    if let Some(orphan) = self.capture.unhook_feed() {
+                        self.capture.drop_output(&orphan);
                     }
                     return Ok(());
                 }
             };
-            new_stream.start_capture()?;
-            if self.is_closed() {
-                let _ = new_stream.stop_capture();
-                let detached = self.capture.detach_stream().unwrap_or(new_stream);
-                self.capture.remove_output(&detached);
+            fresh_feed.begin_feed()?;
+            if self.is_shut() {
+                let _ = fresh_feed.end_feed();
+                let detached = self.capture.unhook_feed().unwrap_or(fresh_feed);
+                self.capture.drop_output(&detached);
                 return Ok(());
             }
-            lock(&self.st).capture_started = true;
+            lock(&self.st).feed_running = true;
             Ok(())
         })();
         if result.is_err() {
-            if let Some(failed) = self.capture.detach_stream() {
-                self.capture.remove_output(&failed);
+            if let Some(failed) = self.capture.unhook_feed() {
+                self.capture.drop_output(&failed);
             }
         }
         result
     }
 
-    fn recreate_capture_stream(&self) {
-        if let Some(old_stream) = self.capture.detach_stream() {
+    fn rebuild_feed(&self) {
+        if let Some(old_stream) = self.capture.unhook_feed() {
             let was_started = {
                 let mut st = lock(&self.st);
-                std::mem::replace(&mut st.capture_started, false)
+                std::mem::replace(&mut st.feed_running, false)
             };
             if was_started {
-                let _ = old_stream.stop_capture();
+                let _ = old_stream.end_feed();
             }
-            self.capture.remove_output(&old_stream);
+            self.capture.drop_output(&old_stream);
         }
-        self.capture.reset_frame_state_for_restart();
-        if self.is_closed() {
+        self.capture.clear_frame_state();
+        if self.is_shut() {
             return;
         }
 
-        let mut last_error: Option<MediaError> = None;
-        for delay_ms in RESTART_RETRY_DELAYS_MS {
-            if delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(delay_ms));
+        let mut latest_fault: Option<MediaError> = None;
+        for pause_ms in RESTART_RETRY_DELAYS_MS {
+            if pause_ms > 0 {
+                std::thread::sleep(Duration::from_millis(pause_ms));
             }
-            if self.is_closed() {
+            if self.is_shut() {
                 return;
             }
-            match self.create_and_start_stream(self.display_id()) {
+            match self.launch_feed(self.display_id()) {
                 Ok(()) => return,
-                Err(error) => last_error = Some(error),
+                Err(error) => latest_fault = Some(error),
             }
         }
-        if let Some(error) = last_error {
-            if !self.is_closed() {
-                (self.callbacks.did_fail)(&error);
+        if let Some(error) = latest_fault {
+            if !self.is_shut() {
+                (self.callbacks.has_failed)(&error);
                 eprintln!("Screen capture restart failed: {error}");
-                (self.callbacks.did_finish)();
+                (self.callbacks.finished_ok)();
             }
         }
     }
 
-    fn wire_callbacks(&self) {
+    fn attach_hooks(&self) {
         let weak = self.weak_self.clone();
         let hop = self.hop.clone();
         self.capture.set_did_stop(Some(Arc::new(move || {
@@ -487,16 +483,16 @@ impl ActiveSession {
                 let Some(session) = weak.upgrade() else {
                     return;
                 };
-                if session.is_closed() {
+                if session.is_shut() {
                     return;
                 }
-                (session.callbacks.did_capture_stop)();
+                (session.callbacks.feed_ended)();
             });
         })));
 
         let capture = self.capture.clone();
         self.transport
-            .set_on_frame_dropped(Some(Arc::new(move || capture.note_frame_dropped())));
+            .set_on_frame_dropped(Some(Arc::new(move || capture.count_skip())));
         let capture = self.capture.clone();
         self.transport
             .set_on_keyframe_request(Some(Arc::new(move || capture.request_keyframe())));
@@ -506,25 +502,25 @@ impl ActiveSession {
             let Some(session) = weak.upgrade() else {
                 return;
             };
-            let capture_started = {
+            let feed_running = {
                 let mut st = lock(&session.st);
                 if st.closed || st.connected {
                     return;
                 }
                 st.connected = true;
-                st.capture_started
+                st.feed_running
             };
-            session.start_cursor_polling();
-            if capture_started {
+            session.watch_cursor();
+            if feed_running {
                 session.capture.request_keyframe();
-                (session.callbacks.did_start)();
+                (session.callbacks.started_ok)();
             }
         })));
 
         let weak = self.weak_self.clone();
         self.transport.set_on_disconnected(Some(Arc::new(move || {
             if let Some(session) = weak.upgrade() {
-                (session.callbacks.did_finish)();
+                (session.callbacks.finished_ok)();
             }
         })));
 
@@ -534,22 +530,22 @@ impl ActiveSession {
                 let Some(session) = weak.upgrade() else {
                     return;
                 };
-                if session.is_closed() {
+                if session.is_shut() {
                     return;
                 }
                 match policy::classify_data_channel_message(data) {
                     DataChannelMessage::Control => lock(&session.controls).handle(data),
-                    DataChannelMessage::PictureReady => session.capture.viewer_has_picture(),
+                    DataChannelMessage::PictureReady => session.capture.viewer_painted(),
                     DataChannelMessage::RequestKeyframe => session.capture.request_keyframe(),
                 }
             })));
     }
 
-    fn notify_direction_change(&self) {
-        self.send_message("direction-switched");
+    fn announce_direction(&self) {
+        self.post_text("direction-switched");
     }
 
-    fn send_message(&self, text: &str) {
+    fn post_text(&self, text: &str) {
         self.transport.send_data_channel_text(text);
     }
 
@@ -568,22 +564,22 @@ impl ActiveSession {
         lock(&self.controls).release_held();
         self.capture.stop();
         self.transport.close();
-        let stream = self.capture.detach_stream();
+        let stream = self.capture.unhook_feed();
         let was_started = {
             let mut st = lock(&self.st);
-            std::mem::replace(&mut st.capture_started, false)
+            std::mem::replace(&mut st.feed_running, false)
         };
         match stream {
             Some(stream) if was_started => {
                 let capture = self.capture.clone();
                 std::thread::spawn(move || stop_and_remove(capture, stream));
             }
-            Some(stream) => self.capture.remove_output(&stream),
+            Some(stream) => self.capture.drop_output(&stream),
             None => {}
         }
     }
 
-    fn start_cursor_polling(&self) {
+    fn watch_cursor(&self) {
         let cancel = {
             let mut st = lock(&self.st);
             if st.cursor_cancel.is_some() {
@@ -601,7 +597,7 @@ impl ActiveSession {
             let Some(session) = weak.upgrade() else {
                 return;
             };
-            if session.is_closed() {
+            if session.is_shut() {
                 return;
             }
             drop(session);
@@ -614,15 +610,15 @@ impl ActiveSession {
             };
             let changed = {
                 let mut st = lock(&session.st);
-                if shape != st.last_cursor_shape {
-                    st.last_cursor_shape = shape.to_string();
+                if shape != st.cursor_sent {
+                    st.cursor_sent = shape.to_string();
                     true
                 } else {
                     false
                 }
             };
             if changed {
-                session.send_message(&policy::cursor_shape_message(shape));
+                session.post_text(&policy::cursor_shape_message(shape));
             }
             drop(session);
             std::thread::sleep(CURSOR_POLL_INTERVAL);
@@ -630,9 +626,9 @@ impl ActiveSession {
     }
 }
 
-fn stop_and_remove(capture: MediaCapture, stream: CaptureStream) {
-    let _ = stream.stop_capture();
-    capture.remove_output(&stream);
+fn stop_and_remove(capture: ScreenFeed, stream: CaptureStream) {
+    let _ = stream.end_feed();
+    capture.drop_output(&stream);
     if let Some(trace) = capture.trace() {
         trace.flush();
     }
@@ -642,7 +638,7 @@ fn stop_and_remove(capture: MediaCapture, stream: CaptureStream) {
 fn shape_on_main_thread(cancel: &AtomicBool) -> Option<&'static str> {
     let (tx, rx) = mpsc::channel();
     DispatchQueue::main().exec_async(move || {
-        let _ = tx.send(current_cursor_shape());
+        let _ = tx.send(sample_cursor());
     });
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
@@ -658,14 +654,14 @@ fn shape_on_main_thread(cancel: &AtomicBool) -> Option<&'static str> {
 }
 
 struct EngineState {
-    sessions: HashMap<String, Arc<ActiveSession>>,
+    sessions: HashMap<String, Arc<LiveViewer>>,
     activity: Option<ObjcToken>,
-    screen_wake_observer: Option<ObjcToken>,
-    display_reconfig_registered: bool,
+    wake_watcher: Option<ObjcToken>,
+    reconfig_hooked: bool,
     restart_generation: u64,
-    last_session_error: Option<String>,
-    on_all_sessions_closed: Option<Callback>,
-    on_session_count_changed: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    latest_failure: Option<String>,
+    when_idle: Option<Callback>,
+    when_count_changes: Option<Arc<dyn Fn(usize) + Send + Sync>>,
 }
 
 struct EngineInner {
@@ -686,33 +682,33 @@ unsafe impl Sync for EngineInner {}
 
 /// Media engine managing every viewer session of the host.
 #[derive(Clone)]
-pub struct MediaEngine {
+pub struct StreamHub {
     inner: Arc<EngineInner>,
 }
 
-unsafe extern "C-unwind" fn display_reconfiguration_callback(
+unsafe extern "C-unwind" fn on_screens_changed(
     _display: u32,
     flags: CGDisplayChangeSummaryFlags,
-    user_info: *mut c_void,
+    notice_info: *mut c_void,
 ) {
-    if user_info.is_null() || !policy::display_change_needs_restart(flags.0) {
+    if notice_info.is_null() || !policy::display_change_needs_restart(flags.0) {
         return;
     }
-    // SAFETY: `user_info` is the engine's reconfiguration context, alive while registered.
-    let weak = unsafe { &*user_info.cast::<Weak<EngineInner>>() };
+    // SAFETY: `notice_info` is the engine's reconfiguration context, alive while registered.
+    let weak = unsafe { &*notice_info.cast::<Weak<EngineInner>>() };
     let Some(engine) = weak.upgrade() else {
         return;
     };
     let weak = weak.clone();
     engine.hop.exec_async(move || {
         if let Some(engine) = weak.upgrade() {
-            engine.schedule_capture_restart();
+            engine.queue_feed_restart();
         }
     });
 }
 
 impl EngineInner {
-    fn sessions_snapshot(&self) -> Vec<(String, Arc<ActiveSession>)> {
+    fn sessions_snapshot(&self) -> Vec<(String, Arc<LiveViewer>)> {
         lock(&self.state)
             .sessions
             .iter()
@@ -720,19 +716,19 @@ impl EngineInner {
             .collect()
     }
 
-    fn session(&self, id: &str) -> Option<Arc<ActiveSession>> {
+    fn session(&self, id: &str) -> Option<Arc<LiveViewer>> {
         lock(&self.state).sessions.get(id).cloned()
     }
 
-    fn is_current(&self, id: &str, session: &Arc<ActiveSession>) -> bool {
+    fn is_current(&self, id: &str, session: &Arc<LiveViewer>) -> bool {
         lock(&self.state)
             .sessions
             .get(id)
             .is_some_and(|current| Arc::ptr_eq(current, session))
     }
 
-    fn start_display_observers(&self, state: &mut EngineState) {
-        if state.screen_wake_observer.is_none() {
+    fn watch_screens(&self, state: &mut EngineState) {
+        if state.wake_watcher.is_none() {
             let weak = self.weak_self.clone();
             let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
                 let Some(engine) = weak.upgrade() else {
@@ -741,7 +737,7 @@ impl EngineInner {
                 let weak = weak.clone();
                 engine.hop.exec_async(move || {
                     if let Some(engine) = weak.upgrade() {
-                        engine.schedule_capture_restart();
+                        engine.queue_feed_restart();
                     }
                 });
             });
@@ -756,43 +752,43 @@ impl EngineInner {
                     &block,
                 )
             };
-            state.screen_wake_observer = Some(ObjcToken(token));
+            state.wake_watcher = Some(ObjcToken(token));
         }
-        if !state.display_reconfig_registered {
+        if !state.reconfig_hooked {
             // SAFETY: The callback matches the CoreGraphics signature and the context lives as
             // long as the engine, which unregisters it before freeing it.
             let status = unsafe {
                 CGDisplayRegisterReconfigurationCallback(
-                    Some(display_reconfiguration_callback),
+                    Some(on_screens_changed),
                     self.reconfig_context.as_ptr().cast(),
                 )
             };
             if status == CGError::Success {
-                state.display_reconfig_registered = true;
+                state.reconfig_hooked = true;
             }
         }
     }
 
-    fn stop_display_observers(&self, state: &mut EngineState) {
+    fn unwatch_screens(&self, state: &mut EngineState) {
         state.restart_generation += 1;
-        if let Some(observer) = state.screen_wake_observer.take() {
+        if let Some(observer) = state.wake_watcher.take() {
             let center = NSWorkspace::sharedWorkspace().notificationCenter();
             // SAFETY: The token came from this notification center.
             unsafe { center.removeObserver(observer_object(&observer)) };
         }
-        if state.display_reconfig_registered {
+        if state.reconfig_hooked {
             // SAFETY: Unregisters the callback registered with the same context.
             unsafe {
                 CGDisplayRemoveReconfigurationCallback(
-                    Some(display_reconfiguration_callback),
+                    Some(on_screens_changed),
                     self.reconfig_context.as_ptr().cast(),
                 );
             }
-            state.display_reconfig_registered = false;
+            state.reconfig_hooked = false;
         }
     }
 
-    fn schedule_capture_restart(&self) {
+    fn queue_feed_restart(&self) {
         let generation = {
             let mut state = lock(&self.state);
             if state.sessions.is_empty() {
@@ -813,38 +809,38 @@ impl EngineInner {
                     return;
                 }
             }
-            engine.restart_active_captures(generation);
+            engine.restart_live_feeds(generation);
         });
     }
 
-    fn restart_active_captures(&self, generation: u64) {
+    fn restart_live_feeds(&self, generation: u64) {
         for (id, session) in self.sessions_snapshot() {
             let cancelled = lock(&self.state).restart_generation != generation;
             if cancelled || !self.is_current(&id, &session) {
                 continue;
             }
-            session.restart_capture();
+            session.restart_feed();
         }
     }
 
-    fn update_activity(&self) {
+    fn refresh_activity(&self) {
         let (count, on_count_changed) = {
             let state = lock(&self.state);
-            (state.sessions.len(), state.on_session_count_changed.clone())
+            (state.sessions.len(), state.when_count_changes.clone())
         };
-        self.hooks.set_session_active(count > 0);
+        self.hooks.keep_awake(count > 0);
         if let Some(callback) = on_count_changed {
             callback(count);
         }
         let mut state = lock(&self.state);
         if state.sessions.is_empty() {
-            self.stop_display_observers(&mut state);
+            self.unwatch_screens(&mut state);
             if let Some(token) = state.activity.take() {
                 // SAFETY: The token came from `beginActivityWithOptions_reason`.
                 unsafe { NSProcessInfo::processInfo().endActivity(&token.0) };
             }
         } else {
-            self.start_display_observers(&mut state);
+            self.watch_screens(&mut state);
             if state.activity.is_none() {
                 let reason = NSString::from_str(&self.config.activity_reason);
                 let options = NSActivityOptions(
@@ -862,11 +858,11 @@ impl EngineInner {
         if let Some(session) = &removed {
             session.shutdown();
         }
-        self.update_activity();
+        self.refresh_activity();
         let all_closed = {
             let state = lock(&self.state);
             if removed.is_some() && state.sessions.is_empty() {
-                state.on_all_sessions_closed.clone()
+                state.when_idle.clone()
             } else {
                 None
             }
@@ -880,20 +876,20 @@ impl EngineInner {
 impl Drop for EngineInner {
     fn drop(&mut self) {
         let mut state = lock(&self.state);
-        if let Some(observer) = state.screen_wake_observer.take() {
+        if let Some(observer) = state.wake_watcher.take() {
             let center = NSWorkspace::sharedWorkspace().notificationCenter();
             // SAFETY: The token came from this notification center.
             unsafe { center.removeObserver(observer_object(&observer)) };
         }
-        if state.display_reconfig_registered {
+        if state.reconfig_hooked {
             // SAFETY: Unregisters the callback registered with the same context.
             unsafe {
                 CGDisplayRemoveReconfigurationCallback(
-                    Some(display_reconfiguration_callback),
+                    Some(on_screens_changed),
                     self.reconfig_context.as_ptr().cast(),
                 );
             }
-            state.display_reconfig_registered = false;
+            state.reconfig_hooked = false;
         }
         drop(state);
         // SAFETY: The context came from `Box::into_raw` and the callback is unregistered.
@@ -901,13 +897,13 @@ impl Drop for EngineInner {
     }
 }
 
-impl MediaEngine {
+impl StreamHub {
     /// Creates an engine on top of a transport backend and the app's hooks.
     pub fn new(
         backend: Arc<dyn MediaTransportBackend>,
         hooks: Arc<dyn EngineHooks>,
         config: EngineConfig,
-    ) -> MediaEngine {
+    ) -> StreamHub {
         let inner = Arc::new_cyclic(|weak: &Weak<EngineInner>| {
             let context = NonNull::from(Box::leak(Box::new(weak.clone())));
             EngineInner {
@@ -919,27 +915,27 @@ impl MediaEngine {
                 state: Mutex::new(EngineState {
                     sessions: HashMap::new(),
                     activity: None,
-                    screen_wake_observer: None,
-                    display_reconfig_registered: false,
+                    wake_watcher: None,
+                    reconfig_hooked: false,
                     restart_generation: 0,
-                    last_session_error: None,
-                    on_all_sessions_closed: None,
-                    on_session_count_changed: None,
+                    latest_failure: None,
+                    when_idle: None,
+                    when_count_changes: None,
                 }),
                 reconfig_context: context,
             }
         });
-        MediaEngine { inner }
+        StreamHub { inner }
     }
 
     /// Sets the callback fired when the last session closes.
     pub fn set_on_all_sessions_closed(&self, callback: Option<Callback>) {
-        lock(&self.inner.state).on_all_sessions_closed = callback;
+        lock(&self.inner.state).when_idle = callback;
     }
 
     /// Sets the callback fired with the session count whenever it may have changed.
     pub fn set_on_session_count_changed(&self, callback: Option<Arc<dyn Fn(usize) + Send + Sync>>) {
-        lock(&self.inner.state).on_session_count_changed = callback;
+        lock(&self.inner.state).when_count_changes = callback;
     }
 
     /// Codecs the backend can send.
@@ -948,22 +944,22 @@ impl MediaEngine {
     }
 
     /// Number of sessions.
-    pub fn session_count(&self) -> usize {
+    pub fn live_sessions(&self) -> usize {
         lock(&self.inner.state).sessions.len()
     }
 
     /// Message of the last capture start failure, cleared when a session starts streaming.
-    pub fn last_session_error(&self) -> Option<String> {
-        lock(&self.inner.state).last_session_error.clone()
+    pub fn latest_failure(&self) -> Option<String> {
+        lock(&self.inner.state).latest_failure.clone()
     }
 
     /// Sets the last session error.
     pub fn set_last_session_error(&self, error: Option<String>) {
-        lock(&self.inner.state).last_session_error = error;
+        lock(&self.inner.state).latest_failure = error;
     }
 
     /// One summary per session, sorted by session ID.
-    pub fn session_summaries(&self) -> Vec<StatsMap> {
+    pub fn session_reports(&self) -> Vec<StatsMap> {
         let mut sessions = self.inner.sessions_snapshot();
         sessions.sort_by(|a, b| a.0.cmp(&b.0));
         let mut summaries = Vec::new();
@@ -994,7 +990,7 @@ impl MediaEngine {
             }
             if !session.direct {
                 if let Some(viewer) = &session.viewer {
-                    if let Some(path) = self.inner.hooks.connection_path(&viewer.id) {
+                    if let Some(path) = self.inner.hooks.route_to(&viewer.id) {
                         summary.insert("networkPath".into(), Value::Str(path));
                     }
                 }
@@ -1005,7 +1001,7 @@ impl MediaEngine {
     }
 
     /// Whether a session is controlled by the tailnet node `node_id`.
-    pub fn is_controlled(&self, node_id: &str) -> bool {
+    pub fn is_driven_by(&self, node_id: &str) -> bool {
         lock(&self.inner.state)
             .sessions
             .values()
@@ -1013,7 +1009,7 @@ impl MediaEngine {
     }
 
     /// Whether a session's viewer has the tailnet address `address`.
-    pub fn has_viewer(&self, address: Option<&str>) -> bool {
+    pub fn is_watched_from(&self, address: Option<&str>) -> bool {
         let Some(address) = address else {
             return false;
         };
@@ -1024,7 +1020,7 @@ impl MediaEngine {
     }
 
     /// Closes every direct (non-tailnet) session.
-    pub fn end_direct_viewers(&self) {
+    pub fn drop_gate_viewers(&self) {
         let ids: Vec<String> = lock(&self.inner.state)
             .sessions
             .iter()
@@ -1037,18 +1033,18 @@ impl MediaEngine {
     }
 
     /// Tells the viewers at `address` that the control direction switched and closes them.
-    pub fn end_viewers(&self, address: Option<&str>) {
+    pub fn drop_viewers(&self, address: Option<&str>) {
         let Some(address) = address else {
             return;
         };
-        let matching: Vec<(String, Arc<ActiveSession>)> = self
+        let matching: Vec<(String, Arc<LiveViewer>)> = self
             .inner
             .sessions_snapshot()
             .into_iter()
             .filter(|(_, s)| viewer_has_address(s, address))
             .collect();
         for (id, session) in matching {
-            session.notify_direction_change();
+            session.announce_direction();
             self.close(&id);
         }
     }
@@ -1059,17 +1055,17 @@ impl MediaEngine {
         let engine = &self.inner;
         let id = NSUUID::new().UUIDString().to_string();
         let transport = engine.backend.make_session()?;
-        let capture = MediaCapture::new(Arc::clone(&transport));
-        let mut event_log_path: Option<String> = None;
+        let capture = ScreenFeed::new(Arc::clone(&transport));
+        let mut event_log_file: Option<String> = None;
         if request.trace {
             if let Some(directory) = &engine.config.trace_dir {
-                let trace = FrameTrace::new(
+                let trace = FrameJournal::new(
                     directory,
                     &format!("{id}.capture.csv"),
                     "ptsMs,callbackMs,returnedMs,status,displayMs",
                 );
                 capture.set_trace(trace.map(Arc::new));
-                event_log_path = Some(
+                event_log_file = Some(
                     directory
                         .join(format!("{id}.rtc"))
                         .to_string_lossy()
@@ -1078,47 +1074,46 @@ impl MediaEngine {
             }
         }
         let callbacks = self.session_callbacks(&id);
-        let session = Arc::new_cyclic(|weak| ActiveSession {
+        let session = Arc::new_cyclic(|weak| LiveViewer {
             weak_self: weak.clone(),
             transport: Arc::clone(&transport),
             capture: capture.clone(),
             viewer: request.viewer.clone(),
             direct: request.direct,
             controls: Mutex::new(engine.hooks.make_input_session(request.display_id)),
-            st: Mutex::new(SessionState {
+            st: Mutex::new(ViewerPhase {
                 display_id: request.display_id,
                 connected: false,
-                capture_started: false,
+                feed_running: false,
                 closed: false,
                 prepare: None,
                 cursor_cancel: None,
-                last_cursor_shape: "default".to_string(),
+                cursor_sent: "default".to_string(),
             }),
             gate: SerialGate::new(),
             callbacks,
             hop: engine.hop.clone(),
         });
-        session.wire_callbacks();
+        session.attach_hooks();
 
         lock(&engine.state)
             .sessions
             .insert(id.clone(), Arc::clone(&session));
-        engine.update_activity();
+        engine.refresh_activity();
 
         let result = (|| {
             // The opposite host can see this reservation before either side starts capture.
             if let Some(viewer) = &request.viewer {
                 engine
                     .hooks
-                    .check_control_direction(viewer, request.switch_direction)?;
+                    .ensure_not_viewed_by(viewer, request.take_over)?;
             }
             if engine.session(&id).is_none() {
                 return Err(MediaError::SessionClosed);
             }
 
             // Reproducible comparison arm. User sessions use the live bandwidth estimate.
-            let fixed_rate_bps = if capture.trace().is_some() && engine.config.benchmark_fixed_rate
-            {
+            let pinned_bps = if capture.trace().is_some() && engine.config.benchmark_fixed_rate {
                 Some(6_000_000)
             } else {
                 None
@@ -1131,13 +1126,13 @@ impl MediaEngine {
                 preferred_codec: request.preferred_codec.clone(),
                 hevc_level: request.hevc_level,
                 audio: request.audio,
-                host_ips: request.host_ips.clone(),
+                host_ips: request.local_ips.clone(),
                 direct: request.direct,
-                trace_event_log_path: event_log_path.clone(),
-                fixed_benchmark_bitrate_bps: fixed_rate_bps,
+                trace_log_file: event_log_file.clone(),
+                fixed_benchmark_bitrate_bps: pinned_bps,
             };
             let answer = transport.negotiate_offer(&options, &mut |limits| {
-                session.start_preparing(
+                session.begin_warmup(
                     request.display_id,
                     request.fps,
                     limits,
@@ -1163,7 +1158,7 @@ impl MediaEngine {
     fn session_callbacks(&self, id: &str) -> SessionCallbacks {
         let weak = Arc::downgrade(&self.inner);
         let finish_id = id.to_string();
-        let did_finish: Callback = Arc::new(move || {
+        let finished_ok: Callback = Arc::new(move || {
             let Some(engine) = weak.upgrade() else {
                 return;
             };
@@ -1176,28 +1171,28 @@ impl MediaEngine {
             });
         });
         let weak = Arc::downgrade(&self.inner);
-        let did_capture_stop: Callback = Arc::new(move || {
+        let feed_ended: Callback = Arc::new(move || {
             if let Some(engine) = weak.upgrade() {
-                engine.schedule_capture_restart();
+                engine.queue_feed_restart();
             }
         });
         let weak = Arc::downgrade(&self.inner);
-        let did_start: Callback = Arc::new(move || {
+        let started_ok: Callback = Arc::new(move || {
             if let Some(engine) = weak.upgrade() {
-                lock(&engine.state).last_session_error = None;
+                lock(&engine.state).latest_failure = None;
             }
         });
         let weak = Arc::downgrade(&self.inner);
-        let did_fail = Arc::new(move |error: &MediaError| {
+        let has_failed = Arc::new(move |error: &MediaError| {
             if let Some(engine) = weak.upgrade() {
-                lock(&engine.state).last_session_error = Some(error.to_string());
+                lock(&engine.state).latest_failure = Some(error.to_string());
             }
         });
         SessionCallbacks {
-            did_finish,
-            did_capture_stop,
-            did_start,
-            did_fail,
+            finished_ok,
+            feed_ended,
+            started_ok,
+            has_failed,
         }
     }
 
@@ -1215,7 +1210,7 @@ impl MediaEngine {
             return Ok(false);
         };
         if fps.is_some() || show_cursor.is_some() {
-            return session.serialized_switch(|| {
+            return session.switch_in_turn(|| {
                 if !self.inner.is_current(session_id, &session) {
                     return Ok(false);
                 }
@@ -1225,7 +1220,7 @@ impl MediaEngine {
                 {
                     return Ok(false);
                 }
-                session.wait_until_prepared()?;
+                session.await_warmup()?;
                 if !self.inner.is_current(session_id, &session) {
                     return Ok(false);
                 }
@@ -1252,16 +1247,16 @@ impl MediaEngine {
         let Some(session) = self.inner.session(session_id) else {
             return Ok(false);
         };
-        session.serialized_switch(|| {
+        session.switch_in_turn(|| {
             if !self.inner.is_current(session_id, &session) {
                 return Ok(false);
             }
-            session.wait_until_prepared()?;
+            session.await_warmup()?;
             if !self.inner.is_current(session_id, &session) {
                 return Ok(false);
             }
             if session.capture.stream().is_none() {
-                session.start_missing_stream(display_id, fps, show_cursor)?;
+                session.fill_missing_feed(display_id, fps, show_cursor)?;
             } else {
                 session
                     .capture
@@ -1282,20 +1277,20 @@ impl MediaEngine {
     }
 
     /// Re-reads the geometry of `display_id` for every session capturing it.
-    pub fn refresh_display_geometry(&self, display_id: u32) {
+    pub fn reread_display(&self, display_id: u32) {
         for (id, session) in self.inner.sessions_snapshot() {
             if session.display_id() != display_id {
                 continue;
             }
-            let _ = session.serialized_switch(|| {
+            let _ = session.switch_in_turn(|| {
                 if !self.inner.is_current(&id, &session) {
                     return Ok(());
                 }
-                session.wait_until_prepared()?;
+                session.await_warmup()?;
                 if !self.inner.is_current(&id, &session) {
                     return Ok(());
                 }
-                session.capture.refresh_geometry()
+                session.capture.reload_geometry()
             });
         }
     }
@@ -1303,12 +1298,12 @@ impl MediaEngine {
     /// Sends a text message to every session.
     pub fn broadcast(&self, text: &str) {
         for (_, session) in self.inner.sessions_snapshot() {
-            session.send_message(text);
+            session.post_text(text);
         }
     }
 
     /// Renegotiates audio for a session; `None` when the session is gone or cannot renegotiate.
-    pub fn enable_audio(&self, session_id: &str, sdp: &str) -> Result<Option<String>, MediaError> {
+    pub fn add_audio(&self, session_id: &str, sdp: &str) -> Result<Option<String>, MediaError> {
         let Some(session) = self.inner.session(session_id) else {
             return Ok(None);
         };
@@ -1324,21 +1319,21 @@ impl MediaEngine {
     /// Stats of a session (extended for traced sessions); `None` when it is gone.
     pub fn stats(&self, session_id: &str) -> Option<StatsMap> {
         let session = self.inner.session(session_id)?;
-        let include_extended = session.capture.trace().is_some()
+        let detailed = session.capture.trace().is_some()
             || std::env::var("POLTER_EXTENDED_STATS").is_ok_and(|v| v == "1");
-        let mut result = session.transport.stats(include_extended);
+        let mut result = session.transport.stats(detailed);
         if !self.inner.is_current(session_id, &session) {
             return None;
         }
         if !session.direct {
             if let Some(viewer) = &session.viewer {
-                if let Some(path) = self.inner.hooks.connection_path(&viewer.id) {
+                if let Some(path) = self.inner.hooks.route_to(&viewer.id) {
                     result.insert("networkPath".into(), Value::Str(path));
                 }
             }
         }
-        if include_extended {
-            result.insert("hostMonoMs".into(), Value::Double(FrameTrace::now_ms()));
+        if detailed {
+            result.insert("hostMonoMs".into(), Value::Double(FrameJournal::host_ms()));
             result.insert("hostWallMs".into(), Value::Double(crate::clock::wall_ms()));
         }
         Some(result)
@@ -1350,11 +1345,11 @@ impl MediaEngine {
     }
 }
 
-fn viewer_has_address(session: &ActiveSession, address: &str) -> bool {
+fn viewer_has_address(session: &LiveViewer, address: &str) -> bool {
     session
         .viewer
         .as_ref()
-        .and_then(|v| v.tailscale_ips.as_ref())
+        .and_then(|v| v.ips.as_ref())
         .is_some_and(|ips| ips.iter().any(|ip| ip == address))
 }
 
@@ -1384,7 +1379,7 @@ mod tests {
 
     #[test]
     fn prepare_task_wakes_waiters() {
-        let task = Arc::new(PrepareTask {
+        let task = Arc::new(WarmupJob {
             cancel: AtomicBool::new(false),
             result: Mutex::new(None),
             done: Condvar::new(),

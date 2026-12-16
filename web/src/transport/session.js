@@ -1,29 +1,38 @@
-// The WebRTC session with the host: offer/answer through /api/offer, the data channels,
-// first-frame recovery, automatic reconnection and tab hand-over.
+// The WebRTC session with the host: offer/answer through /api/offer, teardown, automatic
+// reconnection, first-picture recovery, foreground recovery and tab hand-over.
+//
+// A session moves through these stages; every arrow that leaves the picture also ends in
+// "retired" (peer connection closed, host told with DELETE /api/sessions/<id>):
+//
+//   connect() -> offering -> answered -> connected -> showing
+//     connected | showing --'disconnected' for the grace period, or 'failed'--> reconnect loop
+//     connected --no picture--> StartupWatch (keyframe, reconnect, H.264 fallback, give up)
+//     any --stop() | leavePage() | another tab's claim | host switched direction--> retired
+//
+// `epoch` counts connection attempts and teardowns: asynchronous steps of connect() compare
+// it with the value they started with and stop quietly once it has moved on.
 import { byId } from '../core/dom.js';
 import { hostRequest } from '../core/http.js';
-import { createInputSender } from '../input/channel-sender.js';
 import { t } from '../i18n/translate.js';
 import { hostUpdate } from '../ui/host-update.js';
-import { HOST_CURSOR_NAMES } from '../ui/remote-cursor.js';
-import { applyTunedOffer, canAutoSelectHevc, normalizeCodecName } from './codec-offer.js';
-import { createPlayoutTuner } from './jitter-buffer.js';
-import { reconnectBudgetSpent, reconnectDelay } from './reconnect-policy.js';
-import { createHevcStallCounter, readDecodedFrames, readVideoInbound, sampleRtcStats } from './rtc-stats.js';
+import { createControlRouter } from './host-messages.js';
+import { Link } from './link.js';
+import { applyTunedOffer, offerBody, orderReceiverCodecs, settleCodec, streamPicture } from './local-offer.js';
+import { Playback } from './playback.js';
+import { ReconnectLoop } from './reconnect-loop.js';
+import { countDecodedFrames, sampleRtcStats } from './rtc-stats.js';
 import { live } from './session-store.js';
+import { StartupLedger, StartupWatch } from './startup-watch.js';
 import { createTabClaims } from './tab-claims.js';
 
-/** Without a picture after connecting, recovery starts after this long. */
-const FIRST_FRAME_WAIT_MS = 1500;
-/** Second check after a keyframe request: this plus 2 s per earlier recovery attempt. */
-const FIRST_FRAME_RETRY_BASE_MS = 2500;
-const FIRST_FRAME_RETRY_STEP_MS = 2000;
-const MAX_STARTUP_RECOVERIES = 2;
-/** A 'disconnected' state lasting this long starts a reconnect. */
-const DISCONNECT_GRACE_MS = 1500;
-/** When a picture is already shown, the connecting screen waits this long. */
-const RECONNECT_OVERLAY_DELAY_MS = 1500;
+/** When a picture is already shown, the connecting notice waits this long. */
+const NOTICE_DELAY_MS = 1500;
+/** Back in the foreground, a stream that decodes nothing new within this window is reconnected. */
 const FOREGROUND_CHECK_MS = 1200;
+
+const LOST_STATES = new Set(['disconnected', 'failed', 'closed']);
+const RECEIVE_ONLY = { direction: 'recvonly' };
+const inForeground = () => document.visibilityState === 'visible';
 
 /**
  * Creates the session controller. The live session is kept in live.session.
@@ -45,533 +54,359 @@ export function createSessionController({
   const video = byId('remote-video');
   const stage = byId('remote-stage');
   const popover = byId('popover');
-  let version = 0;
-  let connectOverlayTimer;
-  let reconnectTimer = null;
-  let disconnectTimer = null;
-  let reconnectAttempts = 0;
-  let reconnectStartedAt = 0;
-  let reconnectWhenVisible = false;
-  let suppressAutoReconnect = false;
-  let startupRecoveries = 0;
-  let hevcFallback = false;
-  const hevcStalls = createHevcStallCounter();
-  let foregroundWatchdog = null;
+  const soundButton = byId('sound-button');
+  const startup = new StartupLedger();
+  let epoch = 0;
+  let noticeTimer;
+  let foregroundTimer = null;
+  /** Set when the session ended for a reason that a retry would not cure. */
+  let paused = false;
 
-  const clearConnectOverlay = () => clearTimeout(connectOverlayTimer);
-  const setSuppressAutoReconnect = (value) => {
-    suppressAutoReconnect = value;
-  };
-  const resetStartupRecovery = () => {
-    startupRecoveries = 0;
-    hevcStalls.reset();
-  };
-  const resetHevcFallback = () => {
-    hevcFallback = false;
-    hevcStalls.reset();
-  };
+  const mayReconnect = () => !hostUpdate.updating && !paused && Boolean(getDisplay());
 
-  function cancelReconnect(resetAttempts = false) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-    clearTimeout(disconnectTimer);
-    disconnectTimer = null;
-    reconnectWhenVisible = false;
-    if (resetAttempts) {
-      reconnectAttempts = 0;
-      reconnectStartedAt = 0;
-    }
-  }
-
-  // Schedules the next reconnect attempt; false when reconnecting is off or the budget is spent.
-  function scheduleReconnect(fallbackMessage) {
-    if (hostUpdate.updating || suppressAutoReconnect || !getDisplay()) return false;
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-    clearTimeout(disconnectTimer);
-    disconnectTimer = null;
-    if (document.visibilityState !== 'visible') {
-      reconnectWhenVisible = true;
-      return true;
-    }
-    const now = Date.now();
-    if (!reconnectStartedAt) reconnectStartedAt = now;
-    const delay = reconnectDelay(reconnectAttempts);
-    if (reconnectBudgetSpent(reconnectAttempts, reconnectStartedAt, now, delay)) {
-      cancelReconnect(true);
-      overlay.showConnection(t('conn.lost'), true, {
+  const retries = new ReconnectLoop({
+    mayRun: mayReconnect,
+    attempt: () => connect(),
+    announce() {
+      const name = getHost()?.name;
+      overlay.showConnection(name ? t('start.connectingTo', { name }) : t('start.connecting'), false);
+    },
+    exhausted(reason) {
+      overlay.showConnection(t('start.lost'), true, {
         context: 'Web Viewer reconnect',
-        error: fallbackMessage || 'Auto-reconnect exhausted',
+        error: reason || 'Auto-reconnect exhausted',
       });
-      return false;
-    }
-    reconnectAttempts++;
-    const host = getHost();
-    overlay.showConnection(host?.name ? t('conn.connectingTo', { name: host.name }) : t('conn.connecting'), false);
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
-      if (!hostUpdate.updating && !suppressAutoReconnect && getDisplay()) connect();
-    }, delay);
-    return true;
+    },
+  });
+
+  function reconnectNow() {
+    retries.cancel(true);
+    connect();
   }
 
-  function clearFirstFrameWatchdog(session, resetAttempts = false) {
-    if (session?.firstFrameTimer) {
-      clearTimeout(session.firstFrameTimer);
-      session.firstFrameTimer = null;
-    }
-    if (resetAttempts) {
-      startupRecoveries = 0;
-      hevcStalls.reset();
-    }
+  // Ends reconnecting for good and shows why.
+  function park(show) {
+    paused = true;
+    retries.cancel(true);
+    show();
   }
 
-  // Closes a session and tells the host (keepalive when the page is going away).
-  function retire(session, pageExit = false) {
-    if (!session) return;
-    session.stopJb?.();
-    clearFirstFrameWatchdog(session, false);
-    session.sendInput?.cancelPending?.();
-    if (session === live.session) getInput().releaseAll({ cancelPaste: true });
-    session.pc.close();
-    if (session.id) {
-      const path = '/api/sessions/' + encodeURIComponent(session.id);
-      fetch(path, { method: 'DELETE', keepalive: pageExit }).catch(() => {});
-    }
+  // ---- Teardown -------------------------------------------------------------------------
+
+  // Closes a link and tells the host (with keepalive when the page is going away).
+  function retire(link, keepalive = false) {
+    if (!link) return;
+    link.playout.stop();
+    link.watch?.disarm();
+    link.sendInput.cancelPending?.();
+    if (link.current) getInput().releaseAll({ cancelPaste: true });
+    link.pc.close();
+    if (!link.id) return;
+    fetch(`/api/sessions/${encodeURIComponent(link.id)}`, { method: 'DELETE', keepalive }).catch(() => {});
+  }
+
+  function retireLive(keepalive = false) {
+    retire(live.session, keepalive);
+    live.session = null;
+    overlay.resetRemoteCursor();
+  }
+
+  function blankPicture() {
+    video.srcObject = null;
+    soundButton.disabled = true;
   }
 
   function stop() {
     overlay.clearSlowConnect();
-    cancelReconnect(true);
-    clearFirstFrameWatchdog(live.session, true);
-    ++version;
-    clearTimeout(connectOverlayTimer);
-    retire(live.session);
-    live.session = null;
-    overlay.resetRemoteCursor();
-    video.srcObject = null;
-    byId('sound-button').disabled = true;
+    retries.cancel(true);
+    startup.clearFailures();
+    epoch += 1;
+    clearTimeout(noticeTimer);
+    retireLive();
+    blankPicture();
   }
 
-  function retireOnPageHide() {
-    ++version;
-    retire(live.session, true);
-    live.session = null;
-    overlay.resetRemoteCursor();
+  function leavePage() {
+    epoch += 1;
+    retireLive(true);
   }
 
   // Another tab took this display: stop here without reconnecting.
   const tabs = createTabClaims((displayId) => {
     const display = getDisplay();
-    if (!display || displayId !== display.id || !live.session) return;
-    suppressAutoReconnect = true;
-    cancelReconnect(true);
-    ++version;
-    retire(live.session);
-    live.session = null;
-    overlay.resetRemoteCursor();
-    video.srcObject = null;
-    byId('sound-button').disabled = true;
-    overlay.showConnection(t('conn.activeOtherTab'), true);
+    if (!live.session || !display || display.id !== displayId) return;
+    park(() => {
+      epoch += 1;
+      retireLive();
+      blankPicture();
+      overlay.showConnection(t('start.otherTab'), true);
+    });
   });
-  const claimTab = tabs.claim;
 
+  // The host now controls this device instead. It has already dropped the session, so the
+  // link closes without a DELETE and without sending key releases.
+  function yieldToHost(link) {
+    if (!link.current) return;
+    park(() => {
+      link.watch.disarm();
+      startup.clearFailures();
+      epoch += 1;
+      live.session = null;
+      link.sendInput.cancelPending?.();
+      getInput().releaseAll({ cancelPaste: true });
+      link.pc.close();
+      video.srcObject = null;
+      overlay.resetRemoteCursor();
+      overlay.showConnection(t('start.handedOver'), true);
+    });
+  }
+
+  // ---- A new link and its events --------------------------------------------------------
+
+  function openLink(prefs) {
+    if (!window.RTCPeerConnection) throw new Error(t('start.noWebRtc'));
+    const link = new Link(prefs.audio);
+    const { pc, stream } = link;
+    live.session = link;
+    overlay.startSlowConnectHints(link);
+
+    link.control.onmessage = createControlRouter({
+      isCurrent: () => link.current,
+      stage,
+      overlay,
+      getTransfer,
+      onSwitched: () => yieldToHost(link),
+      onDisplaysChanged: onDisplayChange(link),
+    });
+    link.playback = new Playback(video, stream, {
+      isCurrent: () => link.current,
+      wantsAudio: () => getPrefs()?.audio,
+      onMuteChange: refreshSound,
+    });
+    link.watch = new StartupWatch(link, video, startup, {
+      isPaused: () => paused,
+      hostCodecList: () => (Array.isArray(getHost()?.codecs) ? getHost().codecs : []),
+      codecChoice: () => getPrefs()?.codec,
+      onHevcStall() {
+        retries.cancel(false);
+        const transfer = getTransfer?.();
+        if (transfer && !transfer.hasActionToast?.()) transfer.showToast(t('link.nowH264'), 6000);
+        connect();
+      },
+      onRetry() {
+        retries.cancel(false);
+        connect();
+      },
+      onGiveUp(h264Offered) {
+        stop();
+        overlay.showConnection(t('start.lost'), true, {
+          context: 'WebRTC video stream',
+          error: 'No video frames decoded after recovery retries',
+        });
+        const now = getPrefs();
+        const lighterOption = now && h264Offered && (now.codec !== 'H264' || !now.dataSaver);
+        if (lighterOption) byId('h264-fallback-button').hidden = false;
+      },
+    });
+    // ui/host-update.js re-arms the watch under this name once an update has finished.
+    link.armFirstFrameWatchdog = () => link.watch.arm();
+
+    video.onloadeddata = () => {
+      if (!link.current || video.srcObject !== stream || !video.videoWidth) return;
+      clearTimeout(noticeTimer);
+      video.onloadeddata = null;
+      link.watch.confirm();
+    };
+    pc.ontrack = ({ track, receiver }) => {
+      if (!link.current) return;
+      stream.addTrack(track);
+      if (track.kind !== 'video') return;
+      link.playout.attach(receiver);
+      video.srcObject = stream;
+      link.playback.resume();
+      track.onunmute = () => {
+        if (link.current && video.paused) link.playback.resume();
+      };
+    };
+    pc.oniceconnectionstatechange = () => {
+      if (!link.current) return;
+      live.iceState = pc.iceConnectionState || 'none';
+      if (live.iceState === 'failed' || live.iceState === 'disconnected') sampleRtcStats(pc);
+    };
+    pc.onconnectionstatechange = () => {
+      if (!link.current) return;
+      live.connState = pc.connectionState || 'none';
+      live.iceState = pc.iceConnectionState || live.iceState;
+      onConnectionState[pc.connectionState]?.(link);
+    };
+    return link;
+  }
+
+  function reportTrouble(link) {
+    link.playout.stop();
+    sampleRtcStats(link.pc);
+  }
+
+  const onConnectionState = {
+    connected(link) {
+      retries.cancel(true);
+      if (!video.srcObject && link.stream.getVideoTracks().length > 0) video.srcObject = link.stream;
+      link.playback.resume();
+      link.watch.arm();
+      scheduleHide();
+      link.playout.start();
+    },
+    // Often recovers by itself: reconnect only when it lasts through the grace period.
+    disconnected(link) {
+      reportTrouble(link);
+      if (hostUpdate.updating) return;
+      retries.afterGrace(() => {
+        const recovered = !link.current || link.pc.connectionState !== 'disconnected';
+        if (!hostUpdate.updating && !recovered) retries.request(t('start.lost'));
+      });
+    },
+    failed(link) {
+      reportTrouble(link);
+      if (hostUpdate.updating || retries.request(t('start.lost'))) return;
+      video.pause();
+      video.srcObject = null;
+      overlay.showConnection(t('start.lost'), true, {
+        context: 'WebRTC session',
+        error: `PeerConnection failed (ice=${link.pc.iceConnectionState || 'unknown'})`,
+      });
+    },
+  };
+
+  // ---- Connecting -----------------------------------------------------------------------
+
+  function announceConnecting(host, keepPicture, attempt) {
+    const showConnecting = () => overlay.showConnection(t('start.connectingTo', { name: host.name }));
+    if (keepPicture) {
+      noticeTimer = setTimeout(() => {
+        if (attempt === epoch) showConnecting();
+      }, NOTICE_DELAY_MS);
+    } else if (hostUpdate.completedVersion) {
+      overlay.showConnection(t('upgrade.restartTitle', { version: hostUpdate.completedVersion }));
+      const detail = byId('connect-detail');
+      detail.textContent = t('upgrade.restartNote');
+      detail.hidden = false;
+    } else {
+      showConnecting();
+    }
+  }
+
+  // Adds the receive-only transceivers and sets the tuned local description. Resolves to
+  // the codec decision and the HEVC level the decoder confirmed.
+  async function describeLocally(link, host, display, prefs) {
+    const { pc } = link;
+    const transceiver = pc.addTransceiver('video', RECEIVE_ONLY);
+    const decoderCodecs = RTCRtpReceiver.getCapabilities?.('video')?.codecs || [];
+    const picture = streamPicture(display);
+    const codec = await settleCodec({
+      choice: prefs.codec,
+      avoidHevc: startup.avoidHevc,
+      hostCodecs: host.codecs,
+      receiverCodecs: decoderCodecs,
+      picture,
+      fps: prefs.fps,
+    });
+    if (decoderCodecs.length && transceiver.setCodecPreferences) {
+      transceiver.setCodecPreferences(orderReceiverCodecs(decoderCodecs, codec));
+    }
+    if (prefs.audio) pc.addTransceiver('audio', RECEIVE_ONLY);
+    const { hevcLevel } = await applyTunedOffer(pc, picture, prefs.fps, codec.asked);
+    return { codec, hevcLevel };
+  }
+
+  function connectFailed(failure, host) {
+    retireLive();
+    const { status } = failure;
+    if (status === 401 || failure.authRequired) {
+      park(() => overlay.showAuth());
+    } else if (failure.code === 'reverse-control') {
+      park(() => {
+        overlay.showConnection(t('start.controlledBy', { name: host.name }), true);
+        byId('reconnect-button').hidden = byId('add-virtual-button').hidden = true;
+        byId('take-over-button').hidden = byId('keep-direction-button').hidden = false;
+      });
+    } else if (status && status >= 400 && status < 500) {
+      park(() => overlay.showConnection(t('start.failed'), true, {
+        context: 'WebRTC signaling',
+        error: failure.message || `HTTP ${status}`,
+      }));
+    } else if (!retries.request(failure.message)) {
+      overlay.showConnection(t('start.failed'), true, {
+        context: 'WebRTC signaling',
+        error: failure.message || String(failure),
+      });
+    }
+  }
+
+  /** Replaces the live session with a new one; `switchDirection` takes control back from the host. */
   async function connect(switchDirection = false) {
-    suppressAutoReconnect = false;
-    cancelReconnect(false);
-    const generation = ++version;
-    const hadPicture = Boolean(video.srcObject && video.videoWidth > 0 && byId('connect-overlay').hidden);
-    clearTimeout(connectOverlayTimer);
-    retire(live.session);
-    live.session = null;
+    paused = false;
+    retries.cancel(false);
+    epoch += 1;
+    const attempt = epoch;
+    const superseded = () => attempt !== epoch;
+    const keepPicture = Boolean(video.srcObject && video.videoWidth > 0 && byId('connect-overlay').hidden);
+    clearTimeout(noticeTimer);
+    retireLive();
     live.rtcSummary = null;
-    overlay.resetRemoteCursor();
-    if (!hadPicture) video.srcObject = null;
-    byId('sound-button').disabled = true;
+    if (!keepPicture) video.srcObject = null;
+    soundButton.disabled = true;
     const host = getHost();
     const display = getDisplay();
     const prefs = getPrefs();
     if (!display || !prefs) return;
-    claimTab(display.id);
-    if (hadPicture) {
-      connectOverlayTimer = setTimeout(() => {
-        if (generation === version) overlay.showConnection(t('conn.connectingTo', { name: host.name }));
-      }, RECONNECT_OVERLAY_DELAY_MS);
-    } else if (hostUpdate.completedVersion) {
-      overlay.showConnection(t('update.reconnectingTitle', { version: hostUpdate.completedVersion }));
-      byId('connect-detail').textContent = t('update.reconnectingSub');
-      byId('connect-detail').hidden = false;
-    } else {
-      overlay.showConnection(t('conn.connectingTo', { name: host.name }));
-    }
+    tabs.claim(display.id);
+    announceConnecting(host, keepPicture, attempt);
     try {
-      if (!window.RTCPeerConnection) throw new Error(t('conn.noWebRTC'));
-      const pc = new RTCPeerConnection({ iceServers: [] });
-      const channel = pc.createDataChannel('input');
-      const mouseChannel = pc.createDataChannel('mouse', { ordered: false, maxRetransmits: 0 });
-      const session = {
-        pc,
-        sendInput: createInputSender(channel, mouseChannel),
-        sendRaw: (text) => {
-          if (channel.readyState !== 'open') return false;
-          channel.send(text);
-          return true;
-        },
-        audio: prefs.audio,
-        id: null,
-      };
-      live.session = session;
-      overlay.startSlowConnectHints(session);
-      const onDisplayConfigChanged = onDisplayChange(session);
-      const directionSwitched = () => {
-        if (live.session !== session) return;
-        suppressAutoReconnect = true;
-        cancelReconnect(true);
-        clearFirstFrameWatchdog(session, true);
-        ++version;
-        live.session = null;
-        session.sendInput?.cancelPending?.();
-        getInput().releaseAll({ cancelPaste: true });
-        session.pc.close();
-        video.srcObject = null;
-        overlay.resetRemoteCursor();
-        overlay.showConnection(t('conn.directionSwitched'), true);
-      };
-      channel.onmessage = async ({ data }) => {
-        if (session !== live.session) return;
-        if (typeof data === 'string' && data.startsWith('{')) {
-          try {
-            const message = JSON.parse(data);
-            if (message?.type === 'host-update-state' && live.session === session) {
-              overlay.receiveHostUpdate(message.update);
-              return;
-            }
-            if (message?.type === 'direction-switched') {
-              directionSwitched();
-              return;
-            }
-            if (message?.type === 'sas-result' && live.session === session) {
-              if (message.ok === false) getTransfer?.()?.showToast(t('sas.requiresUnlock'), 5000);
-              return;
-            }
-            if (message?.type === 'cursor-embedded' && live.session === session) {
-              stage.classList.toggle('host-cursor-embedded', !!message.embedded);
-              return;
-            }
-            if (message?.type === 'cursor-shape' && live.session === session && typeof message.cursor === 'string') {
-              const known = HOST_CURSOR_NAMES.has(message.cursor);
-              stage.style.cursor = known ? message.cursor : '';
-              overlay.setTouchCursorShape(known ? message.cursor : 'default');
-              return;
-            }
-            await getTransfer().handleRemoteMessage(message);
-          } catch {
-            // Malformed control messages are ignored.
-          }
-          return;
-        }
-        if (data === 'display-configuration-changed') {
-          await onDisplayConfigChanged();
-          return;
-        }
-        if (data === 'direction-switched') directionSwitched();
-      };
-      const stream = new MediaStream();
-      let firstFrameReady = false;
-      const isStreamReady = () => video.srcObject === stream && video.videoWidth > 0 && video.readyState >= 2;
-      const markFirstFrameReady = () => {
-        if (firstFrameReady) return;
-        firstFrameReady = true;
-        clearFirstFrameWatchdog(session, true);
-        const acknowledge = () => session.sendRaw('video-ready');
-        if (channel.readyState === 'open') acknowledge();
-        else channel.addEventListener('open', acknowledge, { once: true });
-      };
-      session.onFirstFrame = () => {
-        if (video.srcObject === stream && video.videoWidth > 0) markFirstFrameReady();
-      };
-      const watchdogIdle = () =>
-        live.session !== session ||
-        firstFrameReady ||
-        document.visibilityState !== 'visible' ||
-        hostUpdate.updating ||
-        suppressAutoReconnect;
-      // No picture shortly after connecting: request a keyframe, then reconnect, switch from
-      // HEVC to H.264 after repeated decode stalls, or give up after two recoveries.
-      const armFirstFrameWatchdog = () => {
-        if (firstFrameReady || session.firstFrameTimer || live.session !== session ||
-            document.visibilityState !== 'visible' || hostUpdate.updating || suppressAutoReconnect) return;
-        session.firstFrameTimer = setTimeout(async () => {
-          session.firstFrameTimer = null;
-          if (watchdogIdle()) return;
-          if (isStreamReady()) {
-            markFirstFrameReady();
-            ensureVideoPlaying();
-            return;
-          }
-          const diagBefore = await readVideoInbound(pc);
-          if (watchdogIdle()) return;
-          const keyframeRequested = (!diagBefore || diagBefore.framesDecoded === 0) &&
-            Boolean(session.sendRaw('request-keyframe'));
-          if (!keyframeRequested && (!diagBefore || diagBefore.framesDecoded === 0) && channel.readyState !== 'open') {
-            channel.addEventListener('open', () => {
-              if (live.session === session && !firstFrameReady) session.sendRaw('request-keyframe');
-            }, { once: true });
-          }
-          ensureVideoPlaying();
-          const retryWaitMs = FIRST_FRAME_RETRY_BASE_MS + startupRecoveries * FIRST_FRAME_RETRY_STEP_MS;
-          session.firstFrameTimer = setTimeout(async () => {
-            session.firstFrameTimer = null;
-            if (watchdogIdle()) return;
-            if (isStreamReady()) {
-              markFirstFrameReady();
-              ensureVideoPlaying();
-              return;
-            }
-            const diagAfter = await readVideoInbound(pc);
-            if (watchdogIdle()) return;
-            const hostCodecs = Array.isArray(getHost()?.codecs) ? getHost().codecs : [];
-            const hostSupportsH264 = hostCodecs.length === 0 || hostCodecs.includes('H264');
-            if (hevcStalls.record({
-              diagBefore,
-              diagAfter,
-              keyframeRequested,
-              codecPref: getPrefs()?.codec,
-              hostSupportsH264,
-              alreadyFellBack: hevcFallback,
-              streamReady: isStreamReady(),
-            })) {
-              hevcFallback = true;
-              hevcStalls.reset();
-              startupRecoveries = 0;
-              cancelReconnect(false);
-              const transfer = getTransfer?.();
-              if (transfer && !transfer.hasActionToast?.()) {
-                transfer.showToast(t('net.switchedH264'), 6000);
-              }
-              connect();
-              return;
-            }
-            if (!diagAfter || diagAfter.framesDecoded === 0 || !isStreamReady()) {
-              if (startupRecoveries < MAX_STARTUP_RECOVERIES) {
-                startupRecoveries++;
-                cancelReconnect(false);
-                connect();
-              } else {
-                stop();
-                overlay.showConnection(t('conn.lost'), true, {
-                  context: 'WebRTC video stream',
-                  error: 'No video frames decoded after recovery retries',
-                });
-                const prefsNow = getPrefs();
-                if (prefsNow && hostSupportsH264 && (prefsNow.codec !== 'H264' || !prefsNow.dataSaver)) {
-                  byId('h264-fallback-button').hidden = false;
-                }
-              }
-            } else {
-              ensureVideoPlaying();
-            }
-          }, retryWaitMs);
-        }, FIRST_FRAME_WAIT_MS);
-      };
-      session.armFirstFrameWatchdog = armFirstFrameWatchdog;
-      video.onloadeddata = () => {
-        if (live.session !== session || video.srcObject !== stream || !video.videoWidth) return;
-        clearTimeout(connectOverlayTimer);
-        video.onloadeddata = null;
-        markFirstFrameReady();
-      };
-      let autoplayBlocked = false;
-      // Plays the stream, muted when audio is off or the browser blocked autoplay with sound.
-      const ensureVideoPlaying = () => {
-        if (live.session !== session || video.srcObject !== stream) return;
-        video.muted = autoplayBlocked || !getPrefs()?.audio;
-        refreshSound();
-        video.play().catch(() => {
-          if (live.session === session && !video.muted) {
-            autoplayBlocked = true;
-            video.muted = true;
-            refreshSound();
-            video.play().catch(() => {});
-          }
-        });
-      };
-      session.applyAudio = () => {
-        autoplayBlocked = false;
-        ensureVideoPlaying();
-        refreshSound();
-      };
-      session.tryAutoUnmute = () => {
-        if (!autoplayBlocked || live.session !== session || !getPrefs()?.audio || !video.muted || !video.srcObject) return;
-        autoplayBlocked = false;
-        video.muted = false;
-        refreshSound();
-        video.play().catch(() => {
-          if (live.session === session) {
-            autoplayBlocked = true;
-            video.muted = true;
-            refreshSound();
-          }
-        });
-      };
-      const playout = createPlayoutTuner(pc, () => live.session === session);
-      session.stopJb = playout.stop;
-      pc.ontrack = ({ track, receiver }) => {
-        if (live.session !== session) return;
-        stream.addTrack(track);
-        if (track.kind === 'video') {
-          playout.setReceiver(receiver);
-          video.srcObject = stream;
-          ensureVideoPlaying();
-          track.onunmute = () => {
-            if (live.session === session && video.paused) ensureVideoPlaying();
-          };
-        }
-      };
-      pc.oniceconnectionstatechange = () => {
-        if (live.session !== session) return;
-        live.iceState = pc.iceConnectionState || 'none';
-        if (live.iceState === 'failed' || live.iceState === 'disconnected') sampleRtcStats(pc);
-      };
-      pc.onconnectionstatechange = () => {
-        if (live.session !== session) return;
-        live.connState = pc.connectionState || 'none';
-        live.iceState = pc.iceConnectionState || live.iceState;
-        if (pc.connectionState === 'connected') {
-          cancelReconnect(true);
-          if (!video.srcObject && stream.getVideoTracks().length > 0) video.srcObject = stream;
-          ensureVideoPlaying();
-          armFirstFrameWatchdog();
-          scheduleHide();
-          playout.start();
-        } else if (pc.connectionState === 'disconnected') {
-          playout.stop();
-          sampleRtcStats(pc);
-          if (hostUpdate.updating) return;
-          clearTimeout(disconnectTimer);
-          disconnectTimer = setTimeout(() => {
-            if (hostUpdate.updating || live.session !== session || pc.connectionState !== 'disconnected') return;
-            scheduleReconnect(t('conn.lost'));
-          }, DISCONNECT_GRACE_MS);
-        } else if (pc.connectionState === 'failed') {
-          playout.stop();
-          sampleRtcStats(pc);
-          if (hostUpdate.updating) return;
-          if (!scheduleReconnect(t('conn.lost'))) {
-            video.pause();
-            video.srcObject = null;
-            overlay.showConnection(t('conn.lost'), true, {
-              context: 'WebRTC session',
-              error: `PeerConnection failed (ice=${pc.iceConnectionState || 'unknown'})`,
-            });
-          }
-        }
-      };
-      const transceiver = pc.addTransceiver('video', { direction: 'recvonly' });
-      const localCodecs = RTCRtpReceiver.getCapabilities?.('video')?.codecs || [];
-      const streamGeometry = {
-        pixelWidth: Math.max(2, Math.floor(Math.round(display.pixelWidth) / 2) * 2),
-        pixelHeight: Math.max(2, Math.floor(Math.round(display.pixelHeight) / 2) * 2),
-      };
-      const effectiveCodec = hevcFallback && prefs.codec === 'auto' ? 'H264' : prefs.codec;
-      const autoHEVC = effectiveCodec === 'auto' &&
-        await canAutoSelectHevc(host.codecs, localCodecs, streamGeometry, prefs.fps);
-      const preferred = normalizeCodecName(effectiveCodec === 'auto' ? (autoHEVC ? 'H265' : 'H264') : effectiveCodec);
-      if (localCodecs.length && transceiver.setCodecPreferences) {
-        const priority = (codec) => {
-          const name = normalizeCodecName(codec.mimeType);
-          if (name !== preferred) return autoHEVC && name === 'H264' ? 2 : 3;
-          // H.264 High profile with packetization-mode 1 goes first.
-          const fmtp = codec.sdpFmtpLine || '';
-          return preferred === 'H264' && fmtp.includes('profile-level-id=6400') &&
-            fmtp.includes('packetization-mode=1') ? 0 : 1;
-        };
-        transceiver.setCodecPreferences([...localCodecs].sort((a, b) => priority(a) - priority(b)));
-      }
-      if (prefs.audio) pc.addTransceiver('audio', { direction: 'recvonly' });
-      const offerInfo = await applyTunedOffer(pc, streamGeometry, prefs.fps, effectiveCodec);
+      const link = openLink(prefs);
+      const local = await describeLocally(link, host, display, prefs);
       // The host answer carries its private UDP candidate; no ICE servers are needed.
-      if (generation !== version) return;
-      const request = {
-        sdp: pc.localDescription.sdp,
-        displayID: display.id,
-        fps: prefs.fps,
-        audio: prefs.audio,
-        showCursor: false,
-      };
-      if (prefs.dataSaver) request.maxBitrateMbps = 3;
-      if (prefs.codec !== 'auto') request.codec = prefs.codec;
-      if (autoHEVC) request.preferredCodec = 'H265';
-      else if (hevcFallback && prefs.codec === 'auto') request.preferredCodec = 'H264';
-      if (offerInfo?.hevcLevel) request.hevcLevel = offerInfo.hevcLevel;
-      if (switchDirection) request.switchDirection = true;
-      if (touchUi) {
-        request.maxWidth = 3840;
-        request.maxHeight = 2160;
-      } else {
-        const dpr = window.devicePixelRatio || 1;
-        const maxWidth = Math.floor(Math.round((screen?.width || 0) * dpr) / 2) * 2;
-        const maxHeight = Math.floor(Math.round((screen?.height || 0) * dpr) / 2) * 2;
-        if (Number.isFinite(maxWidth) && Number.isFinite(maxHeight) && maxWidth >= 320 && maxHeight >= 320) {
-          request.maxWidth = maxWidth;
-          request.maxHeight = maxHeight;
-        }
-      }
-      const answer = await hostRequest('/api/offer', 'POST', request);
-      session.id = answer.sessionID;
-      if (generation !== version) {
-        retire(session);
+      if (superseded()) return;
+      const answer = await hostRequest('/api/offer', 'POST', offerBody({
+        sdp: link.pc.localDescription.sdp,
+        display,
+        prefs,
+        codec: local.codec,
+        avoidHevc: startup.avoidHevc,
+        hevcLevel: local.hevcLevel,
+        switchDirection,
+        touchUi,
+      }));
+      link.id = answer.sessionID;
+      if (superseded()) {
+        // Retired before the host named the session: retire it again so the host hears of it.
+        retire(link);
         return;
       }
-      await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
-      if (generation !== version) return;
-      byId('sound-button').disabled = false;
-      ensureVideoPlaying();
-    } catch (error) {
-      if (generation !== version) return;
-      retire(live.session);
-      live.session = null;
-      overlay.resetRemoteCursor();
-      if (error.status === 401 || error.authRequired) {
-        suppressAutoReconnect = true;
-        cancelReconnect(true);
-        overlay.showAuth();
-      } else if (error.code === 'reverse-control') {
-        suppressAutoReconnect = true;
-        cancelReconnect(true);
-        overlay.showConnection(t('conn.reverseControl', { name: host.name }), true);
-        byId('reconnect-button').hidden = byId('add-virtual-button').hidden = true;
-        byId('take-over-button').hidden = byId('keep-direction-button').hidden = false;
-      } else if (error.status && error.status >= 400 && error.status < 500) {
-        suppressAutoReconnect = true;
-        cancelReconnect(true);
-        overlay.showConnection(t('conn.failed'), true, {
-          context: 'WebRTC signaling',
-          error: error.message || `HTTP ${error.status}`,
-        });
-      } else if (!scheduleReconnect(error.message)) {
-        overlay.showConnection(t('conn.failed'), true, {
-          context: 'WebRTC signaling',
-          error: error.message || String(error),
-        });
-      }
+      await link.pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+      if (superseded()) return;
+      soundButton.disabled = false;
+      link.playback.resume();
+    } catch (failure) {
+      if (!superseded()) connectFailed(failure, host);
     }
   }
 
-  // The first click or key press may unmute audio that autoplay rules kept muted.
-  const unlockAutoplayAudio = () => live.session?.tryAutoUnmute?.();
-  stage.addEventListener('pointerdown', unlockAutoplayAudio, { capture: true, passive: true });
-  window.addEventListener('keydown', unlockAutoplayAudio, { capture: true, passive: true });
+  // ---- Page-level events ----------------------------------------------------------------
+
+  const onGesture = () => live.session?.playback?.unmuteOnGesture();
+  stage.addEventListener('pointerdown', onGesture, { capture: true, passive: true });
+  window.addEventListener('keydown', onGesture, { capture: true, passive: true });
 
   video.onplaying = () => {
     if (hostUpdate.updating) return;
-    live.session?.onFirstFrame?.();
-    cancelReconnect(true);
-    if (hostUpdate.completedVersion !== null) {
-      getTransfer().showToast(t('update.completedToast', { version: hostUpdate.completedVersion }), 5000);
+    live.session?.watch?.confirmIfPainted();
+    retries.cancel(true);
+    const version = hostUpdate.completedVersion;
+    if (version !== null) {
+      getTransfer().showToast(t('upgrade.done', { version }), 5000);
       hostUpdate.completedVersion = null;
     }
-    clearTimeout(connectOverlayTimer);
+    clearTimeout(noticeTimer);
     overlay.clearSlowConnect();
     byId('connect-overlay').hidden = true;
     refreshSound();
@@ -579,73 +414,66 @@ export function createSessionController({
     onFirstFrame();
   };
 
+  // Mobile browsers may keep a frozen frame after a background stay: detaching and
+  // re-attaching the stream on the next animation frame makes them paint again.
+  function reattachStream(link) {
+    const stream = video.srcObject;
+    video.srcObject = null;
+    requestAnimationFrame(() => {
+      if (!link.current || !inForeground()) return;
+      video.srcObject ||= stream;
+      link.playback.nudge();
+    });
+  }
+
+  // Reconnects when no new frame is decoded within the check window.
+  async function expectFreshFrames(link) {
+    clearTimeout(foregroundTimer);
+    const before = await countDecodedFrames(link.pc);
+    if (before === null || !link.current) return;
+    foregroundTimer = setTimeout(async () => {
+      if (!link.current || !inForeground() || hostUpdate.updating || paused) return;
+      const after = await countDecodedFrames(link.pc);
+      if (!link.current || !inForeground()) return;
+      if (after !== null && after <= before) reconnectNow();
+    }, FOREGROUND_CHECK_MS);
+  }
+
   // Back in the foreground or online: reconnect a lost session, or restart playback.
-  const recoverConnection = (event) => {
-    if (document.visibilityState !== 'visible' || hostUpdate.updating || suppressAutoReconnect || !getDisplay()) return;
-    const state = live.session?.pc?.connectionState;
-    if (reconnectWhenVisible || !live.session || state === 'disconnected' || state === 'failed' || state === 'closed') {
-      cancelReconnect(true);
-      connect();
+  function regainConnection(event) {
+    if (!inForeground() || !mayReconnect()) return;
+    const link = live.session;
+    const state = link?.pc?.connectionState;
+    if (retries.owedWhenVisible || !link || LOST_STATES.has(state)) {
+      reconnectNow();
       return;
     }
-    if (state === 'connected') {
-      live.session.armFirstFrameWatchdog?.();
+    if (state !== 'connected') return;
+    link.watch.arm();
+    if (!video.srcObject) return;
+    if (event?.type !== 'visibilitychange') {
+      if (video.paused) link.playback.nudge();
+      return;
     }
-    if (state === 'connected' && video.srcObject) {
-      const session = live.session;
-      const playVideo = () => {
-        if (live.session !== session) return;
-        video.play().catch(() => {
-          if (live.session === session && !video.muted) {
-            video.muted = true;
-            refreshSound();
-            video.play().catch(() => {});
-          }
-        });
-      };
-      if (event?.type === 'visibilitychange') {
-        session.sendRaw('request-keyframe');
-        if (touchUi) {
-          const activeStream = video.srcObject;
-          video.srcObject = null;
-          requestAnimationFrame(() => {
-            if (live.session !== session || document.visibilityState !== 'visible') return;
-            if (!video.srcObject) video.srcObject = activeStream;
-            playVideo();
-          });
-        } else if (video.paused) {
-          playVideo();
-        }
-        clearTimeout(foregroundWatchdog);
-        // Reconnect when no new frame is decoded within the check window after coming back.
-        readDecodedFrames(session.pc).then((before) => {
-          if (before === null || live.session !== session) return;
-          foregroundWatchdog = setTimeout(async () => {
-            if (live.session !== session || document.visibilityState !== 'visible' || hostUpdate.updating || suppressAutoReconnect) return;
-            const after = await readDecodedFrames(session.pc);
-            if (live.session !== session || document.visibilityState !== 'visible') return;
-            if (after !== null && after <= before) {
-              cancelReconnect(true);
-              connect();
-            }
-          }, FOREGROUND_CHECK_MS);
-        });
-      } else if (video.paused) {
-        playVideo();
-      }
-    }
-  };
-  document.addEventListener('visibilitychange', recoverConnection);
-  window.addEventListener('online', recoverConnection);
+    link.sendText('request-keyframe');
+    if (touchUi) reattachStream(link);
+    else if (video.paused) link.playback.nudge();
+    expectFreshFrames(link);
+  }
+  document.addEventListener('visibilitychange', regainConnection);
+  window.addEventListener('online', regainConnection);
 
   return {
     connect,
     stop,
-    retireOnPageHide,
-    claimTab,
-    clearConnectOverlay,
-    setSuppressAutoReconnect,
-    resetStartupRecovery,
-    resetHevcFallback,
+    leavePage,
+    claimDisplay: tabs.claim,
+    cancelNotice: () => clearTimeout(noticeTimer),
+    /** Keeps a session that ends from being reconnected, until the next connect(). */
+    holdReconnects() {
+      paused = true;
+    },
+    forgetStartupFailures: () => startup.clearFailures(),
+    allowHevcAgain: () => startup.allowHevc(),
   };
 }

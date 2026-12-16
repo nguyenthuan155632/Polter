@@ -18,13 +18,13 @@ fn part(bytes: Option<&[u8]>, len: usize) -> &[u8] {
 fn rtc_frame<'a>(frame: &VideoFrame<'a>) -> polter_rtc::VideoFrame<'a> {
     polter_rtc::VideoFrame {
         codec: match frame.codec {
-            VideoCodec::H264 => polter_rtc::VideoCodec::H264,
-            VideoCodec::H265 => polter_rtc::VideoCodec::H265,
+            VideoCodec::H264 => polter_rtc::CodecChoice::H264,
+            VideoCodec::H265 => polter_rtc::CodecChoice::H265,
         },
         data: &frame.data[..frame.len.min(frame.data.len())],
-        is_avcc: frame.is_avcc != 0,
-        rtp_timestamp_90khz: frame.rtp_timestamp_90khz,
-        is_keyframe: frame.is_keyframe != 0,
+        length_prefixed: frame.is_avcc != 0,
+        rtp_ticks: frame.rtp_timestamp_90khz,
+        is_intra: frame.is_keyframe != 0,
         vps: part(frame.vps, frame.vps_len),
         sps: part(frame.sps, frame.sps_len),
         pps: part(frame.pps, frame.pps_len),
@@ -77,10 +77,10 @@ mod tests {
             pps_len: 1,
         };
         let f = rtc_frame(&frame);
-        assert_eq!(f.codec, polter_rtc::VideoCodec::H264);
+        assert_eq!(f.codec, polter_rtc::CodecChoice::H264);
         assert_eq!(f.data, &data[..6]);
-        assert!(f.is_avcc && f.is_keyframe);
-        assert_eq!(f.rtp_timestamp_90khz, 90_000);
+        assert!(f.length_prefixed && f.is_intra);
+        assert_eq!(f.rtp_ticks, 90_000);
         assert!(f.vps.is_empty());
         assert_eq!(f.sps, &sps);
         assert_eq!(f.pps, &pps[..1]);
@@ -96,8 +96,8 @@ mod tests {
             ..frame
         };
         let f = rtc_frame(&hevc);
-        assert_eq!(f.codec, polter_rtc::VideoCodec::H265);
-        assert!(!f.is_avcc && !f.is_keyframe);
+        assert_eq!(f.codec, polter_rtc::CodecChoice::H265);
+        assert!(!f.length_prefixed && !f.is_intra);
         assert!(f.sps.is_empty() && f.pps.is_empty());
     }
 }

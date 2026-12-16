@@ -34,7 +34,7 @@ pub struct WebAssets {
 
 /// Which file a request path names, before looking it up.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StaticResource {
+pub enum ViewerAsset {
     /// The page.
     Index,
     /// A file with a served extension.
@@ -56,16 +56,16 @@ pub fn content_type(ext: &str) -> Option<&'static str> {
 
 /// Resource for a decoded request path: `/` and `/display/...` name the page; other paths
 /// name a file when their extension is served. `None` answers 404 "Not found.".
-pub fn static_resource(path: &str) -> Option<StaticResource> {
+pub fn viewer_asset(path: &str) -> Option<ViewerAsset> {
     if path == "/" || path.starts_with("/display/") {
-        return Some(StaticResource::Index);
+        return Some(ViewerAsset::Index);
     }
     let name = path.rsplit('/').next().unwrap_or("");
     let ext = match name.rfind('.') {
         Some(i) if i > 0 => &name[i + 1..],
         _ => "",
     };
-    content_type(ext).map(|mime| StaticResource::File(path.to_string(), mime))
+    content_type(ext).map(|mime| ViewerAsset::File(path.to_string(), mime))
 }
 
 impl WebAssets {
@@ -99,7 +99,7 @@ impl WebAssets {
 
 /// Inserts `<script>window.__polterInitialStatus=<json>;</script>` before the first `<script`,
 /// escaping `<`, `>`, `&`, U+2028 and U+2029. `None` if the page is not UTF-8 or has no script.
-pub fn inline_status_html(body: &[u8], status_json: &[u8]) -> Option<Vec<u8>> {
+pub fn embed_status_json(body: &[u8], status_json: &[u8]) -> Option<Vec<u8>> {
     let html = std::str::from_utf8(body).ok()?;
     let at = html.find("<script")?;
     let json = std::str::from_utf8(status_json).ok()?;
@@ -129,23 +129,20 @@ mod tests {
 
     #[test]
     fn static_resources_resolve_by_path_and_extension() {
-        assert_eq!(static_resource("/"), Some(StaticResource::Index));
-        assert_eq!(static_resource("/display/1"), Some(StaticResource::Index));
+        assert_eq!(viewer_asset("/"), Some(ViewerAsset::Index));
+        assert_eq!(viewer_asset("/display/1"), Some(ViewerAsset::Index));
         assert_eq!(
-            static_resource("/src/main.js"),
-            Some(StaticResource::File(
-                "/src/main.js".into(),
-                "text/javascript"
-            ))
+            viewer_asset("/src/main.js"),
+            Some(ViewerAsset::File("/src/main.js".into(), "text/javascript"))
         );
-        assert_eq!(static_resource("/index.html"), None);
-        assert_eq!(static_resource("/Info.plist"), None);
-        assert_eq!(static_resource("/.js"), None);
+        assert_eq!(viewer_asset("/index.html"), None);
+        assert_eq!(viewer_asset("/Info.plist"), None);
+        assert_eq!(viewer_asset("/.js"), None);
     }
 
     #[test]
     fn status_is_inlined_before_the_first_script() {
-        let out = inline_status_html(
+        let out = embed_status_json(
             b"<html><script>a</script><script>b</script>",
             "{\"x\":\"<&>\u{2028}\"}".as_bytes(),
         )
@@ -154,7 +151,7 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "<html><script>window.__polterInitialStatus={\"x\":\"\\u003c\\u0026\\u003e\\u2028\"};</script><script>a</script><script>b</script>"
         );
-        assert!(inline_status_html(b"<html></html>", b"{}").is_none());
+        assert!(embed_status_json(b"<html></html>", b"{}").is_none());
     }
 
     #[test]

@@ -12,18 +12,18 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Largest clipboard text or HTML accepted or reported, in UTF-8 bytes.
-pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
+pub const CLIPBOARD_TEXT_LIMIT: usize = 2 * 1024 * 1024;
 /// Deepest relative upload path, in segments.
-pub const MAX_RELATIVE_PATH_DEPTH: usize = 32;
+pub const REL_DEPTH_LIMIT: usize = 32;
 /// Longest relative upload path, in UTF-8 bytes after decoding.
-pub const MAX_RELATIVE_PATH_BYTES: usize = 1024;
+pub const REL_PATH_LIMIT: usize = 1024;
 /// Longest relative path segment, in UTF-8 bytes.
-pub const MAX_SEGMENT_BYTES: usize = 255;
+pub const SEGMENT_LIMIT: usize = 255;
 /// Longest transfer id, in bytes.
-pub const MAX_TRANSFER_ID_LENGTH: usize = 48;
+pub const ID_LIMIT: usize = 48;
 
 /// Decodes `%XX` escapes. `None` when an escape is malformed or the result is not UTF-8.
-pub fn percent_decode(raw: &str) -> Option<String> {
+pub fn unescape_percent(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -51,8 +51,8 @@ fn hex_value(b: u8) -> Option<u8> {
 }
 
 /// Whether `id` is 1 to 48 bytes of `[A-Za-z0-9_-]`.
-pub fn is_valid_transfer_id(id: &str) -> bool {
-    if id.is_empty() || id.len() > MAX_TRANSFER_ID_LENGTH {
+pub fn id_is_wellformed(id: &str) -> bool {
+    if id.is_empty() || id.len() > ID_LIMIT {
         return false;
     }
     id.bytes()
@@ -63,13 +63,13 @@ pub fn is_valid_transfer_id(id: &str) -> bool {
 ///
 /// Rejects empty, absolute, trailing-slash, backslash, control-character, over-long and
 /// over-deep paths, and empty, `.`, `..`, over-long or colon-containing segments.
-pub fn parse_safe_relative_path(raw: &str, decode: bool) -> Option<Vec<String>> {
+pub fn safe_rel_path(raw: &str, decode: bool) -> Option<Vec<String>> {
     let path = if decode {
-        percent_decode(raw)?
+        unescape_percent(raw)?
     } else {
         raw.to_string()
     };
-    if path.is_empty() || path.len() > MAX_RELATIVE_PATH_BYTES {
+    if path.is_empty() || path.len() > REL_PATH_LIMIT {
         return None;
     }
     if path.starts_with('/') || path.ends_with('/') || path.contains('\\') {
@@ -78,16 +78,16 @@ pub fn parse_safe_relative_path(raw: &str, decode: bool) -> Option<Vec<String>> 
     if path.bytes().any(|b| b < 0x20 || b == 0x7F) {
         return None;
     }
-    let raw_segments: Vec<&str> = path.split('/').collect();
-    if raw_segments.is_empty() || raw_segments.len() > MAX_RELATIVE_PATH_DEPTH {
+    let path_pieces: Vec<&str> = path.split('/').collect();
+    if path_pieces.is_empty() || path_pieces.len() > REL_DEPTH_LIMIT {
         return None;
     }
-    let mut segments = Vec::with_capacity(raw_segments.len());
-    for seg in raw_segments {
+    let mut segments = Vec::with_capacity(path_pieces.len());
+    for seg in path_pieces {
         if seg.is_empty()
             || seg == "."
             || seg == ".."
-            || seg.len() > MAX_SEGMENT_BYTES
+            || seg.len() > SEGMENT_LIMIT
             || seg.contains(':')
         {
             return None;
@@ -101,8 +101,8 @@ pub fn parse_safe_relative_path(raw: &str, decode: bool) -> Option<Vec<String>> 
 ///
 /// Percent-decodes when possible, keeps the last path component (as a file URL would),
 /// replaces `/` and `:` with `_`, trims whitespace, and falls back to `file-<unix seconds>`.
-pub fn sanitize_filename(raw: &str) -> String {
-    let decoded = percent_decode(raw).unwrap_or_else(|| raw.to_string());
+pub fn tame_filename(raw: &str) -> String {
+    let decoded = unescape_percent(raw).unwrap_or_else(|| raw.to_string());
     let base = file_url_last_path_component(&decoded).replace(['/', ':'], "_");
     let base = base.trim();
     if base.is_empty() || base == "." || base == ".." {
@@ -186,7 +186,7 @@ pub(crate) fn lstat_kind(path: &Path) -> Option<FileKind> {
 }
 
 /// Whether any `/`-separated component of `path` is `..`.
-pub(crate) fn has_parent_traversal_component(path: &str) -> bool {
+pub(crate) fn climbs_out(path: &str) -> bool {
     path.split('/').any(|c| c == "..")
 }
 
@@ -200,7 +200,7 @@ pub(crate) fn is_writable(path: &Path) -> bool {
 }
 
 /// The per-user temporary directory.
-pub fn temporary_directory() -> PathBuf {
+pub fn scratch_folder() -> PathBuf {
     autoreleasepool(|_| PathBuf::from(objc2_foundation::NSTemporaryDirectory().to_string()))
 }
 
@@ -218,12 +218,12 @@ fn user_directory(dir: NSSearchPathDirectory, fallback: &str) -> PathBuf {
 }
 
 /// The user's Downloads folder.
-pub fn downloads_directory() -> PathBuf {
+pub fn downloads_folder() -> PathBuf {
     user_directory(NSSearchPathDirectory::DownloadsDirectory, "Downloads")
 }
 
 /// The user's Desktop folder.
-pub fn desktop_directory() -> PathBuf {
+pub fn desktop_folder() -> PathBuf {
     user_directory(NSSearchPathDirectory::DesktopDirectory, "Desktop")
 }
 
@@ -233,171 +233,5 @@ pub(crate) fn new_uuid_string() -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Port of testRelativePathAndTransferIdSanitization.
-    #[test]
-    fn relative_path_and_transfer_id_sanitization() {
-        assert!(is_valid_transfer_id("xfer-1234_ABCD"));
-        assert!(is_valid_transfer_id(&"x".repeat(48)));
-        assert!(!is_valid_transfer_id(""));
-        assert!(!is_valid_transfer_id(&"x".repeat(49)));
-        assert!(!is_valid_transfer_id("../escape"));
-        assert!(!is_valid_transfer_id("a/b"));
-        assert!(!is_valid_transfer_id("a.b"));
-
-        assert_eq!(
-            parse_safe_relative_path("MyFolder/sub/file.txt", true),
-            Some(vec!["MyFolder".into(), "sub".into(), "file.txt".into()])
-        );
-        assert_eq!(
-            parse_safe_relative_path("My%20Folder/caf%C3%A9.png", true),
-            Some(vec!["My Folder".into(), "caf\u{e9}.png".into()])
-        );
-        let deep32: Vec<String> = (0..32).map(|i| format!("d{i}")).collect();
-        assert_eq!(
-            parse_safe_relative_path(&deep32.join("/"), true).map(|v| v.len()),
-            Some(32)
-        );
-
-        let deep33: Vec<String> = (0..33).map(|i| format!("d{i}")).collect();
-        let deep33 = deep33.join("/");
-        for bad in [
-            "",
-            "/",
-            ".",
-            "..",
-            "../secret.txt",
-            "a/../b.txt",
-            "a/./b.txt",
-            "%2e%2e/secret.txt",
-            "/etc/passwd",
-            "a//b.txt",
-            "a/b/",
-            "a\\b.txt",
-            "C:file.txt",
-            "a:b.txt",
-            "bad%00.txt",
-            "bad%0A.txt",
-            deep33.as_str(),
-        ] {
-            assert_eq!(
-                parse_safe_relative_path(bad, true),
-                None,
-                "Should reject: {bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn relative_path_limits_and_decoding() {
-        assert_eq!(parse_safe_relative_path("%zz", true), None);
-        assert_eq!(parse_safe_relative_path("%FF", true), None);
-        assert_eq!(
-            parse_safe_relative_path("a%20b", false),
-            Some(vec!["a%20b".into()])
-        );
-        assert_eq!(parse_safe_relative_path("del\u{7f}", false), None);
-        let seg255 = "s".repeat(255);
-        assert!(parse_safe_relative_path(&seg255, false).is_some());
-        assert_eq!(parse_safe_relative_path(&"s".repeat(256), false), None);
-        let long: Vec<String> = (0..5).map(|_| "x".repeat(205)).collect();
-        assert_eq!(parse_safe_relative_path(&long.join("/"), false), None);
-    }
-
-    #[test]
-    fn percent_decoding_rules() {
-        assert_eq!(percent_decode("%zz"), None);
-        assert_eq!(percent_decode("%"), None);
-        assert_eq!(percent_decode("%2"), None);
-        assert_eq!(percent_decode("a%20b").as_deref(), Some("a b"));
-        assert_eq!(percent_decode("%C3%A9").as_deref(), Some("\u{e9}"));
-        assert_eq!(percent_decode("%FF"), None);
-        assert_eq!(percent_decode("%00").as_deref(), Some("\0"));
-        assert_eq!(percent_decode("abc").as_deref(), Some("abc"));
-    }
-
-    #[test]
-    fn sanitize_filename_cases() {
-        assert_eq!(sanitize_filename("report.pdf"), "report.pdf");
-        assert_eq!(sanitize_filename("a/b/c.txt"), "c.txt");
-        assert_eq!(sanitize_filename("dir%2Fc.txt"), "c.txt");
-        // File URLs hand back the decomposed (NFD) form of the name.
-        assert_eq!(sanitize_filename("caf%C3%A9.txt"), "cafe\u{301}.txt");
-        assert_eq!(sanitize_filename("bad%zz.txt"), "bad%zz.txt");
-        assert_eq!(sanitize_filename("a:b.txt"), "a_b.txt");
-        assert_eq!(sanitize_filename("  spaced  "), "spaced");
-        assert_eq!(sanitize_filename("/"), "_");
-        // An absolute path ending in ".." or "." keeps that as its last component, which
-        // then falls back to the timestamped name.
-        assert!(sanitize_filename("/a/b/..").starts_with("file-"));
-        assert!(sanitize_filename("/a/.").starts_with("file-"));
-        assert!(sanitize_filename("   ").starts_with("file-"));
-    }
-
-    #[test]
-    fn last_path_component_follows_file_urls() {
-        assert_eq!(file_url_last_path_component("/a/b/.."), "..");
-        assert_eq!(file_url_last_path_component("/a/./"), ".");
-        assert_eq!(file_url_last_path_component("a//b"), "b");
-        assert_eq!(file_url_last_path_component("dir/"), "dir");
-        assert_eq!(file_url_last_path_component("/"), "/");
-        let home = PathBuf::from(objc2_foundation::NSHomeDirectory().to_string());
-        let home_name = home.file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(file_url_last_path_component("~"), home_name);
-        assert_eq!(file_url_last_path_component("~/x.txt"), "x.txt");
-        let cwd = std::env::current_dir().unwrap();
-        let cwd_name = cwd
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/".into());
-        assert_eq!(file_url_last_path_component(""), cwd_name);
-        assert_eq!(file_url_last_path_component("."), cwd_name);
-        assert_eq!(file_url_last_path_component("x/.."), cwd_name);
-    }
-
-    #[test]
-    fn path_extension_follows_file_urls() {
-        let dir = Path::new("/tmp");
-        for (name, ext) in [
-            ("archive.tar.gz", "gz"),
-            (".bashrc", ""),
-            ("file.", ""),
-            ("a b.t x", ""),
-            (".a.b", "b"),
-            ("..x", ""),
-            ("noext", ""),
-            ("photo.PNG", "PNG"),
-            ("\u{540d}\u{524d}.txt", "txt"),
-        ] {
-            assert_eq!(file_url_path_extension(dir, name), ext, "{name}");
-        }
-    }
-
-    #[test]
-    fn canonical_path_drops_private_prefix_and_symlinks() {
-        assert_eq!(resolve_canonical_path("/private/tmp"), "/tmp");
-        let tmp = temporary_directory();
-        let canonical = resolve_canonical_path(&tmp.to_string_lossy());
-        assert!(!canonical.starts_with("/private/"), "{canonical}");
-        assert!(!canonical.ends_with('/'));
-        assert_eq!(resolve_canonical_path("/tmp/nonexistent-x/../y"), "/tmp/y");
-    }
-
-    #[test]
-    fn traversal_component_detection() {
-        assert!(has_parent_traversal_component("/a/../b"));
-        assert!(has_parent_traversal_component(".."));
-        assert!(!has_parent_traversal_component("/a/..b/c"));
-        assert!(!has_parent_traversal_component("/a/b"));
-    }
-
-    #[test]
-    fn uuid_strings_are_canonical() {
-        let id = new_uuid_string();
-        assert_eq!(id.len(), 36);
-        assert_eq!(id, id.to_uppercase());
-        assert_ne!(id, new_uuid_string());
-    }
-}
+#[path = "paths_tests.rs"]
+mod tests;

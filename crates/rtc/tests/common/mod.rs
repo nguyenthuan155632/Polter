@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use polter_dtls::{Dtls, FeedResult};
 use polter_rtc::{Session, SessionCallbacks};
 use polter_sctp::SctpCallbacks;
-use polter_stun::{demux_packet, PktKind};
+use polter_stun::DatagramKind;
 
 /// Milliseconds since the first call (test clock).
-pub fn now_ms() -> u64 {
+pub fn now_millis() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
@@ -38,10 +38,10 @@ pub fn make_loopback_udp6_sock() -> (UdpSocket, u16) {
     (s, port)
 }
 
-/// Waits up to `timeout_ms` for a datagram to be readable.
-pub fn poll_read(sock: &UdpSocket, timeout_ms: u64) -> bool {
+/// Waits up to `timeout_millis` for a datagram to be readable.
+pub fn poll_read(sock: &UdpSocket, timeout_millis: u64) -> bool {
     sock.set_nonblocking(false).unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(timeout_ms)))
+    sock.set_read_timeout(Some(Duration::from_millis(timeout_millis)))
         .unwrap();
     let mut b = [0u8; 1];
     let r = sock.peek(&mut b);
@@ -85,10 +85,10 @@ pub fn parse_answer_ssrc(sdp: &str) -> u32 {
 pub fn srtp_keys(k: &polter_dtls::SrtpKeys) -> polter_srtp::SrtpKeys {
     polter_srtp::SrtpKeys {
         profile: k.profile,
-        local_key: k.local_key,
-        local_key_len: k.local_key_len,
-        remote_key: k.remote_key,
-        remote_key_len: k.remote_key_len,
+        near_key: k.near_key,
+        near_key_len: k.near_key_len,
+        far_key: k.far_key,
+        far_key_len: k.far_key_len,
     }
 }
 
@@ -119,11 +119,11 @@ pub struct CbState {
 pub struct Recorder(pub Arc<CbState>);
 
 impl SessionCallbacks for Recorder {
-    fn on_connected(&self) {
+    fn on_link_up(&self) {
         self.0.connected_count.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn on_disconnected(&self) {
+    fn on_link_down(&self) {
         self.0.disconnected_count.fetch_add(1, Ordering::SeqCst);
         if self.0.destroy_on_disconnect {
             let rtc = self.0.rtc_handle.lock().unwrap().take();
@@ -132,20 +132,20 @@ impl SessionCallbacks for Recorder {
         }
     }
 
-    fn on_request_keyframe(&self) {
+    fn on_intra_wanted(&self) {
         self.0.keyframe_req_count.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn on_target_bitrate(&self, bitrate_bps: u32) {
+    fn on_rate_target(&self, bitrate_bps: u32) {
         self.0.bitrates.lock().unwrap().push(bitrate_bps);
     }
 
-    fn on_datachannel_open(&self, label: &str) {
+    fn on_channel_opened(&self, label: &str) {
         *self.0.dc_label.lock().unwrap() = label.to_owned();
         self.0.dc_open_count.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn on_datachannel_message(&self, data: &[u8]) {
+    fn on_channel_data(&self, data: &[u8]) {
         self.0.dc_msgs.lock().unwrap().push(data.to_vec());
         self.0.dc_msg_count.fetch_add(1, Ordering::SeqCst);
     }
@@ -169,7 +169,7 @@ impl SctpCallbacks for PeerSctpCb<'_> {
         rc
     }
 
-    fn on_dc_message(&mut self, _stream_id: u16, _ppid: u32, data: &[u8]) {
+    fn on_channel_message(&mut self, _stream_id: u16, _ppid: u32, data: &[u8]) {
         self.msgs.push(data.to_vec());
     }
 }
@@ -188,17 +188,17 @@ pub fn establish_peer_ice_dtls(
     srv_fp: &str,
     peer_ufrag: &str,
     tiebreaker: u64,
-    tx_id: &[u8; 12],
+    txn: &[u8; 12],
 ) -> polter_dtls::SrtpKeys {
     peer_dtls.start(false, srv_fp).unwrap();
 
     let mut stun_req = [0u8; 256];
-    let slen = polter_stun::stun_build_binding_request(
+    let slen = polter_stun::write_binding_request(
         srv_ufrag,
         peer_ufrag,
         srv_pwd,
         tiebreaker,
-        tx_id,
+        txn,
         &mut stun_req,
     )
     .unwrap();
@@ -207,18 +207,19 @@ pub fn establish_peer_ice_dtls(
 
     let mut keys = None;
     let mut dtls_kicked = false;
-    let deadline = now_ms() + 5000;
-    while now_ms() < deadline && !(keys.is_some() && cb.connected_count.load(Ordering::SeqCst) == 1)
+    let deadline = now_millis() + 5000;
+    while now_millis() < deadline
+        && !(keys.is_some() && cb.connected_count.load(Ordering::SeqCst) == 1)
     {
-        if stats().ice_connected && !dtls_kicked {
-            peer_dtls.tick(now_ms()).unwrap();
+        if stats().ice_ready && !dtls_kicked {
+            peer_dtls.tick(now_millis()).unwrap();
             flush_dtls(peer_dtls, sock, server);
             dtls_kicked = true;
         }
         if poll_read(sock, 10) {
             for rx in recv_all(sock) {
-                if demux_packet(&rx) == PktKind::Dtls && keys.is_none() {
-                    let r = peer_dtls.feed_packet(&rx, now_ms());
+                if DatagramKind::of(&rx) == DatagramKind::Dtls && keys.is_none() {
+                    let r = peer_dtls.feed_packet(&rx, now_millis());
                     flush_dtls(peer_dtls, sock, server);
                     if let FeedResult::Connected(k) = r.unwrap() {
                         keys = Some(k);
@@ -227,7 +228,7 @@ pub fn establish_peer_ice_dtls(
             }
         }
         if dtls_kicked && keys.is_none() {
-            peer_dtls.tick(now_ms()).unwrap();
+            peer_dtls.tick(now_millis()).unwrap();
             flush_dtls(peer_dtls, sock, server);
         }
     }

@@ -50,14 +50,14 @@ pub fn zeroize(buf: &mut [u8]) {
 }
 
 /// Computes HMAC-SHA1 of `data` under `key`.
-pub fn hmac_sha1(key: &[u8], data: &[u8]) -> Result<[u8; 20], CryptoError> {
+pub fn mac_sha1(key: &[u8], data: &[u8]) -> Result<[u8; 20], CryptoError> {
     let mut mac = <Hmac<Sha1> as KeyInit>::new_from_slice(key).map_err(|_| CryptoError::Hmac)?;
     mac.update(data);
     Ok(mac.finalize().into_bytes().into())
 }
 
 /// Computes HMAC-SHA256 of `data` under `key`.
-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], CryptoError> {
+pub fn mac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], CryptoError> {
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).map_err(|_| CryptoError::Hmac)?;
     mac.update(data);
     Ok(mac.finalize().into_bytes().into())

@@ -19,17 +19,17 @@ extern "C" {
 extern "C" {
     fn pthread_main_np() -> i32;
     #[link_name = "CGDisplayIsInMirrorSet"]
-    fn cg_display_is_in_mirror_set(display: u32) -> i32;
+    fn in_mirror_set(display: u32) -> i32;
 }
 
 /// Whether the display is part of a mirroring set (`CGDisplayIsInMirrorSet`).
 pub(crate) fn display_is_in_mirror_set(id: CGDirectDisplayID) -> bool {
     // SAFETY: the function takes any display id.
-    unsafe { cg_display_is_in_mirror_set(id) != 0 }
+    unsafe { in_mirror_set(id) != 0 }
 }
 
 /// Lists the online displays, or an empty list when CoreGraphics fails.
-pub fn online_displays() -> Vec<CGDirectDisplayID> {
+pub fn connected_screens() -> Vec<CGDirectDisplayID> {
     let mut count: u32 = 0;
     // SAFETY: a null list with a valid count pointer asks for the count only.
     if unsafe { CGGetOnlineDisplayList(0, std::ptr::null_mut(), &mut count) } != CGError::Success {

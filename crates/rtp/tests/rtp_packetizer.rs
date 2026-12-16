@@ -19,7 +19,7 @@ impl<'a> CapCtx<'a> {
 }
 
 impl PacketSink for CapCtx<'_> {
-    fn acquire_buf(&mut self) -> Option<&mut [u8]> {
+    fn reserve(&mut self) -> Option<&mut [u8]> {
         self.cur = None;
         let w = self.slab.acquire_write();
         assert!(w.is_some());
@@ -29,11 +29,11 @@ impl PacketSink for CapCtx<'_> {
         Some(&mut w.data_mut()[..SLAB_SLOT_SIZE - 32])
     }
 
-    fn commit_buf(&mut self, len: usize) -> Result<(), RtpError> {
+    fn submit(&mut self, len: usize) -> Result<(), RtpError> {
         let w = self.cur.take().ok_or(RtpError::CommitFailed)?;
         self.slab.commit_write(w, len as u16, 1234);
         let r = self.slab.peek_read().ok_or(RtpError::CommitFailed)?;
-        assert!(r.len() == len as u16 && r.enqueue_ms() == 1234);
+        assert!(r.len() == len as u16 && r.queued_millis() == 1234);
         assert!(self.pkts.len() < 160);
         self.pkts.push(r.data().to_vec());
         self.slab.release_read(r);
@@ -67,7 +67,7 @@ fn slab_capacity_drops_and_wraparound() {
     // Drain the first 512 slots in FIFO order.
     for expected in 0..512u32 {
         let r = slab.peek_read().expect("slot");
-        assert!(r.len() == 4 && r.enqueue_ms() == 1000 + expected as u64);
+        assert!(r.len() == 4 && r.queued_millis() == 1000 + expected as u64);
         assert_eq!(
             u32::from_ne_bytes(r.data()[..4].try_into().unwrap()),
             expected
@@ -89,7 +89,7 @@ fn slab_capacity_drops_and_wraparound() {
     // Drain the remaining 1024 (512..1535) in exact wraparound order.
     for expected in 512..1536u32 {
         let r = slab.peek_read().expect("slot");
-        assert!(r.len() == 4 && r.enqueue_ms() == 1000 + expected as u64);
+        assert!(r.len() == 4 && r.queued_millis() == 1000 + expected as u64);
         assert_eq!(
             u32::from_ne_bytes(r.data()[..4].try_into().unwrap()),
             expected
@@ -101,7 +101,7 @@ fn slab_capacity_drops_and_wraparound() {
 
 #[test]
 fn packetizer_rtcp_rtx_end_to_end() {
-    let mut sender = RtpSender::new(0xAABBCCDD, 104, 1180);
+    let mut sender = OutboundStream::new(0xAABBCCDD, 104, 1180);
     let slab = Slab::new();
     let mut cap = CapCtx::new(&slab);
 
@@ -117,7 +117,7 @@ fn packetizer_rtcp_rtx_end_to_end() {
     for i in 1..3000usize {
         avcc_idr[4 + i] = (i & 0xFF) as u8;
     }
-    let pkts = h264_packetize_frame(
+    let pkts = packetize_h264(
         &mut sender,
         &avcc_idr,
         true,
@@ -141,7 +141,7 @@ fn packetizer_rtcp_rtx_end_to_end() {
     let mut avcc_300 = vec![0x55u8; 4 + 300];
     avcc_300[..5].copy_from_slice(&[0x00, 0x00, 0x01, 0x2C, 0x41]);
     cap.pkts.clear();
-    let pkts = h264_packetize_frame(
+    let pkts = packetize_h264(
         &mut sender,
         &avcc_300,
         true,
@@ -163,7 +163,7 @@ fn packetizer_rtcp_rtx_end_to_end() {
     avcc_1[9] = 0x41;
     avcc_1[10..19].fill(0x77);
     cap.pkts.clear();
-    let pkts = h264_packetize_frame(&mut sender, &avcc_1, true, 92000, false, &[], &[], &mut cap);
+    let pkts = packetize_h264(&mut sender, &avcc_1, true, 92000, false, &[], &[], &mut cap);
     assert!(pkts == Ok(2) && cap.pkts.len() == 2);
     assert!(cap.pkts[0].len() == 13 && cap.pkts[0][12] == 0x09 && cap.pkts[0][1] & 0x80 == 0);
     assert!(cap.pkts[1].len() == 22 && cap.pkts[1][12] == 0x41 && cap.pkts[1][1] & 0x80 == 0x80);
@@ -171,7 +171,7 @@ fn packetizer_rtcp_rtx_end_to_end() {
     // 4. Adversarial AVCC: 0xFFFFFFFF length and truncated length.
     let avcc_overflow = [0xFF, 0xFF, 0xFF, 0xFF, 0x41, 0x00, 0x00, 0x00];
     cap.pkts.clear();
-    let pkts = h264_packetize_frame(
+    let pkts = packetize_h264(
         &mut sender,
         &avcc_overflow,
         true,
@@ -183,7 +183,7 @@ fn packetizer_rtcp_rtx_end_to_end() {
     );
     assert!(pkts == Ok(0) && cap.pkts.is_empty());
     let avcc_trunc = [0x00, 0x00, 0x01, 0x00, 0x41, 0x00, 0x00, 0x00];
-    let pkts = h264_packetize_frame(
+    let pkts = packetize_h264(
         &mut sender,
         &avcc_trunc,
         true,
@@ -201,7 +201,7 @@ fn packetizer_rtcp_rtx_end_to_end() {
         many[i * 8..i * 8 + 8].copy_from_slice(&[0, 0, 0, 4, 0x41, i as u8, 0xAA, 0xBB]);
     }
     cap.pkts.clear();
-    let pkts = h264_packetize_frame(&mut sender, &many, true, 93000, false, &[], &[], &mut cap);
+    let pkts = packetize_h264(&mut sender, &many, true, 93000, false, &[], &[], &mut cap);
     assert!(pkts == Ok(100) && cap.pkts.len() == 100);
     for pk in &cap.pkts[..99] {
         assert_eq!(pk[1] & 0x80, 0);
@@ -213,7 +213,7 @@ fn packetizer_rtcp_rtx_end_to_end() {
     let mut annexb_p = vec![0xAAu8; 4 + 200];
     annexb_p[..5].copy_from_slice(&[0, 0, 0, 1, 0x41]);
     cap.pkts.clear();
-    let pkts = h264_packetize_frame(
+    let pkts = packetize_h264(
         &mut sender,
         &annexb_p,
         false,
@@ -235,48 +235,48 @@ fn packetizer_rtcp_rtx_end_to_end() {
     assert_eq!(p0.len(), 20 + 200);
 
     // 7. RTCP SR with clock extrapolation, then PLI / FIR handling.
-    sender.last_rtp_mono_ms = 10000;
+    sender.last_ticks_millis = 10000;
     let mut sr = [0u8; 64];
-    let sr_len = rtcp_build_sr(&sender, 1_700_000_000_000_000, 10500, &mut sr);
+    let sr_len = write_sender_report(&sender, 1_700_000_000_000_000, 10500, &mut sr);
     assert!(sr_len == Ok(28) && sr[1] == 200);
     assert_eq!(be32(&sr[16..]), 94000u32 + 500 * 90);
 
-    let mut fir_state = RtcpFirState::default();
+    let mut fir_state = FirTracker::default();
     let now = 1_700_000_000_000_000u64;
 
     let trunc_rtcp = [0x81, 206, 0x00, 0x02, 0x00, 0x00];
-    let ev = rtcp_parse_compound(&trunc_rtcp, 0xAABBCCDD, now, Some(&mut fir_state));
-    assert!(!ev.got_pli && !ev.got_fir && !ev.got_rr);
+    let ev = read_compound(&trunc_rtcp, 0xAABBCCDD, now, Some(&mut fir_state));
+    assert!(!ev.saw_pli && !ev.saw_fir && !ev.saw_report);
 
     let fb_wrong: [u8; 32] = [
         0x81, 206, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44, 0x84, 206, 0x00,
         0x04, 0x00, 0x00, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44, 0x11, 0x22, 0x33, 0x44, 0x01, 0x00,
         0x00, 0x00,
     ];
-    let ev = rtcp_parse_compound(&fb_wrong, 0xAABBCCDD, now, Some(&mut fir_state));
-    assert!(!ev.got_pli && !ev.got_fir);
+    let ev = read_compound(&fb_wrong, 0xAABBCCDD, now, Some(&mut fir_state));
+    assert!(!ev.saw_pli && !ev.saw_fir);
 
     let mut fb_ok: [u8; 32] = [
         0x81, 206, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0xAA, 0xBB, 0xCC, 0xDD, 0x84, 206, 0x00,
         0x04, 0x00, 0x00, 0x00, 0x01, 0xAA, 0xBB, 0xCC, 0xDD, 0xAA, 0xBB, 0xCC, 0xDD, 0x01, 0x00,
         0x00, 0x00,
     ];
-    let ev = rtcp_parse_compound(&fb_ok, 0xAABBCCDD, now, Some(&mut fir_state));
-    assert!(ev.got_pli && ev.got_fir);
+    let ev = read_compound(&fb_ok, 0xAABBCCDD, now, Some(&mut fir_state));
+    assert!(ev.saw_pli && ev.saw_fir);
 
-    let ev = rtcp_parse_compound(&fb_ok[12..32], 0xAABBCCDD, now, Some(&mut fir_state));
-    assert!(!ev.got_fir);
+    let ev = read_compound(&fb_ok[12..32], 0xAABBCCDD, now, Some(&mut fir_state));
+    assert!(!ev.saw_fir);
 
     fb_ok[28] = 0x02;
-    let ev = rtcp_parse_compound(&fb_ok[12..32], 0xAABBCCDD, now, Some(&mut fir_state));
-    assert!(ev.got_fir);
+    let ev = read_compound(&fb_ok[12..32], 0xAABBCCDD, now, Some(&mut fir_state));
+    assert!(ev.saw_fir);
 
     // 9. Playout-delay + TWCC extensions, HEVC AP + FU, NACK parsing and RTX building.
-    let mut hevc_sender = RtpSender::new(0xCAFEBABE, 108, 1180);
+    let mut hevc_sender = OutboundStream::new(0xCAFEBABE, 108, 1180);
     hevc_sender.set_playout_delay(5);
     hevc_sender.set_twcc(3);
     assert_eq!(hevc_sender.header_len(), 24);
-    assert_eq!(hevc_sender.twcc_offset(), 21);
+    assert_eq!(hevc_sender.transport_cc_at(), 21);
 
     let vps = [
         0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00,
@@ -292,7 +292,7 @@ fn packetizer_rtcp_rtx_end_to_end() {
         hvcc_idr[4 + i] = (i & 0xFF) as u8;
     }
     cap.pkts.clear();
-    let pkts = h265_packetize_frame(
+    let pkts = packetize_h265(
         &mut hevc_sender,
         &hvcc_idr,
         true,
@@ -333,7 +333,7 @@ fn packetizer_rtcp_rtx_end_to_end() {
     let mut rtx_out = [0u8; 1500];
     let orig_hdr = 24usize;
     let orig_pay = p[1].len() - orig_hdr;
-    let rtx_len = rtp_build_rtx_packet(
+    let rtx_len = write_repair_packet(
         &p[1],
         orig_hdr,
         orig_pay,
@@ -357,9 +357,9 @@ fn packetizer_rtcp_rtx_end_to_end() {
         0x81, 205, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0xCA, 0xFE, 0xBA, 0xBE, 0x01, 0xF4, 0x00,
         0x05,
     ];
-    let ev = rtcp_parse_compound(&nack_pkt, 0xCAFEBABE, now, Some(&mut fir_state));
-    assert!(ev.got_nack);
-    assert_eq!(ev.nack_seq_count, 3);
+    let ev = read_compound(&nack_pkt, 0xCAFEBABE, now, Some(&mut fir_state));
+    assert!(ev.saw_nack);
+    assert_eq!(ev.nacked_len, 3);
     assert_eq!(ev.nacks(), &[500, 501, 503]);
 
     // 10. NACK PID wraparound and the 256-entry cap.
@@ -367,8 +367,8 @@ fn packetizer_rtcp_rtx_end_to_end() {
         0x81, 205, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0xCA, 0xFE, 0xBA, 0xBE, 0xFF, 0xFF, 0x00,
         0x05,
     ];
-    let ev = rtcp_parse_compound(&nack_wrap, 0xCAFEBABE, now, Some(&mut fir_state));
-    assert!(ev.got_nack && ev.nack_seq_count == 3);
+    let ev = read_compound(&nack_wrap, 0xCAFEBABE, now, Some(&mut fir_state));
+    assert!(ev.saw_nack && ev.nacked_len == 3);
     assert_eq!(ev.nacks(), &[0xFFFF, 0x0000, 0x0002]);
 
     let mut nack_huge = [0u8; 12 + 20 * 4];
@@ -383,11 +383,11 @@ fn packetizer_rtcp_rtx_end_to_end() {
         nack_huge[14 + i * 4] = 0xFF;
         nack_huge[15 + i * 4] = 0xFF;
     }
-    let ev = rtcp_parse_compound(&nack_huge, 0xCAFEBABE, now, Some(&mut fir_state));
-    assert!(ev.got_nack && ev.nack_seq_count == MAX_NACK_SEQS);
+    let ev = read_compound(&nack_huge, 0xCAFEBABE, now, Some(&mut fir_state));
+    assert!(ev.saw_nack && ev.nacked_len == MAX_NACK_SEQS);
 
     // 11. RTX with too small an output or a header shorter than 12 bytes is rejected.
-    assert!(rtp_build_rtx_packet(
+    assert!(write_repair_packet(
         &p[1],
         orig_hdr,
         orig_pay,
@@ -399,7 +399,7 @@ fn packetizer_rtcp_rtx_end_to_end() {
         &mut rtx_out[..orig_hdr + 2 + orig_pay - 1],
     )
     .is_err());
-    assert!(rtp_build_rtx_packet(
+    assert!(write_repair_packet(
         &p[1],
         8,
         orig_pay,
@@ -415,7 +415,7 @@ fn packetizer_rtcp_rtx_end_to_end() {
     // 12. HEVC 1-byte and 2-byte NALs, and oversized parameter sets falling back from AP.
     let hevc_tiny = [0, 0, 0, 1, 0x46, 0, 0, 0, 2, 0x02, 0x01];
     cap.pkts.clear();
-    let pkts = h265_packetize_frame(
+    let pkts = packetize_h265(
         &mut hevc_sender,
         &hevc_tiny,
         true,
@@ -439,7 +439,7 @@ fn packetizer_rtcp_rtx_end_to_end() {
     let mut small_idr = [0x99u8; 4 + 16];
     small_idr[..6].copy_from_slice(&[0, 0, 0, 16, 19 << 1, 0x01]);
     cap.pkts.clear();
-    let pkts = h265_packetize_frame(
+    let pkts = packetize_h265(
         &mut hevc_sender,
         &small_idr,
         true,

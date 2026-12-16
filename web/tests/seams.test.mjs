@@ -64,7 +64,7 @@ test('coordinates clamp to 0..65535 and modifier flags follow the protocol bits'
   });
   assert.equal(flags, 1 | 4 | 8 | 16);
   assert.equal(keycodes.eventModifierFlags(undefined), 0);
-  assert.deepEqual(keycodes.BUTTON_BITS, [1, 4, 2, 8, 16]);
+  assert.deepEqual(keycodes.BUTTON_MASKS, [1, 4, 2, 8, 16]);
 });
 
 test('reconnect delays back off and stop after the two-minute budget', () => {

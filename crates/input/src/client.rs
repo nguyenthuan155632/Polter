@@ -2,7 +2,8 @@
 //! keyboard entry blocks injection from the app.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::fmt::{Display, Write as _};
+use std::io::Write as _;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -10,98 +11,207 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGDirectDisplayID, CGDisplayBounds, CGEvent};
 
-use crate::daemon::socket_path;
-use crate::json::{base64_encode, write_f64, write_string};
+use crate::daemon::socket_file;
+use crate::json::{base64_encode, push_quoted, write_f64};
 use crate::keymap::normalized;
-use crate::message::BinaryInputFrame;
+use crate::message::PackedInput;
 use crate::sys;
 
-/// Pointer state the client keeps per session to turn binary frames into JSON messages.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PointerSessionState {
-    /// DOM `buttons` mask of the held buttons.
-    pub buttons: i64,
-    /// Last normalized pointer position.
-    pub last_point: Option<(f64, f64)>,
-    /// DOM button of the last press (0xFF before any).
-    pub last_click_button: u8,
-    /// Uptime of the last press, in seconds.
-    pub last_click_time: f64,
-    /// Normalized position of the last press.
-    pub last_click_point: (f64, f64),
-    /// Current multi-click count.
-    pub click_count: i64,
+/// Presses of one button closer together than this, in seconds, extend a multi-click.
+const MULTI_CLICK_WINDOW: f64 = 0.5;
+/// Presses further apart than this, in points, start a new click sequence.
+const MULTI_CLICK_SLOP: f64 = 5.0;
+/// Longest run of clicks reported.
+const MULTI_CLICK_LIMIT: i64 = 3;
+/// Scroll distance of one wheel line, in pixels.
+const LINE_SCROLL_PIXELS: f64 = 10.0;
+/// Button number no press has been seen for yet.
+const NO_BUTTON: u8 = 0xFF;
+/// Longest socket path `sockaddr_un` can carry, including the terminator.
+const SOCKET_PATH_CAPACITY: usize = 104;
+
+/// Screen rectangle assumed when a display reports none.
+pub const FALLBACK_SCREEN_RECT: CGRect = CGRect::new(CGPoint::ZERO, CGSize::new(1920.0, 1080.0));
+
+/// The most recent button press, kept to recognise double and triple clicks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Press {
+    button: u8,
+    at: (f64, f64),
+    time: f64,
 }
 
-impl Default for PointerSessionState {
+/// What the client remembers about one session's pointer between binary frames: they carry
+/// neither the held buttons nor a click count, which the JSON form needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PointerTrack {
+    /// DOM `buttons` mask of the held buttons.
+    held_mask: i64,
+    /// Last normalized pointer position.
+    position: Option<(f64, f64)>,
+    last_press: Press,
+    /// Length of the current click sequence.
+    press_streak: i64,
+}
+
+impl Default for PointerTrack {
     fn default() -> Self {
         Self {
-            buttons: 0,
-            last_point: None,
-            last_click_button: 0xFF,
-            last_click_time: 0.0,
-            last_click_point: (0.0, 0.0),
-            click_count: 1,
+            held_mask: 0,
+            position: None,
+            last_press: Press {
+                button: NO_BUTTON,
+                at: (0.0, 0.0),
+                time: 0.0,
+            },
+            press_streak: 1,
         }
     }
 }
 
-/// Bounds assumed when a display reports none.
-pub const DEFAULT_DISPLAY_BOUNDS: CGRect = CGRect::new(CGPoint::ZERO, CGSize::new(1920.0, 1080.0));
+impl PointerTrack {
+    /// DOM `buttons` mask of the buttons currently held.
+    pub fn down_mask(&self) -> i64 {
+        self.held_mask
+    }
 
-fn button_mask(button: u8) -> i64 {
-    match button {
-        0 => 1,
-        1 => 4,
-        2 => 2,
-        3 => 8,
-        4 => 16,
-        _ => 0,
+    /// The DOM `buttons` bit of a DOM `button` number.
+    fn mask_of(button: u8) -> i64 {
+        match button {
+            0 => 1,
+            1 => 4,
+            2 => 2,
+            3 => 8,
+            4 => 16,
+            _ => 0,
+        }
+    }
+
+    /// Records a press and returns the click count to report for it.
+    fn press(&mut self, button: u8, at: (f64, f64), now: f64, screen: CGSize) -> i64 {
+        let last = self.last_press;
+        let dx = (at.0 - last.at.0) * screen.width;
+        let dy = (at.1 - last.at.1) * screen.height;
+        let continues = last.button == button
+            && now - last.time < MULTI_CLICK_WINDOW
+            && dx.hypot(dy) < MULTI_CLICK_SLOP;
+        self.press_streak = if continues {
+            (self.press_streak + 1).min(MULTI_CLICK_LIMIT)
+        } else {
+            1
+        };
+        self.last_press = Press {
+            button,
+            at,
+            time: now,
+        };
+        self.held_mask |= Self::mask_of(button);
+        self.press_streak
+    }
+
+    /// Records a release and returns the click count of the sequence it ends.
+    fn release(&mut self, button: u8) -> i64 {
+        self.held_mask &= !Self::mask_of(button);
+        self.press_streak
+    }
+
+    /// Where a wheel frame without coordinates applies: the tracked position, else the
+    /// system cursor mapped into `screen_rect`, else the centre.
+    fn wheel_anchor(&self, screen_rect: CGRect) -> (f64, f64) {
+        if let Some(position) = self.position {
+            return position;
+        }
+        let CGRect { origin, size } = screen_rect;
+        if !(size.width > 0.0 && size.height > 0.0) {
+            return (0.5, 0.5);
+        }
+        CGEvent::new(None)
+            .map(|event| CGEvent::location(Some(&event)))
+            .map_or((0.5, 0.5), |cursor| {
+                (
+                    ((cursor.x - origin.x) / size.width).clamp(0.0, 1.0),
+                    ((cursor.y - origin.y) / size.height).clamp(0.0, 1.0),
+                )
+            })
     }
 }
 
-fn key_value(out: &mut String, key: &str) {
-    if !out.ends_with('{') {
-        out.push(',');
+/// Writes the members of one flat JSON object in call order.
+struct ObjectWriter {
+    json: String,
+}
+
+impl ObjectWriter {
+    fn new() -> Self {
+        Self {
+            json: String::from("{"),
+        }
     }
-    write_string(out, key);
-    out.push(':');
+
+    fn name(&mut self, name: &str) {
+        if !self.json.ends_with('{') {
+            self.json.push(',');
+        }
+        push_quoted(&mut self.json, name);
+        self.json.push(':');
+    }
+
+    fn text(&mut self, name: &str, value: &str) -> &mut Self {
+        self.name(name);
+        push_quoted(&mut self.json, value);
+        self
+    }
+
+    fn real(&mut self, name: &str, value: f64) -> &mut Self {
+        self.name(name);
+        write_f64(&mut self.json, value);
+        self
+    }
+
+    /// A member whose `Display` form is already valid JSON (integers, booleans).
+    fn bare(&mut self, name: &str, value: impl Display) -> &mut Self {
+        self.name(name);
+        // Writing to a String cannot fail.
+        let _ = write!(self.json, "{value}");
+        self
+    }
+
+    fn point(&mut self, (x, y): (f64, f64)) -> &mut Self {
+        self.real("x", x).real("y", y)
+    }
+
+    fn finish(mut self) -> String {
+        self.json.push('}');
+        self.json
+    }
 }
 
 /// Converts a binary frame (0x01-0x06) to a JSON message, tracking drag, click and pointer state.
-pub fn binary_frame_to_json(
+pub fn frame_as_json(
     data: &[u8],
-    state: &mut PointerSessionState,
-    display_bounds: CGRect,
+    track: &mut PointerTrack,
+    screen_rect: CGRect,
     now: f64,
 ) -> Option<String> {
-    let frame = BinaryInputFrame::decode(data)?;
-    let mut out = String::from("{");
-    match frame {
-        BinaryInputFrame::MouseMove {
+    let mut object = ObjectWriter::new();
+    match PackedInput::decode(data)? {
+        PackedInput::MouseMove {
             modifiers,
             x,
             y,
             seq,
         } => {
-            let (nx, ny) = (normalized(x), normalized(y));
-            state.last_point = Some((nx, ny));
-            key_value(&mut out, "type");
-            write_string(&mut out, "pointer");
-            key_value(&mut out, "action");
-            write_string(&mut out, "move");
-            key_value(&mut out, "x");
-            write_f64(&mut out, nx);
-            key_value(&mut out, "y");
-            write_f64(&mut out, ny);
-            key_value(&mut out, "buttons");
-            out.push_str(&state.buttons.to_string());
-            key_value(&mut out, "modifiers");
-            out.push_str(&modifiers.to_string());
-            key_value(&mut out, "seq");
-            out.push_str(&seq.to_string());
+            let at = (normalized(x), normalized(y));
+            track.position = Some(at);
+            object
+                .text("type", "pointer")
+                .text("action", "move")
+                .point(at)
+                .bare("buttons", track.held_mask)
+                .bare("modifiers", modifiers)
+                .bare("seq", seq);
         }
-        BinaryInputFrame::MouseButton {
+        PackedInput::MouseButton {
             down,
             modifiers,
             button,
@@ -109,308 +219,247 @@ pub fn binary_frame_to_json(
             y,
             seq,
         } => {
-            let (nx, ny) = (normalized(x), normalized(y));
-            state.last_point = Some((nx, ny));
-            let mask = button_mask(button);
-            if down {
-                let dx_pt = (nx - state.last_click_point.0) * display_bounds.size.width;
-                let dy_pt = (ny - state.last_click_point.1) * display_bounds.size.height;
-                let adjacent = dx_pt.hypot(dy_pt) < 5.0;
-                if button == state.last_click_button
-                    && (now - state.last_click_time) < 0.5
-                    && adjacent
-                {
-                    state.click_count = (state.click_count + 1).min(3);
-                } else {
-                    state.click_count = 1;
-                }
-                state.last_click_button = button;
-                state.last_click_time = now;
-                state.last_click_point = (nx, ny);
-                state.buttons |= mask;
+            let at = (normalized(x), normalized(y));
+            track.position = Some(at);
+            let clicks = if down {
+                track.press(button, at, now, screen_rect.size)
             } else {
-                state.buttons &= !mask;
-            }
-            key_value(&mut out, "type");
-            write_string(&mut out, "pointer");
-            key_value(&mut out, "action");
-            write_string(&mut out, if down { "down" } else { "up" });
-            key_value(&mut out, "button");
-            out.push_str(&button.to_string());
-            key_value(&mut out, "clickCount");
-            out.push_str(&state.click_count.to_string());
-            key_value(&mut out, "x");
-            write_f64(&mut out, nx);
-            key_value(&mut out, "y");
-            write_f64(&mut out, ny);
-            key_value(&mut out, "modifiers");
-            out.push_str(&modifiers.to_string());
-            key_value(&mut out, "seq");
-            out.push_str(&seq.to_string());
+                track.release(button)
+            };
+            object
+                .text("type", "pointer")
+                .text("action", if down { "down" } else { "up" })
+                .bare("button", button)
+                .bare("clickCount", clicks)
+                .point(at)
+                .bare("modifiers", modifiers)
+                .bare("seq", seq);
         }
-        BinaryInputFrame::Wheel {
+        PackedInput::Wheel {
             modifiers,
-            is_pixel,
-            has_coords,
+            pixel_units,
+            has_position,
             x,
             y,
             dx,
             dy,
         } => {
-            let point = if has_coords {
-                let point = (normalized(x), normalized(y));
-                state.last_point = Some(point);
-                point
-            } else if let Some(tracked) = state.last_point {
-                tracked
-            } else {
-                match CGEvent::new(None).map(|e| CGEvent::location(Some(&e))) {
-                    Some(loc)
-                        if display_bounds.size.width > 0.0 && display_bounds.size.height > 0.0 =>
-                    {
-                        let cx = ((loc.x - display_bounds.origin.x) / display_bounds.size.width)
-                            .clamp(0.0, 1.0);
-                        let cy = ((loc.y - display_bounds.origin.y) / display_bounds.size.height)
-                            .clamp(0.0, 1.0);
-                        (cx, cy)
-                    }
-                    _ => (0.5, 0.5),
-                }
-            };
-            let scale = if is_pixel { 1.0 } else { 10.0 };
-            key_value(&mut out, "type");
-            write_string(&mut out, "wheel");
-            key_value(&mut out, "x");
-            write_f64(&mut out, point.0);
-            key_value(&mut out, "y");
-            write_f64(&mut out, point.1);
-            key_value(&mut out, "dx");
-            write_f64(&mut out, f64::from(dx) * scale);
-            key_value(&mut out, "dy");
-            write_f64(&mut out, f64::from(dy) * scale);
-            key_value(&mut out, "modifiers");
-            out.push_str(&modifiers.to_string());
+            if has_position {
+                track.position = Some((normalized(x), normalized(y)));
+            }
+            let unit = if pixel_units { 1.0 } else { LINE_SCROLL_PIXELS };
+            object
+                .text("type", "wheel")
+                .point(track.wheel_anchor(screen_rect))
+                .real("dx", f64::from(dx) * unit)
+                .real("dy", f64::from(dy) * unit)
+                .bare("modifiers", modifiers);
         }
-        BinaryInputFrame::Key {
+        PackedInput::Key {
             down,
             modifiers,
-            is_repeat,
+            auto_repeat,
             code,
         } => {
-            key_value(&mut out, "type");
-            write_string(&mut out, "key");
-            key_value(&mut out, "action");
-            write_string(&mut out, if down { "down" } else { "up" });
-            key_value(&mut out, "code");
-            write_string(&mut out, &code);
-            key_value(&mut out, "modifiers");
-            out.push_str(&modifiers.to_string());
-            key_value(&mut out, "repeat");
-            out.push_str(if is_repeat { "true" } else { "false" });
+            object
+                .text("type", "key")
+                .text("action", if down { "down" } else { "up" })
+                .text("code", &code)
+                .bare("modifiers", modifiers)
+                .bare("repeat", auto_repeat);
         }
     }
-    out.push('}');
-    Some(out)
+    Some(object.finish())
 }
 
 /// Builds one newline-terminated request line for the helper, reading the display's bounds.
-pub fn build_forward_line(
+pub fn relay_line(
     session_id: &str,
     display: CGDirectDisplayID,
     data: &[u8],
-    state: &mut PointerSessionState,
+    track: &mut PointerTrack,
     now: f64,
 ) -> Option<String> {
-    build_forward_line_with_bounds(
+    relay_line_in(
         session_id,
         display,
         CGDisplayBounds(display),
         data,
-        state,
+        track,
         now,
     )
 }
 
 /// Builds one request line given the display's bounds (zero-sized bounds mean 1920x1080).
-pub fn build_forward_line_with_bounds(
+///
+/// A JSON message travels as `payload`; a binary frame travels base64-encoded, with its JSON
+/// rendering alongside when it is one of the known frame types.
+pub fn relay_line_in(
     session_id: &str,
     display: CGDirectDisplayID,
-    raw_bounds: CGRect,
+    reported_rect: CGRect,
     data: &[u8],
-    state: &mut PointerSessionState,
+    track: &mut PointerTrack,
     now: f64,
 ) -> Option<String> {
-    if data.first() != Some(&b'{') {
-        let b64 = base64_encode(data);
-        let bounds = if raw_bounds.size.width > 0.0 && raw_bounds.size.height > 0.0 {
-            raw_bounds
+    let mut line = format!("{{\"session\":\"{session_id}\",\"display\":{display}");
+    if data.first() == Some(&b'{') {
+        line.push_str(",\"payload\":");
+        line.push_str(std::str::from_utf8(data).ok()?);
+    } else {
+        let usable = reported_rect.size.width > 0.0 && reported_rect.size.height > 0.0;
+        let screen_rect = if usable {
+            reported_rect
         } else {
-            DEFAULT_DISPLAY_BOUNDS
+            FALLBACK_SCREEN_RECT
         };
-        if let Some(payload_json) = binary_frame_to_json(data, state, bounds, now) {
-            return Some(format!(
-                "{{\"session\":\"{session_id}\",\"display\":{display},\"payloadB64\":\"{b64}\",\"payload\":{payload_json}}}\n"
-            ));
+        line.push_str(",\"payloadB64\":\"");
+        line.push_str(&base64_encode(data));
+        line.push('"');
+        if let Some(rendered) = frame_as_json(data, track, screen_rect, now) {
+            line.push_str(",\"payload\":");
+            line.push_str(&rendered);
         }
-        return Some(format!(
-            "{{\"session\":\"{session_id}\",\"display\":{display},\"payloadB64\":\"{b64}\"}}\n"
-        ));
     }
-    let payload = std::str::from_utf8(data).ok()?;
-    Some(format!(
-        "{{\"session\":\"{session_id}\",\"display\":{display},\"payload\":{payload}}}\n"
-    ))
+    line.push_str("}\n");
+    Some(line)
 }
 
 /// The request line that tells the helper to release a session.
-pub fn release_line(session_id: &str) -> String {
+pub fn release_request(session_id: &str) -> String {
     format!("{{\"session\":\"{session_id}\",\"action\":\"release\"}}\n")
 }
 
-struct ClientInner {
-    stream: Option<UnixStream>,
-    session_states: HashMap<String, PointerSessionState>,
+/// The socket to the helper and the pointer tracking that is only valid while it stays open.
+struct Link {
+    socket: Option<UnixStream>,
+    tracks: HashMap<String, PointerTrack>,
+}
+
+impl Link {
+    fn open(&mut self) -> bool {
+        let path = socket_file();
+        if path.len() >= SOCKET_PATH_CAPACITY {
+            return false;
+        }
+        let Ok(socket) = UnixStream::connect(&path) else {
+            return false;
+        };
+        let enabled: i32 = 1;
+        // SAFETY: the descriptor is open, and the option value is a live i32 of the given size.
+        unsafe {
+            sys::setsockopt(
+                socket.as_raw_fd(),
+                sys::SOL_SOCKET,
+                sys::SO_NOSIGPIPE,
+                (&raw const enabled).cast(),
+                size_of::<i32>() as u32,
+            )
+        };
+        self.socket = Some(socket);
+        true
+    }
+
+    /// Drops the socket; the helper forgets its sessions with it, so the tracking goes too.
+    fn reset(&mut self) {
+        self.socket = None;
+        self.tracks.clear();
+    }
+
+    /// True when the whole line went out in one write.
+    fn write_line(&self, line: &str) -> bool {
+        self.socket.as_ref().is_some_and(
+            |mut socket| matches!(socket.write(line.as_bytes()), Ok(n) if n == line.len()),
+        )
+    }
+
+    /// Writes a line that does not depend on pointer tracking, retrying once over a new
+    /// socket when `may_open` allows opening one.
+    fn deliver(&mut self, line: &str, may_open: bool) -> bool {
+        if self.socket.is_none() && !(may_open && self.open()) {
+            return false;
+        }
+        if self.write_line(line) {
+            return true;
+        }
+        self.reset();
+        if may_open && self.open() && self.write_line(line) {
+            return true;
+        }
+        self.reset();
+        false
+    }
+
+    /// Relays a binary frame. The frame is rendered against the session's tracking, which is
+    /// committed only once the line is written; after a reconnect it is rendered again from
+    /// a clean slate, because the helper has lost its side of the state.
+    fn relay_frame(&mut self, session_id: &str, display: CGDirectDisplayID, data: &[u8]) -> bool {
+        if self.socket.is_none() && !self.open() {
+            return false;
+        }
+        let mut track = self.tracks.get(session_id).cloned().unwrap_or_default();
+        for reopened in [false, true] {
+            let Some(line) =
+                relay_line(session_id, display, data, &mut track, sys::uptime_seconds())
+            else {
+                return false;
+            };
+            if self.write_line(&line) {
+                self.tracks.insert(session_id.to_owned(), track);
+                return true;
+            }
+            self.reset();
+            if reopened || !self.open() {
+                return false;
+            }
+            track = PointerTrack::default();
+        }
+        false
+    }
 }
 
 /// Forwards input to the privileged helper over its local socket; one per process.
-pub struct PrivilegedInputClient {
-    inner: Mutex<ClientInner>,
+pub struct HelperLink {
+    link: Mutex<Link>,
 }
 
-impl PrivilegedInputClient {
+impl HelperLink {
     /// The process-wide client.
-    pub fn shared() -> &'static PrivilegedInputClient {
-        static SHARED: OnceLock<PrivilegedInputClient> = OnceLock::new();
-        SHARED.get_or_init(|| PrivilegedInputClient {
-            inner: Mutex::new(ClientInner {
-                stream: None,
-                session_states: HashMap::new(),
+    pub fn shared() -> &'static HelperLink {
+        static SHARED: OnceLock<HelperLink> = OnceLock::new();
+        SHARED.get_or_init(|| HelperLink {
+            link: Mutex::new(Link {
+                socket: None,
+                tracks: HashMap::new(),
             }),
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, ClientInner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> MutexGuard<'_, Link> {
+        self.link.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Sends one message for a session; `false` when the helper is unreachable.
     pub fn forward(&self, session_id: &str, display: CGDirectDisplayID, data: &[u8]) -> bool {
-        if data.first() == Some(&b'{') {
-            let mut unused = PointerSessionState::default();
-            let Some(line) =
-                build_forward_line(session_id, display, data, &mut unused, sys::system_uptime())
-            else {
-                return false;
-            };
-            return self.send_line(&line, true);
+        if data.first() != Some(&b'{') {
+            return self.lock().relay_frame(session_id, display, data);
         }
-        let mut inner = self.lock();
-        if inner.stream.is_none() && !connect_locked(&mut inner) {
-            return false;
-        }
-        let mut next_state = inner
-            .session_states
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default();
-        let Some(line) = build_forward_line(
+        // JSON messages are relayed verbatim and leave the tracking alone.
+        let mut untouched = PointerTrack::default();
+        relay_line(
             session_id,
             display,
             data,
-            &mut next_state,
-            sys::system_uptime(),
-        ) else {
-            return false;
-        };
-        if send_bytes_locked(&inner, &line) {
-            inner
-                .session_states
-                .insert(session_id.to_owned(), next_state);
-            return true;
-        }
-        close_connection_locked(&mut inner);
-        if !connect_locked(&mut inner) {
-            return false;
-        }
-        let mut fresh_state = PointerSessionState::default();
-        let Some(retry_line) = build_forward_line(
-            session_id,
-            display,
-            data,
-            &mut fresh_state,
-            sys::system_uptime(),
-        ) else {
-            return false;
-        };
-        if !send_bytes_locked(&inner, &retry_line) {
-            close_connection_locked(&mut inner);
-            return false;
-        }
-        inner
-            .session_states
-            .insert(session_id.to_owned(), fresh_state);
-        true
+            &mut untouched,
+            sys::uptime_seconds(),
+        )
+        .is_some_and(|line| self.lock().deliver(&line, true))
     }
 
     /// Asks the helper to release a session, without connecting if not connected.
     pub fn release(&self, session_id: &str) {
-        self.lock().session_states.remove(session_id);
-        let _ = self.send_line(&release_line(session_id), false);
+        let mut link = self.lock();
+        link.tracks.remove(session_id);
+        link.deliver(&release_request(session_id), false);
     }
-
-    fn send_line(&self, line: &str, connect_if_needed: bool) -> bool {
-        let mut inner = self.lock();
-        if inner.stream.is_none() && !(connect_if_needed && connect_locked(&mut inner)) {
-            return false;
-        }
-        if send_bytes_locked(&inner, line) {
-            return true;
-        }
-        close_connection_locked(&mut inner);
-        if !(connect_if_needed && connect_locked(&mut inner)) {
-            return false;
-        }
-        if !send_bytes_locked(&inner, line) {
-            close_connection_locked(&mut inner);
-            return false;
-        }
-        true
-    }
-}
-
-fn send_bytes_locked(inner: &ClientInner, line: &str) -> bool {
-    let Some(stream) = inner.stream.as_ref() else {
-        return false;
-    };
-    let bytes = line.as_bytes();
-    let mut writer = stream;
-    matches!(writer.write(bytes), Ok(n) if n == bytes.len())
-}
-
-fn connect_locked(inner: &mut ClientInner) -> bool {
-    let path = socket_path();
-    if path.len() >= 104 {
-        return false;
-    }
-    let Ok(stream) = UnixStream::connect(&path) else {
-        return false;
-    };
-    let nosigpipe: i32 = 1;
-    // SAFETY: the descriptor is open, and the option value is a live i32 of the given size.
-    unsafe {
-        sys::setsockopt(
-            stream.as_raw_fd(),
-            sys::SOL_SOCKET,
-            sys::SO_NOSIGPIPE,
-            (&nosigpipe as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        )
-    };
-    inner.stream = Some(stream);
-    true
-}
-
-fn close_connection_locked(inner: &mut ClientInner) {
-    inner.stream = None;
-    inner.session_states.clear();
 }

@@ -1,0 +1,66 @@
+// What the viewer is looking at: the host's status, the chosen display and its preferences.
+import { frameRateChoices, streamProfile } from '../display/refresh-rate.js';
+import { readStoredPrefs, resolvePrefs, storePrefs } from './preferences.js';
+
+/**
+ * A display's current mode in the units of the host's mode API: physical pixels on
+ * Windows, points plus a HiDPI flag elsewhere.
+ */
+export function modeOf(display, platform) {
+  const pixelWidth = display.pixelWidth || display.width;
+  if (platform === 'windows') {
+    return { width: pixelWidth, height: display.pixelHeight || display.height, hiDPI: false };
+  }
+  return { width: display.width, height: display.height, hiDPI: pixelWidth > display.width };
+}
+
+export const sameSize = (mode, other) => mode.width === other.width && mode.height === other.height;
+
+/**
+ * Creates the shared view state. Choosing a display takes a ticket; a ticket stops holding
+ * as soon as a newer choice starts, which lets asynchronous steps of the older one stop.
+ */
+export function createView(stage, { touchUi }) {
+  let ticket = 0;
+  const view = {
+    host: undefined,
+    display: null,
+    prefs: null,
+    /** Refresh rate of this screen; 60 until it has been measured. */
+    screenHz: 60,
+
+    newTicket: () => ++ticket,
+    latestTicket: () => ticket,
+    ticketHolds: (candidate) => candidate === ticket,
+
+    /** Sets the display; the stage hides the local cursor when the host draws its own into the picture. */
+    setDisplay(next) {
+      view.display = next;
+      stage.classList.toggle('cursor-baked', !touchUi && Boolean(next?.cursorBaked));
+    },
+
+    clear() {
+      view.setDisplay(null);
+      view.prefs = null;
+    },
+
+    /** Stream profile (frame rate and bitrate cap) of `prefs` for the current display and screen. */
+    profile(prefs = view.prefs) {
+      return streamProfile(prefs, frameRateChoices(view.display?.refreshRate, view.screenHz));
+    },
+
+    /** Loads the current display's preferences; a stored codec the host no longer offers becomes 'auto'. */
+    loadPrefs() {
+      const prefs = resolvePrefs(readStoredPrefs(view.display.id));
+      prefs.fps = view.profile(prefs).fps;
+      const offered = Array.isArray(view.host.codecs) ? view.host.codecs : [];
+      if (prefs.codec !== 'auto' && !offered.includes(prefs.codec)) prefs.codec = 'auto';
+      view.prefs = prefs;
+    },
+
+    save() {
+      if (view.display && view.prefs) storePrefs(view.display.id, view.prefs);
+    },
+  };
+  return view;
+}

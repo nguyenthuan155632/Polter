@@ -1,179 +1,183 @@
-// Turns text typed into the hidden text sink (the on-screen keyboard) into remote input.
+// Turns what is typed into the hidden text sink (the field behind the on-screen keyboard)
+// into remote input.
+//
+// Input methods that rewrite the word being typed (Vietnamese Telex/VNI, autocorrect) edit
+// the field in place. The field's text is therefore kept, a copy of what the host already
+// received is held beside it, and each change is sent as a difference: Backspaces for the
+// part that was replaced, then the new ending.
+import { isClipboardChord } from './keycodes.js';
 
-/** Zero-width space kept in the field so that Backspace on an "empty" field still fires. */
-const SENTINEL = '\u200b';
+/** Zero-width space kept at the start of the field so Backspace still fires when it is "empty". */
+const SENTINEL = '​';
 /** Longest text message, in UTF-16 code units. */
 const TEXT_CHUNK_LIMIT = 1024;
-/** The field is emptied at a word boundary once it holds at least this many code units. */
+/** A field at least this long is emptied once it ends at a word boundary. */
 const MIRROR_RESET_LENGTH = 48;
-/** The field is emptied at this length even without a word boundary (scripts without spaces). */
+/** A field this long is emptied regardless (scripts written without spaces). */
 const MIRROR_HARD_LIMIT = 96;
 
-const isClipboardShortcut = (flags) => (((flags & 8) && !(flags & 1)) || (flags & 2)) && !(flags & 4);
+/** Keys that stand for the editing input types of a beforeinput event. */
+const EDIT_KEYS = {
+  deleteContentBackward: 'Backspace',
+  deleteContentForward: 'Delete',
+  insertLineBreak: 'Enter',
+  insertParagraph: 'Enter',
+};
+const COMPOSITION_INPUT_TYPES = new Set(['insertFromComposition', 'insertCompositionText']);
+
+const isLeadSurrogate = (unit) => unit >= 0xd800 && unit <= 0xdbff;
+const isTrailSurrogate = (unit) => unit >= 0xdc00 && unit <= 0xdfff;
+
+/** Splits text into pieces of at most TEXT_CHUNK_LIMIT code units without cutting a surrogate pair. */
+export function* textChunks(text) {
+  let from = 0;
+  while (text.length - from > TEXT_CHUNK_LIMIT) {
+    let to = from + TEXT_CHUNK_LIMIT;
+    if (isLeadSurrogate(text.charCodeAt(to - 1)) && isTrailSurrogate(text.charCodeAt(to))) to -= 1;
+    yield text.slice(from, to);
+    from = to;
+  }
+  if (from < text.length) yield text.slice(from);
+}
 
 /**
- * Wires the text sink's input events. Plain text is sent as { type: 'text' } chunks; a single
- * letter or digit typed while sticky modifiers are on becomes a key tap instead, so that
- * shortcuts like Cmd+C work from the on-screen keyboard.
+ * Wires the text sink. Plain text goes out as { type: 'text' } messages through `queue`. A
+ * single letter or digit typed while sticky modifiers are latched in `keys` becomes a key tap
+ * instead, which is how shortcuts such as Cmd+C work from the on-screen keyboard.
+ * Answers { open(), close(), isOpen(), cancel() }.
  */
-export function attachTextSink({
-  stage,
-  textSink,
-  state,
-  modifierFlags,
-  deliver,
-  transmitNow,
-  writeKeyEvent,
-  queueInput,
-  queuePaste,
-  tapKey,
-  releaseStickyModifiers,
-  takeStickyModifiers,
-  releaseTakenModifiers,
-  beforePaste,
-  onRemoteCopy,
-}) {
-  const { sticky } = state;
-  let compositionTimer = 0;
-  let compositionCancelled = false;
-  // Text of the field that the remote side already has. Input methods that rewrite the word
-  // being typed (Vietnamese Telex/VNI, autocorrect) change the field in place, so the field is
-  // kept and only the difference is sent: Backspaces for what was replaced, then the new tail.
+export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRemoteCopy }) {
+  /** Field text (without the sentinel) that the host has already received. */
   let mirrored = '';
+  /** Set by cancel(): the composition in progress must not be sent when it ends. */
+  let abandoned = false;
+  let commitTimer = 0;
 
-  function resetField() {
+  function emptyField() {
     mirrored = '';
     textSink.value = SENTINEL;
-    if (typeof textSink.setSelectionRange === 'function') {
-      textSink.setSelectionRange(1, 1);
-    }
+    if (typeof textSink.setSelectionRange === 'function') textSink.setSelectionRange(1, 1);
   }
 
   function cancel() {
-    compositionCancelled = true;
-    if (compositionTimer) {
-      clearTimeout(compositionTimer);
-      compositionTimer = 0;
+    abandoned = true;
+    if (commitTimer) {
+      clearTimeout(commitTimer);
+      commitTimer = 0;
     }
-    if (textSink) resetField();
+    emptyField();
   }
 
-  function sendTyped(value) {
-    let chunk = '';
-    for (const character of value) {
-      if (chunk.length + character.length > TEXT_CHUNK_LIMIT) {
-        deliver({ type: 'text', text: chunk });
-        chunk = '';
-      }
-      chunk += character;
-    }
-    if (chunk) deliver({ type: 'text', text: chunk });
-    if (sticky.size) releaseStickyModifiers?.();
+  function typeText(text) {
+    for (const chunk of textChunks(text)) queue.post({ type: 'text', text: chunk });
+    if (keys.sticky.size) keys.releaseSticky();
   }
 
-  function sendShortcut(character) {
-    const code = /[a-z]/i.test(character) ? 'Key' + character.toUpperCase() : 'Digit' + character;
-    const flags = modifierFlags();
-    if (beforePaste && code === 'KeyV' && isClipboardShortcut(flags)) {
-      const taken = takeStickyModifiers ? takeStickyModifiers() : [];
-      const emit = writeKeyEvent ||
-        ((action, keyCode, keyFlags) => transmitNow({ type: 'key', action, code: keyCode, modifiers: keyFlags, repeat: false }));
-      queuePaste(
-        () => {
-          emit('down', code, flags);
-          emit('up', code, flags);
-          if (taken.length) releaseTakenModifiers?.(taken, emit);
-        },
-        undefined,
-        () => {
-          if (taken.length) releaseTakenModifiers?.(taken, emit);
-        },
-      );
+  // A letter or digit typed with sticky modifiers latched: tapped as a key so the host sees
+  // the shortcut. Paste first syncs the clipboard; copy and cut are announced.
+  function typeShortcut(character) {
+    const code = /[a-z]/i.test(character) ? `Key${character.toUpperCase()}` : `Digit${character}`;
+    const flags = keys.flagsWith();
+    const clipboardChord = isClipboardChord(flags);
+    if (clipboardChord && beforePaste && code === 'KeyV') {
+      const taken = keys.takeSticky();
+      const write = (action, keyCode, keyFlags) => keys.write(action, keyCode, keyFlags);
+      const settle = () => keys.settleTaken(taken, write);
+      const paste = () => {
+        write('down', code, flags);
+        write('up', code, flags);
+        settle();
+      };
+      queue.runAfterSync(beforePaste, paste, undefined, settle);
       return;
     }
-    if (onRemoteCopy && (code === 'KeyC' || code === 'KeyX') && isClipboardShortcut(flags)) {
-      queueInput(() => onRemoteCopy());
-    }
-    tapKey(code);
+    if (clipboardChord && onRemoteCopy && (code === 'KeyC' || code === 'KeyX')) queue.run(() => onRemoteCopy());
+    keys.tap(code);
   }
 
-  function flushField() {
-    const value = textSink.value.replace(/^\u200b/, '');
-    if (!mirrored && sticky.size && /^[a-z\d]$/i.test(value)) {
-      sendShortcut(value);
-      resetField();
-      return;
-    }
+  // Sends the host whatever separates the field's text from the mirrored copy.
+  function sendDifference(typed) {
     const before = Array.from(mirrored);
-    const after = Array.from(value);
-    let same = 0;
-    while (same < before.length && same < after.length && before[same] === after[same]) same += 1;
-    for (let i = before.length; i > same; i -= 1) tapKey('Backspace');
-    const tail = after.slice(same).join('');
-    if (tail) sendTyped(tail);
-    mirrored = value;
-    // Without the sentinel a Backspace on the emptied field would not fire; and a long field is
-    // emptied once a word is finished, when no input method still wants to rewrite it.
-    if (!value || !textSink.value.startsWith(SENTINEL) ||
-        (value.length >= MIRROR_RESET_LENGTH && /\s$/.test(value)) ||
-        value.length >= MIRROR_HARD_LIMIT) {
-      resetField();
-    }
+    const after = Array.from(typed);
+    const firstChange = before.findIndex((character, index) => character !== after[index]);
+    const kept = firstChange < 0 ? before.length : firstChange;
+    for (let stale = before.length - kept; stale > 0; stale -= 1) keys.tap('Backspace');
+    const ending = after.slice(kept).join('');
+    if (ending) typeText(ending);
+    mirrored = typed;
   }
 
-  textSink.addEventListener('beforeinput', (event) => {
-    if (event.isComposing) return;
-    const special = {
-      deleteContentBackward: 'Backspace',
-      deleteContentForward: 'Delete',
-      insertLineBreak: 'Enter',
-      insertParagraph: 'Enter',
-    }[event.inputType];
-    // While mirrored text is in the field, a Backspace edits the field and the input handler
-    // sends the difference; the key is tapped directly only when there is nothing to edit.
-    if (special === 'Backspace' && mirrored) return;
-    if (special && event.cancelable) {
-      event.preventDefault();
-      if (special === 'Enter') resetField();
-      tapKey(special);
+  function syncField() {
+    const content = textSink.value;
+    const hasSentinel = content.startsWith(SENTINEL);
+    const typed = hasSentinel ? content.slice(SENTINEL.length) : content;
+    if (!mirrored && keys.sticky.size && /^[a-z\d]$/i.test(typed)) {
+      typeShortcut(typed);
+      emptyField();
+      return;
     }
-  });
-  textSink.addEventListener('focus', () => {
-    compositionCancelled = false;
-  });
-  textSink.addEventListener('compositionstart', () => {
-    compositionCancelled = false;
-  });
-  textSink.addEventListener('input', (event) => {
-    if (event.isComposing) return;
-    if (compositionCancelled) {
-      if (event.inputType === 'insertFromComposition' || event.inputType === 'insertCompositionText') {
-        resetField();
+    sendDifference(typed);
+    // An emptied field needs its sentinel back, or the next Backspace would not fire. A long
+    // field is emptied when a word has just ended, since no input method will rewrite it now.
+    const wordEnded = typed.length >= MIRROR_RESET_LENGTH && /\s$/.test(typed);
+    if (!typed || !hasSentinel || wordEnded || typed.length >= MIRROR_HARD_LIMIT) emptyField();
+  }
+
+  const resume = () => {
+    abandoned = false;
+  };
+
+  const listeners = {
+    focus: resume,
+    compositionstart: resume,
+    blur: cancel,
+
+    beforeinput(event) {
+      if (event.isComposing) return;
+      const key = EDIT_KEYS[event.inputType];
+      if (!key) return;
+      // With mirrored text in the field, Backspace edits the field and the input event sends
+      // the difference. Only when there is nothing to edit is the key itself tapped.
+      if (key === 'Backspace' && mirrored) return;
+      if (!event.cancelable) return;
+      event.preventDefault();
+      if (key === 'Enter') emptyField();
+      keys.tap(key);
+    },
+
+    input(event) {
+      if (event.isComposing) return;
+      if (abandoned) {
+        if (COMPOSITION_INPUT_TYPES.has(event.inputType)) {
+          emptyField();
+          return;
+        }
+        abandoned = false;
+      }
+      syncField();
+    },
+
+    // The field is read one task later, when the browser has written the committed text.
+    compositionend() {
+      if (abandoned) {
+        emptyField();
         return;
       }
-      compositionCancelled = false;
-    }
-    flushField();
-  });
-  textSink.addEventListener('compositionend', () => {
-    if (compositionCancelled) {
-      resetField();
-      return;
-    }
-    if (compositionTimer) clearTimeout(compositionTimer);
-    compositionTimer = setTimeout(() => {
-      compositionTimer = 0;
-      if (compositionCancelled) resetField();
-      else flushField();
-    }, 0);
-  });
-  textSink.addEventListener('blur', cancel);
+      if (commitTimer) clearTimeout(commitTimer);
+      commitTimer = setTimeout(() => {
+        commitTimer = 0;
+        if (abandoned) emptyField();
+        else syncField();
+      }, 0);
+    },
+  };
+  for (const [type, listener] of Object.entries(listeners)) textSink.addEventListener(type, listener);
 
   return {
     cancel,
     open() {
-      compositionCancelled = false;
-      resetField();
+      abandoned = false;
+      emptyField();
       textSink.focus({ preventScroll: true });
     },
     close() {

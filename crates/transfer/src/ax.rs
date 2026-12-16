@@ -14,7 +14,7 @@ const AX_SUCCESS: AXError = 0;
 extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXUIElementCreateSystemWide() -> CFTypeRef;
-    fn AXUIElementSetMessagingTimeout(element: CFTypeRef, timeout_seconds: f32) -> AXError;
+    fn AXUIElementSetMessagingTimeout(element: CFTypeRef, limit_secs: f32) -> AXError;
     fn AXUIElementCopyElementAtPosition(
         application: CFTypeRef,
         x: f32,
@@ -40,7 +40,7 @@ extern "C" {
 }
 
 /// Seconds each AX call may wait for the target app.
-pub(crate) const AX_MESSAGING_TIMEOUT_SECONDS: f32 = 0.15;
+pub(crate) const AX_REPLY_LIMIT_SECS: f32 = 0.15;
 
 /// Whether this process is trusted for Accessibility.
 pub(crate) fn is_process_trusted() -> bool {
@@ -71,13 +71,13 @@ pub(crate) enum AxValue {
 /// An owned AXUIElement.
 pub(crate) struct AxElement(CfRef);
 
-fn cf_string(s: &str) -> Retained<NSString> {
+fn to_cfstring(s: &str) -> Retained<NSString> {
     NSString::from_str(s)
 }
 
 impl AxElement {
     /// The system-wide element, with the probe's messaging timeout.
-    pub(crate) fn system_wide() -> Option<AxElement> {
+    pub(crate) fn desktop_element() -> Option<AxElement> {
         // SAFETY: returns a +1 AXUIElementRef or NULL.
         let raw = unsafe { AXUIElementCreateSystemWide() };
         if raw.is_null() {
@@ -96,7 +96,7 @@ impl AxElement {
 
     fn set_timeout(&self) {
         // SAFETY: `self.0 .0` is a live AXUIElementRef.
-        unsafe { AXUIElementSetMessagingTimeout(self.0 .0, AX_MESSAGING_TIMEOUT_SECONDS) };
+        unsafe { AXUIElementSetMessagingTimeout(self.0 .0, AX_REPLY_LIMIT_SECS) };
     }
 
     /// Hit-tests screen point `(x, y)` (top-left origin).
@@ -126,7 +126,7 @@ impl AxElement {
     /// Reads an attribute (after re-applying the messaging timeout).
     pub(crate) fn attribute(&self, name: &str) -> Option<AxValue> {
         self.set_timeout();
-        let attr = cf_string(name);
+        let attr = to_cfstring(name);
         let attr_ref = Retained::as_ptr(&attr) as CFTypeRef;
         let mut value: CFTypeRef = std::ptr::null();
         // SAFETY: valid element, a CFString attribute name (toll-free bridged NSString) and an

@@ -1,7 +1,25 @@
 // JSON requests to the host's /api routes.
-import { describeHostError, describeUnexpectedResponse } from '../i18n/translate.js';
+import { describeHostError, describeUnexpectedResponse } from './host-errors.js';
 
-const STATUS_PATH = '/api/status';
+const STATUS_ROUTE = '/api/status';
+
+// Takes a value that index.html left on `window` for one-time use.
+function takeOnce(slot) {
+  const value = window[slot];
+  if (!value) return null;
+  window[slot] = null;
+  return value;
+}
+
+async function parseBody(response) {
+  const raw = await response.text();
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error(describeUnexpectedResponse(response.status));
+  }
+}
 
 /**
  * Sends a JSON request to the host and resolves to the parsed body.
@@ -12,38 +30,23 @@ const STATUS_PATH = '/api/status';
  * `status`, `code` and `authRequired` from the host's error body.
  */
 export async function hostRequest(path, method = 'GET', body) {
-  const isStatusRead = method === 'GET' && path === STATUS_PATH && body === undefined;
-  if (isStatusRead && window.__polterInitialStatus) {
-    const inlined = window.__polterInitialStatus;
-    window.__polterInitialStatus = null;
-    return inlined;
+  const hasBody = body !== undefined;
+  const plainStatusRead = !hasBody && method === 'GET' && path === STATUS_ROUTE;
+  if (plainStatusRead) {
+    const inlined = takeOnce('__polterInitialStatus');
+    if (inlined) return inlined;
   }
-  let response;
-  if (isStatusRead && window.__polterStatusFetch) {
-    const early = window.__polterStatusFetch;
-    window.__polterStatusFetch = null;
-    response = await early;
-  } else {
-    response = await fetch(path, {
-      method,
-      cache: 'no-store',
-      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-  }
-  const text = await response.text();
-  let data;
-  try {
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    throw new Error(describeUnexpectedResponse(response.status));
-  }
-  if (!response.ok) {
-    const failure = new Error(describeHostError(data.error, data.code, response.status));
-    failure.status = response.status;
-    failure.code = data.code;
-    failure.authRequired = Boolean(data.authRequired);
-    throw failure;
-  }
-  return data;
+  const response = await ((plainStatusRead && takeOnce('__polterStatusFetch')) || fetch(path, {
+    method,
+    cache: 'no-store',
+    headers: hasBody ? { 'Content-Type': 'application/json' } : {},
+    body: hasBody ? JSON.stringify(body) : undefined,
+  }));
+  const payload = await parseBody(response);
+  if (response.ok) return payload;
+  throw Object.assign(new Error(describeHostError(payload.error, payload.code, response.status)), {
+    status: response.status,
+    code: payload.code,
+    authRequired: Boolean(payload.authRequired),
+  });
 }

@@ -12,63 +12,6 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <link rel="icon" type="image/svg+xml" href="/assets/polter-icon.svg" />
     <link rel="apple-touch-icon" href="/assets/polter-icon-180.png" />
-    <link rel="stylesheet" href="/src/styles/viewer.css" />
-    <link rel="modulepreload" href="/src/main.js" />
-    <link rel="modulepreload" href="/src/app/audio-toggle.js" />
-    <link rel="modulepreload" href="/src/app/preferences.js" />
-    <link rel="modulepreload" href="/src/core/dom.js" />
-    <link rel="modulepreload" href="/src/core/http.js" />
-    <link rel="modulepreload" href="/src/core/mime.js" />
-    <link rel="modulepreload" href="/src/core/storage-keys.js" />
-    <link rel="modulepreload" href="/src/display/desktop-viewport.js" />
-    <link rel="modulepreload" href="/src/display/mode-controls.js" />
-    <link rel="modulepreload" href="/src/display/refresh-rate.js" />
-    <link rel="modulepreload" href="/src/display/resolution.js" />
-    <link rel="modulepreload" href="/src/display/touch-viewport.js" />
-    <link rel="modulepreload" href="/src/i18n/catalog.js" />
-    <link rel="modulepreload" href="/src/i18n/translate.js" />
-    <link rel="modulepreload" href="/src/input/channel-sender.js" />
-    <link rel="modulepreload" href="/src/input/clipboard-capture.js" />
-    <link rel="modulepreload" href="/src/input/controller.js" />
-    <link rel="modulepreload" href="/src/input/keycodes.js" />
-    <link rel="modulepreload" href="/src/input/soft-keyboard.js" />
-    <link rel="modulepreload" href="/src/input/touch-gestures.js" />
-    <link rel="modulepreload" href="/src/input/touch-pointer.js" />
-    <link rel="modulepreload" href="/src/input/wire-format.js" />
-    <link rel="modulepreload" href="/src/transfer/clipboard-sync.js" />
-    <link rel="modulepreload" href="/src/transfer/drop-target.js" />
-    <link rel="modulepreload" href="/src/transfer/drop-zone.js" />
-    <link rel="modulepreload" href="/src/transfer/dropped-items.js" />
-    <link rel="modulepreload" href="/src/transfer/format.js" />
-    <link rel="modulepreload" href="/src/transfer/index.js" />
-    <link rel="modulepreload" href="/src/transfer/queue.js" />
-    <link rel="modulepreload" href="/src/transfer/toast.js" />
-    <link rel="modulepreload" href="/src/transfer/upload.js" />
-    <link rel="modulepreload" href="/src/transport/codec-offer.js" />
-    <link rel="modulepreload" href="/src/transport/jitter-buffer.js" />
-    <link rel="modulepreload" href="/src/transport/reconnect-policy.js" />
-    <link rel="modulepreload" href="/src/transport/rtc-stats.js" />
-    <link rel="modulepreload" href="/src/transport/session-store.js" />
-    <link rel="modulepreload" href="/src/transport/session.js" />
-    <link rel="modulepreload" href="/src/transport/tab-claims.js" />
-    <link rel="modulepreload" href="/src/ui/connection-overlay.js" />
-    <link rel="modulepreload" href="/src/ui/host-update.js" />
-    <link rel="modulepreload" href="/src/ui/network-path.js" />
-    <link rel="modulepreload" href="/src/ui/overlay.js" />
-    <link rel="modulepreload" href="/src/ui/remote-cursor.js" />
-    <link rel="modulepreload" href="/src/ui/stats-hud.js" />
-    <link rel="modulepreload" href="/src/ui/toolbar.js" />
-    <link rel="modulepreload" href="/src/ui/troubleshoot.js" />
-    <link rel="modulepreload" href="/src/ui/weak-network.js" />
-    <link rel="modulepreload" href="/src/ui/panels/display-panel.js" />
-    <link rel="modulepreload" href="/src/ui/panels/fields.js" />
-    <link rel="modulepreload" href="/src/ui/panels/index.js" />
-    <link rel="modulepreload" href="/src/ui/panels/popover.js" />
-    <link rel="modulepreload" href="/src/ui/panels/stream-panel.js" />
-    <link rel="modulepreload" href="/src/ui/panels/update-panel.js" />
-    <link rel="modulepreload" href="/src/ui/touch-controls/index.js" />
-    <link rel="modulepreload" href="/src/ui/touch-controls/key-strip.js" />
-    <link rel="modulepreload" href="/src/ui/touch-controls/mouse-pad.js" />
     <script>
       if (location.search.includes('token=')) {
         const url = new URL(location.href);
@@ -80,11 +23,115 @@
         window.__polterStatusFetch.catch(() => {});
       }
     </script>
+    <!-- Styles load in this order; each part may refine the ones before it. -->
+    <link rel="stylesheet" href="/src/styles/base.css" />
+    <link rel="stylesheet" href="/src/styles/gate.css" />
+    <link rel="stylesheet" href="/src/styles/dock.css" />
+    <link rel="stylesheet" href="/src/styles/transfers.css" />
+    <link rel="stylesheet" href="/src/styles/pad.css" />
+    <link rel="stylesheet" href="/src/styles/popover.css" />
+    <link rel="stylesheet" href="/src/styles/touch.css" />
     <script type="module" src="/src/main.js"></script>
+    <!-- Every module main.js pulls in, fetched in parallel. -->
+    <link rel="modulepreload" href="/src/app/audio-toggle.js" />
+    <link rel="modulepreload" href="/src/app/device.js" />
+    <link rel="modulepreload" href="/src/app/display-picker.js" />
+    <link rel="modulepreload" href="/src/app/preferences.js" />
+    <link rel="modulepreload" href="/src/app/toolbar-labels.js" />
+    <link rel="modulepreload" href="/src/app/view.js" />
+    <link rel="modulepreload" href="/src/core/dom.js" />
+    <link rel="modulepreload" href="/src/core/host-errors.js" />
+    <link rel="modulepreload" href="/src/core/http.js" />
+    <link rel="modulepreload" href="/src/core/mime.js" />
+    <link rel="modulepreload" href="/src/core/storage-keys.js" />
+    <link rel="modulepreload" href="/src/display/desktop-viewport.js" />
+    <link rel="modulepreload" href="/src/display/layout-watch.js" />
+    <link rel="modulepreload" href="/src/display/mode-controls.js" />
+    <link rel="modulepreload" href="/src/display/refresh-rate.js" />
+    <link rel="modulepreload" href="/src/display/resolution.js" />
+    <link rel="modulepreload" href="/src/display/touch-viewport.js" />
+    <link rel="modulepreload" href="/src/i18n/lang/de.js" />
+    <link rel="modulepreload" href="/src/i18n/lang/en.js" />
+    <link rel="modulepreload" href="/src/i18n/lang/es.js" />
+    <link rel="modulepreload" href="/src/i18n/lang/fr.js" />
+    <link rel="modulepreload" href="/src/i18n/lang/ja.js" />
+    <link rel="modulepreload" href="/src/i18n/lang/ko.js" />
+    <link rel="modulepreload" href="/src/i18n/lang/pt.js" />
+    <link rel="modulepreload" href="/src/i18n/lang/zh-hans.js" />
+    <link rel="modulepreload" href="/src/i18n/lang/zh-hant.js" />
+    <link rel="modulepreload" href="/src/i18n/translate.js" />
+    <link rel="modulepreload" href="/src/input/channel-sender.js" />
+    <link rel="modulepreload" href="/src/input/clipboard-capture.js" />
+    <link rel="modulepreload" href="/src/input/command-queue.js" />
+    <link rel="modulepreload" href="/src/input/controller.js" />
+    <link rel="modulepreload" href="/src/input/echo-schedule.js" />
+    <link rel="modulepreload" href="/src/input/key-ledger.js" />
+    <link rel="modulepreload" href="/src/input/keycodes.js" />
+    <link rel="modulepreload" href="/src/input/magnify.js" />
+    <link rel="modulepreload" href="/src/input/pacing.js" />
+    <link rel="modulepreload" href="/src/input/remote-pointer.js" />
+    <link rel="modulepreload" href="/src/input/soft-keyboard.js" />
+    <link rel="modulepreload" href="/src/input/touch-gestures.js" />
+    <link rel="modulepreload" href="/src/input/touch-pointer.js" />
+    <link rel="modulepreload" href="/src/input/wire-format.js" />
+    <link rel="modulepreload" href="/src/transfer/clipboard-content.js" />
+    <link rel="modulepreload" href="/src/transfer/clipboard-sync.js" />
+    <link rel="modulepreload" href="/src/transfer/deferred-writes.js" />
+    <link rel="modulepreload" href="/src/transfer/drop-hint.js" />
+    <link rel="modulepreload" href="/src/transfer/drop-plan.js" />
+    <link rel="modulepreload" href="/src/transfer/drop-probe.js" />
+    <link rel="modulepreload" href="/src/transfer/drop-target.js" />
+    <link rel="modulepreload" href="/src/transfer/drop-zone.js" />
+    <link rel="modulepreload" href="/src/transfer/dropped-items.js" />
+    <link rel="modulepreload" href="/src/transfer/echo-ledger.js" />
+    <link rel="modulepreload" href="/src/transfer/format.js" />
+    <link rel="modulepreload" href="/src/transfer/index.js" />
+    <link rel="modulepreload" href="/src/transfer/queue-panel.js" />
+    <link rel="modulepreload" href="/src/transfer/queue.js" />
+    <link rel="modulepreload" href="/src/transfer/toast.js" />
+    <link rel="modulepreload" href="/src/transfer/upload-job.js" />
+    <link rel="modulepreload" href="/src/transfer/upload.js" />
+    <link rel="modulepreload" href="/src/transport/decoder-levels.js" />
+    <link rel="modulepreload" href="/src/transport/host-messages.js" />
+    <link rel="modulepreload" href="/src/transport/link.js" />
+    <link rel="modulepreload" href="/src/transport/local-offer.js" />
+    <link rel="modulepreload" href="/src/transport/playback.js" />
+    <link rel="modulepreload" href="/src/transport/playout-delay.js" />
+    <link rel="modulepreload" href="/src/transport/reconnect-loop.js" />
+    <link rel="modulepreload" href="/src/transport/reconnect-policy.js" />
+    <link rel="modulepreload" href="/src/transport/rtc-stats.js" />
+    <link rel="modulepreload" href="/src/transport/session-store.js" />
+    <link rel="modulepreload" href="/src/transport/session.js" />
+    <link rel="modulepreload" href="/src/transport/startup-watch.js" />
+    <link rel="modulepreload" href="/src/transport/tab-claims.js" />
+    <link rel="modulepreload" href="/src/ui/connection-overlay.js" />
+    <link rel="modulepreload" href="/src/ui/host-update.js" />
+    <link rel="modulepreload" href="/src/ui/network-path.js" />
+    <link rel="modulepreload" href="/src/ui/overlay.js" />
+    <link rel="modulepreload" href="/src/ui/panels/display-panel.js" />
+    <link rel="modulepreload" href="/src/ui/panels/display-rows.js" />
+    <link rel="modulepreload" href="/src/ui/panels/fields.js" />
+    <link rel="modulepreload" href="/src/ui/panels/index.js" />
+    <link rel="modulepreload" href="/src/ui/panels/media-readings.js" />
+    <link rel="modulepreload" href="/src/ui/panels/popover.js" />
+    <link rel="modulepreload" href="/src/ui/panels/stream-panel.js" />
+    <link rel="modulepreload" href="/src/ui/panels/update-panel.js" />
+    <link rel="modulepreload" href="/src/ui/panels/wake-list.js" />
+    <link rel="modulepreload" href="/src/ui/remote-cursor.js" />
+    <link rel="modulepreload" href="/src/ui/slow-connect.js" />
+    <link rel="modulepreload" href="/src/ui/stats-hud.js" />
+    <link rel="modulepreload" href="/src/ui/stream-meter.js" />
+    <link rel="modulepreload" href="/src/ui/toolbar.js" />
+    <link rel="modulepreload" href="/src/ui/touch-controls/index.js" />
+    <link rel="modulepreload" href="/src/ui/touch-controls/key-strip.js" />
+    <link rel="modulepreload" href="/src/ui/touch-controls/mouse-pad.js" />
+    <link rel="modulepreload" href="/src/ui/touch-controls/scroll-wheel.js" />
+    <link rel="modulepreload" href="/src/ui/troubleshoot.js" />
+    <link rel="modulepreload" href="/src/ui/weak-network.js" />
   </head>
-  <body class="viewer-page">
+  <body class="viewer">
     <main id="app-shell" hidden>
-      <div id="remote-stage" tabindex="0" aria-label="Remote desktop" data-i18n-aria="stage.aria">
+      <div id="remote-stage" tabindex="0" aria-label="Remote screen" data-text-label="view.label">
         <div id="scroll-extent" aria-hidden="true" hidden></div>
         <video id="remote-video" autoplay muted playsinline></video>
         <div id="touch-pointer" aria-hidden="true" hidden>
@@ -100,197 +147,197 @@
         </div>
       </div>
       <div id="stats-badge" hidden aria-hidden="true">
-        <span class="stats-dot" id="stats-badge-dot"></span>
-        <span id="stats-badge-text" data-i18n="hud.connecting">Connecting…</span>
+        <span class="badge-lamp" id="stats-badge-dot"></span>
+        <span id="stats-badge-text" data-text="badge.connecting">Connecting…</span>
       </div>
       <div id="notice-stack">
-        <aside id="upload-queue" hidden aria-label="File transfers" data-i18n-aria="transfer.queueAria">
-          <div class="queue-head">
+        <aside id="upload-queue" hidden aria-label="File transfers" data-text-label="files.queueLabel">
+          <div class="xfer-head">
             <span id="upload-queue-title"></span>
-            <button type="button" id="upload-queue-toggle" aria-expanded="true" aria-label="Collapse" data-i18n-aria="transfer.collapse">▾</button>
+            <button type="button" id="upload-queue-toggle" aria-expanded="true" aria-label="Collapse" data-text-label="files.collapse">▾</button>
           </div>
-          <div id="upload-queue-list" class="queue-list"></div>
+          <div id="upload-queue-list" class="xfer-list"></div>
         </aside>
         <div id="toast" hidden role="status" aria-live="polite">
           <span id="toast-text"></span>
           <button type="button" id="toast-action" hidden></button>
-          <button type="button" id="toast-close" aria-label="Dismiss" data-i18n-aria="toast.dismiss">×</button>
+          <button type="button" id="toast-close" aria-label="Close" data-text-label="notice.dismiss">×</button>
         </div>
       </div>
       <div id="drop-targets" hidden aria-hidden="true">
-        <div class="drop-target-row">
+        <div class="drop-shelf">
           <div class="drop-target" data-destination="downloads">
-            <strong data-i18n="drop.downloads.title">Downloads</strong>
-            <span class="drop-default-tag" data-i18n="drop.default">Default</span>
+            <strong data-text="drop.downloads">Downloads</strong>
+            <span class="drop-default-chip" data-text="drop.standard">Default</span>
           </div>
           <div class="drop-target" data-destination="desktop">
-            <strong data-i18n="drop.desktop.title">Desktop</strong>
+            <strong data-text="drop.desktop">Desktop</strong>
           </div>
           <div class="drop-target" data-destination="clipboard">
-            <strong data-i18n="drop.clipboard.title">Clipboard</strong>
+            <strong data-text="drop.clipboard">Clipboard</strong>
           </div>
         </div>
       </div>
       <div id="drop-hint" hidden aria-hidden="true">
-        <div class="drop-hint-pill">
-          <span class="drop-hint-icon" aria-hidden="true">
-            <svg class="hint-glyph hint-glyph-folder" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <div class="hint-pill">
+          <span class="hint-icon" aria-hidden="true">
+            <svg class="hint-mark hint-mark-folder" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
               <path d="M2 4.5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.3 1.5h5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z" />
             </svg>
-            <svg class="hint-glyph hint-glyph-desktop" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <svg class="hint-mark hint-mark-desktop" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
               <rect x="2" y="2.5" width="12" height="8.5" rx="1.5" />
               <path d="M5.5 13.5h5M8 11v2.5" />
             </svg>
-            <svg class="hint-glyph hint-glyph-app" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <svg class="hint-mark hint-mark-app" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
               <path d="M8 2l1.45 3.55L13 7l-3.55 1.45L8 12l-1.45-3.55L3 7l3.55-1.45z" />
               <path d="M12.5 11.5l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6z" />
             </svg>
           </span>
-          <span id="drop-hint-label" class="drop-hint-text"></span>
+          <span id="drop-hint-label" class="hint-text"></span>
         </div>
       </div>
-      <div id="mouse-pad" class="touch-ui-only" role="group" aria-label="Mouse controls" data-i18n-aria="mouse.controls" hidden>
-        <button type="button" class="pad-key pad-key-left" data-pad-button="0" aria-label="Left click or hold to drag" data-i18n-aria="mouse.left.aria">
-          <svg class="pad-key-art" viewBox="0 0 62 70" width="62" height="70" aria-hidden="true">
-            <path class="pad-key-shape" d="M.5 56A80.5 55.5 0 0 1 40.99 7.84A15 15 0 0 1 61.5 21.79V60.5A9 9 0 0 1 52.5 69.5H14A13.5 13.5 0 0 1 .5 56Z" />
+      <div id="mouse-pad" class="touch-only" role="group" aria-label="On-screen mouse" data-text-label="pad.group" hidden>
+        <button type="button" class="pad-btn pad-btn-left" data-pad-button="0" aria-label="Left button: tap to click, hold to drag" data-text-label="pad.left">
+          <svg class="pad-btn-art" viewBox="0 0 62 70" width="62" height="70" aria-hidden="true">
+            <path class="pad-btn-shape" d="M.5 56A80.5 55.5 0 0 1 40.99 7.84A15 15 0 0 1 61.5 21.79V60.5A9 9 0 0 1 52.5 69.5H14A13.5 13.5 0 0 1 .5 56Z" />
           </svg>
         </button>
-        <div id="mouse-wheel" class="pad-wheel" role="slider" tabindex="0" aria-label="Scroll wheel and middle click" data-i18n-aria="mouse.mid.aria" aria-orientation="vertical">
-          <span class="pad-wheel-ridges" aria-hidden="true"></span>
+        <div id="mouse-wheel" class="pad-roller" role="slider" tabindex="0" aria-label="Middle button: tap to click, hold to drag" data-text-label="pad.middle" aria-orientation="vertical">
+          <span class="pad-roller-grooves" aria-hidden="true"></span>
         </div>
-        <button type="button" class="pad-key pad-key-right" data-pad-button="2" aria-label="Right click or hold to drag" data-i18n-aria="mouse.right.aria">
-          <svg class="pad-key-art" viewBox="0 0 62 70" width="62" height="70" aria-hidden="true">
-            <path class="pad-key-shape" d="M.5 56A80.5 55.5 0 0 1 40.99 7.84A15 15 0 0 1 61.5 21.79V60.5A9 9 0 0 1 52.5 69.5H14A13.5 13.5 0 0 1 .5 56Z" />
+        <button type="button" class="pad-btn pad-btn-right" data-pad-button="2" aria-label="Right button: tap to click, hold to drag" data-text-label="pad.right">
+          <svg class="pad-btn-art" viewBox="0 0 62 70" width="62" height="70" aria-hidden="true">
+            <path class="pad-btn-shape" d="M.5 56A80.5 55.5 0 0 1 40.99 7.84A15 15 0 0 1 61.5 21.79V60.5A9 9 0 0 1 52.5 69.5H14A13.5 13.5 0 0 1 .5 56Z" />
           </svg>
         </button>
       </div>
-      <button id="pad-keyboard-button" class="touch-ui-only" type="button" aria-label="Keyboard" data-i18n-aria="toolbar.keyboard" hidden>
+      <button id="pad-keyboard-button" class="touch-only" type="button" aria-label="Keyboard" data-text-label="bar.keyboard" hidden>
         <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="1.5" y="3.75" width="13" height="8.5" rx="2.5" />
           <path d="M4.5 6.75h.01M6.85 6.75h.01M9.15 6.75h.01M11.5 6.75h.01M5.75 9.5h4.5" />
         </svg>
       </button>
-      <div id="key-strip" class="touch-ui-only" role="toolbar" aria-label="Special keys" data-i18n-aria="keys.special" hidden></div>
+      <div id="key-strip" class="touch-only" role="toolbar" aria-label="Extra keys" data-text-label="strip.group" hidden></div>
       <div id="connect-overlay" role="status">
-        <div class="connect-card">
-          <div class="connect-brand">
+        <div class="gate-card">
+          <div class="gate-brand">
             <img src="/assets/polter-icon.svg" alt="" width="64" height="64" />
-            <span class="connect-name">Polter</span>
-            <span class="connect-tagline" data-i18n="conn.tagline">Your desktop, from anywhere.</span>
+            <span class="gate-wordmark">Polter</span>
+            <span class="gate-tagline" data-text="start.tagline">Your desktop, wherever you are.</span>
           </div>
-          <div class="connect-status">
-            <div class="connect-badge" aria-hidden="true">
-              <div class="spinner"></div>
-              <svg class="connect-alert-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <div class="gate-status">
+            <div class="gate-emblem" aria-hidden="true">
+              <div class="gate-spinner"></div>
+              <svg class="gate-alert" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M10 3.25 17.25 16H2.75L10 3.25Z" />
                 <path d="M10 8.5v3.25M10 13.9h.01" />
               </svg>
             </div>
-            <div id="connect-title" data-i18n="conn.connecting">Connecting to your desktop…</div>
+            <div id="connect-title" data-text="start.connecting">Reaching your desktop…</div>
           </div>
-          <div id="connect-detail" class="connect-sub" hidden></div>
-          <form id="token-form" class="token-form" hidden>
+          <div id="connect-detail" class="gate-note" hidden></div>
+          <form id="token-form" class="gate-token" hidden>
             <input
               id="token-input"
               type="password"
               autocomplete="current-password"
               placeholder="Access token"
-              data-i18n-placeholder="conn.authPlaceholder"
+              data-text-placeholder="start.tokenField"
               aria-label="Access token"
-              data-i18n-aria="conn.authPlaceholder"
+              data-text-label="start.tokenField"
               required
             />
-            <button id="token-submit" type="submit" data-i18n="conn.connect">Connect</button>
-            <p id="token-error" class="token-error" hidden></p>
+            <button id="token-submit" type="submit" data-text="start.connect">Connect</button>
+            <p id="token-error" class="gate-error" hidden></p>
           </form>
-          <div class="connect-actions">
-            <button id="take-over-button" hidden data-i18n="conn.switchDirection">Disconnect and switch</button>
-            <button id="keep-direction-button" hidden data-i18n="conn.cancel">Cancel</button>
-            <button id="reconnect-button" hidden data-i18n="conn.reconnect">Reconnect</button>
-            <button id="copy-diagnostics-button" type="button" hidden data-i18n="ai.copy">Copy for AI</button>
-            <button id="h264-fallback-button" hidden data-i18n="conn.tryH264">Try H.264 (Low Bitrate)</button>
-            <button id="add-virtual-button" hidden data-i18n="conn.addVirtual">Add virtual display</button>
+          <div class="gate-actions">
+            <button id="take-over-button" hidden data-text="start.takeOver">Disconnect and take over</button>
+            <button id="keep-direction-button" hidden data-text="start.cancel">Cancel</button>
+            <button id="reconnect-button" hidden data-text="start.retry">Try again</button>
+            <button id="copy-diagnostics-button" type="button" hidden data-text="help.copy">Copy for an AI assistant</button>
+            <button id="h264-fallback-button" hidden data-text="start.useH264">Use H.264 (lower bitrate)</button>
+            <button id="add-virtual-button" hidden data-text="start.addVirtual">Add a virtual display</button>
           </div>
         </div>
       </div>
-      <nav id="control-bar" aria-label="Desktop controls" data-i18n-aria="toolbar.aria">
-        <span class="bar-brand" aria-hidden="true">
+      <nav id="control-bar" aria-label="Remote controls" data-text-label="bar.label">
+        <span class="dock-logo" aria-hidden="true">
           <svg viewBox="0 0 16 16" fill="currentColor">
             <path fill-rule="evenodd" d="M8 1.5c-3.1 0-5.25 2.35-5.25 5.5v6.1c0 .8.95 1.2 1.52.65l.5-.48a.9.9 0 0 1 1.24 0l.62.6a.9.9 0 0 0 1.24 0l.13-.12 .13.12a.9.9 0 0 0 1.24 0l.62-.6a.9.9 0 0 1 1.24 0l.5.48c.57.55 1.52.15 1.52-.65V7c0-3.15-2.15-5.5-5.25-5.5ZM6.2 6.1a.95 1.15 0 1 0 0 2.3.95 1.15 0 0 0 0-2.3Zm3.6 0a.95 1.15 0 1 0 0 2.3.95 1.15 0 0 0 0-2.3Z" />
           </svg>
         </span>
-        <span class="bar-divider" aria-hidden="true"></span>
+        <span class="dock-sep" aria-hidden="true"></span>
         <button id="display-button" aria-haspopup="dialog" aria-expanded="false">
           <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="1.75" y="2.75" width="12.5" height="8" rx="2.25" />
             <path d="M5.75 13.5c1.45-.6 3.05-.6 4.5 0" />
           </svg>
-          <span class="bar-label" data-i18n="toolbar.display">Display</span>
-          <span class="bar-dot" id="display-mismatch-dot" hidden aria-hidden="true"></span>
+          <span class="dock-caption" data-text="bar.display">Display</span>
+          <span class="dock-alert" id="display-mismatch-dot" hidden aria-hidden="true"></span>
         </button>
         <button id="stream-button" aria-haspopup="dialog" aria-expanded="false">
           <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M2.75 12.75v-2M6.25 12.75v-5M9.75 12.75v-7.5M13.25 12.75v-9.5" />
           </svg>
-          <span class="bar-label" data-i18n="toolbar.stream">Stream</span>
+          <span class="dock-caption" data-text="bar.stream">Stream</span>
         </button>
-        <span class="bar-divider" aria-hidden="true"></span>
+        <span class="dock-sep" aria-hidden="true"></span>
         <button id="sound-button" aria-pressed="true">
-          <svg class="icon icon-off" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="icon glyph-sound-off" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M2.25 6.75v2.5a.5.5 0 0 0 .5.5H5l2.7 2.3a.5.5 0 0 0 .8-.4v-7.3a.5.5 0 0 0-.8-.4L5 6.25H2.75a.5.5 0 0 0-.5.5Z" />
             <path d="m11 6.25 3.25 3.5m0-3.5L11 9.75" />
           </svg>
-          <svg class="icon icon-on" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="icon glyph-sound-on" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M2.25 6.75v2.5a.5.5 0 0 0 .5.5H5l2.7 2.3a.5.5 0 0 0 .8-.4v-7.3a.5.5 0 0 0-.8-.4L5 6.25H2.75a.5.5 0 0 0-.5.5Z" />
             <path d="M11 6a2.9 2.9 0 0 1 0 4M12.9 4.1a5.6 5.6 0 0 1 0 7.8" />
           </svg>
-          <span class="bar-label" data-i18n="toolbar.sound">Sound</span>
+          <span class="dock-caption" data-text="bar.sound">Sound</span>
         </button>
-        <button id="mouse-button" class="touch-ui-only" aria-pressed="false" aria-label="Toggle mouse buttons" data-i18n-aria="toolbar.mouseAria">
+        <button id="mouse-button" class="touch-only" aria-pressed="false" aria-label="Show or hide the mouse buttons" data-text-label="bar.mouseLabel">
           <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="4.25" y="1.75" width="7.5" height="12.5" rx="3.75" />
             <path d="M8 4.5v2.25" />
           </svg>
-          <span class="bar-label" data-i18n="toolbar.mouse">Mouse</span>
+          <span class="dock-caption" data-text="bar.mouse">Mouse</span>
         </button>
-        <button id="keyboard-button" class="touch-ui-only" aria-haspopup="dialog" aria-expanded="false">
+        <button id="keyboard-button" class="touch-only" aria-haspopup="dialog" aria-expanded="false">
           <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="1.5" y="3.75" width="13" height="8.5" rx="2.5" />
           <path d="M4.5 6.75h.01M6.85 6.75h.01M9.15 6.75h.01M11.5 6.75h.01M5.75 9.5h4.5" />
           </svg>
-          <span class="bar-label" data-i18n="toolbar.keys">Keys</span>
+          <span class="dock-caption" data-text="bar.keys">Keys</span>
         </button>
-        <button id="update-button" class="icon-only" hidden aria-haspopup="dialog" aria-expanded="false" aria-label="Update host" data-i18n-aria="update.buttonAria" title="Update host" data-i18n-title="update.buttonAria">
-          <svg class="icon update-glyph-idle" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <button id="update-button" hidden aria-haspopup="dialog" aria-expanded="false" aria-label="Update the host" data-text-label="upgrade.buttonLabel" title="Update the host" data-text-title="upgrade.buttonLabel">
+          <svg class="icon glyph-upgrade-idle" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M8 2.25v7.5M4.75 6.75 8 10l3.25-3.25M3 13.25h10" />
           </svg>
-          <svg class="icon update-glyph-progress" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <circle class="progress-ring-track" cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.6" />
-            <circle class="progress-ring-fill" cx="8" cy="8" r="6" stroke="#9d8cff" stroke-width="1.8" stroke-linecap="round" pathLength="100" />
+          <svg class="icon glyph-upgrade-ring" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="6" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.6" />
+            <circle class="ring-arc" cx="8" cy="8" r="6" stroke="#9d8cff" stroke-width="1.8" stroke-linecap="round" pathLength="100" />
           </svg>
         </button>
-        <span class="bar-divider" aria-hidden="true"></span>
-        <button id="pin-button" class="icon-only" aria-pressed="false" aria-label="Pin toolbar" data-i18n-aria="toolbar.pin" title="Pin toolbar (keep visible)" data-i18n-title="toolbar.pinTitle">
-          <svg class="icon pin-glyph" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <span class="dock-sep" aria-hidden="true"></span>
+        <button id="pin-button" aria-pressed="false" aria-label="Pin the control bar" data-text-label="bar.pin" title="Pin the control bar (always shown)" data-text-title="bar.pinHint">
+          <svg class="icon glyph-pin" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="8" cy="5.5" r="3.25" />
             <path d="M8 8.75v5" />
           </svg>
         </button>
-        <button id="fullscreen-button" aria-label="Toggle full screen" data-i18n-aria="toolbar.fullscreenAria">
-          <svg class="icon icon-enter" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <button id="fullscreen-button" aria-label="Switch full screen on or off" data-text-label="bar.fullscreenLabel">
+          <svg class="icon glyph-fs-enter" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M9.5 2.5h4v4M13.5 2.5 9.25 6.75M6.5 13.5h-4v-4M2.5 13.5l4.25-4.25" />
           </svg>
-          <svg class="icon icon-exit" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="icon glyph-fs-exit" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M13.25 6.75h-4v-4M9.25 6.75l4.25-4.25M2.75 9.25h4v4M6.75 9.25 2.5 13.5" />
           </svg>
-          <span class="bar-label" data-i18n="toolbar.fullscreen">Full screen</span>
+          <span class="dock-caption" data-text="bar.fullscreen">Full screen</span>
         </button>
       </nav>
-      <button id="reveal-handle" aria-label="Show controls" title="Show controls" data-i18n-aria="toolbar.showControls" data-i18n-title="toolbar.showControls"></button>
+      <button id="reveal-handle" aria-label="Show controls" title="Show controls" data-text-label="bar.reveal" data-text-title="bar.reveal"></button>
       <textarea
         id="text-sink"
-        aria-label="Remote text input"
-        data-i18n-aria="toolbar.remoteInput"
+        aria-label="Type on the remote desktop"
+        data-text-label="bar.typing"
         rows="1"
         autocomplete="off"
         autocapitalize="off"
@@ -301,19 +348,19 @@
         <template id="mode-controls-template">
           <fieldset class="mode-controls">
             <div class="field">
-              <span data-i18n="mode.retina">Retina</span>
-              <div class="segmented" role="group" aria-label="Retina scaling" data-i18n-aria="mode.retinaAria">
+              <span data-text="modes.retina">Retina</span>
+              <div class="choice-group" role="group" aria-label="Retina scale" data-text-label="modes.retinaLabel">
                 <button type="button" data-scale="1" aria-pressed="false">1×</button>
                 <button type="button" data-scale="2" aria-pressed="false">2×</button>
               </div>
             </div>
-            <p data-scale-note class="sub" hidden data-i18n="mode.retinaNote">macOS uses 1× or 2× scaling.</p>
-            <div class="mode-actions">
-              <button type="button" class="match-button" data-match disabled data-i18n="mode.match">Match my screen</button>
-              <button type="button" data-restore hidden data-i18n="mode.restore">Restore</button>
+            <p data-scale-note class="sub" hidden data-text="modes.retinaNote">macOS scales at 1× or 2× only.</p>
+            <div class="mode-buttons">
+              <button type="button" class="mode-match" data-match disabled data-text="modes.match">Match this screen</button>
+              <button type="button" data-restore hidden data-text="modes.restore">Restore</button>
             </div>
             <p data-message class="sub" role="status" hidden></p>
-            <button type="button" data-virtual hidden data-i18n="mode.useVirtual">Use a virtual display</button>
+            <button type="button" data-virtual hidden data-text="modes.useVirtual">Use a virtual display</button>
           </fieldset>
         </template>
       </dialog>

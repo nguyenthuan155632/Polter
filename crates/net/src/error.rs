@@ -3,37 +3,37 @@
 use std::fmt;
 
 /// Message of the transient "reconnecting" access error.
-pub const RECONNECTING_MESSAGE: &str = "Tailscale is reconnecting...";
+pub const RECONNECTING_MESSAGE: &str = "Waiting for Tailscale to reconnect...";
 
 /// A Tailscale access failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccessError {
+pub struct TailnetFault {
     /// User-facing description.
     pub message: String,
     /// True for failures that may clear up on retry (reconnecting, CLI errors).
-    pub is_transient: bool,
+    pub is_temporary: bool,
 }
 
-impl AccessError {
+impl TailnetFault {
     /// Non-transient error with `message`.
     pub fn new(message: impl Into<String>) -> Self {
-        AccessError {
+        TailnetFault {
             message: message.into(),
-            is_transient: false,
+            is_temporary: false,
         }
     }
 
     /// Error with an explicit transient flag.
-    pub fn with_transient(message: impl Into<String>, is_transient: bool) -> Self {
-        AccessError {
+    pub fn with_transient(message: impl Into<String>, is_temporary: bool) -> Self {
+        TailnetFault {
             message: message.into(),
-            is_transient,
+            is_temporary,
         }
     }
 
-    /// The transient "Tailscale is reconnecting..." error.
+    /// The transient "Waiting for Tailscale to reconnect..." error.
     pub fn reconnecting() -> Self {
-        AccessError::with_transient(RECONNECTING_MESSAGE, true)
+        TailnetFault::with_transient(RECONNECTING_MESSAGE, true)
     }
 }
 
@@ -60,7 +60,7 @@ impl PlatformError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// Tailscale access failure.
-    Access(AccessError),
+    Access(TailnetFault),
     /// Failure with an HTTP status.
     Platform(PlatformError),
     /// Operating-system or transport failure (process launch, HTTP request), with its description.
@@ -78,8 +78,8 @@ impl Error {
     }
 
     /// True for transient access errors.
-    pub fn is_transient(&self) -> bool {
-        matches!(self, Error::Access(e) if e.is_transient)
+    pub fn is_temporary(&self) -> bool {
+        matches!(self, Error::Access(e) if e.is_temporary)
     }
 
     /// HTTP status of a platform error.
@@ -99,8 +99,8 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-impl From<AccessError> for Error {
-    fn from(e: AccessError) -> Self {
+impl From<TailnetFault> for Error {
+    fn from(e: TailnetFault) -> Self {
         Error::Access(e)
     }
 }

@@ -8,7 +8,7 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSAppearance, NSColor};
 
-use crate::components::hub_theme;
+use crate::components::skin;
 
 /// Opaque sRGB color from `0xRRGGBB`.
 pub(crate) fn rgb(hex: u32) -> Retained<NSColor> {
@@ -21,8 +21,8 @@ fn dynamic(light: u32, dark: u32) -> Retained<NSColor> {
     let provider = RcBlock::new(
         move |appearance: NonNull<NSAppearance>| -> NonNull<NSColor> {
             // SAFETY: AppKit passes a valid appearance for the duration of the call.
-            let is_dark = hub_theme::is_dark(unsafe { appearance.as_ref() });
-            let color: &NSColor = if is_dark { &dark } else { &light };
+            let uses_dark = skin::uses_dark(unsafe { appearance.as_ref() });
+            let color: &NSColor = if uses_dark { &dark } else { &light };
             NonNull::from(color)
         },
     );

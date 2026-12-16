@@ -1,345 +1,181 @@
 // Dragging files from this computer onto the remote stage.
 //
 // While a file drag is over the page, the drop target row appears and the host is asked
-// (throttled) what lies under the pointer: a folder, the desktop or an app. A hint next to the
-// pointer names the target, and the remote pointer follows the drag. On drop the files are
-// gathered and handed to the upload queue with the chosen destination.
-import { t } from '../i18n/translate.js';
+// what lies under the pointer: a folder, the desktop or an app. A hint next to the pointer
+// names the target, and the remote pointer follows the drag. On drop the files are gathered
+// and handed to the upload queue with the planned destination.
 import { byId } from '../core/dom.js';
+import { t } from '../i18n/translate.js';
+import { DropHint } from './drop-hint.js';
+import { planDrop } from './drop-plan.js';
+import { TargetProbe } from './drop-probe.js';
+import { queryDropTarget } from './drop-target.js';
 import { gatherDroppedItems } from './dropped-items.js';
-import { dropTargetUrl, parseDropTarget, queryDropTarget } from './drop-target.js';
 
-const PROBE_INTERVAL_MS = 130;
-/** A known target is kept while the pointer stays this close (and for up to 1 s). */
-const PROBE_MOVE_PX = 12;
 /** A probed target is reused at drop time when the drop is this close to where it was probed. */
-const STALE_TARGET_PX = 16;
-const FINAL_PROBE_TIMEOUT_MS = 280;
+const REUSE_WITHIN_PX = 16;
+const DROP_QUERY_TIMEOUT_MS = 280;
 /** Minimum spacing of the remote pointer moves sent during a drag. */
-const HOVER_MOVE_INTERVAL_MS = 16;
+const POINTER_ECHO_SPACING_MS = 16;
+
+const hasFiles = (event) => [...(event.dataTransfer?.types ?? [])].includes('Files');
+const outsideUnit = (value) => value < 0 || value > 1;
+
+// A target found during the drag answers for the drop when nothing may have changed since:
+// no query was under way, the display is the same, the window is not tracked (a tracked
+// window may have moved) and the pointer was released next to the probed point.
+function answersDrop(found, { busy, displayId, clientX, clientY }) {
+  if (!found || busy || found.trackWindow || found.display !== displayId) return false;
+  return Math.hypot(clientX - found.clientX, clientY - found.clientY) <= REUSE_WITHIN_PX;
+}
 
 /**
- * Installs the window drag listeners. enqueue(items, topLevelNames, destination, options) is
- * the upload queue; interactionCount() and sessionKey() describe the state at drop time so a
- * later automatic paste can check nothing changed.
+ * Installs the window drag listeners. enqueue(items, roots, destination, options) is the
+ * upload queue; inputMark() and sessionKey() describe the state at drop time so a later
+ * automatic paste can check nothing changed.
  */
-export function attachDropZone({ stage, viewport, getSession, getDisplay, showToast, enqueue, interactionCount, sessionKey }) {
-  const targetRow = byId('drop-targets');
-  const zones = [...targetRow.querySelectorAll('.drop-target')];
-  const defaultZone = zones.find((zone) => zone.dataset.destination === 'downloads') || zones[0] || null;
-  const hint = byId('drop-hint');
-  const hintLabel = byId('drop-hint-label');
-  let dragDepth = 0;
-  let probedTarget = null;
-  let lastProbeAt = 0;
-  let lastProbeX = -1e9;
-  let lastProbeY = -1e9;
-  let probeTimer = null;
-  let probeAbort = null;
-  let probeInFlight = false;
-  let lastDragPoint = null;
-  let overTargetRow = false;
-  let lastHoverMoveAt = 0;
+export function attachDropZone({ stage, viewport, getSession, getDisplay, showToast, enqueue, inputMark, sessionKey }) {
+  const zoneRow = byId('drop-targets');
+  const zones = Array.from(zoneRow.querySelectorAll('.drop-target'));
+  const fallbackZone = zones.find((zone) => zone.dataset.destination === 'downloads') ?? zones[0] ?? null;
+  const hint = new DropHint();
+  /** depth counts nested dragenter events; `at` is the latest pointer position. */
+  const drag = { depth: 0, overZones: false, at: null };
+  let pointerEchoedAt = 0;
 
-  function normalizedPoint(clientX, clientY) {
+  const shownDisplayId = () => getDisplay?.()?.id || '';
+  const markZone = (chosen) => {
+    for (const zone of zones) zone.classList.toggle('active', zone === chosen);
+  };
+  const hintAnchor = () => (drag.depth > 0 && !drag.overZones ? drag.at : null);
+
+  // Client coordinates as fractions of the remote picture, or null outside of it.
+  function toStagePoint(clientX, clientY) {
     const frame = viewport?.frame || stage?.getBoundingClientRect?.();
-    if (!frame || !frame.width || !frame.height) return null;
-    const x = (clientX - frame.left) / frame.width;
-    const y = (clientY - frame.top) / frame.height;
-    if (x < 0 || x > 1 || y < 0 || y > 1) return null;
-    return { x, y };
+    if (!frame?.width || !frame.height) return null;
+    const point = { x: (clientX - frame.left) / frame.width, y: (clientY - frame.top) / frame.height };
+    return outsideUnit(point.x) || outsideUnit(point.y) ? null : point;
   }
 
-  function hintText(target) {
-    if (!target) return '';
-    if (target.kind === 'folder' && target.label) return t('drop.copyToFolder', { name: target.label });
-    if (target.kind === 'desktop') return t('drop.copyToDesktop');
-    if (target.kind === 'app' && target.label) return t('drop.pasteInto', { name: target.label });
-    return t('drop.copyToDownloads');
-  }
-
-  function placeHint(clientX, clientY) {
-    if (!hint || hint.hidden) return;
-    const width = hint.offsetWidth || 168;
-    const height = hint.offsetHeight || 30;
-    const x = Math.min(Math.max(8, clientX + 16), Math.max(8, window.innerWidth - width - 8));
-    const y = Math.min(Math.max(8, clientY + 18), Math.max(8, window.innerHeight - height - 8));
-    hint.style.transform = `translate3d(${Math.round(x)}px,${Math.round(y)}px,0)`;
-  }
-
-  function hideHint() {
-    if (!hint) return;
-    hint.classList.remove('visible');
-    hint.hidden = true;
-  }
-
-  function showHint(target) {
-    if (!hint || !hintLabel) return;
-    if (dragDepth === 0 || overTargetRow || !target || !lastDragPoint) {
-      hideHint();
-      return;
-    }
-    const kind = target.kind || 'downloads';
-    const text = hintText(target);
-    if (hint.dataset.kind !== kind) {
-      hint.dataset.kind = kind;
-    }
-    if (hintLabel.textContent !== text) {
-      hintLabel.textContent = text;
-    }
-    if (hint.hidden) {
-      hint.hidden = false;
-      placeHint(lastDragPoint.x, lastDragPoint.y);
-      void hint.offsetWidth;
-      hint.classList.add('visible');
-    } else {
-      placeHint(lastDragPoint.x, lastDragPoint.y);
-      hint.classList.add('visible');
-    }
-  }
-
-  function highlightZone(element) {
-    const hovered = element?.closest?.('.drop-target') || null;
-    overTargetRow = Boolean(element?.closest?.('#drop-targets'));
-    const hostChoseTarget = Boolean(probedTarget && probedTarget.kind && probedTarget.kind !== 'downloads');
-    const active = hovered || (dragDepth > 0 && !hostChoseTarget ? defaultZone : null);
-    for (const zone of zones) zone.classList.toggle('active', zone === active);
-    if (overTargetRow) {
-      hideHint();
-    } else if (probedTarget) {
-      showHint(probedTarget);
-    }
-  }
-
-  async function probe(clientX, clientY) {
-    if (dragDepth === 0 || overTargetRow || probeInFlight) return;
-    const point = normalizedPoint(clientX, clientY);
-    if (!point) {
-      probedTarget = null;
-      hideHint();
-      return;
-    }
-    lastProbeAt = performance.now();
-    lastProbeX = clientX;
-    lastProbeY = clientY;
-    probeInFlight = true;
-    const controller = new AbortController();
-    probeAbort = controller;
-    const displayId = getDisplay?.()?.id || '';
-    try {
-      const response = await fetch(dropTargetUrl(point, displayId), {
-        cache: 'no-store',
-        signal: controller.signal,
-      });
-      if (!response.ok) return;
-      const data = await response.json();
-      if (dragDepth === 0 || controller.signal.aborted) return;
-      const target = parseDropTarget(data);
-      if (target) {
-        probedTarget = { ...target, norm: point, clientX, clientY, display: displayId };
-        if (!overTargetRow) {
-          for (const zone of zones) {
-            zone.classList.toggle('active', probedTarget.kind === 'downloads' && zone === defaultZone);
-          }
-          showHint(probedTarget);
-        }
+  const probe = new TargetProbe({
+    drag,
+    locate: toStagePoint,
+    displayId: shownDisplayId,
+    report(target) {
+      if (!target) {
+        hint.conceal();
+      } else if (!drag.overZones) {
+        markZone(target.kind === 'downloads' ? fallbackZone : null);
+        hint.announce(target, hintAnchor());
       }
-    } catch {
-      // A failed or aborted probe keeps the current target.
-    } finally {
-      if (probeAbort === controller) probeAbort = null;
-      probeInFlight = false;
-    }
-  }
+    },
+  });
 
-  function scheduleProbe(clientX, clientY) {
-    if (overTargetRow) return;
-    const dx = clientX - lastProbeX;
-    const dy = clientY - lastProbeY;
-    const distanceSquared = dx * dx + dy * dy;
-    const elapsed = performance.now() - lastProbeAt;
-    if (probedTarget && distanceSquared < PROBE_MOVE_PX * PROBE_MOVE_PX && elapsed < 1000) {
-      return;
-    }
-    if (elapsed >= PROBE_INTERVAL_MS && !probeInFlight) {
-      clearTimeout(probeTimer);
-      probeTimer = null;
-      void probe(clientX, clientY);
-      return;
-    }
-    if (!probeTimer) {
-      const wait = Math.max(20, PROBE_INTERVAL_MS - elapsed);
-      probeTimer = setTimeout(() => {
-        probeTimer = null;
-        if (dragDepth > 0 && !overTargetRow && lastDragPoint) {
-          void probe(lastDragPoint.x, lastDragPoint.y);
-        }
-      }, wait);
-    }
+  // Marks the zone under the pointer, or the downloads zone while the host names no other place.
+  function trackPointer(element) {
+    drag.overZones = Boolean(element?.closest?.('#drop-targets'));
+    const hostChose = Boolean(probe.found?.kind) && probe.found.kind !== 'downloads';
+    const implied = drag.depth > 0 && !hostChose ? fallbackZone : null;
+    markZone(element?.closest?.('.drop-target') || implied);
+    if (drag.overZones) hint.conceal();
+    else if (probe.found) hint.announce(probe.found, hintAnchor());
   }
-
-  const carriesFiles = (event) => Array.from(event.dataTransfer?.types || []).includes('Files');
 
   function endDrag() {
-    dragDepth = 0;
-    overTargetRow = false;
-    lastDragPoint = null;
-    probedTarget = null;
-    lastProbeAt = 0;
-    lastProbeX = -1e9;
-    lastProbeY = -1e9;
-    lastHoverMoveAt = 0;
-    clearTimeout(probeTimer);
-    probeTimer = null;
-    try {
-      probeAbort?.abort();
-    } catch {}
-    probeAbort = null;
-    probeInFlight = false;
-    targetRow.hidden = true;
-    stage.classList.remove('file-drag');
-    hideHint();
-    highlightZone(null);
+    Object.assign(drag, { depth: 0, overZones: false, at: null });
+    pointerEchoedAt = 0;
+    probe.reset();
+    zoneRow.hidden = true;
+    stage.classList.remove('drag-over');
+    hint.conceal();
+    trackPointer(null);
   }
 
   // Moves the remote pointer with the drag so that hover effects on the host follow it.
-  function followWithRemotePointer(clientX, clientY) {
-    if (overTargetRow) return;
+  function echoPointer(clientX, clientY) {
+    if (drag.overZones) return;
     const now = performance.now();
-    if (now - lastHoverMoveAt < HOVER_MOVE_INTERVAL_MS) return;
-    const point = normalizedPoint(clientX, clientY);
+    if (now - pointerEchoedAt < POINTER_ECHO_SPACING_MS) return;
+    const point = toStagePoint(clientX, clientY);
     if (!point) return;
-    lastHoverMoveAt = now;
-    getSession()?.sendInput?.({
-      type: 'pointer',
-      action: 'move',
-      x: point.x,
-      y: point.y,
-      buttons: 0,
-      modifiers: 0,
-    });
+    pointerEchoedAt = now;
+    getSession()?.sendInput?.({ type: 'pointer', action: 'move', ...point, buttons: 0, modifiers: 0 });
   }
 
+  // Everything a moving drag does on the stage side.
+  function followDrag({ clientX, clientY }) {
+    echoPointer(clientX, clientY);
+    probe.consider(clientX, clientY);
+  }
+
+  const isOurs = (event) => hasFiles(event) && Boolean(getSession());
+
   window.addEventListener('dragenter', (event) => {
-    if (!carriesFiles(event) || !getSession()) return;
+    if (!isOurs(event)) return;
     event.preventDefault();
-    dragDepth++;
-    targetRow.hidden = false;
-    stage.classList.add('file-drag');
-    lastDragPoint = { x: event.clientX, y: event.clientY };
-    highlightZone(event.target);
-    followWithRemotePointer(event.clientX, event.clientY);
-    scheduleProbe(event.clientX, event.clientY);
+    drag.depth += 1;
+    zoneRow.hidden = false;
+    stage.classList.add('drag-over');
+    drag.at = { x: event.clientX, y: event.clientY };
+    trackPointer(event.target);
+    followDrag(event);
   });
+
   window.addEventListener('dragover', (event) => {
-    if (!carriesFiles(event) || !getSession()) return;
+    if (!isOurs(event)) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = 'copy';
-    lastDragPoint = { x: event.clientX, y: event.clientY };
-    highlightZone(event.target);
-    if (!overTargetRow) {
-      placeHint(event.clientX, event.clientY);
-      followWithRemotePointer(event.clientX, event.clientY);
-      scheduleProbe(event.clientX, event.clientY);
-    }
+    drag.at = { x: event.clientX, y: event.clientY };
+    trackPointer(event.target);
+    if (drag.overZones) return;
+    hint.follow(event.clientX, event.clientY);
+    followDrag(event);
   });
+
   window.addEventListener('dragleave', (event) => {
-    if (!carriesFiles(event)) return;
-    dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) endDrag();
+    if (!hasFiles(event)) return;
+    drag.depth = Math.max(0, drag.depth - 1);
+    if (drag.depth === 0) endDrag();
   });
+
+  // The host target of a drop outside the zones: the one found during the drag when it
+  // still answers for the drop, otherwise a fresh query.
+  function targetOfDrop(point, drop) {
+    if (!point) return null;
+    return answersDrop(drop.found, drop) ? drop.found : queryDropTarget(point, drop.displayId, DROP_QUERY_TIMEOUT_MS);
+  }
 
   window.addEventListener('drop', async (event) => {
-    if (!carriesFiles(event) || !getSession()) return;
+    if (!isOurs(event)) return;
     event.preventDefault();
-    // Everything from the DataTransfer and the event is read before the first await.
-    const entries = Array.from(event.dataTransfer?.items || [])
-      .map((item) => (typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null))
-      .filter(Boolean);
-    const fallbackFiles = Array.from(event.dataTransfer?.files || []);
+    // The DataTransfer, the event and the drag state are only valid before the first await.
+    const { clientX, clientY, dataTransfer } = event;
+    const entries = Array.from(dataTransfer?.items ?? [], (item) => item.webkitGetAsEntry?.()).filter(Boolean);
+    const files = Array.from(dataTransfer?.files ?? []);
     const zone = event.target?.closest?.('.drop-target');
-    const dropX = event.clientX;
-    const dropY = event.clientY;
-    const dropInteractionCount = interactionCount();
-    const dropSessionKey = sessionKey();
-    const dropPoint = zone ? null : normalizedPoint(dropX, dropY);
-    const displayId = getDisplay?.()?.id || '';
-    const cachedTarget = zone ? null : probedTarget;
-    const probeWasInFlight = probeInFlight;
+    const drop = {
+      clientX,
+      clientY,
+      displayId: shownDisplayId(),
+      inputMark: inputMark(),
+      session: sessionKey(),
+      point: zone ? null : toStagePoint(clientX, clientY),
+      found: zone ? null : probe.found,
+      busy: probe.busy,
+    };
     endDrag();
 
-    const distance =
-      cachedTarget && Number.isFinite(cachedTarget.clientX) && Number.isFinite(cachedTarget.clientY)
-        ? Math.hypot(dropX - cachedTarget.clientX, dropY - cachedTarget.clientY)
-        : Infinity;
-    const cachedIsFresh = Boolean(
-      !zone &&
-      dropPoint &&
-      !probeWasInFlight &&
-      cachedTarget &&
-      !cachedTarget.trackWindow &&
-      cachedTarget.display === displayId &&
-      distance <= STALE_TARGET_PX
-    );
-
-    const [{ items, topLevelNames }, freshTarget] = await Promise.all([
-      gatherDroppedItems(entries, fallbackFiles),
-      !zone && dropPoint
-        ? (cachedIsFresh ? Promise.resolve(cachedTarget) : queryDropTarget(dropPoint, displayId, FINAL_PROBE_TIMEOUT_MS))
-        : Promise.resolve(null),
+    const [{ items, roots }, target] = await Promise.all([
+      gatherDroppedItems(entries, files),
+      targetOfDrop(drop.point, drop),
     ]);
-
     if (items.length === 0) {
-      if (topLevelNames.length > 0) {
-        showToast(t('transfer.emptyFolder'), { autoHideMs: 3000 });
-      }
+      if (roots.length > 0) showToast(t('files.emptyFolder'), { autoHideMs: 3000 });
       return;
     }
 
-    let destination = zone?.dataset.destination || 'downloads';
-    let options = {};
-    const target = zone ? null : freshTarget;
-    if (!zone && target) {
-      if (target.kind === 'folder' && target.path) {
-        destination = 'folder';
-        options = { destPath: target.path, targetLabel: target.label };
-      } else if (target.kind === 'desktop') {
-        destination = 'desktop';
-      } else if (target.kind === 'app') {
-        destination = 'clipboard';
-        const point = dropPoint || target.norm;
-        const windowTrack =
-          target.trackWindow &&
-          target.windowId &&
-          Number.isFinite(target.relX) &&
-          Number.isFinite(target.relY) &&
-          target.winW > 0 &&
-          target.winH > 0
-            ? {
-                windowId: target.windowId,
-                relX: target.relX,
-                relY: target.relY,
-                winW: target.winW,
-                winH: target.winH,
-              }
-            : null;
-        options = {
-          autoPaste: point ? {
-            x: point.x,
-            y: point.y,
-            display: displayId || target.display || '',
-            appLabel: target.label || 'App',
-            pasteShortcut: target.pasteShortcut || '',
-            interactionSeq: dropInteractionCount,
-            sessionKey: dropSessionKey,
-            windowTrack,
-          } : null,
-        };
-      }
-    }
-    enqueue(items, topLevelNames, destination, options);
-    if (destination === 'clipboard') {
-      stage.focus({ preventScroll: true });
-    }
+    const { destination, options } = planDrop(zone && (zone.dataset.destination || 'downloads'), target, drop);
+    enqueue(items, roots, destination, options);
+    if (destination === 'clipboard') stage.focus({ preventScroll: true });
   });
 }

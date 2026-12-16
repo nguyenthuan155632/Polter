@@ -16,7 +16,7 @@ use common::sim::{
     fps_for_seed, initial_net, pick_net_regime, pick_src_regime, rng_next, traj_rng, NetRegime,
     Sim, SrcRegime,
 };
-use polter_bwe::{Burst, Bwe, ACK_WINDOW, TREND_WINDOW};
+use polter_bwe::{Bwe, PacketGroup, RATE_SAMPLES, SLOPE_POINTS};
 
 const TRAJ_HASH: u64 = 0x9402_42eb_87b1_4815;
 const TRAJ_FRAMES: u64 = 631_800;
@@ -64,103 +64,103 @@ impl Hasher {
         self.bytes(&v.to_bits().to_le_bytes());
     }
 
-    fn burst(&mut self, b: &Burst) {
+    fn burst(&mut self, b: &PacketGroup) {
         self.b(b.valid);
-        self.i64(b.first_send_us);
-        self.i64(b.last_send_us);
-        self.i64(b.first_recv_us);
-        self.i64(b.last_recv_us);
+        self.i64(b.first_sent_micros);
+        self.i64(b.last_sent_micros);
+        self.i64(b.first_arrival_micros);
+        self.i64(b.last_arrival_micros);
     }
 
     fn scalars(&mut self, b: &Bwe) {
-        self.u32(b.min_bps);
-        self.u32(b.max_bps);
-        self.u32(b.delay_target_bps);
-        self.u32(b.loss_target_bps);
-        self.u32(b.target_bps);
-        self.u32(b.last_notified_bps);
-        self.i64(b.last_notify_us);
-        self.u16(b.last_sent_seq);
-        self.b(b.has_sent_seq);
-        self.b(b.has_ref_time);
-        self.i32(b.last_ref_time_24);
-        self.i64(b.ref_time_base_us);
-        self.burst(&b.prev_burst);
-        self.burst(&b.cur_burst);
-        self.f64(b.accumulated_delay_ms);
-        self.f64(b.smoothed_delay_ms);
-        self.f64(b.first_arrival_ms);
-        self.b(b.has_first_arrival);
-        self.f64(b.last_trend_arrival_ms);
-        self.f64(b.prev_modified_trend);
-        self.f64(b.threshold_ms);
-        self.f64(b.overuse_time_ms);
-        self.i32(b.overuse_counter);
-        self.u32(b.num_deltas);
-        for p in b.trend_hist.iter().take(TREND_WINDOW) {
-            self.f64(p.arrival_ms);
-            self.f64(p.smoothed_delay_ms);
+        self.u32(b.floor_bps);
+        self.u32(b.ceiling_bps);
+        self.u32(b.delay_based_bps);
+        self.u32(b.loss_based_bps);
+        self.u32(b.allowed_bps);
+        self.u32(b.announced_bps);
+        self.i64(b.announced_micros);
+        self.u16(b.log.newest_seqno);
+        self.b(b.log.any_sent);
+        self.b(b.clock.started);
+        self.i32(b.clock.last_raw);
+        self.i64(b.clock.base_micros);
+        self.burst(&b.detector.closed);
+        self.burst(&b.detector.open);
+        self.f64(b.detector.drift_millis);
+        self.f64(b.detector.smoothed_millis);
+        self.f64(b.detector.origin_millis);
+        self.b(b.detector.has_origin);
+        self.f64(b.detector.last_arrival_millis);
+        self.f64(b.detector.prev_scaled_slope);
+        self.f64(b.detector.threshold_millis);
+        self.f64(b.detector.over_millis);
+        self.i32(b.detector.over_count);
+        self.u32(b.detector.samples_seen);
+        for p in b.detector.points.iter().take(SLOPE_POINTS) {
+            self.f64(p.arrival_millis);
+            self.f64(p.delay_millis);
         }
-        self.u64(b.trend_count as u64);
-        self.u64(b.trend_head as u64);
-        self.u8(b.bw_state as u8);
-        self.u8(b.rate_state as u8);
-        self.i64(b.last_rate_update_us);
-        self.i64(b.last_overuse_us);
-        self.i64(b.last_decrease_us);
-        self.i64(b.fb_max_send_us);
-        self.b(b.has_fb_max_send);
-        self.b(b.had_overuse);
-        self.b(b.was_idle_alr);
-        self.i64(b.idle_exit_us);
-        self.i64(b.burst_ramp_until_us);
-        self.u64(b.ack_head as u64);
-        self.u64(b.ack_count as u64);
-        self.f64(b.acked_bps);
-        self.f64(b.fast_acked_bps);
-        self.b(b.has_owd);
-        self.i64(b.owd_win_cur_us);
-        self.i64(b.owd_win_prev_us);
-        self.i64(b.owd_win_start_us);
-        self.i64(b.owd_anchor_us);
-        self.i64(b.last_owd_change_us);
-        self.i64(b.qdelay_high_since_us);
-        self.f64(b.qdelay_ms);
-        self.u64(b.sent_rate_head as u64);
-        self.u64(b.sent_rate_count as u64);
-        self.i64(b.sent_bucket_start_us);
-        self.f64(b.sent_bps);
-        self.u32(b.loss_win_recv);
-        self.u32(b.loss_win_lost);
-        self.i64(b.loss_win_start_us);
-        self.i64(b.last_loss_decrease_us);
-        self.f64(b.last_loss_rate);
-        self.f64(b.rtt_ms);
-        self.f64(b.min_rtt_ms);
-        self.f64(b.rtt_win_cur_ms);
-        self.f64(b.rtt_win_prev_ms);
-        self.i64(b.rtt_win_start_us);
+        self.u64(b.detector.filled as u64);
+        self.u64(b.detector.cursor as u64);
+        self.u8(b.detector.verdict as u8);
+        self.u8(b.phase as u8);
+        self.i64(b.steered_micros);
+        self.i64(b.congested_micros);
+        self.i64(b.cut_micros);
+        self.i64(b.newest_acked_send_micros);
+        self.b(b.has_acked_send);
+        self.b(b.cut_recently);
+        self.b(b.was_app_idle);
+        self.i64(b.idle_left_micros);
+        self.i64(b.fast_ramp_until_micros);
+        self.u64(b.delivered.cursor as u64);
+        self.u64(b.delivered.filled as u64);
+        self.f64(b.delivered_bps);
+        self.f64(b.delivered_fast_bps);
+        self.b(b.queue.tracking);
+        self.i64(b.queue.low_now_micros);
+        self.i64(b.queue.low_before_micros);
+        self.i64(b.queue.window_began_micros);
+        self.i64(b.queue.anchor_micros);
+        self.i64(b.queue.shifted_micros);
+        self.i64(b.queue.high_since_micros);
+        self.f64(b.queue.delay_millis);
+        self.u64(b.outgoing.cursor as u64);
+        self.u64(b.outgoing.filled as u64);
+        self.i64(b.outgoing_bucket_micros);
+        self.f64(b.outgoing_bps);
+        self.u32(b.loss.arrived);
+        self.u32(b.loss.missing);
+        self.i64(b.loss.window_began_micros);
+        self.i64(b.loss.cut_micros);
+        self.f64(b.loss.ratio);
+        self.f64(b.path.latest_millis);
+        self.f64(b.path.lowest_millis);
+        self.f64(b.path.low_now_millis);
+        self.f64(b.path.low_before_millis);
+        self.i64(b.path.window_began_micros);
     }
 
     fn full(&mut self, b: &Bwe) {
         self.scalars(b);
-        for s in b.ack_ring.iter().take(ACK_WINDOW) {
-            self.i64(s.time_us);
+        for s in b.delivered.samples.iter().take(RATE_SAMPLES) {
+            self.i64(s.at_micros);
             self.u32(s.bytes);
         }
-        for s in b.sent_rate_ring.iter().take(ACK_WINDOW) {
-            self.i64(s.time_us);
+        for s in b.outgoing.samples.iter().take(RATE_SAMPLES) {
+            self.i64(s.at_micros);
             self.u32(s.bytes);
         }
-        for s in b.sent_ring.iter() {
-            self.u16(s.twcc_seq);
-            self.u16(s.size_bytes);
+        for s in b.log.slots.iter() {
+            self.u16(s.seqno);
+            self.u16(s.wire_bytes);
             self.b(s.valid);
-            self.b(s.is_rtx);
+            self.b(s.is_repair);
             self.u8(s.reported);
-            self.i64(s.send_time_us);
+            self.i64(s.sent_micros);
         }
-        for &w in b.fb_reported.iter() {
+        for &w in b.log.counted.iter() {
             self.u64(w);
         }
     }

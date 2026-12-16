@@ -10,15 +10,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::pacer::TransferPacer;
-use crate::parse::{parse_chunk_size, parse_request_head, wants_close, RequestHead};
-use crate::response::{format_header, Response};
+use crate::parse::{asks_to_close, chunk_len_from_line, parse_request_head, RequestHead};
+use crate::response::{render_field, Response};
 
 /// Request handler: called once per request on the connection's thread.
 pub type Handler = dyn Fn(&mut Request<'_>) -> Response + Send + Sync;
 
 const CRLF: &[u8] = b"\r\n";
-const HEADER_END: &[u8] = b"\r\n\r\n";
-const CONTINUE_RESPONSE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+const HEAD_TERMINATOR: &[u8] = b"\r\n\r\n";
+const INTERIM_100: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
 /// Largest request head, terminating blank line included; larger heads get 431.
 pub const MAX_HEADER_BYTES: usize = 32768;
@@ -49,7 +49,7 @@ pub enum BodyError {
 impl fmt::Display for BodyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BodyError::PayloadTooLarge => f.write_str("Request body too large."),
+            BodyError::PayloadTooLarge => f.write_str("The request body is over the size limit."),
             BodyError::Framing(status) => write!(f, "Invalid HTTP request body ({status})."),
             BodyError::Io(kind) => write!(f, "Connection failed: {kind}."),
         }
@@ -85,7 +85,7 @@ pub struct Request<'c> {
     /// Peer IP address, or "unknown".
     pub client_ip: String,
     /// Declared body length; `None` for a chunked body.
-    pub content_length: Option<u64>,
+    pub declared_len: Option<u64>,
     connection: &'c mut Connection,
 }
 
@@ -97,7 +97,7 @@ impl Request<'_> {
 
     /// Reads the whole body, failing with `PayloadTooLarge` past `max_bytes`.
     pub fn read_body_data(&mut self, max_bytes: usize) -> Result<Vec<u8>, BodyError> {
-        if let Some(count) = self.content_length {
+        if let Some(count) = self.declared_len {
             if count > max_bytes as u64 {
                 return Err(BodyError::PayloadTooLarge);
             }
@@ -129,10 +129,10 @@ pub(crate) struct Connection {
     eof: bool,
     remaining: usize,
     chunked: bool,
-    chunk_remaining: usize,
-    body_complete: bool,
-    body_failed: bool,
-    expect_continue: bool,
+    chunk_left: usize,
+    body_drained: bool,
+    body_poisoned: bool,
+    awaits_go_ahead: bool,
 }
 
 impl Connection {
@@ -153,10 +153,10 @@ impl Connection {
             eof: false,
             remaining: 0,
             chunked: false,
-            chunk_remaining: 0,
-            body_complete: true,
-            body_failed: false,
-            expect_continue: false,
+            chunk_left: 0,
+            body_drained: true,
+            body_poisoned: false,
+            awaits_go_ahead: false,
         }
     }
 
@@ -262,36 +262,36 @@ impl Connection {
     fn next_body_chunk(&mut self) -> Result<Option<Vec<u8>>, ConnError> {
         let result = self.next_body_chunk_inner();
         if result.is_err() {
-            self.body_failed = true;
+            self.body_poisoned = true;
         }
         result
     }
 
     fn next_body_chunk_inner(&mut self) -> Result<Option<Vec<u8>>, ConnError> {
-        if self.expect_continue {
-            self.expect_continue = false;
-            self.send(CONTINUE_RESPONSE)?;
+        if self.awaits_go_ahead {
+            self.awaits_go_ahead = false;
+            self.send(INTERIM_100)?;
         }
-        if self.body_complete {
+        if self.body_drained {
             return Ok(None);
         }
-        if self.chunked && self.chunk_remaining == 0 {
+        if self.chunked && self.chunk_left == 0 {
             let line = self.block_until(CRLF, MAX_CHUNK_LINE_BYTES, 400)?;
-            let count = parse_chunk_size(&line).map_err(ConnError::Framing)?;
-            self.chunk_remaining = count;
+            let count = chunk_len_from_line(&line).map_err(ConnError::Framing)?;
+            self.chunk_left = count;
             if count == 0 {
-                let mut trailer_bytes = 0;
+                let mut trailer_seen = 0;
                 loop {
                     let trailer = self.block_until(CRLF, MAX_TRAILER_BYTES, 400)?;
-                    trailer_bytes += trailer.len() + 2;
-                    if trailer_bytes > MAX_TRAILER_BYTES {
+                    trailer_seen += trailer.len() + 2;
+                    if trailer_seen > MAX_TRAILER_BYTES {
                         return Err(ConnError::Framing(400));
                     }
                     if trailer.is_empty() {
                         break;
                     }
                 }
-                self.body_complete = true;
+                self.body_drained = true;
                 return Ok(None);
             }
         }
@@ -299,15 +299,15 @@ impl Connection {
             self.receive()?;
         }
         let wanted = if self.chunked {
-            self.chunk_remaining
+            self.chunk_left
         } else {
             self.remaining
         };
         let size = wanted.min(self.buffered_len());
         let data = self.consume(size);
         if self.chunked {
-            self.chunk_remaining -= size;
-            if self.chunk_remaining == 0 {
+            self.chunk_left -= size;
+            if self.chunk_left == 0 {
                 while self.buffered_len() < 2 {
                     self.receive()?;
                 }
@@ -317,7 +317,7 @@ impl Connection {
             }
         } else {
             self.remaining -= size;
-            self.body_complete = self.remaining == 0;
+            self.body_drained = self.remaining == 0;
         }
         Ok(Some(data))
     }
@@ -336,7 +336,7 @@ impl Connection {
     }
 
     /// RFC 9112 §9.6: send FIN, then drain unread request bytes for a short while.
-    fn linger_close(&mut self) {
+    fn close_after_drain(&mut self) {
         let deadline = Instant::now() + LINGER_TIMEOUT;
         if self.dead || self.stream.shutdown(Shutdown::Write).is_err() || self.eof {
             return;
@@ -364,7 +364,7 @@ impl Connection {
         head: bool,
         close: bool,
     ) -> Result<(), ConnError> {
-        self.send(&format_header(response, close))?;
+        self.send(&render_field(response, close))?;
         if head {
             return Ok(());
         }
@@ -396,12 +396,12 @@ impl Connection {
     /// Parses a request head and resets the body state for it.
     fn prepare(&mut self, raw_head: &[u8]) -> Result<(RequestHead, String), ConnError> {
         let head = parse_request_head(raw_head).map_err(ConnError::Framing)?;
-        self.remaining = head.content_length;
+        self.remaining = head.declared_len;
         self.chunked = head.chunked;
-        self.chunk_remaining = 0;
-        self.body_complete = !self.chunked && self.remaining == 0;
-        self.body_failed = false;
-        self.expect_continue = head.expect_continue;
+        self.chunk_left = 0;
+        self.body_drained = !self.chunked && self.remaining == 0;
+        self.body_poisoned = false;
+        self.awaits_go_ahead = head.awaits_go_ahead;
         let client_ip = match self.stream.peer_addr() {
             Ok(addr) => addr.ip().to_string(),
             Err(_) => "unknown".to_string(),
@@ -413,7 +413,7 @@ impl Connection {
     pub(crate) fn serve(&mut self, handler: &Handler) {
         loop {
             let parsed = self
-                .block_until(HEADER_END, MAX_HEADER_BYTES, 431)
+                .block_until(HEAD_TERMINATOR, MAX_HEADER_BYTES, 431)
                 .and_then(|raw| self.prepare(&raw));
             let (head, client_ip) = match parsed {
                 Ok(parsed) => parsed,
@@ -423,35 +423,35 @@ impl Connection {
                             ConnError::Framing(status) => status,
                             ConnError::Io(_) => 400,
                         };
-                        let mut response = Response::error("Invalid HTTP request.", status);
+                        let mut response = Response::error("Malformed HTTP request.", status);
                         let _ = self.send_response(&mut response, false, true);
                     }
                     return;
                 }
             };
-            let is_head = head.method == "HEAD";
-            let client_close = wants_close(&head.headers);
+            let head_only = head.method == "HEAD";
+            let client_close = asks_to_close(&head.headers);
             let mut request = Request {
                 method: head.method,
                 path: head.path,
                 query: head.query,
                 headers: head.headers,
                 client_ip,
-                content_length: if head.chunked {
+                declared_len: if head.chunked {
                     None
                 } else {
-                    Some(head.content_length as u64)
+                    Some(head.declared_len as u64)
                 },
                 connection: self,
             };
             let mut response = handler(&mut request);
             drop(request);
-            let close = !self.body_complete || self.body_failed || client_close;
-            let sent = self.send_response(&mut response, is_head, close).is_ok();
+            let close = !self.body_drained || self.body_poisoned || client_close;
+            let sent = self.send_response(&mut response, head_only, close).is_ok();
             drop(response.file.take());
             if close || !sent {
-                if sent && !self.body_complete {
-                    self.linger_close();
+                if sent && !self.body_drained {
+                    self.close_after_drain();
                 }
                 return;
             }

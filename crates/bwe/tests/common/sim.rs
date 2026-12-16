@@ -191,7 +191,7 @@ impl Sim {
         } else {
             0.75
         };
-        let enc_cap_bps = 0.80 * (self.bwe.target_bps as f64) * fill;
+        let enc_cap_bps = 0.80 * (self.bwe.allowed_bps as f64) * fill;
         let mut send_bps = if net.demand_bps < enc_cap_bps {
             net.demand_bps
         } else {
@@ -343,8 +343,8 @@ impl Sim {
                 .on_rtt(2.0 * net.prop_one_way_ms + self.cur_queue_ms, self.now_us);
         }
         SimSample {
-            target_bps: self.bwe.target_bps,
-            sent_bps: self.bwe.sent_bps,
+            target_bps: self.bwe.allowed_bps,
+            sent_bps: self.bwe.outgoing_bps,
             queue_ms: self.cur_queue_ms,
         }
     }

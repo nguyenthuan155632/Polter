@@ -163,7 +163,7 @@ pub fn interface_entries() -> Vec<IfEntry> {
 }
 
 /// True if `path` names a file the process may execute (`FileManager.isExecutableFile`).
-pub fn is_executable_file(path: &str) -> bool {
+pub fn can_execute(path: &str) -> bool {
     let Ok(c) = CString::new(path) else {
         return false;
     };

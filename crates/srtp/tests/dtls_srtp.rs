@@ -1,7 +1,7 @@
 //! SRTP/SRTCP tests: RFC 3711 known-answer vector, edge cases, round trips.
 
 use aes::cipher::{KeyIvInit, StreamCipher};
-use polter_srtp::{hmac_sha1, srtp_global_init, Srtp, SrtpKeys, SRTP_AES128_CM_HMAC_SHA1_80};
+use polter_srtp::{mac_sha1, srtp_global_init, Srtp, SrtpKeys, SRTP_AES128_CM_HMAC_SHA1_80};
 
 fn test_aes128_ctr(key: &[u8; 16], iv: &[u8; 16], data: &mut [u8]) {
     let mut c = ctr::Ctr128BE::<aes::Aes128>::new(key.into(), iv.into());
@@ -43,17 +43,17 @@ fn build_rtp_packet(
 fn key_pair() -> (SrtpKeys, SrtpKeys) {
     let mut a = SrtpKeys {
         profile: SRTP_AES128_CM_HMAC_SHA1_80,
-        local_key_len: 30,
-        remote_key_len: 30,
+        near_key_len: 30,
+        far_key_len: 30,
         ..SrtpKeys::default()
     };
     for i in 0..30 {
-        a.local_key[i] = (0x11u8).wrapping_mul(i as u8).wrapping_add(3);
-        a.remote_key[i] = (0x2Du8).wrapping_mul(i as u8) ^ 0x5A;
+        a.near_key[i] = (0x11u8).wrapping_mul(i as u8).wrapping_add(3);
+        a.far_key[i] = (0x2Du8).wrapping_mul(i as u8) ^ 0x5A;
     }
     let mut b = a.clone();
-    b.local_key = a.remote_key;
-    b.remote_key = a.local_key;
+    b.near_key = a.far_key;
+    b.far_key = a.near_key;
     (a, b)
 }
 
@@ -65,10 +65,10 @@ fn global_init() {
 #[test]
 fn create_rejects_short_keys() {
     let (mut a, _) = key_pair();
-    a.local_key_len = 29;
+    a.near_key_len = 29;
     assert!(Srtp::create(&a).is_err());
     let (mut a, _) = key_pair();
-    a.remote_key_len = 29;
+    a.far_key_len = 29;
     assert!(Srtp::create(&a).is_err());
 }
 
@@ -92,10 +92,10 @@ fn rfc3711_known_answer_vector() {
     ];
 
     let mut keys = SrtpKeys::default();
-    keys.local_key[..30].copy_from_slice(&master_key_salt);
-    keys.local_key_len = 30;
-    keys.remote_key[..30].copy_from_slice(&master_key_salt);
-    keys.remote_key_len = 30;
+    keys.near_key[..30].copy_from_slice(&master_key_salt);
+    keys.near_key_len = 30;
+    keys.far_key[..30].copy_from_slice(&master_key_salt);
+    keys.far_key_len = 30;
 
     let tx = Srtp::create(&keys).unwrap();
     let rx = Srtp::create(&keys).unwrap();
@@ -130,7 +130,7 @@ fn rfc3711_known_answer_vector() {
     // Independent RFC 3711 §4.2.1 HMAC-SHA1-80 with the Appendix B.3 k_a.
     let mut auth_in = [0u8; 132];
     auth_in[..pkt_len].copy_from_slice(&expected[..pkt_len]);
-    let digest = hmac_sha1(&exp_k_a, &auth_in[..pkt_len + 4]).unwrap();
+    let digest = mac_sha1(&exp_k_a, &auth_in[..pkt_len + 4]).unwrap();
     expected[pkt_len..pkt_len + 10].copy_from_slice(&digest[..10]);
 
     let pkt_len = tx.protect_rtp(&mut pkt, pkt_len).unwrap();
@@ -420,10 +420,10 @@ fn srtp_rfc3711_edge_cases() {
         // Unencrypted authenticated SRTCP (E = 0), RFC 3711 §3.4.
         let mut k_a_rtcp = [0u8; 20];
         let mut iv = [0u8; 16];
-        iv[..14].copy_from_slice(&tx_keys.local_key[16..30]);
+        iv[..14].copy_from_slice(&tx_keys.near_key[16..30]);
         iv[7] ^= 0x04; // SRTCP auth key label
         let mut mk = [0u8; 16];
-        mk.copy_from_slice(&tx_keys.local_key[..16]);
+        mk.copy_from_slice(&tx_keys.near_key[..16]);
         test_aes128_ctr(&mk, &iv, &mut k_a_rtcp);
 
         let mut plain_rtcp = [0u8; 64];
@@ -433,7 +433,7 @@ fn srtp_rfc3711_edge_cases() {
         plain_rtcp[4..8].copy_from_slice(&[0x33, 0x44, 0x55, 0x66]);
         plain_rtcp[8..24].copy_from_slice(b"PLAIN_RTCP_BODY!");
         plain_rtcp[24..28].copy_from_slice(&[0, 0, 0, 1]); // E=0, index=1
-        let hmac_full = hmac_sha1(&k_a_rtcp, &plain_rtcp[..28]).unwrap();
+        let hmac_full = mac_sha1(&k_a_rtcp, &plain_rtcp[..28]).unwrap();
         plain_rtcp[28..38].copy_from_slice(&hmac_full[..10]);
         let n = rx.unprotect_rtcp(&mut plain_rtcp[..38]).unwrap();
         assert_eq!(n, 24);

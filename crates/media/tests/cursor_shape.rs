@@ -14,7 +14,7 @@ use objc2_app_kit::{
     NSDeviceCMYKColorSpace, NSImage,
 };
 use objc2_foundation::{NSPoint, NSSize};
-use polter_media::cursor::{current_cursor_shape, cursor_fingerprint, cursor_shape};
+use polter_media::cursor::{cursor_digest, cursor_look, sample_cursor};
 
 #[allow(clippy::too_many_arguments)]
 fn make_rep(
@@ -24,7 +24,7 @@ fn make_rep(
     has_alpha: bool,
     planar: bool,
     color_space: &NSColorSpaceName,
-    bytes_per_row: isize,
+    row_stride: isize,
     bits_per_pixel: isize,
 ) -> Retained<NSBitmapImageRep> {
     // SAFETY: A null planes pointer asks AppKit to allocate the pixel storage.
@@ -39,7 +39,7 @@ fn make_rep(
             has_alpha,
             planar,
             color_space,
-            bytes_per_row,
+            row_stride,
             bits_per_pixel,
         )
     }
@@ -55,10 +55,10 @@ fn bitmap_bytes(rep: &NSBitmapImageRep, count: usize) -> &mut [u8] {
     unsafe { std::slice::from_raw_parts_mut(ptr, count) }
 }
 
-fn cursor_with(rep: &NSBitmapImageRep, size: NSSize, hot_spot: NSPoint) -> Retained<NSCursor> {
+fn cursor_with(rep: &NSBitmapImageRep, size: NSSize, anchor_px: NSPoint) -> Retained<NSCursor> {
     let image = NSImage::initWithSize(NSImage::alloc(), size);
     image.addRepresentation(rep);
-    NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, hot_spot)
+    NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, anchor_px)
 }
 
 fn calibrated_rgb() -> &'static NSColorSpaceName {
@@ -98,8 +98,8 @@ fn all_known_system_cursors_have_distinct_deterministic_fingerprints_and_expecte
 
     let mut seen = HashSet::new();
     for (label, cursor, expected_css) in &cases {
-        let first = cursor_fingerprint(cursor);
-        let second = cursor_fingerprint(cursor);
+        let first = cursor_digest(cursor);
+        let second = cursor_digest(cursor);
         assert!(first.is_some(), "Expected a fingerprint for {label}");
         assert_eq!(
             first, second,
@@ -109,7 +109,7 @@ fn all_known_system_cursors_have_distinct_deterministic_fingerprints_and_expecte
             assert!(seen.insert(fp), "Expected distinct fingerprint for {label}");
         }
         assert_eq!(
-            cursor_shape(cursor),
+            cursor_look(cursor),
             *expected_css,
             "Unexpected CSS shape for {label}"
         );
@@ -118,10 +118,10 @@ fn all_known_system_cursors_have_distinct_deterministic_fingerprints_and_expecte
 }
 
 fn current_cursor_shape_returns_valid_shape() {
-    let shape = current_cursor_shape();
+    let shape = sample_cursor();
     assert!(!shape.is_empty());
     if let Some(current) = NSCursor::currentSystemCursor() {
-        assert_eq!(shape, cursor_shape(&current));
+        assert_eq!(shape, cursor_look(&current));
     }
 }
 
@@ -152,8 +152,8 @@ fn same_raw_bytes_with_different_color_space_do_not_collide() {
     let hot = NSPoint::new(4.0, 4.0);
     let rgb_cursor = cursor_with(&rgb_rep, size, hot);
     let cmyk_cursor = cursor_with(&cmyk_rep, size, hot);
-    let rgb_fp = cursor_fingerprint(&rgb_cursor).expect("rgb fingerprint");
-    let cmyk_fp = cursor_fingerprint(&cmyk_cursor).expect("cmyk fingerprint");
+    let rgb_fp = cursor_digest(&rgb_cursor).expect("rgb fingerprint");
+    let cmyk_fp = cursor_digest(&cmyk_cursor).expect("cmyk fingerprint");
     assert_ne!(rgb_fp, cmyk_fp);
 }
 
@@ -181,8 +181,8 @@ fn planar_bitmap_differing_only_in_plane1_does_not_collide() {
             NSPoint::new(2.0, 2.0),
         )
     };
-    let a = cursor_fingerprint(&make_planar_cursor(0x11)).expect("fingerprint A");
-    let b = cursor_fingerprint(&make_planar_cursor(0xEE)).expect("fingerprint B");
+    let a = cursor_digest(&make_planar_cursor(0x11)).expect("fingerprint A");
+    let b = cursor_digest(&make_planar_cursor(0xEE)).expect("fingerprint B");
     assert_ne!(a, b);
 }
 
@@ -202,15 +202,15 @@ fn same_representation_and_hot_spot_with_different_logical_size_do_not_collide()
         bitmap_bytes(&rep, (pixels * pixels * 4) as usize).fill(0x7F);
         cursor_with(&rep, NSSize::new(logical, logical), NSPoint::new(8.0, 8.0))
     };
-    let fp32 = cursor_fingerprint(&make_sized_cursor(32.0)).expect("fingerprint 32");
-    let fp64 = cursor_fingerprint(&make_sized_cursor(64.0)).expect("fingerprint 64");
+    let fp32 = cursor_digest(&make_sized_cursor(32.0)).expect("fingerprint 32");
+    let fp64 = cursor_digest(&make_sized_cursor(64.0)).expect("fingerprint 64");
     assert_ne!(fp32, fp64);
 }
 
 fn modifying_larger_representation_of_pointing_hand_changes_fingerprint_and_shape() {
     let original = NSCursor::pointingHandCursor();
-    let original_fp = cursor_fingerprint(&original).expect("original fingerprint");
-    assert_eq!(cursor_shape(&original), "pointer");
+    let original_fp = cursor_digest(&original).expect("original fingerprint");
+    assert_eq!(cursor_look(&original), "pointer");
 
     let image = original.image();
     let source_reps: Vec<Retained<NSBitmapImageRep>> = image
@@ -266,9 +266,9 @@ fn modifying_larger_representation_of_pointing_hand_changes_fingerprint_and_shap
 
     let modified =
         NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &cloned_image, original.hotSpot());
-    let modified_fp = cursor_fingerprint(&modified).expect("modified fingerprint");
+    let modified_fp = cursor_digest(&modified).expect("modified fingerprint");
     assert_ne!(modified_fp, original_fp);
-    assert_ne!(cursor_shape(&modified), "pointer");
+    assert_ne!(cursor_look(&modified), "pointer");
 }
 
 fn same_raw_bytes_with_srgb_and_display_p3_do_not_collide() {
@@ -301,9 +301,9 @@ fn same_raw_bytes_with_srgb_and_display_p3_do_not_collide() {
             NSPoint::new(4.0, 4.0),
         )
     };
-    let srgb = cursor_fingerprint(&make_tagged_cursor(&NSColorSpace::sRGBColorSpace()))
+    let srgb = cursor_digest(&make_tagged_cursor(&NSColorSpace::sRGBColorSpace()))
         .expect("sRGB fingerprint");
-    let p3 = cursor_fingerprint(&make_tagged_cursor(&NSColorSpace::displayP3ColorSpace()))
+    let p3 = cursor_digest(&make_tagged_cursor(&NSColorSpace::displayP3ColorSpace()))
         .expect("P3 fingerprint");
     assert_ne!(srgb, p3);
 }
