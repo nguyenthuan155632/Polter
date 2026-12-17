@@ -27,6 +27,8 @@ allows it.
   and computers, and can be added to the home screen as a full-screen web app.
 - **Hardware video.** HEVC or H.264 through VideoToolbox at up to 60 fps, with a bitrate that
   follows the network.
+- **Share one window.** Show a single app instead of the whole screen. On a phone the window is
+  fitted to the screen, so text stays readable. See [Sharing one window](#sharing-one-window).
 - **Sound.** System audio in stereo Opus.
 - **Built for touch.** An on-screen mouse pad, a modifier key strip, shortcut keys and IME
   typing make a desktop usable from a phone.
@@ -51,9 +53,39 @@ allows it.
 | :---: | :---: |
 | <img src="docs/screenshots/viewer-phone.png" alt="A session on a phone" width="220" /> | <img src="docs/screenshots/viewer-phone-landscape.png" alt="A session on a phone in landscape" width="520" /> |
 
+## Sharing one window
+
+A whole Mac screen is hard to read on a phone. Open **Display** in the viewer and pick an app
+under **Windows** to see and control only that window.
+
+| Whole display | Pick a window | Only that window |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/window-before.png" alt="A whole Mac display on a phone, with tiny text" width="240" /> | <img src="docs/screenshots/window-list.png" alt="The Display panel listing displays and windows" width="240" /> | <img src="docs/screenshots/window-shared.png" alt="A terminal window filling the phone screen with readable text" width="240" /> |
+
+<p align="center"><sub>The viewer with sample content.</sub></p>
+
+- **Fits the phone.** The window takes the shape of the phone's screen, again after you turn the
+  phone, and gets its old size back a few seconds after you stop sharing it.
+- **Stays above the keyboard.** When the on-screen keyboard opens, the window shrinks to the room
+  above it, so a terminal's prompt stays in view.
+- **Sharp or Large text.** Sharp sends a picture close to the phone's own pixels, with smaller
+  text that you can enlarge in the app (Cmd + in a terminal). Large text makes it bigger but
+  softer. The choice is in the same panel.
+- **Follows tabs.** In apps with native macOS tabs, such as Ghostty, the picture moves to the tab
+  you switch to.
+- **Input goes to that window.** It is brought to the front before a click or key is sent.
+
+To go back, pick a display in the same panel. If the window is closed, Polter shows the whole
+display again.
+
+Good to know:
+- Window sharing needs a Mac as the host.
+- Fitting needs the Accessibility permission, and does not work on a window in full screen.
+- It limits what you see, not what you can do: shortcuts such as Cmd+Tab still reach the Mac.
+
 ## Requirements
 
-- macOS 13 or later
+- macOS 13 or later, or Linux (see [Linux](#linux))
 - [Rust](https://rustup.rs) (stable) and the Xcode command line tools, to build
 - [Tailscale](https://tailscale.com/download) for access from outside your local network
   (optional if you only use the LAN / VPN mode)
@@ -97,6 +129,62 @@ rotates with the device.
 Switch the window to **LAN / VPN**, or run `polter direct on`. Polter then listens on your local
 network and protects access with a token that is part of the link. Rotate the token at any time
 with `polter direct rotate-token`.
+
+## Linux
+
+The Linux host has no window: it runs in a terminal or as a systemd user service, and prints
+the link and a QR code to open on your other devices.
+
+**Desktops:** X11 with any window manager; Wayland with sway and other wlroots compositors;
+GNOME and KDE Plasma on Wayland through the desktop's screen sharing portal. On GNOME and KDE
+the computer asks once whether to allow sharing and remote control; someone at the computer
+must approve it (again after a refusal, or after sharing was stopped there).
+
+**Distributions:** any with glibc 2.35 or newer, x86_64 or aarch64: Ubuntu 22.04 and later,
+Debian 12, current Fedora and Arch.
+
+**Libraries**, loaded when present (the host says which one is missing):
+
+| | Video | Sound | GNOME, KDE |
+| --- | --- | --- | --- |
+| Debian, Ubuntu | `libopenh264-7` (22.04: `libopenh264-6`) | `libopus0 libpulse0` | `libpipewire-0.3-0` |
+| Fedora | `openh264` (fedora-cisco-openh264 repository) | `opus pulseaudio-libs` | `pipewire-libs` |
+| Arch | `openh264` | `opus libpulse` | `libpipewire` |
+
+**Install** from a release archive, for the current user (no root):
+
+```sh
+tar xzf polter-*-linux-x86_64.tar.gz
+polter-*/install.sh            # --no-start to skip the service, --uninstall to remove
+```
+
+It installs `~/.local/bin/polter` and a user service that starts with the desktop session. The
+`.deb` installs the same for all users; turn the service on with
+`systemctl --user enable --now polter`. On sway and other desktops that do not pass their
+display to user services, start `polter --headless` from the desktop's own start-up instead.
+To build the archives and packages yourself (needs Docker): `packaging/linux/release/build.sh`.
+
+`polter` runs the host in the foreground; `polter start`, `stop` and `status` work as on macOS.
+
+**Graphics cards:** NVIDIA (NVENC) and Intel or AMD (VA-API) encoders are used when their drivers
+are installed, with H.265 where the card has it; otherwise openh264 encodes H.264 in software.
+The hardware encoders are not yet tested on real hardware.
+
+**Limits on Linux:**
+- No virtual displays. Changing the resolution works on X11 only.
+- Dropped files go to Downloads, not into the folder or app under the pointer.
+- On GNOME and KDE, text with characters the keyboard layout lacks (Vietnamese, for example) is
+  pasted: Ctrl+Shift+V, then Ctrl+V if the app ignores it. The clipboard is put back afterwards.
+- In terminals, copy and paste are Ctrl+Shift+C and Ctrl+Shift+V (Cmd+Shift+C and Cmd+Shift+V on
+  a Mac keyboard): Ctrl+C there stops the running program.
+- From a Mac keyboard, Cmd shortcuts arrive as Ctrl shortcuts; Cmd on its own or with other keys
+  stays the Super key.
+
+## Windows (experimental)
+
+The repository holds the Windows host as source only. It has never been built as a whole and
+is not supported yet: there is no release for Windows. The parts and the order in which to build
+and check them on a Windows PC are in [packaging/windows/README.md](packaging/windows/README.md).
 
 ## Command line
 
@@ -145,3 +233,5 @@ which is what keeps the binary small.
 ## License
 
 Polter is distributed under the [GNU Affero General Public License v3.0](LICENSE).
+
+Polter is a Rust port of TailRemote by Lewis Orton, licensed under AGPL-3.0, with modifications.
