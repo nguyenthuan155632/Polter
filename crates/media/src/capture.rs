@@ -105,6 +105,25 @@ fn shareable_content(on_screen_only: bool) -> Result<Retained<SCShareableContent
     }
 }
 
+/// Looks a source up in the quick (on-screen) content first and in the full content when it is
+/// not there.
+fn find_quick_then_full<T, E>(
+    quick: impl FnOnce() -> Option<T>,
+    full: impl FnOnce() -> Result<Option<T>, E>,
+) -> Result<(Option<T>, bool), E> {
+    if let Some(found) = quick() {
+        return Ok((Some(found), true));
+    }
+    full().map(|found| (found, false))
+}
+
+/// Whether a switch needs a key frame: always for a source the viewer picked; for a tab that
+/// took the shared window's place only when the picture size changes (the encoder then starts
+/// a new session anyway).
+fn switch_needs_key_frame(follow: bool, before: (usize, usize), after: (usize, usize)) -> bool {
+    !follow || before != after
+}
+
 fn find_display(content: &SCShareableContent, display_id: u32) -> Option<Retained<SCDisplay>> {
     // SAFETY: Reading the immutable display list.
     let displays = unsafe { content.displays() };
@@ -632,6 +651,23 @@ impl ScreenFeed {
         fps: Option<i64>,
         show_cursor: Option<bool>,
     ) -> Result<(), MediaError> {
+        self.switch_to(next, fps, show_cursor, None)
+    }
+
+    /// Moves the running stream to the window that took the shared window's place (a native
+    /// tab), seen at host time `detected_ms`: on-screen windows are asked first, the
+    /// configuration is left alone and no key frame is forced when the size stays.
+    pub fn follow_window(&self, next: CaptureSource, detected_ms: f64) -> Result<(), MediaError> {
+        self.switch_to(next, None, None, Some(detected_ms))
+    }
+
+    fn switch_to(
+        &self,
+        next: CaptureSource,
+        fps: Option<i64>,
+        show_cursor: Option<bool>,
+        follow: Option<f64>,
+    ) -> Result<(), MediaError> {
         let (stream, config) = {
             let main = lock(&self.inner.main);
             match (&main.stream, &main.config) {
@@ -639,16 +675,29 @@ impl ScreenFeed {
                 _ => return Err(MediaError::CaptureNotActive),
             }
         };
-        let content = shareable_content(next.window_id().is_none())?;
-        let Some(target) = resolve_target(&content, next) else {
+        let (target, quick) = find_quick_then_full(
+            || {
+                follow?;
+                let content = shareable_content(true).ok()?;
+                resolve_target(&content, next)
+            },
+            || shareable_content(next.window_id().is_none()).map(|c| resolve_target(&c, next)),
+        )?;
+        let Some(target) = target else {
             return Err(match next {
                 CaptureSource::Display(_) => MediaError::DisplayNotFound,
                 CaptureSource::Window { .. } => MediaError::WindowNotFound,
             });
         };
+        let queried_ms = FrameJournal::host_ms();
         let filter = target.filter;
-        // SAFETY: Reading a configuration property.
-        let cursor_was_shown = unsafe { config.0.showsCursor() };
+        // SAFETY: Reading configuration properties.
+        let (cursor_was_shown, size_before) = unsafe {
+            (
+                config.0.showsCursor(),
+                (config.0.width(), config.0.height()),
+            )
+        };
         let (prev_source, prev_window_points, prev_native_size, prev_fps) = {
             let mut main = lock(&self.inner.main);
             let prev = (main.source, main.window_points, main.panel_pixels, main.fps);
@@ -669,14 +718,37 @@ impl ScreenFeed {
             prev
         };
         adopt_source_options(&config, next);
+        // SAFETY: Reading configuration properties.
+        let size_after = unsafe { (config.0.width(), config.0.height()) };
+        let reconfigure = size_after != size_before
+            || fps.is_some_and(|fps| fps != prev_fps)
+            || show_cursor.is_some_and(|shown| shown != cursor_was_shown)
+            || prev_source.window_id().is_some() != next.window_id().is_some();
+        let key_frame = switch_needs_key_frame(follow.is_some(), size_before, size_after);
         let mut reconfigured_ok = false;
         let result = (|| {
-            stream.apply_config(&config)?;
+            if reconfigure {
+                stream.apply_config(&config)?;
+            }
             reconfigured_ok = true;
             let queue_rate = lock(&self.inner.main).fps;
-            self.inner.frames.reset_for_switch(queue_rate);
+            self.inner.frames.reset_for_switch(queue_rate, key_frame);
             stream.swap_filter(&filter)
         })();
+        if let (Some(detected_ms), Some(trace)) = (follow, self.trace()) {
+            // move,detected,content found,stream updated,flags: q(uick)/f(ull) query,
+            // c(onfiguration applied)/-, k(ey frame)/-, x when it failed.
+            trace.append(&format!(
+                "move,{},{},{},{}{}{}{}",
+                decimal_text(detected_ms),
+                decimal_text(queried_ms),
+                decimal_text(FrameJournal::host_ms()),
+                if quick { 'q' } else { 'f' },
+                if reconfigure { 'c' } else { '-' },
+                if key_frame { 'k' } else { '-' },
+                if result.is_ok() { "" } else { "x" },
+            ));
+        }
         if let Err(error) = result {
             {
                 let mut main = lock(&self.inner.main);
@@ -695,7 +767,7 @@ impl ScreenFeed {
                 adopt_fit(&main, &config);
             }
             adopt_source_options(&config, prev_source);
-            if reconfigured_ok {
+            if reconfigured_ok && reconfigure {
                 let _ = stream.apply_config(&config);
             }
             return Err(error);
@@ -821,9 +893,24 @@ impl CaptureInner {
                 early_row();
                 return;
             };
+            if q.is_stale(stamp.value) {
+                // Captured before the switch: from the source left behind.
+                early_row();
+                return;
+            }
             let image = PixelBuffer::new(image);
             if q.first_paint_pending {
                 q.opening_image = Some(image.clone());
+            }
+            if q.first_after_switch {
+                if let Some(trace) = &trace {
+                    // The first picture of a new source: moveFrame,pts,callback,-,display.
+                    trace.append(&format!(
+                        "moveFrame,{present_ms},{},-,{}",
+                        decimal_text(entered),
+                        decimal_text(displayed)
+                    ));
+                }
             }
             self.frames.ingest_frame(&mut q, image, stamp.value, false);
         } else if status_kind == SCFrameStatus::Idle {
@@ -833,6 +920,9 @@ impl CaptureInner {
             }
         } else {
             q.forget_pictures();
+            if status_kind == SCFrameStatus::Stopped {
+                q.note_lost();
+            }
             early_row();
             return;
         }
@@ -878,6 +968,38 @@ mod tests {
         assert_eq!(decimal_text(0.0), "0.0");
         assert_eq!(decimal_text(1234.0), "1234.0");
         assert_eq!(decimal_text(16.666666), "16.666666");
+    }
+
+    #[test]
+    fn a_tab_of_the_same_size_needs_no_key_frame() {
+        assert!(!switch_needs_key_frame(true, (840, 1758), (840, 1758)));
+        assert!(switch_needs_key_frame(true, (840, 1758), (840, 1702)));
+        // A source the viewer picked always starts with one.
+        assert!(switch_needs_key_frame(false, (840, 1758), (840, 1758)));
+    }
+
+    #[test]
+    fn the_quick_query_falls_back_to_the_full_one() {
+        let full_asked = std::cell::Cell::new(false);
+        let full = || {
+            full_asked.set(true);
+            Ok::<_, ()>(Some("off-screen"))
+        };
+        assert_eq!(
+            find_quick_then_full(|| Some("on screen"), full),
+            Ok((Some("on screen"), true))
+        );
+        assert!(!full_asked.get(), "found on screen: no full query");
+        assert_eq!(
+            find_quick_then_full(|| None, full),
+            Ok((Some("off-screen"), false))
+        );
+        assert!(full_asked.get());
+        assert_eq!(
+            find_quick_then_full(|| None::<&str>, || Ok::<_, ()>(None)),
+            Ok((None, false))
+        );
+        assert_eq!(find_quick_then_full(|| None::<&str>, || Err(())), Err(()));
     }
 
     #[test]

@@ -255,13 +255,52 @@ const CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(75);
 const CAPTURE_RESTART_DELAY: Duration = Duration::from_millis(300);
 /// Interval of the shared window's lookup.
 const WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(150);
-/// Pauses between the extra lookups after a press or key, which may switch tabs.
-const WINDOW_POKE_PAUSES: [Duration; 4] = [
-    Duration::from_millis(25),
-    Duration::from_millis(50),
-    Duration::from_millis(75),
-    Duration::from_millis(150),
-];
+/// When the extra lookups after a press or key (which may switch tabs) are made, after it.
+/// A lookup costs well under a millisecond; a burst of input gets one series, not one per key.
+const WINDOW_POKE_SERIES_MS: [u64; 6] = [25, 40, 55, 75, 150, 300];
+
+/// When the window watch looks next: every [`WINDOW_POLL_INTERVAL`], and a series of quick
+/// lookups after input.
+#[derive(Debug)]
+struct WatchSchedule {
+    series: std::collections::VecDeque<std::time::Instant>,
+    last: std::time::Instant,
+}
+
+impl WatchSchedule {
+    fn new(now: std::time::Instant) -> WatchSchedule {
+        WatchSchedule {
+            series: std::collections::VecDeque::new(),
+            last: now,
+        }
+    }
+
+    /// Input arrived at `now`: starts a series unless one is under way.
+    fn poke(&mut self, now: std::time::Instant) {
+        if self.series.is_empty() {
+            self.series = WINDOW_POKE_SERIES_MS
+                .iter()
+                .map(|ms| now + Duration::from_millis(*ms))
+                .collect();
+        }
+    }
+
+    /// When the next lookup is due.
+    fn due(&self) -> std::time::Instant {
+        let regular = self.last + WINDOW_POLL_INTERVAL;
+        self.series
+            .front()
+            .map_or(regular, |&next| next.min(regular))
+    }
+
+    /// A lookup is made at `now`: drops the series points it covers.
+    fn looked(&mut self, now: std::time::Instant) {
+        self.last = now;
+        while self.series.front().is_some_and(|&at| at <= now) {
+            self.series.pop_front();
+        }
+    }
+}
 
 impl LiveViewer {
     fn is_shut(&self) -> bool {
@@ -318,18 +357,21 @@ impl LiveViewer {
         let weak = self.weak_self.clone();
         std::thread::spawn(move || {
             let mut tracker: Option<WindowTracker> = None;
-            let mut pauses: Vec<Duration> = Vec::new();
+            let mut schedule = WatchSchedule::new(std::time::Instant::now());
             loop {
-                let pause = pauses.pop().unwrap_or(WINDOW_POLL_INTERVAL);
-                match poked.recv_timeout(pause) {
+                let wait = schedule
+                    .due()
+                    .saturating_duration_since(std::time::Instant::now());
+                match poked.recv_timeout(wait) {
                     Ok(()) => {
                         while poked.try_recv().is_ok() {}
-                        pauses = WINDOW_POKE_PAUSES.iter().rev().copied().collect();
+                        schedule.poke(std::time::Instant::now());
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
+                schedule.looked(std::time::Instant::now());
                 if cancel.load(Ordering::SeqCst) {
                     return;
                 }
@@ -348,6 +390,7 @@ impl LiveViewer {
                 let Some(seen) = (session.callbacks.follow_window)(window) else {
                     continue;
                 };
+                let seen_ms = FrameJournal::host_ms();
                 let tracker = tracker.get_or_insert_with(|| {
                     // The size the stream was prepared at, else the size seen now.
                     let seen_size = match &seen {
@@ -361,7 +404,7 @@ impl LiveViewer {
                     if cancel.load(Ordering::SeqCst) {
                         return;
                     }
-                    session.on_window_change(window, change);
+                    session.on_window_change(window, change, seen_ms);
                 }
             }
         });
@@ -374,14 +417,14 @@ impl LiveViewer {
             return;
         };
         if let Some(WindowLookup::Moved(to)) = (self.callbacks.follow_window)(window) {
-            self.move_window(window, to);
+            self.move_window(window, to, FrameJournal::host_ms());
         }
     }
 
     /// Shows `to` instead of `from` in place: same fallback display and stream settings, input
     /// aimed at it without releasing what is held, the viewer told. Moves are made and told in
     /// turn, so the viewer hears them in the order they happened.
-    fn move_window(&self, from: u32, to: WindowSuccessor) {
+    fn move_window(&self, from: u32, to: WindowSuccessor, detected_ms: f64) {
         let moved = self.switch_in_turn(|| {
             if self.is_shut() || self.source().window_id() != Some(from) {
                 return Ok(());
@@ -392,25 +435,32 @@ impl LiveViewer {
                 display: self.source().display_id(),
             };
             if self.capture.stream().is_some() {
-                if let Err(error) = self.capture.switch_source(next, None, None) {
+                if let Err(error) = self.capture.follow_window(next, detected_ms) {
                     eprintln!("Following the window failed: {error}");
                     return Err(error);
                 }
             }
             lock(&self.st).source = next;
-            lock(&self.controls).follow_window(next);
+            self.post_text(
+                &WindowChange::Moved {
+                    from,
+                    to: to.clone(),
+                }
+                .message(),
+            );
             (self.callbacks.window_moved)(from, to.window);
-            self.post_text(&WindowChange::Moved { from, to }.message());
+            // Last: a press waiting for the old tab to come forward holds the input.
+            lock(&self.controls).follow_window(next);
             Ok(())
         });
         if moved.is_err() {
-            self.on_window_change(from, WindowChange::Closed);
+            self.on_window_change(from, WindowChange::Closed, detected_ms);
         }
     }
 
-    fn on_window_change(&self, window: u32, change: WindowChange) {
+    fn on_window_change(&self, window: u32, change: WindowChange, seen_ms: f64) {
         match change {
-            WindowChange::Moved { from, to } => self.move_window(from, to),
+            WindowChange::Moved { from, to } => self.move_window(from, to, seen_ms),
             WindowChange::Closed => {
                 let _ = self.switch_in_turn(|| {
                     if self.is_shut() || self.source().window_id() != Some(window) {
@@ -1734,6 +1784,30 @@ mod tests {
         assert!(lock(&rig.released).is_empty());
         // No hidden or closed for a tab switch.
         assert_eq!(lock(&rig.texts.0).len(), 1);
+    }
+
+    #[test]
+    fn input_gets_one_quick_series_per_burst() {
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut schedule = WatchSchedule::new(start);
+        assert_eq!(schedule.due(), at(150));
+        schedule.poke(at(10));
+        let mut looks = Vec::new();
+        // Typing on: a key every 20 ms does not restart the series.
+        for key in 1..16u64 {
+            schedule.poke(at(10 + key * 20));
+            while schedule.due() <= at(10 + key * 20) {
+                let due = schedule.due();
+                looks.push(due.duration_since(start).as_millis() as u64);
+                schedule.looked(due);
+            }
+        }
+        assert_eq!(looks, vec![35, 50, 65, 85, 160, 310]);
+        // After the series the regular lookups go on; the next burst starts a new series.
+        assert_eq!(schedule.due(), at(460));
+        schedule.poke(at(400));
+        assert_eq!(schedule.due(), at(425));
     }
 
     #[test]

@@ -357,7 +357,7 @@ impl ScreenFeed {
         if old.is_running() {
             fresh.begin_feed()?;
         }
-        self.inner.frames.reset_for_switch(fps);
+        self.inner.frames.reset_for_switch(fps, true);
         lock(&self.inner.pending).take();
         self.inner.frames.set_live_id(Some(fresh.0.id));
         {
@@ -373,6 +373,11 @@ impl ScreenFeed {
         }
         let _ = old.end_feed();
         Ok(())
+    }
+
+    /// Windows are not shared here: following one is refused like switching to one.
+    pub fn follow_window(&self, next: Target, _detected_ms: f64) -> Result<(), MediaError> {
+        self.switch_source(next, None, None)
     }
 
     /// Changes the frame rate and/or cursor drawing of the running stream.
