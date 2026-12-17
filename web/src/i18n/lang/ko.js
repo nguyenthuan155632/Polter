@@ -107,6 +107,16 @@ export default {
     driverHint: '가상 디스플레이를 준비하는 중… Windows가 드라이버 설치를 물으면 허용하세요',
     addVirtualHint: '이 화면과 1:1로 맞는 가상 디스플레이 만들기',
   },
+  windows: {
+    heading: '창',
+    loading: '창을 찾는 중…',
+    none: '공유할 창이 없습니다',
+    unnamed: '창',
+    gone: '그 창은 더 이상 열려 있지 않습니다. 디스플레이 전체를 표시합니다.',
+    closed: '공유 중인 창이 닫혔습니다. 디스플레이 전체를 표시합니다.',
+    hidden: '공유 중인 창이 최소화되었습니다.',
+    visible: '공유 중인 창이 다시 표시됩니다.',
+  },
   stream: {
     mode: '화질',
     max: '최상',

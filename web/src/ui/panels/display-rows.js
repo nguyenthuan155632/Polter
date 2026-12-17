@@ -1,4 +1,5 @@
-// Rows of the display popover's list: one per host display, plus the "add virtual display" row.
+// Rows of the display popover's lists: one per host display, plus the "add virtual display"
+// row, and one per window that can be shared on its own.
 import { make } from '../../core/dom.js';
 import { t } from '../../i18n/translate.js';
 
@@ -50,6 +51,32 @@ export function displayRow(display, current, { onPick, onRemove }) {
   }
   const row = make('div', null, current ? 'screen-row active' : 'screen-row');
   row.append(pick, tools);
+  return row;
+}
+
+/**
+ * A shareable window's row: app name, title and size, all as plain text since window titles
+ * come from whatever runs on the host. onPick() runs when another window than the current
+ * one is chosen.
+ */
+export function windowRow(shared, current, onPick) {
+  const pick = make('button', null, 'screen-pick');
+  pick.type = 'button';
+  pick.disabled = current;
+  pick.setAttribute('aria-pressed', String(current));
+  pick.onclick = onPick;
+  const mark = make('span', current ? '✓' : '', 'screen-tick');
+  mark.setAttribute('aria-hidden', 'true');
+  const text = make('span', null, 'screen-text');
+  text.append(make('span', shared.app || t('windows.unnamed'), 'screen-name'));
+  if (shared.title) {
+    text.append(make('span', shared.title, 'screen-title'));
+    pick.title = shared.title;
+  }
+  if (shared.width && shared.height) text.append(make('span', `${shared.width} × ${shared.height}`, 'screen-size'));
+  pick.append(mark, text);
+  const row = make('div', null, current ? 'screen-row active' : 'screen-row');
+  row.append(pick);
   return row;
 }
 

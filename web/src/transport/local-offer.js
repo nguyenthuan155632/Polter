@@ -169,8 +169,11 @@ function viewerLimit(touchUi) {
   return usable ? { maxWidth: width, maxHeight: height } : null;
 }
 
-/** Body of POST /api/offer for the local description `sdp`. */
-export function offerBody({ sdp, display, prefs, codec, avoidHevc, hevcLevel, switchDirection, touchUi }) {
+/**
+ * Body of POST /api/offer for the local description `sdp`. `windowFields` (windowId and
+ * windowFit) ask for one window of the display instead of all of it.
+ */
+export function offerBody({ sdp, display, prefs, codec, avoidHevc, hevcLevel, switchDirection, touchUi, windowFields }) {
   const body = { sdp, displayID: display.id, fps: prefs.fps, audio: prefs.audio, showCursor: false };
   if (prefs.dataSaver) body.maxBitrateMbps = 3;
   if (prefs.codec !== 'auto') body.codec = prefs.codec;
@@ -178,5 +181,5 @@ export function offerBody({ sdp, display, prefs, codec, avoidHevc, hevcLevel, sw
   else if (avoidHevc && prefs.codec === 'auto') body.preferredCodec = 'H264';
   if (hevcLevel) body.hevcLevel = hevcLevel;
   if (switchDirection) body.switchDirection = true;
-  return Object.assign(body, viewerLimit(touchUi));
+  return Object.assign(body, windowFields, viewerLimit(touchUi));
 }

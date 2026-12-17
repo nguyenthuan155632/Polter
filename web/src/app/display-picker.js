@@ -1,14 +1,20 @@
 // Choosing what to show: reads the host's status, picks a display (from the address, the
 // last one viewed, or the primary one) and brings it on screen, in the running session when
-// the host can switch it there and in a new session otherwise.
+// the host can switch it there and in a new session otherwise. One window of a display can be
+// shown instead (macOS hosts); it travels the same way and its display stays the fallback.
 import { byId } from '../core/dom.js';
 import { hostRequest } from '../core/http.js';
 import { LAST_DISPLAY_KEY } from '../core/storage-keys.js';
-import { matchTargetFor } from '../display/resolution.js';
+import { matchTargetFor, measureWindowFit } from '../display/resolution.js';
 import { t } from '../i18n/translate.js';
 import { live } from '../transport/session-store.js';
 import { hostUpdate } from '../ui/host-update.js';
 import { modeOf, sameSize } from './view.js';
+import { fitWorthSending, readWindow, routedWindowId, watchWindowFit, windowPath } from './window-share.js';
+
+/** A 'closed' message this soon after a switch may be about the window shown before it. */
+const RECENT_SWITCH_MS = 2000;
+const NOTICE_MS = 4000;
 
 const displayPath = (display) => `/display/${encodeURIComponent(display.id)}`;
 const firstChoice = (displays) => displays.find((display) => display.primary) || displays[0];
@@ -26,6 +32,8 @@ function routedDisplayId() {
  */
 export function createDisplayPicker({ view, device, labels, parts }) {
   const { touchUi, phoneUi } = device;
+  const notify = (text) => parts.transfer?.showToast(text, NOTICE_MS);
+  const sharesWindows = () => view.host?.windowSharing === true;
 
   function reportFailure(context, failure) {
     parts.overlay.showConnection(t('start.failed'), true, { context, error: failure.message || String(failure) });
@@ -62,20 +70,29 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     }
   }
 
-  // Makes `display` the current one: preferences, address, title and every label that names it.
-  function adopt(display, push) {
+  function nameTheTab() {
+    const { host, display } = view;
+    const shown = view.window?.app || display.name;
+    document.title = host.displays.length > 1 || view.window
+      ? `${host.name} · ${shown} · Polter`
+      : `${host.name} · Polter`;
+    labels.displayName();
+  }
+
+  /**
+   * Makes `display` (and its window `shared`, or the whole display without one) the current
+   * choice: preferences, address, title and every label that names it.
+   */
+  function adopt(display, push, shared = null) {
     view.setDisplay(display);
+    view.setWindow(shared);
     view.loadPrefs();
     localStorage.setItem(LAST_DISPLAY_KEY, display.id);
-    const path = displayPath(display);
+    const path = shared ? windowPath(display.id, shared.id) : displayPath(display);
     if (push) history.pushState(null, '', path);
     else if (location.pathname !== path) history.replaceState(null, '', path);
-    const { host, prefs } = view;
-    document.title = host.displays.length > 1
-      ? `${host.name} · ${display.name} · Polter`
-      : `${host.name} · Polter`;
-    if (!touchUi) parts.viewport.setViewMode(prefs.view);
-    labels.displayName();
+    nameTheTab();
+    if (!touchUi) parts.viewport.setViewMode(view.prefs.view);
     labels.badges();
     parts.refreshTouchMode();
     parts.sound.refresh();
@@ -94,54 +111,136 @@ export function createDisplayPicker({ view, device, labels, parts }) {
       !(prefs.audio && !link.audio);
   }
 
-  // Asks the host to show the current display in `link`, one switch at a time. Resolves to
-  // false when the switch failed and a new session is needed, true otherwise (switched, or
-  // overtaken by a newer choice).
+  // Asks the host to show the current display (or window) in `link`, one switch at a time.
+  // Resolves to false when the switch failed and a new session is needed, true otherwise
+  // (switched, fell back from a vanished window, or overtaken by a newer choice).
   async function switchInPlace(link, ticket) {
     const overtaken = () => !view.ticketHolds(ticket) || live.session !== link;
+    let asked = {};
     try {
       while (link.switching) {
         await link.switching;
         if (overtaken()) return true;
       }
       const { fps, maxBitrateMbps } = view.profile();
+      asked = view.windowFields();
       const request = hostRequest(`/api/sessions/${encodeURIComponent(link.id)}/display`, 'POST', {
         displayId: view.display.id,
+        ...asked,
         fps,
         maxBitrateMbps,
         updateBitrate: true,
         showCursor: touchUi && view.prefs.touch === 'touch',
       });
       link.switching = request.catch(() => {});
+      let answer;
       try {
-        await request;
+        answer = await request;
       } finally {
         if (link.switching) link.switching = null;
       }
+      link.switchedAt = performance.now();
       if (overtaken()) return true;
+      adoptWindowAnswer(asked.windowId, answer.window);
       parts.transport.claimDisplay(view.display.id);
       link.playback.reapplyAudio();
       link.sendText('request-keyframe');
       return true;
-    } catch {
+    } catch (failure) {
+      if (asked.windowId && failure.status === 404 && !overtaken()) {
+        windowGone(asked.windowId);
+        return true;
+      }
       return !view.ticketHolds(ticket);
     }
   }
 
   /**
-   * Shows `next`. `push` adds a history entry; `matchViewer` lets a virtual display take
-   * this screen's resolution first.
+   * Takes in the host's description of the shared window after asking for `windowId`. An
+   * answer for an older choice changes nothing; an answer without the window means the host
+   * shows the whole display.
    */
-  async function select(next, push, ticket = view.newTicket(), matchViewer = true) {
+  function adoptWindowAnswer(windowId, answer) {
+    if (!windowId || view.window?.id !== windowId) return;
+    const shown = readWindow(answer);
+    if (shown?.id !== windowId) {
+      leaveWindow(t('windows.gone'));
+      return;
+    }
+    view.window = { ...view.window, ...shown };
+    nameTheTab();
+  }
+
+  // Shows the fallback display again without asking the host, which already shows it.
+  function leaveWindow(notice) {
+    if (!view.window) return;
+    view.newTicket();
+    adopt(view.display, false);
+    notify(notice);
+  }
+
+  /** The host no longer has `windowId`: show its display instead, with a short notice. */
+  function windowGone(windowId) {
+    if (view.window?.id !== windowId) return;
+    notify(t('windows.gone'));
+    select(view.display, false, view.newTicket(), false);
+  }
+
+  /** Shares one window: `shared` is a row of GET /api/windows. */
+  function selectWindow(shared) {
+    const display = view.host?.displays?.find((item) => item.id === shared.displayId) || view.display;
+    if (!display) return Promise.resolve();
+    return select(display, true, view.newTicket(), false, shared);
+  }
+
+  // Asks the host to fit the shared window to this screen again, in the running session.
+  function refit() {
+    const link = live.session;
+    if (!view.window || !canSwitchInPlace(link, view.prefs?.codec)) return;
+    switchInPlace(link, view.latestTicket());
+  }
+  if (touchUi) {
+    watchWindowFit({
+      wanted: () => Boolean(view.window) && fitWorthSending(view.sentFit, measureWindowFit(byId('remote-stage'))),
+      refit,
+    });
+  }
+
+  /**
+   * Returns the handler for the host's 'window' messages on `link`: the shared window was
+   * closed (the host already shows its display), hidden, shown again or resized.
+   */
+  function followWindow(link) {
+    return ({ state, width, height }) => {
+      if (live.session !== link || !view.window) return;
+      if (state === 'closed') {
+        // Possibly about the window shown before the latest switch: ask again, and the host
+        // answers 404 when it really is the current one that is gone.
+        const recent = performance.now() - (link.switchedAt ?? -Infinity) < RECENT_SWITCH_MS;
+        if (link.switching || recent) switchInPlace(link, view.latestTicket());
+        else leaveWindow(t('windows.closed'));
+      } else if (state === 'hidden' || state === 'visible') {
+        notify(t(`windows.${state}`));
+      } else if (state === 'resized' && width > 0 && height > 0) {
+        view.window = { ...view.window, width, height };
+      }
+    };
+  }
+
+  /**
+   * Shows `next`, or only its window `shared`. `push` adds a history entry; `matchViewer`
+   * lets a virtual display take this screen's resolution first.
+   */
+  async function select(next, push, ticket = view.newTicket(), matchViewer = true, shared = null) {
     if (!view.ticketHolds(ticket)) return;
     await parts.screenHzKnown;
     if (!view.ticketHolds(ticket)) return;
     let display = next;
-    if (matchViewer && wantsViewerMode(next)) display = await withViewerMode(next);
+    if (matchViewer && !shared && wantsViewerMode(next)) display = await withViewerMode(next);
     if (!view.ticketHolds(ticket)) return;
     const running = live.session;
     const previousCodec = view.prefs?.codec;
-    adopt(display, push);
+    adopt(display, push, shared);
     if (canSwitchInPlace(running, previousCodec) && await switchInPlace(running, ticket)) return;
     parts.transport.stop();
     await parts.transport.connect();
@@ -160,7 +259,8 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     }
     // An address that names a display the host no longer has moves on to the one shown instead.
     if (wanted && !match) history.replaceState(null, '', displayPath(next));
-    await select(next, false, ticket);
+    const windowId = match && status.windowSharing === true ? routedWindowId(location.pathname) : null;
+    await select(next, false, ticket, !windowId, windowId ? { id: windowId } : null);
   }
 
   /** Drops the current session and starts over from the host's status. */
@@ -216,7 +316,8 @@ export function createDisplayPicker({ view, device, labels, parts }) {
           return;
         }
         if (!current) history.replaceState(null, '', displayPath(next));
-        await select(next, false, view.newTicket(), false);
+        const keep = current && sharesWindows() ? view.window : null;
+        await select(next, false, view.newTicket(), false, keep);
       } catch (failure) {
         if (!overtaken()) reportFailure('Display refresh', failure);
       }
@@ -255,5 +356,15 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     }
   }
 
-  return { load, select, watchDisplays, useLighterStream, addVirtualDisplay };
+  return {
+    load,
+    select,
+    selectWindow,
+    watchDisplays,
+    followWindow,
+    adoptWindowAnswer,
+    windowGone,
+    useLighterStream,
+    addVirtualDisplay,
+  };
 }

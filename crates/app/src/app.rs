@@ -423,6 +423,7 @@ impl AppState {
     }
 
     fn will_terminate(&self) {
+        self.host.restore_windows();
         self.recovery.stop();
         self.discovery_generation
             .set(self.discovery_generation.get() + 1);

@@ -12,9 +12,9 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGDirectDisplayID, CGDisplayBounds, CGEvent};
 
 use crate::daemon::socket_file;
-use crate::json::{base64_encode, push_quoted, write_f64};
-use crate::keymap::normalized;
-use crate::message::PackedInput;
+use crate::json::{self, base64_encode, push_quoted, write_f64, Value};
+use crate::keymap::{normalized, point_in_bounds};
+use crate::message::{PackedInput, BIN_MOUSE_DOWN, BIN_MOUSE_MOVE, BIN_MOUSE_UP, BIN_WHEEL};
 use crate::sys;
 
 /// Presses of one button closer together than this, in seconds, extend a multi-click.
@@ -270,6 +270,73 @@ pub fn frame_as_json(
         }
     }
     Some(object.finish())
+}
+
+/// Normalized position within `to` of the normalized position `(x, y)` within `from`, using
+/// the mapping of [`point_in_bounds`]; clamped to `to`.
+fn renormalized(x: f64, y: f64, from: CGRect, to: CGRect) -> Option<(f64, f64)> {
+    let global = point_in_bounds(from, x, y)?;
+    let width = to.size.width.abs() - 1.0;
+    let height = to.size.height.abs() - 1.0;
+    if !(width > 0.0 && height > 0.0) {
+        return None;
+    }
+    let left = to.origin.x + to.size.width.min(0.0);
+    let top = to.origin.y + to.size.height.min(0.0);
+    Some((
+        ((global.x - left) / width).clamp(0.0, 1.0),
+        ((global.y - top) / height).clamp(0.0, 1.0),
+    ))
+}
+
+fn wire_coordinate(value: f64) -> [u8; 2] {
+    ((value * 65535.0).round() as u16).to_le_bytes()
+}
+
+/// Rewrites the position of one input message, normalized within `from` (a shared window), as
+/// a position normalized within `to` (the display the helper maps onto). Messages without a
+/// position, and positions that cannot be mapped, are left as they are.
+pub fn retarget_input(data: &[u8], from: CGRect, to: CGRect) -> Vec<u8> {
+    let mut out = data.to_vec();
+    if data.first() == Some(&b'{') {
+        return retarget_json(data, from, to).unwrap_or(out);
+    }
+    let at = match (PackedInput::decode(data), data[0]) {
+        (Some(_), BIN_MOUSE_MOVE) => 2,
+        (Some(_), BIN_MOUSE_DOWN | BIN_MOUSE_UP | BIN_WHEEL) => 3,
+        _ => return out,
+    };
+    let x = normalized(u16::from_le_bytes([data[at], data[at + 1]]));
+    let y = normalized(u16::from_le_bytes([data[at + 2], data[at + 3]]));
+    if let Some((x, y)) = renormalized(x, y, from, to) {
+        out[at..at + 2].copy_from_slice(&wire_coordinate(x));
+        out[at + 2..at + 4].copy_from_slice(&wire_coordinate(y));
+    }
+    out
+}
+
+fn retarget_json(data: &[u8], from: CGRect, to: CGRect) -> Option<Vec<u8>> {
+    let message = json::parse(data)?;
+    let (x, y) = (message.member("x")?, message.member("y")?);
+    let (Some(old_x), Some(old_y)) = (x.value.as_f64(), y.value.as_f64()) else {
+        return None;
+    };
+    if !matches!(x.value, Value::Int(_) | Value::Double(_)) {
+        return None;
+    }
+    let (new_x, new_y) = renormalized(old_x, old_y, from, to)?;
+    let mut spans = [(x.span.clone(), new_x), (y.span.clone(), new_y)];
+    spans.sort_by_key(|(span, _)| span.start);
+    let mut out = String::new();
+    let mut copied = 0;
+    let text = std::str::from_utf8(data).ok()?;
+    for (span, value) in spans {
+        out.push_str(&text[copied..span.start]);
+        write_f64(&mut out, value);
+        copied = span.end;
+    }
+    out.push_str(&text[copied..]);
+    Some(out.into_bytes())
 }
 
 /// Builds one newline-terminated request line for the helper, reading the display's bounds.

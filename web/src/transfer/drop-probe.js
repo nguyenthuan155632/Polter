@@ -12,13 +12,14 @@ const KEEP_FOR_MS = 1000;
 const NOWHERE = -1e9;
 
 export class TargetProbe {
-  /** Latest target: the parsed answer plus `norm`, `clientX`, `clientY` and `display`. */
+  /** Latest target: the parsed answer plus `norm`, `clientX`, `clientY`, `display` and `shared`. */
   found = null;
   /** True while a query is under way. */
   busy = false;
   #drag;
   #locate;
   #displayId;
+  #windowId;
   #report;
   #queriedAt = 0;
   #queriedX = NOWHERE;
@@ -28,13 +29,15 @@ export class TargetProbe {
 
   /**
    * `drag` is the shared drag state ({ depth, overZones, at }); locate(x, y) maps a client
-   * point to a normalized stage point or null; displayId() names the shown display.
-   * report(target) runs for every new target and report(null) when the pointer left the stage.
+   * point to a normalized stage point or null; displayId() names the shown display and
+   * windowId() its shared window ('' for the whole display). report(target) runs for every
+   * new target and report(null) when the pointer left the stage.
    */
-  constructor({ drag, locate, displayId, report }) {
+  constructor({ drag, locate, displayId, windowId = () => '', report }) {
     this.#drag = drag;
     this.#locate = locate;
     this.#displayId = displayId;
+    this.#windowId = windowId;
     this.#report = report;
   }
 
@@ -90,12 +93,13 @@ export class TargetProbe {
     const abort = new AbortController();
     this.#abort = abort;
     const display = this.#displayId();
+    const shared = this.#windowId();
     try {
-      const answer = await fetchDropTarget(norm, display, abort.signal);
+      const answer = await fetchDropTarget(norm, display, abort.signal, shared);
       if (drag.depth === 0 || abort.signal.aborted) return;
       const target = parseDropTarget(answer);
       if (!target) return;
-      this.found = { ...target, norm, clientX, clientY, display };
+      this.found = { ...target, norm, clientX, clientY, display, shared };
       this.#report(this.found);
     } catch {
       // A failed or aborted query keeps the current target.

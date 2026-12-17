@@ -45,8 +45,8 @@ pub use service::DaemonServiceError;
 
 #[cfg(target_os = "macos")]
 pub use client::{
-    frame_as_json, relay_line, relay_line_in, release_request, HelperLink, PointerTrack,
-    FALLBACK_SCREEN_RECT,
+    frame_as_json, relay_line, relay_line_in, release_request, retarget_input, HelperLink,
+    PointerTrack, FALLBACK_SCREEN_RECT,
 };
 #[cfg(target_os = "macos")]
 pub use daemon::{
@@ -58,6 +58,7 @@ pub use keymap::{flags_from_bits, point_in_bounds, rect_is_empty};
 #[cfg(target_os = "macos")]
 pub use session::{
     composed_characters, key_classification, post_hid, EventSink, PlatformInputSession,
+    WindowTarget,
 };
 #[cfg(target_os = "macos")]
 pub use sys::{rouse_display, secure_typing_active, uptime_seconds};

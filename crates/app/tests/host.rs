@@ -366,3 +366,142 @@ mod hub {
         );
     }
 }
+
+/// Windows for the window sharing routes: two windows on display 1, nothing ever moved.
+struct TableWindows(Vec<polter_app::window::WindowInfo>);
+
+impl polter_app::window::WindowSystem for TableWindows {
+    fn list(&self) -> Vec<polter_app::window::WindowInfo> {
+        self.0.clone()
+    }
+    fn window(&self, id: u32) -> Option<polter_app::window::WindowInfo> {
+        self.0.iter().find(|w| w.id == id).cloned()
+    }
+    fn visible_area(&self, _display: u32) -> Option<polter_app::window::Rect> {
+        None
+    }
+    fn display_bounds(&self, _display: u32) -> Option<polter_app::window::Rect> {
+        Some(polter_app::window::Rect::new(0.0, 0.0, 1512.0, 982.0))
+    }
+    fn can_arrange(&self) -> bool {
+        false
+    }
+    fn is_full_screen(&self, _window: &polter_app::window::WindowInfo) -> bool {
+        false
+    }
+    fn set_frame(
+        &self,
+        _window: &polter_app::window::WindowInfo,
+        _frame: polter_app::window::Rect,
+    ) -> Option<polter_app::window::Rect> {
+        None
+    }
+    fn front_window(&self) -> Option<(u32, i32, polter_app::window::Rect)> {
+        None
+    }
+    fn raise(&self, _window: &polter_app::window::WindowInfo) -> bool {
+        false
+    }
+}
+
+fn window_fixture(tag: &str) -> HostFixture {
+    use polter_app::window::{Rect, WindowInfo};
+    let window = |id: u32, app: &str, title: &str| WindowInfo {
+        id,
+        pid: 500 + id as i32,
+        app: app.into(),
+        title: title.into(),
+        frame: Rect::new(100.0, 50.0, 1200.4, 799.6),
+        display: 1,
+        on_screen: true,
+    };
+    host_fixture_with(
+        tag,
+        Some(std::sync::Arc::new(TableWindows(vec![
+            window(123, "Ghostty", "~/work"),
+            window(77, "Notes", "<b>list</b>"),
+        ]))),
+    )
+}
+
+#[test]
+fn window_sharing_is_reported_and_absent_without_a_window_system() {
+    let f = host_fixture("windows-off");
+    let status = body_json(&f.host.handle(host_request("GET", "/api/status", "")));
+    assert_eq!(status.bool("windowSharing"), Some(false));
+    assert_eq!(
+        f.host
+            .handle(host_request("GET", "/api/windows", ""))
+            .status,
+        404
+    );
+    let display = f.host.handle(host_request(
+        "POST",
+        "/api/sessions/S1/display",
+        r#"{"windowId":"123","displayId":"main-1"}"#,
+    ));
+    assert_eq!(display.status, 404);
+
+    let f = window_fixture("windows-on");
+    let status = body_json(&f.host.handle(host_request("GET", "/api/status", "")));
+    assert_eq!(status.bool("windowSharing"), Some(true));
+}
+
+#[test]
+fn windows_are_listed_front_to_back_with_their_display() {
+    let f = window_fixture("windows-list");
+    let response = f.host.handle(host_request("GET", "/api/windows", ""));
+    assert_eq!(response.status, 200);
+    let json = body_json(&response);
+    let rows = json.object_array("windows").unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].str("id"), Some("123"));
+    assert_eq!(rows[0].str("app"), Some("Ghostty"));
+    assert_eq!(rows[0].str("title"), Some("~/work"));
+    assert_eq!(rows[0].int("width"), Some(1200));
+    assert_eq!(rows[0].int("height"), Some(800));
+    assert_eq!(rows[0].str("displayId"), Some("main-1"));
+    assert_eq!(rows[1].str("id"), Some("77"));
+}
+
+#[test]
+fn switching_a_gone_session_or_to_an_unknown_window_is_refused() {
+    let f = window_fixture("windows-switch");
+    let ended = f.host.handle(host_request(
+        "POST",
+        "/api/sessions/S1/display",
+        r#"{"windowId":"123","windowFit":{"width":844,"height":390}}"#,
+    ));
+    assert_eq!(ended.status, 404);
+    assert_eq!(
+        body_json(&ended).str("error"),
+        Some("The session has ended.")
+    );
+    let bad_rate = f.host.handle(host_request(
+        "POST",
+        "/api/sessions/S1/display",
+        r#"{"windowId":"123","fps":7}"#,
+    ));
+    assert_eq!(bad_rate.status, 400);
+}
+
+#[test]
+fn drop_points_follow_a_window_only_while_it_is_shared() {
+    let f = window_fixture("windows-drop");
+    // No session shares window 123: the point stays relative to the display, as before.
+    let response = f.host.handle(host_request(
+        "POST",
+        "/api/drop-target",
+        r#"{"x":0.25,"y":0.75,"windowId":123}"#,
+    ));
+    assert_eq!(response.status, 200);
+    let mut get = host_request("GET", "/api/drop-target", "");
+    get.query = HashMap::from([
+        ("x".to_string(), "0.5".to_string()),
+        ("y".to_string(), "0.5".to_string()),
+        ("windowId".to_string(), "999".to_string()),
+    ]);
+    assert_eq!(f.host.handle(get).status, 200);
+    let probes = f.probes.lock().unwrap().clone();
+    assert_eq!(probes, [(0.25, 0.75, 1), (0.5, 0.5, 1)]);
+}

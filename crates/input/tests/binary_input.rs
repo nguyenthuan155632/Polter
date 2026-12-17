@@ -816,3 +816,178 @@ fn key_classification_table() {
     // Modifier keys are not classified.
     assert_eq!(key_classification(0x3F), CGEventFlags::empty());
 }
+
+/// A shared window whose frame and focus a test controls; records how it was asked.
+#[derive(Clone, Default)]
+struct FakeWindow {
+    state: Arc<Mutex<FakeWindowState>>,
+}
+
+#[derive(Default)]
+struct FakeWindowState {
+    frame: Option<CGRect>,
+    cached: Option<CGRect>,
+    can_focus: bool,
+    fresh_reads: usize,
+    focus_asks: usize,
+}
+
+impl WindowTarget for FakeWindow {
+    fn frame(&mut self, fresh: bool) -> Option<CGRect> {
+        let mut state = self.state.lock().unwrap();
+        if fresh || state.cached.is_none() {
+            state.fresh_reads += 1;
+            state.cached = state.frame;
+        }
+        state.cached
+    }
+
+    fn bring_forward(&mut self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.focus_asks += 1;
+        state.can_focus
+    }
+}
+
+fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
+    CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+}
+
+#[test]
+fn window_input_maps_into_the_window_and_presses_use_a_fresh_frame() {
+    let (mut s, log) = session(0.0, 0.0, 3000.0, 2000.0);
+    let window = FakeWindow::default();
+    {
+        let mut state = window.state.lock().unwrap();
+        state.frame = Some(rect(100.0, 200.0, 401.0, 301.0));
+        state.can_focus = true;
+    }
+    s.set_window(Some(Box::new(window.clone())));
+    s.apply_locally(&make_move_frame(0, 0xFFFF, 0xFFFF, 1));
+    assert_close(posted(&log)[0].location.x, 500.0, 1e-9);
+    assert_close(posted(&log)[0].location.y, 500.0, 1e-9);
+
+    // The window moved: moves may use the recent frame, a press reads it again.
+    window.state.lock().unwrap().frame = Some(rect(1100.0, 200.0, 401.0, 301.0));
+    clear(&log);
+    s.apply_locally(&make_move_frame(0, 0, 0, 2));
+    assert_close(posted(&log)[0].location.x, 100.0, 1e-9);
+    s.apply_locally(&make_button_frame(true, 0, 0, 0, 0, 3));
+    assert_close(posted(&log)[1].location.x, 1100.0, 1e-9);
+    assert_eq!(posted(&log)[1].ty, CGEventType::LeftMouseDown);
+    let state = window.state.lock().unwrap();
+    assert_eq!(state.fresh_reads, 2);
+    assert_eq!(state.focus_asks, 1);
+}
+
+#[test]
+fn presses_and_keys_are_dropped_when_the_window_cannot_come_forward() {
+    let (mut s, log) = session(0.0, 0.0, 3000.0, 2000.0);
+    let window = FakeWindow::default();
+    window.state.lock().unwrap().frame = Some(rect(0.0, 0.0, 101.0, 101.0));
+    s.set_window(Some(Box::new(window.clone())));
+    s.apply_locally(&make_button_frame(true, 0, 0, 0x8000, 0x8000, 1));
+    s.apply_locally(&make_key_frame(true, 0, false, "KeyA"));
+    s.handle_event(InputEvent::Json(parse_json(
+        r#"{"type":"pointer","action":"down","x":0.5,"y":0.5,"button":0}"#,
+    )));
+    assert!(posted(&log).is_empty());
+    // Releases always go out, moves and wheel do not need focus.
+    s.apply_locally(&make_button_frame(false, 0, 0, 0x8000, 0x8000, 2));
+    s.apply_locally(&make_key_frame(false, 0, false, "KeyA"));
+    s.apply_locally(&make_move_frame(0, 0x8000, 0x8000, 3));
+    s.apply_locally(&make_wheel_frame(0, true, true, 0x8000, 0x8000, 0.0, 3.0));
+    let types: Vec<CGEventType> = posted(&log).iter().map(|p| p.ty).collect();
+    assert_eq!(
+        types,
+        vec![
+            CGEventType::LeftMouseUp,
+            CGEventType::KeyUp,
+            CGEventType::MouseMoved,
+            CGEventType::ScrollWheel
+        ]
+    );
+}
+
+#[test]
+fn a_release_still_goes_out_when_the_window_is_gone() {
+    let (mut s, log) = session(0.0, 0.0, 3000.0, 2000.0);
+    let window = FakeWindow::default();
+    {
+        let mut state = window.state.lock().unwrap();
+        state.frame = Some(rect(10.0, 20.0, 101.0, 101.0));
+        state.can_focus = true;
+    }
+    s.set_window(Some(Box::new(window.clone())));
+    s.apply_locally(&make_button_frame(true, 0, 0, 0, 0, 1));
+    window.state.lock().unwrap().frame = None;
+    s.apply_locally(&make_button_frame(false, 0, 0, 0xFFFF, 0xFFFF, 2));
+    let p = posted(&log);
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[1].ty, CGEventType::LeftMouseUp);
+    assert_close(p[1].location.x, 10.0, 1e-9);
+    assert_close(p[1].location.y, 20.0, 1e-9);
+}
+
+#[test]
+fn helper_positions_are_rewritten_from_the_window_to_its_display() {
+    let window = rect(1000.0, 500.0, 401.0, 201.0);
+    let display = rect(0.0, 0.0, 2001.0, 1001.0);
+    // Window centre (1200, 600) is (0.6, 0.6) of the display.
+    let moved = retarget_input(&make_move_frame(3, 0x8000, 0x8000, 9), window, display);
+    let frame = PackedInput::decode(&moved).unwrap();
+    let PackedInput::MouseMove {
+        modifiers,
+        x,
+        y,
+        seq,
+    } = frame
+    else {
+        panic!("not a move: {frame:?}");
+    };
+    assert_eq!((modifiers, seq), (3, 9));
+    assert_close(normalized(x), 0.6, 1e-4);
+    assert_close(normalized(y), 0.6, 1e-4);
+
+    let pressed = retarget_input(
+        &make_button_frame(true, 0, 0, 0, 0xFFFF, 1),
+        window,
+        display,
+    );
+    let PackedInput::MouseButton { x, y, .. } = PackedInput::decode(&pressed).unwrap() else {
+        panic!("not a button");
+    };
+    assert_close(normalized(x), 0.5, 1e-4);
+    assert_close(normalized(y), 0.7, 1e-4);
+
+    let wheel = make_wheel_frame(0, true, true, 0, 0, 1.5, -2.0);
+    let wheeled = retarget_input(&wheel, window, display);
+    assert_eq!(wheeled.len(), wheel.len());
+    assert_eq!(&wheeled[7..], &wheel[7..]);
+
+    let key = make_key_frame(true, 0, false, "KeyA");
+    assert_eq!(retarget_input(&key, window, display), key);
+
+    let json = br#"{"type":"pointer","action":"down","x":0.5,"y":1,"button":0}"#;
+    let rewritten = retarget_input(json, window, display);
+    match decode_json_input(&rewritten).unwrap() {
+        JsonInputMessage::Pointer { x, y, action, .. } => {
+            assert_close(x, 0.6, 1e-9);
+            assert_close(y, 0.7, 1e-9);
+            assert_eq!(action, PointerAction::Down);
+        }
+        other => panic!("not a pointer: {other:?}"),
+    }
+    let text = br#"{"type":"text","text":"x"}"#;
+    assert_eq!(retarget_input(text, window, display), text.to_vec());
+    // Positions outside the display are clamped to its edge.
+    let off = retarget_input(
+        &make_move_frame(0, 0xFFFF, 0, 1),
+        rect(1900.0, 0.0, 401.0, 101.0),
+        display,
+    );
+    let PackedInput::MouseMove { x, .. } = PackedInput::decode(&off).unwrap() else {
+        panic!("not a move");
+    };
+    assert_eq!(x, 0xFFFF);
+}

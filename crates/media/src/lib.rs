@@ -36,6 +36,7 @@ mod linux;
 pub mod pixel;
 pub mod policy;
 mod queue;
+pub mod source;
 mod sys;
 mod tally;
 pub mod trace;
@@ -66,6 +67,7 @@ pub use limits::{
     H264Level, H264Profile, ProfileLevel,
 };
 pub use pixel::PixelBuffer;
+pub use source::{CaptureSource, WindowChange, WindowGeometry};
 pub use trace::FrameJournal;
 pub use transport::{
     BackendMaker, Callback, DataCallback, LabelCallback, MediaTransportAnswerResult,

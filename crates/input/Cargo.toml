@@ -21,6 +21,7 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "std",
     "CGDirectDisplay",
+    "CGError",
     "CGEvent",
     "CGEventSource",
     "CGEventTypes",

@@ -15,6 +15,8 @@ pub enum MediaError {
     CaptureNotActive,
     /// "No such display."
     DisplayNotFound,
+    /// "That window is no longer open."
+    WindowNotFound,
     /// The surrounding operation was cancelled before it finished.
     Cancelled,
     /// "Media backend '<kind>' is not registered."
@@ -33,6 +35,7 @@ impl fmt::Display for MediaError {
             MediaError::CaptureNotConfigured => f.write_str("Screen capture has not been set up."),
             MediaError::CaptureNotActive => f.write_str("Screen capture is not running."),
             MediaError::DisplayNotFound => f.write_str("No such display."),
+            MediaError::WindowNotFound => f.write_str("That window is no longer open."),
             MediaError::Cancelled => f.write_str("The operation was cancelled."),
             MediaError::BackendNotRegistered(kind) => {
                 write!(f, "Media backend '{kind}' is not registered.")

@@ -107,6 +107,16 @@ export default {
     driverHint: 'Preparing the virtual display… if Windows asks to install a driver, allow it',
     addVirtualHint: 'Create a virtual display that matches this screen 1:1',
   },
+  windows: {
+    heading: 'Windows',
+    loading: 'Looking for windows…',
+    none: 'No windows to share',
+    unnamed: 'Window',
+    gone: 'That window is no longer open. Showing the whole display.',
+    closed: 'The shared window was closed. Showing the whole display.',
+    hidden: 'The shared window is minimized.',
+    visible: 'The shared window is back.',
+  },
   stream: {
     mode: 'Quality',
     max: 'Best',

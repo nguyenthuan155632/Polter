@@ -1,6 +1,6 @@
 //! The media engine: one capture + transport pipeline per viewer session, stream updates and
-//! display switches serialized per session, capture restarts after display changes, cursor shape
-//! polling and session bookkeeping.
+//! display and window switches serialized per session, capture restarts after display changes,
+//! cursor shape polling, the watch of a shared window and session bookkeeping.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -14,6 +14,7 @@ use crate::error::MediaError;
 use crate::limits::CaptureLimits;
 use crate::policy::{self, DataChannelMessage};
 use crate::queue::SerialQueue;
+use crate::source::{CaptureSource, WindowChange, WindowGeometry, WindowTracker};
 use crate::sys::{self, ScreenWatch};
 use crate::trace::FrameJournal;
 use crate::transport::{
@@ -44,8 +45,8 @@ pub trait InputSession: Send {
     fn handle(&mut self, data: &[u8]);
     /// Releases any keys or buttons still held.
     fn release_held(&mut self);
-    /// Retargets input to another display.
-    fn set_display(&mut self, display_id: u32);
+    /// Retargets input to another display or window.
+    fn set_source(&mut self, source: CaptureSource);
 }
 
 /// Services of the app the engine relies on.
@@ -56,8 +57,13 @@ pub trait EngineHooks: Send + Sync {
     fn ensure_not_viewed_by(&self, viewer: &ViewerNode, take_over: bool) -> Result<(), MediaError>;
     /// Network path (`direct`, relay name, …) to a tailnet node, if known.
     fn route_to(&self, viewer_id: &str) -> Option<String>;
-    /// Creates the input session for a display.
-    fn make_input_session(&self, display_id: u32) -> Box<dyn InputSession>;
+    /// Creates the input session for a display or window.
+    fn make_input_session(&self, source: CaptureSource) -> Box<dyn InputSession>;
+    /// Where window `window` is now; `None` when it is gone. Only asked while a session
+    /// shares a window.
+    fn window_geometry(&self, _window: u32) -> Option<WindowGeometry> {
+        None
+    }
 }
 
 /// Engine settings provided by the app.
@@ -76,8 +82,10 @@ pub struct EngineConfig {
 pub struct AnswerRequest {
     /// Offer SDP.
     pub sdp: String,
-    /// Display to capture.
+    /// Display to capture; the fallback display when `window_id` is set.
     pub display_id: u32,
+    /// Window to capture instead of the whole display.
+    pub window_id: Option<u32>,
     /// Frame rate.
     pub fps: i64,
     /// Bitrate cap in Mbps.
@@ -112,6 +120,7 @@ impl AnswerRequest {
         AnswerRequest {
             sdp,
             display_id,
+            window_id: None,
             fps,
             max_bitrate_mbps: None,
             show_cursor: false,
@@ -198,16 +207,18 @@ struct SessionCallbacks {
     feed_ended: Callback,
     started_ok: Callback,
     has_failed: Arc<dyn Fn(&MediaError) + Send + Sync>,
+    window_released: Arc<dyn Fn(u32) + Send + Sync>,
 }
 
 struct ViewerPhase {
-    display_id: u32,
+    source: CaptureSource,
     connected: bool,
     feed_running: bool,
     closed: bool,
     prepare: Option<Arc<WarmupJob>>,
     cursor_cancel: Option<Arc<AtomicBool>>,
     cursor_sent: String,
+    window_watch: Option<Arc<AtomicBool>>,
 }
 
 struct LiveViewer {
@@ -216,6 +227,7 @@ struct LiveViewer {
     capture: ScreenFeed,
     viewer: Option<ViewerNode>,
     direct: bool,
+    hooks: Arc<dyn EngineHooks>,
     controls: Mutex<Box<dyn InputSession>>,
     st: Mutex<ViewerPhase>,
     gate: SerialGate,
@@ -229,19 +241,126 @@ const RESTART_RETRY_DELAYS_MS: [u64; 4] = [0, 350, 750, 1500];
 const CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(75);
 /// Delay before restarting capture after a display change.
 const CAPTURE_RESTART_DELAY: Duration = Duration::from_millis(300);
+/// Interval of the shared window's lookup.
+const WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 impl LiveViewer {
     fn is_shut(&self) -> bool {
         lock(&self.st).closed
     }
 
-    fn display_id(&self) -> u32 {
-        lock(&self.st).display_id
+    fn source(&self) -> CaptureSource {
+        lock(&self.st).source
     }
 
-    fn set_display(&self, display_id: u32) {
-        lock(&self.st).display_id = display_id;
-        lock(&self.controls).set_display(display_id);
+    /// Records the new source and retargets input; a window left behind is released and a new
+    /// window is watched.
+    fn set_source(&self, source: CaptureSource) {
+        let previous = std::mem::replace(&mut lock(&self.st).source, source);
+        lock(&self.controls).set_source(source);
+        if previous.window_id() == source.window_id() {
+            return;
+        }
+        if let Some(window) = previous.window_id() {
+            self.stop_window_watch();
+            (self.callbacks.window_released)(window);
+        }
+        if source.window_id().is_some() {
+            self.watch_window();
+        }
+    }
+
+    fn stop_window_watch(&self) {
+        if let Some(cancel) = lock(&self.st).window_watch.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Follows the shared window: resizes the stream with it, tells the viewer when it hides,
+    /// shows or changes size, and returns to the fallback display once it is gone.
+    fn watch_window(&self) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(old) = lock(&self.st).window_watch.replace(Arc::clone(&cancel)) {
+            old.store(true, Ordering::SeqCst);
+        }
+        let weak = self.weak_self.clone();
+        std::thread::spawn(move || {
+            let mut tracker: Option<WindowTracker> = None;
+            loop {
+                std::thread::sleep(WINDOW_POLL_INTERVAL);
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                let Some(session) = weak.upgrade() else {
+                    return;
+                };
+                if session.is_shut() {
+                    return;
+                }
+                let Some(window) = session.source().window_id() else {
+                    return;
+                };
+                if tracker.is_none() {
+                    // The capture reports the window's size once its stream is prepared.
+                    tracker = session.capture.window_size().map(WindowTracker::new);
+                }
+                let Some(tracker) = tracker.as_mut() else {
+                    continue;
+                };
+                let seen = session.hooks.window_geometry(window);
+                for change in tracker.observe(seen) {
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    session.on_window_change(window, change);
+                }
+            }
+        });
+    }
+
+    fn on_window_change(&self, window: u32, change: WindowChange) {
+        match change {
+            WindowChange::Closed => {
+                let _ = self.switch_in_turn(|| {
+                    if self.is_shut() || self.source().window_id() != Some(window) {
+                        return Ok(());
+                    }
+                    self.await_warmup()?;
+                    let fallback = CaptureSource::Display(self.source().display_id());
+                    if self.capture.stream().is_some() {
+                        if let Err(error) = self.capture.switch_source(fallback, None, None) {
+                            eprintln!("Return to the display failed: {error}");
+                            (self.callbacks.has_failed)(&error);
+                            (self.callbacks.finished_ok)();
+                            return Err(error);
+                        }
+                    }
+                    self.leave_window(window);
+                    Ok(())
+                });
+            }
+            WindowChange::Resized(..) => {
+                let _ = self.switch_in_turn(|| {
+                    if self.is_shut() || self.source().window_id() != Some(window) {
+                        return Ok(());
+                    }
+                    self.await_warmup()?;
+                    self.capture.reload_geometry()
+                });
+                self.post_text(&change.message());
+            }
+            WindowChange::Hidden | WindowChange::Visible => self.post_text(&change.message()),
+        }
+    }
+
+    /// Makes the fallback display the source after the shared window closed (the capture is
+    /// already off the window) and tells the viewer.
+    fn leave_window(&self, window: u32) {
+        if self.source().window_id() != Some(window) {
+            return;
+        }
+        self.set_source(CaptureSource::Display(self.source().display_id()));
+        self.post_text(&WindowChange::Closed.message());
     }
 
     fn switch_in_turn<T>(
@@ -253,7 +372,7 @@ impl LiveViewer {
 
     fn begin_warmup(
         &self,
-        display_id: u32,
+        source: CaptureSource,
         fps: i64,
         limits: CaptureLimits,
         size_limit: Option<(i64, i64)>,
@@ -269,7 +388,7 @@ impl LiveViewer {
         std::thread::spawn(move || {
             let outcome = match weak.upgrade() {
                 Some(session) => {
-                    session.prepare_body(&task, display_id, fps, limits, size_limit, show_cursor)
+                    session.prepare_body(&task, source, fps, limits, size_limit, show_cursor)
                 }
                 None => Err(MediaError::SessionClosed),
             };
@@ -280,7 +399,7 @@ impl LiveViewer {
     fn prepare_body(
         &self,
         task: &WarmupJob,
-        display_id: u32,
+        source: CaptureSource,
         fps: i64,
         limits: CaptureLimits,
         size_limit: Option<(i64, i64)>,
@@ -291,7 +410,7 @@ impl LiveViewer {
         }
         let result = (|| {
             self.capture.prepare(
-                display_id,
+                source,
                 fps,
                 limits,
                 size_limit,
@@ -366,7 +485,7 @@ impl LiveViewer {
 
     fn fill_missing_feed(
         &self,
-        display_id: u32,
+        source: CaptureSource,
         fps: Option<i64>,
         show_cursor: Option<bool>,
     ) -> Result<(), MediaError> {
@@ -377,12 +496,12 @@ impl LiveViewer {
             self.capture.update(fps, show_cursor)?;
         }
         self.capture.clear_frame_state();
-        self.launch_feed(display_id)
+        self.launch_feed(source)
     }
 
-    fn launch_feed(&self, display_id: u32) -> Result<(), MediaError> {
+    fn launch_feed(&self, source: CaptureSource) -> Result<(), MediaError> {
         let result = (|| {
-            self.capture.reprepare(display_id)?;
+            self.capture.reprepare(source)?;
             let fresh_feed = match self.capture.stream() {
                 Some(stream) if !self.is_shut() => stream,
                 _ => {
@@ -434,8 +553,16 @@ impl LiveViewer {
             if self.is_shut() {
                 return;
             }
-            match self.launch_feed(self.display_id()) {
+            let source = self.source();
+            match self.launch_feed(source) {
                 Ok(()) => return,
+                Err(MediaError::WindowNotFound) if source.window_id().is_some() => {
+                    // The window went away with the display change: carry on with the display.
+                    if let Some(window) = source.window_id() {
+                        self.leave_window(window);
+                    }
+                    latest_fault = Some(MediaError::WindowNotFound);
+                }
                 Err(error) => latest_fault = Some(error),
             }
         }
@@ -524,6 +651,7 @@ impl LiveViewer {
     }
 
     fn shutdown(&self) {
+        self.stop_window_watch();
         let cursor_cancel = {
             let mut st = lock(&self.st);
             st.closed = true;
@@ -536,6 +664,9 @@ impl LiveViewer {
             cancel.store(true, Ordering::SeqCst);
         }
         lock(&self.controls).release_held();
+        if let Some(window) = self.source().window_id() {
+            (self.callbacks.window_released)(window);
+        }
         self.capture.stop();
         self.transport.close();
         let stream = self.capture.unhook_feed();
@@ -612,6 +743,7 @@ struct EngineState {
     latest_failure: Option<String>,
     when_idle: Option<Callback>,
     when_count_changes: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    when_window_released: Option<Arc<dyn Fn(u32) + Send + Sync>>,
 }
 
 struct EngineInner {
@@ -681,6 +813,14 @@ impl EngineInner {
                 continue;
             }
             session.restart_feed();
+        }
+    }
+
+    /// A session no longer shows `window`.
+    fn window_released(&self, window: u32) {
+        let callback = lock(&self.state).when_window_released.clone();
+        if let Some(callback) = callback {
+            callback(window);
         }
     }
 
@@ -755,6 +895,7 @@ impl StreamHub {
                     latest_failure: None,
                     when_idle: None,
                     when_count_changes: None,
+                    when_window_released: None,
                 }),
             }
         });
@@ -769,6 +910,21 @@ impl StreamHub {
     /// Sets the callback fired with the session count whenever it may have changed.
     pub fn set_on_session_count_changed(&self, callback: Option<Arc<dyn Fn(usize) + Send + Sync>>) {
         lock(&self.inner.state).when_count_changes = callback;
+    }
+
+    /// Sets the callback fired with a window's number when a session stops showing it: the
+    /// session switched away, the window closed, or the session ended. Every window handed to
+    /// [`Self::answer`] or [`Self::switch_source`] is released once, also when the call fails,
+    /// unless it was the session's window already.
+    pub fn set_on_window_released(&self, callback: Option<Arc<dyn Fn(u32) + Send + Sync>>) {
+        lock(&self.inner.state).when_window_released = callback;
+    }
+
+    /// What a session captures; `None` when it is gone.
+    pub fn session_source(&self, session_id: &str) -> Option<CaptureSource> {
+        self.inner
+            .session(session_id)
+            .map(|session| session.source())
     }
 
     /// Codecs the backend can send.
@@ -887,7 +1043,22 @@ impl StreamHub {
     pub fn answer(&self, request: AnswerRequest) -> Result<(String, String), MediaError> {
         let engine = &self.inner;
         let id = sys::new_session_id();
-        let transport = engine.backend.make_session()?;
+        let source = match request.window_id {
+            Some(window) => CaptureSource::Window {
+                window,
+                display: request.display_id,
+            },
+            None => CaptureSource::Display(request.display_id),
+        };
+        let transport = match engine.backend.make_session() {
+            Ok(transport) => transport,
+            Err(error) => {
+                if let Some(window) = source.window_id() {
+                    engine.window_released(window);
+                }
+                return Err(error);
+            }
+        };
         let capture = ScreenFeed::new(Arc::clone(&transport));
         let mut event_log_file: Option<String> = None;
         if request.trace {
@@ -913,21 +1084,26 @@ impl StreamHub {
             capture: capture.clone(),
             viewer: request.viewer.clone(),
             direct: request.direct,
-            controls: Mutex::new(engine.hooks.make_input_session(request.display_id)),
+            hooks: Arc::clone(&engine.hooks),
+            controls: Mutex::new(engine.hooks.make_input_session(source)),
             st: Mutex::new(ViewerPhase {
-                display_id: request.display_id,
+                source,
                 connected: false,
                 feed_running: false,
                 closed: false,
                 prepare: None,
                 cursor_cancel: None,
                 cursor_sent: "default".to_string(),
+                window_watch: None,
             }),
             gate: SerialGate::new(),
             callbacks,
             hop: engine.hop.clone(),
         });
         session.attach_hooks();
+        if source.window_id().is_some() {
+            session.watch_window();
+        }
 
         lock(&engine.state)
             .sessions
@@ -966,7 +1142,7 @@ impl StreamHub {
             };
             let answer = transport.negotiate_offer(&options, &mut |limits| {
                 session.begin_warmup(
-                    request.display_id,
+                    source,
                     request.fps,
                     limits,
                     request.max_capture_size,
@@ -1021,11 +1197,18 @@ impl StreamHub {
                 lock(&engine.state).latest_failure = Some(error.to_string());
             }
         });
+        let weak = Arc::downgrade(&self.inner);
+        let window_released = Arc::new(move |window: u32| {
+            if let Some(engine) = weak.upgrade() {
+                engine.window_released(window);
+            }
+        });
         SessionCallbacks {
             finished_ok,
             feed_ended,
             started_ok,
             has_failed,
+            window_released,
         }
     }
 
@@ -1066,21 +1249,30 @@ impl StreamHub {
             .update_stream(max_bitrate_mbps, update_bitrate, fps))
     }
 
-    /// Moves a session to another display (starting a stream if none runs) and applies the
-    /// stream settings; false when the session is gone or not ready.
-    pub fn switch_display(
+    /// Moves a session to another display or window (starting a stream if none runs) and
+    /// applies the stream settings; false when the session is gone or not ready. The session's
+    /// own window again only takes the new settings and fallback display: the window watch
+    /// follows its size.
+    pub fn switch_source(
         &self,
         session_id: &str,
-        display_id: u32,
+        source: CaptureSource,
         max_bitrate_mbps: Option<i64>,
         update_bitrate: bool,
         fps: Option<i64>,
         show_cursor: Option<bool>,
     ) -> Result<bool, MediaError> {
         let Some(session) = self.inner.session(session_id) else {
+            if let Some(window) = source.window_id() {
+                self.inner.window_released(window);
+            }
             return Ok(false);
         };
-        session.switch_in_turn(|| {
+        let mut taken = source.window_id();
+        let result = session.switch_in_turn(|| {
+            if session.source().window_id() == source.window_id() {
+                taken = None;
+            }
             if !self.inner.is_current(session_id, &session) {
                 return Ok(false);
             }
@@ -1089,11 +1281,13 @@ impl StreamHub {
                 return Ok(false);
             }
             if session.capture.stream().is_none() {
-                session.fill_missing_feed(display_id, fps, show_cursor)?;
+                session.fill_missing_feed(source, fps, show_cursor)?;
+            } else if taken.is_none() && source.window_id().is_some() {
+                if fps.is_some() || show_cursor.is_some() {
+                    session.capture.update(fps, show_cursor)?;
+                }
             } else {
-                session
-                    .capture
-                    .switch_display(display_id, fps, show_cursor)?;
+                session.capture.switch_source(source, fps, show_cursor)?;
             }
             if !self.inner.is_current(session_id, &session) {
                 return Ok(false);
@@ -1104,15 +1298,22 @@ impl StreamHub {
             {
                 return Ok(false);
             }
-            session.set_display(display_id);
+            session.set_source(source);
             Ok(true)
-        })
+        });
+        if !matches!(result, Ok(true)) {
+            if let Some(window) = taken {
+                self.inner.window_released(window);
+            }
+        }
+        result
     }
 
-    /// Re-reads the geometry of `display_id` for every session capturing it.
+    /// Re-reads the geometry of `display_id` for every session capturing it (or a window with
+    /// it as the fallback display).
     pub fn reread_display(&self, display_id: u32) {
         for (id, session) in self.inner.sessions_snapshot() {
-            if session.display_id() != display_id {
+            if session.source().display_id() != display_id {
                 continue;
             }
             let _ = session.switch_in_turn(|| {

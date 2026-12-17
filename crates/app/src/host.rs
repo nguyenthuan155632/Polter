@@ -9,8 +9,8 @@ use std::time::Duration;
 use polter_http::Response;
 use polter_json::{Object, Value};
 use polter_media::{
-    AnswerRequest, CaptureLimits, EngineConfig, EngineHooks, InputSession, MediaError,
-    MediaTransportBackend, StreamHub, ViewerNode,
+    AnswerRequest, CaptureLimits, CaptureSource, EngineConfig, EngineHooks, InputSession,
+    MediaError, MediaTransportBackend, StreamHub, ViewerNode, WindowGeometry,
 };
 use polter_net::wol::{self, LanSegment, WakeContext, WakeOutcome};
 use polter_net::{desktops, direct, tailnet, LanAccess, TailnetAccess};
@@ -18,6 +18,7 @@ use polter_transfer::{DropResult, DropTargetResult, PastedFile, PlatformTransfer
 
 use crate::main_thread::{display_row_json, on_main, MainExecutor};
 use crate::server::{json_response, ApiCall};
+use crate::window::{read_fit, read_window_id, WindowReport, WindowShares, WindowSystem};
 
 /// Frame rates a viewer may ask for.
 pub const FRAME_RATE_CHOICES: [i64; 4] = [30, 60, 90, 120];
@@ -145,6 +146,8 @@ pub struct HostSystem {
     /// Fields `/api/status` adds about this host (on Linux: the desktop, what the host can
     /// offer, and the screen sharing approval state); empty on macOS.
     pub host_report: Arc<dyn Fn() -> Object + Send + Sync>,
+    /// The windows one window can be shared from; `None` where window sharing is not offered.
+    pub windows: Option<Arc<dyn WindowSystem>>,
 }
 
 impl HostSystem {
@@ -186,6 +189,7 @@ impl HostSystem {
             host_report: Arc::new(Object::new),
             #[cfg(not(target_os = "macos"))]
             host_report: Arc::new(crate::linux::host_report),
+            windows: crate::window::live(),
         }
     }
 }
@@ -211,6 +215,7 @@ pub struct Host {
     main: Arc<dyn MainExecutor>,
     transfer: PlatformTransfer,
     media: StreamHub,
+    windows: Option<Arc<WindowShares>>,
     state: Mutex<HostState>,
     gate_change_lock: Mutex<()>,
     gate_applier: Mutex<Option<GateApplier>>,
@@ -224,7 +229,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The engine's services from the app.
 pub struct AppEngineHooks;
 
-struct InputAdapter(polter_input::PlatformInputSession);
+/// Input of one session, and the window it is aimed at.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct InputAdapter(polter_input::PlatformInputSession, Option<u32>);
 
 impl InputSession for InputAdapter {
     fn handle(&mut self, data: &[u8]) {
@@ -235,8 +242,20 @@ impl InputSession for InputAdapter {
     fn release_held(&mut self) {
         self.0.release_held();
     }
-    fn set_display(&mut self, display: u32) {
-        self.0.set_display(display);
+    fn set_source(&mut self, source: CaptureSource) {
+        self.0.set_display(source.display_id());
+        #[cfg(target_os = "macos")]
+        if self.1 != source.window_id() {
+            let aim = source
+                .window_id()
+                .zip(crate::window::live())
+                .map(|(id, system)| {
+                    Box::new(crate::window::WindowAim::new(system, id))
+                        as Box<dyn polter_input::WindowTarget>
+                });
+            self.0.set_window(aim);
+        }
+        self.1 = source.window_id();
     }
 }
 
@@ -261,10 +280,24 @@ impl EngineHooks for AppEngineHooks {
         tailnet::route_to(viewer_id)
     }
 
-    fn make_input_session(&self, display: u32) -> Box<dyn InputSession> {
-        Box::new(InputAdapter(polter_input::PlatformInputSession::new(
-            display,
-        )))
+    fn make_input_session(&self, source: CaptureSource) -> Box<dyn InputSession> {
+        let mut input = InputAdapter(
+            polter_input::PlatformInputSession::new(source.display_id()),
+            None,
+        );
+        input.set_source(source);
+        Box::new(input)
+    }
+
+    fn window_geometry(&self, window: u32) -> Option<WindowGeometry> {
+        let window = crate::window::live()?.window(window)?;
+        Some(WindowGeometry {
+            x: window.frame.x,
+            y: window.frame.y,
+            width: window.frame.width,
+            height: window.frame.height,
+            on_screen: window.on_screen,
+        })
     }
 }
 
@@ -315,12 +348,21 @@ impl Host {
                 activity_reason: format!("{} remote session", polter_brand::APP_NAME),
             },
         );
+        let windows = system
+            .windows
+            .clone()
+            .map(|windows| WindowShares::new(windows, crate::window::RESTORE_GRACE));
+        if let Some(shares) = &windows {
+            let shares = shares.clone();
+            media.set_on_window_released(Some(Arc::new(move |window| shares.release(window))));
+        }
         let host = Arc::new_cyclic(|me: &Weak<Host>| Host {
             me: me.clone(),
             system,
             main,
             transfer,
             media,
+            windows,
             state: Mutex::new(HostState {
                 gate_settings,
                 ..HostState::default()
@@ -369,6 +411,75 @@ impl Host {
     /// The transfer service.
     pub fn transfer(&self) -> &PlatformTransfer {
         &self.transfer
+    }
+
+    /// Puts every window fitted for a viewer back as it was (the host is quitting).
+    pub fn restore_windows(&self) {
+        if let Some(shares) = &self.windows {
+            shares.restore_all();
+        }
+    }
+
+    fn window_shares(&self) -> HostResult<&Arc<WindowShares>> {
+        self.windows
+            .as_ref()
+            .ok_or_else(|| HostError::new("Window sharing is not available on this computer.", 404))
+    }
+
+    /// Starts sharing window `id` for a session (or, with `refit`, fits the window the session
+    /// shares already); 404 when it is not open.
+    fn take_window(
+        &self,
+        id: u32,
+        fit: Option<(f64, f64)>,
+        refit: bool,
+    ) -> HostResult<WindowReport> {
+        let shares = self.window_shares()?;
+        let report = if refit {
+            shares.refit(id, fit)
+        } else {
+            shares.share(id, fit)
+        };
+        report.ok_or_else(window_gone)
+    }
+
+    /// The API id of display `display` (the id `/api/status` lists it under).
+    fn display_key(&self, display: u32) -> HostResult<Option<String>> {
+        self.run_main(move |s| {
+            let displays = s.displays.borrow();
+            displays
+                .list()
+                .into_iter()
+                .find(|row| displays.resolve(&row.id) == Some(display))
+                .map(|row| row.id)
+        })
+    }
+
+    /// Maps `(x, y)` relative to a shared window onto the display under it. A `window` that no
+    /// session shares leaves the point relative to `display`, as before window sharing; a
+    /// shared window that is gone is a 404.
+    fn window_point(
+        &self,
+        window: Option<u32>,
+        x: f64,
+        y: f64,
+        display: Option<String>,
+    ) -> HostResult<(f64, f64, u32)> {
+        let shared = window
+            .zip(self.windows.as_ref())
+            .filter(|(id, s)| s.is_shared(*id));
+        let Some((id, shares)) = shared else {
+            return Ok((x, y, self.display_or_main(display)?));
+        };
+        let system = shares.system();
+        let found = system.window(id).ok_or_else(window_gone)?;
+        let bounds = system
+            .display_bounds(found.display)
+            .ok_or_else(window_gone)?;
+        let (x, y) = bounds
+            .normalize(found.frame.point_at(x, y))
+            .ok_or_else(window_gone)?;
+        Ok((x, y, found.display))
     }
 
     fn restore_modes_later(&self) {
@@ -769,6 +880,7 @@ impl Host {
             "sessions" => Value::Array(summaries),
             "displays" => Value::Array(displays),
             "codecs" => Value::Array(codecs),
+            "windowSharing" => self.windows.is_some(),
             "localSettings" => req.local,
             "update" => update_payload(&self.system.version),
             "direct" => self.gate_report(req.local),
@@ -865,6 +977,34 @@ impl Host {
         Ok(wol::wake_segments(&targets, None, &context)?)
     }
 
+    fn list_windows(&self, _req: &ApiCall) -> HostResult<Object> {
+        let windows = self.window_shares()?.system().list();
+        let mut keys: HashMap<u32, Option<String>> = HashMap::new();
+        let mut rows = Vec::new();
+        for window in windows {
+            let key = match keys.get(&window.display) {
+                Some(key) => key.clone(),
+                None => {
+                    let key = self.display_key(window.display)?;
+                    keys.insert(window.display, key.clone());
+                    key
+                }
+            };
+            let mut row = polter_json::object! {
+                "id" => window.id.to_string(),
+                "app" => window.app.as_str(),
+                "title" => window.title.as_str(),
+                "width" => window.frame.width.round() as i64,
+                "height" => window.frame.height.round() as i64,
+            };
+            if let Some(key) = key {
+                row.insert("displayId", key);
+            }
+            rows.push(Value::Object(row));
+        }
+        Ok(polter_json::object! { "windows" => Value::Array(rows) })
+    }
+
     fn offer(&self, req: &ApiCall) -> HostResult<Object> {
         (self.system.rouse_display)();
         let o = decode(&req.body)?;
@@ -896,6 +1036,13 @@ impl Host {
         };
         request.trace = o.opt_bool("trace")? == Some(true);
         request.take_over = o.opt_bool("switchDirection")? == Some(true) && !req.direct;
+        let window = match o.contains_key("windowId") {
+            true => Some(read_window_id(o.get("windowId")).ok_or_else(window_gone)?),
+            false => None,
+        };
+        if window.is_some() {
+            self.window_shares()?;
+        }
         if req.direct {
             request.local_ips = vec![self.gate_host_ip(req)?];
         } else {
@@ -908,8 +1055,19 @@ impl Host {
                 data: Some(Arc::new(node)),
             });
         }
-        let (session, answer) = self.media.answer(request)?;
-        Ok(polter_json::object! { "sessionID" => session, "sdp" => answer })
+        // Fitted only once the viewer is known to be allowed in; from here the engine
+        // releases the window whatever happens.
+        let shared = match window {
+            Some(id) => Some(self.take_window(id, read_fit(&o), false)?),
+            None => None,
+        };
+        request.window_id = window;
+        let (session, answer) = self.media.answer(request).map_err(window_error)?;
+        let mut reply = polter_json::object! { "sessionID" => session, "sdp" => answer };
+        if let Some(shared) = shared {
+            reply.insert("window", shared.to_json());
+        }
+        Ok(reply)
     }
 
     /// The address a gate viewer reached this Mac on, once its token is confirmed current.
@@ -946,6 +1104,20 @@ impl Host {
             return Err(HostError::new("No such API endpoint.", 404));
         };
         let body = decode(&req.body)?;
+        // Read before a window is taken for the switch, so that a bad field leaves it alone.
+        let settings = if action == "audio" {
+            None
+        } else {
+            let fps = body.opt_int("fps")?;
+            require_frame_rate(fps)?;
+            Some((
+                body.opt_int("maxBitrateMbps")?,
+                body.opt_bool("updateBitrate")? == Some(true),
+                fps,
+                body.opt_bool("showCursor")?,
+            ))
+        };
+        let mut shared = None;
         let screen = match action {
             "audio" => {
                 let Some(sdp) = body.str("sdp") else {
@@ -955,53 +1127,69 @@ impl Host {
                 return Ok(polter_json::object! { "sdp" => answer });
             }
             "stream" => None,
+            "display" if body.contains_key("windowId") => {
+                let id = read_window_id(body.get("windowId")).ok_or_else(window_gone)?;
+                self.window_shares()?;
+                let current = self.media.session_source(session).ok_or_else(closed)?;
+                let fallback = match body.opt_string("displayId")? {
+                    Some(key) => self.resolve_display(key)?,
+                    None => None,
+                };
+                let refit = current.window_id() == Some(id);
+                shared = Some(self.take_window(id, read_fit(&body), refit)?);
+                Some(CaptureSource::Window {
+                    window: id,
+                    display: fallback.unwrap_or(current.display_id()),
+                })
+            }
             "display" => {
                 let found = match body.opt_string("displayId")? {
                     Some(id) => self.resolve_display(id)?,
                     None => None,
                 };
-                Some(found.ok_or_else(|| HostError::new("No such display.", 404))?)
+                Some(CaptureSource::Display(
+                    found.ok_or_else(|| HostError::new("No such display.", 404))?,
+                ))
             }
             _ => return Err(HostError::new("No such API endpoint.", 404)),
         };
-        let bitrate_cap = body.opt_int("maxBitrateMbps")?;
-        let apply_bitrate = body.opt_bool("updateBitrate")? == Some(true);
-        let fps = body.opt_int("fps")?;
-        let cursor = body.opt_bool("showCursor")?;
-        require_frame_rate(fps)?;
+        let (bitrate_cap, apply_bitrate, fps, cursor) = settings.unwrap_or_default();
         let alive = match screen {
-            Some(screen) => self.media.switch_display(
-                session,
-                screen,
-                bitrate_cap,
-                apply_bitrate,
-                fps,
-                cursor,
-            )?,
+            Some(source) => self
+                .media
+                .switch_source(session, source, bitrate_cap, apply_bitrate, fps, cursor)
+                .map_err(window_error)?,
             None => self
                 .media
                 .update_stream(session, bitrate_cap, apply_bitrate, fps, cursor)?,
         };
-        if alive {
-            Ok(Object::new())
-        } else {
-            Err(closed())
+        if !alive {
+            return Err(closed());
         }
+        let mut reply = Object::new();
+        if let Some(shared) = shared {
+            reply.insert("window", shared.to_json());
+        }
+        Ok(reply)
     }
 
     fn drop_target(&self, req: &ApiCall) -> HostResult<Object> {
-        let (x, y, display) = if req.method == "POST" {
+        let (x, y, display, window) = if req.method == "POST" {
             let payload = decode(&req.body)?;
             (
                 payload.double("x"),
                 payload.double("y"),
                 payload.str("display").map(str::to_string),
+                read_window_id(payload.get("windowId")),
             )
         } else {
             (
                 req.query.get("x").and_then(|v| parse_double(v)),
                 req.query.get("y").and_then(|v| parse_double(v)),
                 req.query.get("display").cloned(),
+                req.query
+                    .get("windowId")
+                    .and_then(|v| v.trim().parse::<u32>().ok()),
             )
         };
         let (Some(x), Some(y)) = (x, y) else {
@@ -1010,7 +1198,7 @@ impl Host {
         if !x.is_finite() || !y.is_finite() {
             return Err(HostError::new("x and y must be finite numbers.", 400));
         }
-        let display = self.display_or_main(display)?;
+        let (x, y, display) = self.window_point(window, x, y, display)?;
         let probed = (self.system.probe)(x, y, display);
         if probed.kind == "folder" {
             if let Some(path) = &probed.path {
@@ -1055,8 +1243,13 @@ impl Host {
             self.run_main(move |s| s.clipboard.set_clipboard_files(&files))??;
             return Ok(Object::new());
         };
+        let (x, y, screen) = self.window_point(
+            read_window_id(payload.get("windowId")),
+            x,
+            y,
+            payload.str("display").map(str::to_string),
+        )?;
         let resolved: Vec<PastedFile> = self.transfer.pasted_files(&files)?;
-        let screen = self.display_or_main(payload.str("display").map(str::to_string))?;
         let paths: Vec<PathBuf> = resolved.iter().map(|r| r.path.clone()).collect();
         let main = self.main.clone();
         let paste_into = self.system.paste_into.clone();
@@ -1166,7 +1359,7 @@ impl Host {
 }
 
 /// The endpoints with a fixed path: method, path and handler.
-const ENDPOINTS: [(&str, &str, Endpoint); 14] = [
+const ENDPOINTS: [(&str, &str, Endpoint); 15] = [
     ("GET", "/api/device", Host::describe_device),
     ("GET", "/api/control-state", Host::viewing_state),
     ("POST", "/api/control-state", Host::stop_viewing),
@@ -1181,6 +1374,7 @@ const ENDPOINTS: [(&str, &str, Endpoint); 14] = [
     ("GET", "/api/clipboard", Host::read_clipboard),
     ("POST", "/api/clipboard", Host::clipboard),
     ("POST", "/api/displays", Host::add_display),
+    ("GET", "/api/windows", Host::list_windows),
 ];
 
 /// Handles one API call.
@@ -1196,6 +1390,19 @@ const PLATFORM: &str = "macos";
 const PLATFORM: &str = "linux";
 #[cfg(target_os = "windows")]
 const PLATFORM: &str = "windows";
+
+/// The answer about a shared window that is not open (any more).
+fn window_gone() -> HostError {
+    HostError::new("That window is no longer open.", 404)
+}
+
+/// A window that went away while the engine switched to it is a 404 like an unknown one.
+fn window_error(error: MediaError) -> HostError {
+    match error {
+        MediaError::WindowNotFound => window_gone(),
+        other => HostError::from(other),
+    }
+}
 
 /// Refuses a call that did not come from this computer over loopback.
 fn local_only(req: &ApiCall) -> HostResult<()> {

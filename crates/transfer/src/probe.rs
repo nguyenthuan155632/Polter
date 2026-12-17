@@ -13,11 +13,11 @@ use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
 use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber,
-    kCGWindowOwnerName, kCGWindowOwnerPID, CGDisplayBounds, CGEvent, CGEventFlags, CGEventSource,
-    CGEventSourceStateID, CGEventTapLocation, CGEventType, CGMouseButton,
-    CGPreflightPostEventAccess, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
-    CGWindowListOption,
+    kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowIsOnscreen, kCGWindowLayer,
+    kCGWindowName, kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID, CGDisplayBounds,
+    CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType,
+    CGMouseButton, CGPreflightPostEventAccess, CGRectMakeWithDictionaryRepresentation,
+    CGWindowListCopyWindowInfo, CGWindowListOption,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, NSURLIsPackageKey, NSURL};
 use std::io::Read;
@@ -210,6 +210,10 @@ pub struct WindowInfo {
     pub owner_name: Option<String>,
     /// Window number.
     pub number: Option<i64>,
+    /// Window title (empty without Screen Recording permission).
+    pub title: Option<String>,
+    /// Shown on screen.
+    pub on_screen: bool,
 }
 
 impl WindowInfo {
@@ -307,11 +311,17 @@ fn exact_i64(n: &NSNumber) -> Option<i64> {
 
 /// Reads the on-screen window list (front to back), excluding desktop elements.
 pub fn window_list() -> Option<Vec<WindowInfo>> {
+    window_list_with(
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
+        kCGNullWindowID,
+    )
+}
+
+/// Reads the window list for `option` relative to window `relative_to` (front to back).
+pub fn window_list_with(option: CGWindowListOption, relative_to: u32) -> Option<Vec<WindowInfo>> {
     autoreleasepool(|_| {
-        let option =
-            CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
         let array: CFRetained<objc2_core_foundation::CFArray> =
-            CGWindowListCopyWindowInfo(option, kCGNullWindowID)?;
+            CGWindowListCopyWindowInfo(option, relative_to)?;
         // SAFETY: CFArray is toll-free bridged to NSArray; `array` outlives the borrow.
         let ns: &NSArray<AnyObject> = unsafe {
             &*(&*array as *const objc2_core_foundation::CFArray as *const NSArray<AnyObject>)
@@ -358,6 +368,22 @@ pub fn window_list() -> Option<Vec<WindowInfo>> {
                 .and_then(|v| v.downcast::<NSString>().ok())
                 .map(|s| s.to_string());
             let number_v = number(dict, number_key).and_then(|n| exact_i64(&n));
+            // SAFETY: the window-info keys are immutable framework constants, and CFString is
+            // toll-free bridged to NSString.
+            let (title_key, shown_key): (&NSString, &NSString) = unsafe {
+                (
+                    &*(kCGWindowName as *const CFString as *const NSString),
+                    &*(kCGWindowIsOnscreen as *const CFString as *const NSString),
+                )
+            };
+            let title = dict
+                .objectForKey(title_key.as_ref())
+                .and_then(|v| v.downcast::<NSString>().ok())
+                .map(|s| s.to_string());
+            let on_screen = dict
+                .objectForKey(shown_key.as_ref())
+                .and_then(|v| v.downcast::<NSNumber>().ok())
+                .is_some_and(|n| n.boolValue());
             out.push(WindowInfo {
                 owner_pid,
                 layer,
@@ -365,6 +391,8 @@ pub fn window_list() -> Option<Vec<WindowInfo>> {
                 bounds,
                 owner_name,
                 number: number_v,
+                title,
+                on_screen,
             });
         }
         Some(out)

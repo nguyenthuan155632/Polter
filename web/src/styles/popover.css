@@ -149,6 +149,15 @@ dialog select:hover {
   font-weight: 600;
 }
 
+/* A shared window's title: whatever the app put there, kept to one line. */
+.screen-title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-dim);
+  font-size: 12px;
+}
+
 .screen-size {
   color: var(--text-dim);
   font-family: var(--face-mono);

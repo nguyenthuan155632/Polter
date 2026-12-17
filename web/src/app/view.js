@@ -1,6 +1,9 @@
-// What the viewer is looking at: the host's status, the chosen display and its preferences.
+// What the viewer is looking at: the host's status, the chosen display (and the one window
+// of it that is shared instead of the whole display, if any) and its preferences.
 import { frameRateChoices, streamProfile } from '../display/refresh-rate.js';
+import { measureWindowFit } from '../display/resolution.js';
 import { readStoredPrefs, resolvePrefs, storePrefs } from './preferences.js';
+import { windowFields } from './window-share.js';
 
 /**
  * A display's current mode in the units of the host's mode API: physical pixels on
@@ -25,6 +28,10 @@ export function createView(stage, { touchUi }) {
   const view = {
     host: undefined,
     display: null,
+    /** The shared window ({ id, app, title, width, height, ... }) or null for the whole display. */
+    window: null,
+    /** The window size last asked for on this touch screen, or null. */
+    sentFit: null,
     prefs: null,
     /** Refresh rate of this screen; 60 until it has been measured. */
     screenHz: 60,
@@ -39,7 +46,24 @@ export function createView(stage, { touchUi }) {
       stage.classList.toggle('cursor-baked', !touchUi && Boolean(next?.cursorBaked));
     },
 
+    setWindow(next) {
+      if (next?.id !== view.window?.id) view.sentFit = null;
+      view.window = next || null;
+    },
+
+    /**
+     * Fields that ask the host for the shared window: its id and, on touch screens, the size
+     * it should take here (remembered as sentFit). Empty while a whole display is shown.
+     */
+    windowFields() {
+      if (!view.window) return {};
+      const fit = touchUi ? measureWindowFit(stage) : null;
+      if (fit) view.sentFit = fit;
+      return windowFields(view.window.id, fit);
+    },
+
     clear() {
+      view.setWindow(null);
       view.setDisplay(null);
       view.prefs = null;
     },

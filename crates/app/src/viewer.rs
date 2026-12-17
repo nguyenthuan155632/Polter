@@ -1,9 +1,7 @@
 //! Opening a peer's viewer: focus an existing viewer window through Accessibility, else open
 //! the URL in a Chromium browser's app mode, else in the default browser.
 
-use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -12,8 +10,8 @@ use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
 };
-use objc2_core_foundation::{kCFBooleanFalse, CFArray, CFBoolean, CFRetained, CFString, CFType};
 use objc2_foundation::{NSArray, NSBundle, NSError, NSString, NSURL};
+use polter_transfer::ax::{self, AxElement};
 
 /// Google Chrome channels preferred for app mode.
 pub const CHROME_FLAVORS: [&str; 3] = [
@@ -103,70 +101,8 @@ pub fn viewer_title_prefixes(machine_name: &str, host: Option<&str>) -> Vec<Stri
         .collect()
 }
 
-#[link(name = "ApplicationServices", kind = "framework")]
-extern "C" {
-    fn AXIsProcessTrusted() -> u8;
-    fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
-    fn AXUIElementCopyAttributeValue(
-        element: *const c_void,
-        attribute: *const c_void,
-        value: *mut *const c_void,
-    ) -> i32;
-    fn AXUIElementSetAttributeValue(
-        element: *const c_void,
-        attribute: *const c_void,
-        value: *const c_void,
-    ) -> i32;
-    fn AXUIElementPerformAction(element: *const c_void, action: *const c_void) -> i32;
-}
-
-type Element = CFRetained<CFType>;
-
-fn cf_ptr<T>(value: &T) -> *const c_void {
-    value as *const T as *const c_void
-}
-
-fn copy_attribute(element: &CFType, name: &'static str) -> Option<Element> {
-    let attr = CFString::from_static_str(name);
-    let mut out: *const c_void = std::ptr::null();
-    // SAFETY: `element` is a live AXUIElement, `attr` a CFString, and `out` receives a +1
-    // reference (or stays NULL) that is adopted below.
-    let err = unsafe { AXUIElementCopyAttributeValue(cf_ptr(element), cf_ptr(&*attr), &mut out) };
-    if err != 0 {
-        return None;
-    }
-    let ptr = NonNull::new(out as *mut CFType)?;
-    // SAFETY: Copy functions return an owned reference.
-    Some(unsafe { CFRetained::from_raw(ptr) })
-}
-
-fn ax_text(element: &CFType, name: &'static str) -> Option<String> {
-    copy_attribute(element, name)?
-        .downcast_ref::<CFString>()
-        .map(|s| s.to_string())
-}
-
-fn ax_children(element: &CFType, name: &'static str) -> Option<Vec<Element>> {
-    let value = copy_attribute(element, name)?;
-    let array = value.downcast_ref::<CFArray>()?;
-    let mut out = Vec::new();
-    for i in 0..array.count() {
-        // SAFETY: the index is in bounds; the element is retained before the array goes away.
-        let raw = unsafe { array.value_at_index(i) };
-        let Some(ptr) = NonNull::new(raw as *mut CFType) else {
-            continue;
-        };
-        // SAFETY: `ptr` is a live CF object owned by the array; retaining it is sound.
-        out.push(unsafe { CFRetained::retain(ptr) });
-    }
-    Some(out)
-}
-
-fn perform(element: &CFType, action: &'static str) -> bool {
-    let name = CFString::from_static_str(action);
-    // SAFETY: `element` is an AXUIElement and `name` a CFString.
-    unsafe { AXUIElementPerformAction(cf_ptr(element), cf_ptr(&*name)) == 0 }
-}
+/// Seconds each Accessibility call may wait for a browser (the system default).
+const AX_LIMIT_SECS: f32 = 6.0;
 
 fn activate(app: &NSRunningApplication) {
     #[allow(deprecated)]
@@ -174,43 +110,45 @@ fn activate(app: &NSRunningApplication) {
 }
 
 fn focus_via_window_menu(
-    ax_root: &CFType,
+    ax_root: &AxElement,
     app: &NSRunningApplication,
     prefixes: &[String],
 ) -> bool {
-    let Some(bar) = copy_attribute(ax_root, "AXMenuBar") else {
+    let Some(bar) = ax_root.element_attribute(ax::K_AX_MENU_BAR) else {
         return false;
     };
-    let Some(items) = ax_children(&bar, "AXChildren").filter(|i| !i.is_empty()) else {
+    let items = bar.elements_attribute(ax::K_AX_CHILDREN);
+    if items.is_empty() {
         return false;
-    };
+    }
     let window_item = items
         .iter()
         .find(|item| {
-            ax_text(item, "AXTitle").is_some_and(|t| WINDOW_MENU_NAMES.contains(&t.as_str()))
+            item.string_attribute(ax::K_AX_TITLE)
+                .is_some_and(|t| WINDOW_MENU_NAMES.contains(&t.as_str()))
         })
         .or_else(|| (items.len() >= 2).then(|| &items[items.len() - 2]));
     let Some(window_item) = window_item else {
         return false;
     };
-    let Some(menu) = ax_children(window_item, "AXChildren").and_then(|c| c.into_iter().next())
+    let Some(menu) = window_item
+        .elements_attribute(ax::K_AX_CHILDREN)
+        .into_iter()
+        .next()
     else {
         return false;
     };
-    let Some(menu_items) = ax_children(&menu, "AXChildren") else {
-        return false;
-    };
-    for item in &menu_items {
-        let Some(title) = ax_text(item, "AXTitle") else {
+    for item in &menu.elements_attribute(ax::K_AX_CHILDREN) {
+        let Some(title) = item.string_attribute(ax::K_AX_TITLE) else {
             continue;
         };
         if !is_viewer_title(&title, prefixes) {
             continue;
         }
-        if ax_children(item, "AXChildren").is_some_and(|c| !c.is_empty()) {
+        if !item.elements_attribute(ax::K_AX_CHILDREN).is_empty() {
             continue;
         }
-        if perform(item, "AXPress") {
+        if item.perform(ax::K_AX_PRESS) {
             activate(app);
             return true;
         }
@@ -220,8 +158,7 @@ fn focus_via_window_menu(
 
 /// Raises an open viewer window of the peer in a supported browser.
 pub fn raise_viewer_window(machine_name: &str, host: Option<&str>) -> bool {
-    // SAFETY: no arguments; reads the process trust state.
-    if unsafe { AXIsProcessTrusted() } == 0 {
+    if !ax::is_process_trusted() {
         return false;
     }
     let prefixes = viewer_title_prefixes(machine_name, host);
@@ -235,42 +172,22 @@ pub fn raise_viewer_window(machine_name: &str, host: Option<&str>) -> bool {
         if !APP_MODE_BROWSERS.contains(&bid.as_str()) && bid != "com.apple.Safari" {
             continue;
         }
-        // SAFETY: creates a +1 AXUIElement for a pid; adopted right away.
-        let raw = unsafe { AXUIElementCreateApplication(app.processIdentifier()) };
-        let Some(ptr) = NonNull::new(raw as *mut CFType) else {
+        let Some(ax_root) = AxElement::application(app.processIdentifier(), AX_LIMIT_SECS) else {
             continue;
         };
-        // SAFETY: Create functions return an owned reference.
-        let ax_root: Element = unsafe { CFRetained::from_raw(ptr) };
-        if let Some(windows) = ax_children(&ax_root, "AXWindows") {
-            for window in &windows {
-                let Some(title) = ax_text(window, "AXTitle") else {
-                    continue;
-                };
-                if !is_viewer_title(&title, &prefixes) {
-                    continue;
-                }
-                let minimized = copy_attribute(window, "AXMinimized")
-                    .and_then(|v| v.downcast_ref::<CFBoolean>().map(|b| b.value()))
-                    == Some(true);
-                if minimized {
-                    let attr = CFString::from_static_str("AXMinimized");
-                    // SAFETY: kCFBooleanFalse is an immortal constant.
-                    if let Some(no) = unsafe { kCFBooleanFalse } {
-                        // SAFETY: element, attribute and value are live CF objects.
-                        unsafe {
-                            AXUIElementSetAttributeValue(
-                                cf_ptr(&**window),
-                                cf_ptr(&*attr),
-                                cf_ptr(no),
-                            )
-                        };
-                    }
-                }
-                perform(window, "AXRaise");
-                activate(&app);
-                return true;
+        for window in &ax_root.elements_attribute(ax::K_AX_WINDOWS) {
+            let Some(title) = window.string_attribute(ax::K_AX_TITLE) else {
+                continue;
+            };
+            if !is_viewer_title(&title, &prefixes) {
+                continue;
             }
+            if window.bool_attribute(ax::K_AX_MINIMIZED) == Some(true) {
+                window.set_bool(ax::K_AX_MINIMIZED, false);
+            }
+            window.perform(ax::K_AX_RAISE);
+            activate(&app);
+            return true;
         }
         // The Window menu also lists windows in fullscreen Spaces.
         if focus_via_window_menu(&ax_root, &app, &prefixes) {

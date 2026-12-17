@@ -304,3 +304,29 @@ fn data_channel_routing() {
         DataChannelMessage::Input
     );
 }
+
+#[test]
+fn presses_keys_and_text_need_focus() {
+    let focus = |data: &[u8]| decode_input(data).unwrap().needs_focus();
+    assert!(focus(&[0x02, 0, 0, 0, 0x80, 0, 0x80, 0, 0, 0, 0]));
+    assert!(!focus(&[0x03, 0, 0, 0, 0x80, 0, 0x80, 0, 0, 0, 0]));
+    assert!(!focus(&[0x01, 0, 0, 0x80, 0, 0x80, 0, 0, 0, 0]));
+    assert!(focus(&[0x05, 0, 0, 4, b'K', b'e', b'y', b'A']));
+    assert!(!focus(&[0x06, 0, 0, 4, b'K', b'e', b'y', b'A']));
+    assert!(!focus(&make_wheel_frame(0, true, true, 1, 1, 0.0, 3.0)));
+    assert!(focus(
+        br#"{"type":"pointer","action":"down","x":0.5,"y":0.5,"button":0}"#
+    ));
+    assert!(!focus(
+        br#"{"type":"pointer","action":"up","x":0.5,"y":0.5,"button":0}"#
+    ));
+    assert!(!focus(
+        br#"{"type":"pointer","action":"move","x":0.5,"y":0.5}"#
+    ));
+    assert!(focus(br#"{"type":"key","action":"down","code":"KeyA"}"#));
+    assert!(!focus(br#"{"type":"key","action":"up","code":"KeyA"}"#));
+    assert!(focus(br#"{"type":"text","text":"hi"}"#));
+    assert!(!focus(
+        br#"{"type":"magnify","x":0.5,"y":0.5,"amount":0.1,"phase":"begin"}"#
+    ));
+}

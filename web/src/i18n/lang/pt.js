@@ -107,6 +107,16 @@ export default {
     driverHint: 'Preparando a tela virtual… se o Windows pedir para instalar um driver, permita',
     addVirtualHint: 'Criar uma tela virtual que corresponda 1:1 a esta tela',
   },
+  windows: {
+    heading: 'Janelas',
+    loading: 'Procurando janelas…',
+    none: 'Nenhuma janela para compartilhar',
+    unnamed: 'Janela',
+    gone: 'Essa janela não está mais aberta. Mostrando a tela inteira.',
+    closed: 'A janela compartilhada foi fechada. Mostrando a tela inteira.',
+    hidden: 'A janela compartilhada está minimizada.',
+    visible: 'A janela compartilhada voltou.',
+  },
   stream: {
     mode: 'Qualidade',
     max: 'Máxima',

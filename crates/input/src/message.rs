@@ -256,6 +256,23 @@ pub enum InputEvent {
     Json(JsonInputMessage),
 }
 
+impl InputEvent {
+    /// Whether the event starts something only the focused window should get: a button press,
+    /// a key press or typed text. Moves, releases, wheel and pinch go where the pointer is.
+    pub fn needs_focus(&self) -> bool {
+        match self {
+            InputEvent::Binary(PackedInput::MouseButton { down, .. })
+            | InputEvent::Binary(PackedInput::Key { down, .. })
+            | InputEvent::Json(JsonInputMessage::Key { down, .. }) => *down,
+            InputEvent::Json(JsonInputMessage::Pointer { action, .. }) => {
+                *action == PointerAction::Down
+            }
+            InputEvent::Json(JsonInputMessage::Text { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Decodes a data-channel input message: JSON when it starts with `{`, binary otherwise.
 pub fn decode_input(data: &[u8]) -> Option<InputEvent> {
     let first = *data.first()?;

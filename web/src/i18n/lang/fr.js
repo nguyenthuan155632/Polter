@@ -107,6 +107,16 @@ export default {
     driverHint: 'Préparation de l’écran virtuel… si Windows demande d’installer un pilote, acceptez',
     addVirtualHint: 'Créer un écran virtuel qui correspond 1:1 à cet écran',
   },
+  windows: {
+    heading: 'Fenêtres',
+    loading: 'Recherche des fenêtres…',
+    none: 'Aucune fenêtre à partager',
+    unnamed: 'Fenêtre',
+    gone: 'Cette fenêtre n’est plus ouverte. L’écran entier est affiché.',
+    closed: 'La fenêtre partagée a été fermée. L’écran entier est affiché.',
+    hidden: 'La fenêtre partagée est réduite.',
+    visible: 'La fenêtre partagée est de retour.',
+  },
   stream: {
     mode: 'Qualité',
     max: 'Optimale',

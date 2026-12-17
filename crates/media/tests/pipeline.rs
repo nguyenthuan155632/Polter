@@ -160,7 +160,7 @@ struct NoInput;
 impl InputSession for NoInput {
     fn handle(&mut self, _data: &[u8]) {}
     fn release_held(&mut self) {}
-    fn set_display(&mut self, _display_id: u32) {}
+    fn set_source(&mut self, _source: polter_media::CaptureSource) {}
 }
 
 #[derive(Default)]
@@ -185,7 +185,7 @@ impl EngineHooks for Hooks {
     fn route_to(&self, _viewer_id: &str) -> Option<String> {
         None
     }
-    fn make_input_session(&self, _display_id: u32) -> Box<dyn InputSession> {
+    fn make_input_session(&self, _source: polter_media::CaptureSource) -> Box<dyn InputSession> {
         Box::new(NoInput)
     }
 }
@@ -227,6 +227,42 @@ fn failed_negotiation_closes_the_session() {
     for name in ["connected", "disconnected", "message", "keyframe"] {
         assert!(wired.contains(&name), "missing {name} callback");
     }
+}
+
+#[test]
+fn a_window_handed_to_the_engine_is_released_once_whatever_happens() {
+    let transport = EncodeOnlyTransport::new(Arc::new(CountingSink::default()), true);
+    let engine = engine_with(transport, Arc::new(Hooks::default()));
+    let released = Arc::new(Mutex::new(Vec::new()));
+    let log = released.clone();
+    engine.set_on_window_released(Some(Arc::new(move |window| {
+        log.lock().unwrap().push(window)
+    })));
+    let mut request = AnswerRequest::new("offer".into(), 1, 30, vec!["100.64.0.1".into()]);
+    request.window_id = Some(5);
+    assert!(engine.answer(request).is_err());
+    assert_eq!(*released.lock().unwrap(), vec![5]);
+    let window = polter_media::CaptureSource::Window {
+        window: 6,
+        display: 1,
+    };
+    assert_eq!(
+        engine.switch_source("missing", window, None, false, None, None),
+        Ok(false)
+    );
+    assert_eq!(
+        engine.switch_source(
+            "missing",
+            polter_media::CaptureSource::Display(1),
+            None,
+            false,
+            None,
+            None
+        ),
+        Ok(false)
+    );
+    assert_eq!(*released.lock().unwrap(), vec![5, 6]);
+    assert_eq!(engine.session_source("missing"), None);
 }
 
 #[test]
@@ -282,7 +318,14 @@ fn capture_and_encode_for_one_second() {
     let capture = ScreenFeed::new(transport.clone());
     let display = main_display();
     capture
-        .prepare(display, 30, limits, Some((1280, 720)), false, None)
+        .prepare(
+            polter_media::CaptureSource::Display(display),
+            30,
+            limits,
+            Some((1280, 720)),
+            false,
+            None,
+        )
         .expect("prepare capture (Screen Recording permission?)");
     let stream = capture.stream().expect("prepared stream");
     stream.begin_feed().expect("start capture");

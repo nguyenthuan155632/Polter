@@ -42,3 +42,25 @@ export function matchTargetFor(platform, { hiDPI } = {}) {
   if (platform !== 'windows') return { ...points, hiDPI: hiDPI ?? density >= 1.5 };
   return { ...whole({ width: points.width * density, height: points.height * density }), hiDPI: false };
 }
+
+/** Smallest window fit worth asking for; anything less is a stage still being laid out. */
+const SMALLEST_FIT = 120;
+
+/**
+ * Size, in CSS pixels, that a shared host window should take to fill this touch screen: the
+ * stage without the safe areas (notch, home indicator), read from the --safe-* properties of
+ * the root element. The on-screen keyboard is deliberately not subtracted here. Null while
+ * the stage has no usable size.
+ */
+export function measureWindowFit(stage) {
+  const box = nonEmpty(stage?.getBoundingClientRect?.());
+  const root = globalThis.document?.documentElement;
+  if (!box) return null;
+  const style = root && globalThis.getComputedStyle ? globalThis.getComputedStyle(root) : null;
+  const inset = (side) => Math.max(0, parseFloat(style?.getPropertyValue(`--safe-${side}`)) || 0);
+  const fit = whole({
+    width: box.width - inset('left') - inset('right'),
+    height: box.height - inset('top') - inset('bottom'),
+  });
+  return fit.width >= SMALLEST_FIT && fit.height >= SMALLEST_FIT ? fit : null;
+}

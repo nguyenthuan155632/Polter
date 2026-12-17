@@ -101,6 +101,10 @@ const transport = createSessionController({
   scheduleHide: bar.scheduleHide,
   onFirstFrame: bar.noteFirstFrame,
   onDisplayChange: picker.watchDisplays,
+  onWindowChange: picker.followWindow,
+  getWindowFields: view.windowFields,
+  onWindowAnswer: picker.adoptWindowAnswer,
+  onWindowGone: picker.windowGone,
   getInput: part('input'),
   getTransfer: part('transfer'),
   overlay,
@@ -136,6 +140,7 @@ const transfer = createTransferHub({
   viewport,
   getSession: liveSession,
   getDisplay: viewed('display'),
+  getWindow: viewed('window'),
   getHostName: hostName,
 });
 parts.transfer = transfer;
@@ -179,6 +184,8 @@ const panels = installPopovers({
   streamProfile: view.profile,
   normalizeCodecName,
   selectDisplay: picker.select,
+  getWindow: viewed('window'),
+  selectWindow: picker.selectWindow,
   beginSelection: view.newTicket,
   getSelectionGeneration: view.latestTicket,
   isSelectionCurrent: view.ticketHolds,

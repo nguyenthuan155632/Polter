@@ -718,7 +718,7 @@ fn api_body_size_limits() {
 #[test]
 fn static_routes_mime_types_head_and_traversal() {
     let f = ServerFixture::start("static");
-    for path in ["/", "/display/1"] {
+    for path in ["/", "/display/1", "/display/1/window/123"] {
         let response = f.get(path);
         assert_eq!(response.status, 200);
         assert_eq!(response.body, INDEX);

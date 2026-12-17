@@ -107,6 +107,16 @@ export default {
     driverHint: 'Preparando la pantalla virtual… si Windows pide instalar un controlador, acéptalo',
     addVirtualHint: 'Crear una pantalla virtual que coincida 1:1 con esta pantalla',
   },
+  windows: {
+    heading: 'Ventanas',
+    loading: 'Buscando ventanas…',
+    none: 'No hay ventanas para compartir',
+    unnamed: 'Ventana',
+    gone: 'Esa ventana ya no está abierta. Se muestra la pantalla completa.',
+    closed: 'La ventana compartida se cerró. Se muestra la pantalla completa.',
+    hidden: 'La ventana compartida está minimizada.',
+    visible: 'La ventana compartida ha vuelto.',
+  },
   stream: {
     mode: 'Calidad',
     max: 'Óptima',

@@ -261,6 +261,8 @@ fn win(pid: i32, owner: &str, r: CGRect) -> WindowInfo {
         bounds: Some(r),
         owner_name: Some(owner.to_string()),
         number: Some(77),
+        title: None,
+        on_screen: true,
     }
 }
 

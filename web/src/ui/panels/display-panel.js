@@ -1,11 +1,13 @@
 // The display popover: the host's displays (switch, open in a new tab, remove or add a
-// virtual one), the fit/actual size choice and the resolution controls.
+// virtual one), the windows that can be shared on their own (macOS hosts), the fit/actual
+// size choice and the resolution controls.
+import { readWindowList } from '../../app/window-share.js';
 import { byId, make } from '../../core/dom.js';
 import { hostRequest } from '../../core/http.js';
 import { modeChangeCounter, mountMacModeControls, mountWindowsModeControls } from '../../display/mode-controls.js';
 import { matchTargetFor } from '../../display/resolution.js';
 import { t } from '../../i18n/translate.js';
-import { addVirtualRow, displayReshaped, displayRow, listFingerprint, sizeLine } from './display-rows.js';
+import { addVirtualRow, displayReshaped, displayRow, listFingerprint, sizeLine, windowRow } from './display-rows.js';
 import { choiceRow } from './fields.js';
 
 /** Wait before telling a Windows user that the driver may ask for approval. */
@@ -15,7 +17,7 @@ const BROKEN_LINKS = new Set(['failed', 'disconnected', 'closed']);
 
 export function mountDisplayPanel(popover, deps) {
   const { viewport, touchUi, getHost, setHost, getDisplay, setDisplay, getPrefs, getSession } = deps;
-  const { getSelectionGeneration: ticket, isSelectionCurrent: holds, showToast } = deps;
+  const { getSelectionGeneration: ticket, isSelectionCurrent: holds, showToast, getWindow } = deps;
   const button = byId('display-button');
   let addingVirtual = false;
   // Brings the open popover up to date with a display changed by an earlier popover's controls.
@@ -80,6 +82,30 @@ export function mountDisplayPanel(popover, deps) {
     }
   }
 
+  // The "Windows" section: read afresh at every opening, the shared window marked.
+  async function showWindows(box) {
+    const heading = make('div', t('windows.heading'), 'pop-heading');
+    box.replaceChildren(heading, make('p', t('windows.loading'), 'sub'));
+    const asked = ticket();
+    let windows;
+    try {
+      windows = readWindowList(await hostRequest('/api/windows'));
+    } catch (error) {
+      if (box.isConnected) box.replaceChildren(heading, make('p', error.message, 'sub display-error'));
+      return;
+    }
+    if (!holds(asked) || !box.isConnected) return;
+    const current = getWindow()?.id;
+    const rows = windows.map((shared) =>
+      windowRow(shared, shared.id === current, () => {
+        if (shared.id === getWindow()?.id) return;
+        popover.close();
+        deps.selectWindow(shared);
+      }),
+    );
+    box.replaceChildren(heading, ...(rows.length ? rows : [make('p', t('windows.none'), 'sub')]));
+  }
+
   async function fill(body) {
     const snapshot = getHost();
     const list = make('div', null, 'display-list');
@@ -91,11 +117,12 @@ export function mountDisplayPanel(popover, deps) {
     };
 
     const showList = (host) => {
-      const current = getDisplay()?.id;
+      // While a window is shared no display is current: picking one shows all of it again.
+      const current = getWindow() ? null : getDisplay()?.id;
       const rows = (host.displays || []).map((display) =>
         displayRow(display, display.id === current, {
           onPick: () => {
-            if (display.id === getDisplay()?.id) return;
+            if (display.id === getDisplay()?.id && !getWindow()) return;
             popover.close();
             deps.selectDisplay(display, true);
           },
@@ -126,6 +153,11 @@ export function mountDisplayPanel(popover, deps) {
 
     // The cached host status is shown at once; a fresh one follows below.
     showList(snapshot);
+    if (snapshot.windowSharing === true) {
+      const windowBox = make('div', null, 'window-list');
+      body.append(windowBox);
+      showWindows(windowBox);
+    }
 
     const withModes = !deps.phoneUi && snapshot.displayModes !== false;
     let modeBox = null;

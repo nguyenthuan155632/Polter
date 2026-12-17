@@ -22,10 +22,11 @@ const hasFiles = (event) => [...(event.dataTransfer?.types ?? [])].includes('Fil
 const outsideUnit = (value) => value < 0 || value > 1;
 
 // A target found during the drag answers for the drop when nothing may have changed since:
-// no query was under way, the display is the same, the window is not tracked (a tracked
-// window may have moved) and the pointer was released next to the probed point.
-function answersDrop(found, { busy, displayId, clientX, clientY }) {
+// no query was under way, the display and shared window are the same, the window is not
+// tracked (a tracked window may have moved) and the pointer was released next to the probed point.
+function answersDrop(found, { busy, displayId, sharedWindowId, clientX, clientY }) {
   if (!found || busy || found.trackWindow || found.display !== displayId) return false;
+  if ((found.shared || '') !== sharedWindowId) return false;
   return Math.hypot(clientX - found.clientX, clientY - found.clientY) <= REUSE_WITHIN_PX;
 }
 
@@ -34,7 +35,7 @@ function answersDrop(found, { busy, displayId, clientX, clientY }) {
  * upload queue; inputMark() and sessionKey() describe the state at drop time so a later
  * automatic paste can check nothing changed.
  */
-export function attachDropZone({ stage, viewport, getSession, getDisplay, showToast, enqueue, inputMark, sessionKey }) {
+export function attachDropZone({ stage, viewport, getSession, getDisplay, getWindow, showToast, enqueue, inputMark, sessionKey }) {
   const zoneRow = byId('drop-targets');
   const zones = Array.from(zoneRow.querySelectorAll('.drop-target'));
   const fallbackZone = zones.find((zone) => zone.dataset.destination === 'downloads') ?? zones[0] ?? null;
@@ -44,6 +45,7 @@ export function attachDropZone({ stage, viewport, getSession, getDisplay, showTo
   let pointerEchoedAt = 0;
 
   const shownDisplayId = () => getDisplay?.()?.id || '';
+  const sharedWindowId = () => getWindow?.()?.id || '';
   const markZone = (chosen) => {
     for (const zone of zones) zone.classList.toggle('active', zone === chosen);
   };
@@ -61,6 +63,7 @@ export function attachDropZone({ stage, viewport, getSession, getDisplay, showTo
     drag,
     locate: toStagePoint,
     displayId: shownDisplayId,
+    windowId: sharedWindowId,
     report(target) {
       if (!target) {
         hint.conceal();
@@ -142,7 +145,8 @@ export function attachDropZone({ stage, viewport, getSession, getDisplay, showTo
   // still answers for the drop, otherwise a fresh query.
   function targetOfDrop(point, drop) {
     if (!point) return null;
-    return answersDrop(drop.found, drop) ? drop.found : queryDropTarget(point, drop.displayId, DROP_QUERY_TIMEOUT_MS);
+    if (answersDrop(drop.found, drop)) return drop.found;
+    return queryDropTarget(point, drop.displayId, DROP_QUERY_TIMEOUT_MS, drop.sharedWindowId);
   }
 
   window.addEventListener('drop', async (event) => {
@@ -157,6 +161,7 @@ export function attachDropZone({ stage, viewport, getSession, getDisplay, showTo
       clientX,
       clientY,
       displayId: shownDisplayId(),
+      sharedWindowId: sharedWindowId(),
       inputMark: inputMark(),
       session: sessionKey(),
       point: zone ? null : toStagePoint(clientX, clientY),

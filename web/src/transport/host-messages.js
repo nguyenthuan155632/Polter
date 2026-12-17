@@ -9,7 +9,8 @@ import { HOST_CURSOR_NAMES } from '../ui/remote-cursor.js';
  * ignored. `onSwitched()` runs when the host reversed the control direction and
  * `onDisplaysChanged()` when its display configuration changed. `onEncoderFailed()` runs
  * when the host can no longer encode the negotiated codec, `onScreenSharing(state)` when the
- * desktop's screen sharing question changes (Linux portal desktops).
+ * desktop's screen sharing question changes (Linux portal desktops), `onWindow(message)` when
+ * the shared window was closed, hidden, shown again or resized.
  */
 export function createControlRouter({
   isCurrent,
@@ -20,6 +21,7 @@ export function createControlRouter({
   onDisplaysChanged,
   onEncoderFailed = () => {},
   onScreenSharing = () => {},
+  onWindow = () => {},
 }) {
   // A handler that returns false leaves the message to the transfer hub.
   const byType = new Map([
@@ -38,6 +40,11 @@ export function createControlRouter({
     ['screen-sharing', ({ state }) => {
       if (typeof state !== 'string') return false;
       onScreenSharing(state);
+      return undefined;
+    }],
+    ['window', (message) => {
+      if (typeof message.state !== 'string') return false;
+      onWindow(message);
       return undefined;
     }],
     ['host-problem', ({ area, message }) => {

@@ -107,6 +107,16 @@ export default {
     driverHint: '正在準備虛擬顯示器… 如果 Windows 要求安裝驅動程式，請允許',
     addVirtualHint: '建立一台與這個螢幕 1:1 相符的虛擬顯示器',
   },
+  windows: {
+    heading: '視窗',
+    loading: '正在尋找視窗…',
+    none: '沒有可分享的視窗',
+    unnamed: '視窗',
+    gone: '該視窗已不再開啟。正在顯示整個顯示器。',
+    closed: '分享的視窗已關閉。正在顯示整個顯示器。',
+    hidden: '分享的視窗已最小化。',
+    visible: '分享的視窗已恢復。',
+  },
   stream: {
     mode: '畫質',
     max: '最佳',

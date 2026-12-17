@@ -36,7 +36,11 @@ const inForeground = () => document.visibilityState === 'visible';
 
 /**
  * Creates the session controller. The live session is kept in live.session.
- * onDisplayChange(session) returns the handler for 'display-configuration-changed'.
+ * onDisplayChange(session) returns the handler for 'display-configuration-changed' and
+ * onWindowChange(session) the one for the host's 'window' messages. getWindowFields() gives
+ * the offer fields of the shared window; the host's answer about it goes to
+ * onWindowAnswer(windowId, window), and onWindowGone(windowId) runs when the host no longer
+ * has the window that was asked for.
  */
 export function createSessionController({
   touchUi,
@@ -47,6 +51,10 @@ export function createSessionController({
   scheduleHide,
   onFirstFrame,
   onDisplayChange,
+  onWindowChange,
+  getWindowFields,
+  onWindowAnswer,
+  onWindowGone,
   getInput,
   getTransfer,
   overlay,
@@ -186,6 +194,7 @@ export function createSessionController({
         connect();
       },
       onScreenSharing: (state) => followScreenSharing(link, state),
+      onWindow: onWindowChange(link),
     });
     link.playback = new Playback(video, stream, {
       isCurrent: () => link.current,
@@ -349,10 +358,13 @@ export function createSessionController({
     return { codec, hevcLevel };
   }
 
-  function connectFailed(failure, host) {
+  function connectFailed(failure, host, windowId) {
     retireLive();
     const { status } = failure;
-    if (status === 401 || failure.authRequired) {
+    if (windowId && status === 404) {
+      // The window is gone: the picker falls back to its display.
+      onWindowGone(windowId);
+    } else if (status === 401 || failure.authRequired) {
       park(() => overlay.showAuth());
     } else if (failure.code === 'reverse-control') {
       park(() => {
@@ -392,11 +404,13 @@ export function createSessionController({
     if (!display || !prefs) return;
     tabs.claim(display.id);
     announceConnecting(host, keepPicture, attempt);
+    let asked = {};
     try {
       const link = openLink(prefs);
       const local = await describeLocally(link, host, display, prefs);
       // The host answer carries its private UDP candidate; no ICE servers are needed.
       if (superseded()) return;
+      asked = getWindowFields();
       const answer = await hostRequest('/api/offer', 'POST', offerBody({
         sdp: link.pc.localDescription.sdp,
         display,
@@ -406,6 +420,7 @@ export function createSessionController({
         hevcLevel: local.hevcLevel,
         switchDirection,
         touchUi,
+        windowFields: asked,
       }));
       link.id = answer.sessionID;
       if (superseded()) {
@@ -413,12 +428,13 @@ export function createSessionController({
         retire(link);
         return;
       }
+      onWindowAnswer(asked.windowId, answer.window);
       await link.pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
       if (superseded()) return;
       soundButton.disabled = false;
       link.playback.resume();
     } catch (failure) {
-      if (!superseded()) connectFailed(failure, host);
+      if (!superseded()) connectFailed(failure, host, asked.windowId);
     }
   }
 

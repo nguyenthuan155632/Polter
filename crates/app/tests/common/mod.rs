@@ -546,6 +546,14 @@ impl Drop for HostFixture {
 /// A host on test doubles: settings in a temp folder, a private pasteboard on a stand-in main
 /// thread, fake displays and drop probe, no Tailscale access, no media backend.
 pub fn host_fixture(tag: &str) -> HostFixture {
+    host_fixture_with(tag, None)
+}
+
+/// [`host_fixture`] sharing windows from `windows`.
+pub fn host_fixture_with(
+    tag: &str,
+    windows: Option<Arc<dyn polter_app::window::WindowSystem>>,
+) -> HostFixture {
     let root = temp_dir(tag);
     let clipboard_dir = root.join("clipboard");
     let transfer = PlatformTransfer::with_clipboard_dir(clipboard_dir);
@@ -601,6 +609,7 @@ pub fn host_fixture(tag: &str) -> HostFixture {
             },
         ),
         host_report: Arc::new(Object::new),
+        windows,
     };
     let host = Host::new(
         system,

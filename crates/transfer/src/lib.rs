@@ -14,7 +14,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(target_os = "macos")]
-mod ax;
+pub mod ax;
 pub mod cancel;
 pub mod clipboard;
 pub mod drag;
@@ -46,7 +46,7 @@ pub use error::TransferError;
 pub use polter_http::pacer;
 pub use polter_http::TransferPacer;
 #[cfg(target_os = "macos")]
-pub use probe::{AttrValue, PasteHooks, WindowInfo};
+pub use probe::{window_list, window_list_with, AttrValue, PasteHooks, WindowInfo};
 pub use probe::{DropTargetProbe, DropTargetResult};
 pub use upload::{
     FolderLease, PastedFile, PlatformTransfer, UploadRequest, UploadTarget, UploadWriter,

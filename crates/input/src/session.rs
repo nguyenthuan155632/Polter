@@ -6,11 +6,11 @@ use std::sync::OnceLock;
 use objc2_core_foundation::{CFIndex, CFRange, CFRetained, CFString, CGPoint, CGRect, CFUUID};
 use objc2_core_graphics::{
     kCGNullDirectDisplay, CGDirectDisplayID, CGDisplayBounds, CGEvent, CGEventField, CGEventFlags,
-    CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton,
-    CGScrollEventUnit,
+    CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType, CGGetDisplaysWithPoint,
+    CGKeyCode, CGMouseButton, CGScrollEventUnit,
 };
 
-use crate::client::HelperLink;
+use crate::client::{retarget_input, HelperLink};
 use crate::keymap::{
     flags_from_bits, is_modifier_key, mac_keycode, normalized, point_in_bounds, quartz_button,
     scroll_amount, FN_VIRTUAL_KEY, VIRTUAL_KEYS,
@@ -22,6 +22,16 @@ use crate::sys;
 
 /// Callback that delivers one finished event.
 pub type EventSink = Box<dyn FnMut(&CGEvent) + Send>;
+
+/// The one window a session's input is aimed at while the session shares a window.
+pub trait WindowTarget: Send {
+    /// The window's frame in global points (top-left origin); `fresh` reads it again instead
+    /// of using a recent reading. `None` when the window is gone.
+    fn frame(&mut self, fresh: bool) -> Option<CGRect>;
+    /// Makes sure the window receives the next press or key, bringing it forward when it is
+    /// not; false when it cannot be brought forward.
+    fn bring_forward(&mut self) -> bool;
+}
 
 /// Window within which a second press counts as a multi-click, in seconds.
 const MULTI_CLICK_INTERVAL: f64 = 0.48;
@@ -109,11 +119,13 @@ fn button_event_type(quartz_button: i64, down: bool) -> CGEventType {
     }
 }
 
-/// One viewer's input on one display. Coordinates are normalized within the captured image.
+/// One viewer's input on one display or window. Coordinates are normalized within the captured
+/// image.
 pub struct PlatformInputSession {
     session_id: String,
     display: CGDirectDisplayID,
     bounds: CGRect,
+    window: Option<Box<dyn WindowTarget>>,
     keys_pressed: Vec<CGKeyCode>,
     pressed_buttons: Vec<i64>,
     pinch_anchor: Option<CGPoint>,
@@ -145,6 +157,7 @@ impl PlatformInputSession {
             session_id: new_uuid_string(),
             display,
             bounds,
+            window: None,
             keys_pressed: Vec::new(),
             pressed_buttons: Vec::new(),
             pinch_anchor: None,
@@ -190,6 +203,13 @@ impl PlatformInputSession {
         self.bounds = CGDisplayBounds(created_screen);
     }
 
+    /// Aims input at one window (positions within its frame, presses only once it is in front)
+    /// or, with `None`, back at the display; releases anything held first.
+    pub fn set_window(&mut self, window: Option<Box<dyn WindowTarget>>) {
+        self.release_held();
+        self.window = window;
+    }
+
     /// Releases the pinch, held keys and held buttons, and the helper's copy of this session.
     pub fn release_held(&mut self) {
         if let Some(pinch) = self.pinch_anchor {
@@ -229,13 +249,43 @@ impl PlatformInputSession {
 
     /// Handles one data-channel message, through the privileged helper while secure input is on.
     pub fn handle(&mut self, data: &[u8]) {
-        if sys::secure_typing_active()
-            && HelperLink::shared().forward(&self.session_id, self.display, data)
-        {
-            self.sent_via_helper = true;
-            return;
+        if sys::secure_typing_active() {
+            let Some((display, relayed)) = self.helper_message(data) else {
+                return;
+            };
+            if HelperLink::shared().forward(&self.session_id, display, &relayed) {
+                self.sent_via_helper = true;
+                return;
+            }
         }
         self.apply_locally(data);
+    }
+
+    /// The display and message the helper gets; `None` when a press is dropped because the
+    /// shared window cannot be brought forward. The helper maps positions on a display only
+    /// (older helpers know nothing else), so a window's positions are rewritten for the display
+    /// under the window's centre.
+    fn helper_message(&mut self, data: &[u8]) -> Option<(CGDirectDisplayID, Vec<u8>)> {
+        let Some(window) = self.window.as_mut() else {
+            return Some((self.display, data.to_vec()));
+        };
+        let event = decode_input(data);
+        let presses = event.as_ref().is_some_and(InputEvent::needs_focus);
+        if presses && !window.bring_forward() {
+            return None;
+        }
+        let Some(frame) = window.frame(presses) else {
+            return Some((self.display, data.to_vec()));
+        };
+        let centre = CGPoint::new(
+            frame.origin.x + frame.size.width / 2.0,
+            frame.origin.y + frame.size.height / 2.0,
+        );
+        let display = display_at(centre).unwrap_or(self.display);
+        Some((
+            display,
+            retarget_input(data, frame, CGDisplayBounds(display)),
+        ))
     }
 
     /// Decodes and injects one message in this process.
@@ -253,8 +303,25 @@ impl PlatformInputSession {
         }
     }
 
-    fn point(&self, x: f64, y: f64) -> Option<CGPoint> {
-        point_in_bounds(self.bounds, x, y)
+    /// Global point of a normalized position: within the shared window's frame (read again
+    /// when `fresh`), else within the display.
+    fn point(&mut self, x: f64, y: f64, fresh: bool) -> Option<CGPoint> {
+        match self.window.as_mut() {
+            Some(window) => point_in_bounds(window.frame(fresh)?, x, y),
+            None => point_in_bounds(self.bounds, x, y),
+        }
+    }
+
+    /// Whether a press or key may go out: always on a display; on a window once it is in front.
+    fn may_press(&mut self) -> bool {
+        self.window
+            .as_mut()
+            .is_none_or(|window| window.bring_forward())
+    }
+
+    /// Where a release goes when the window's position is unknown: the last pointer position.
+    fn release_point(&self) -> Option<CGPoint> {
+        self.pointer_spot.or_else(current_cursor_location)
     }
 
     fn handle_json(&mut self, message: JsonInputMessage) {
@@ -269,8 +336,16 @@ impl PlatformInputSession {
                 click_run,
                 modifiers,
             } => {
-                let Some(point) = self.point(x, y) else {
+                if action == PointerAction::Down && !self.may_press() {
                     return;
+                }
+                let point = match self.point(x, y, action != PointerAction::Move) {
+                    Some(point) => point,
+                    None if action == PointerAction::Up => match self.release_point() {
+                        Some(point) => point,
+                        None => return,
+                    },
+                    None => return,
                 };
                 if seq != 0 {
                     let delta = seq_delta(seq, self.newest_seq);
@@ -335,7 +410,7 @@ impl PlatformInputSession {
                 amount,
                 phase,
             } => {
-                let Some(point) = self.point(x, y) else {
+                let Some(point) = self.point(x, y, false) else {
                     return;
                 };
                 match phase {
@@ -361,7 +436,7 @@ impl PlatformInputSession {
                 dy,
                 modifiers,
             } => {
-                let Some(point) = self.point(x, y) else {
+                let Some(point) = self.point(x, y, false) else {
                     return;
                 };
                 let Some(event) = CGEvent::new_scroll_wheel_event2(
@@ -384,7 +459,11 @@ impl PlatformInputSession {
                 modifiers,
                 auto_repeat,
             } => self.emit_key(&code, down, modifiers, auto_repeat),
-            JsonInputMessage::Text { text } => post_text(&text),
+            JsonInputMessage::Text { text } => {
+                if self.may_press() {
+                    post_text(&text);
+                }
+            }
         }
     }
 
@@ -403,7 +482,7 @@ impl PlatformInputSession {
                     self.newest_seq = seq;
                     self.seq_known = true;
                 }
-                let Some(point) = self.point(normalized(x), normalized(y)) else {
+                let Some(point) = self.point(normalized(x), normalized(y), false) else {
                     return;
                 };
                 self.pointer_spot = Some(point);
@@ -434,8 +513,16 @@ impl PlatformInputSession {
                     self.newest_seq = seq;
                     self.seq_known = true;
                 }
-                let Some(point) = self.point(normalized(x), normalized(y)) else {
+                if down && !self.may_press() {
                     return;
+                }
+                let point = match self.point(normalized(x), normalized(y), true) {
+                    Some(point) => point,
+                    None if !down => match self.release_point() {
+                        Some(point) => point,
+                        None => return,
+                    },
+                    None => return,
                 };
                 self.pointer_spot = Some(point);
                 let Some(button_number) = quartz_button(i64::from(button)) else {
@@ -485,7 +572,7 @@ impl PlatformInputSession {
                 dy,
             } => {
                 let location = if has_position {
-                    let Some(point) = self.point(normalized(x), normalized(y)) else {
+                    let Some(point) = self.point(normalized(x), normalized(y), false) else {
                         return;
                     };
                     self.pointer_spot = Some(point);
@@ -527,6 +614,9 @@ impl PlatformInputSession {
         let Some(key) = mac_keycode(code) else {
             return;
         };
+        if down && !self.may_press() {
+            return;
+        }
         let Some(event) = CGEvent::new_keyboard_event(None, key, down) else {
             return;
         };
@@ -557,6 +647,15 @@ impl PlatformInputSession {
         }
         (self.emit_event)(&event);
     }
+}
+
+/// The display showing a global point.
+fn display_at(point: CGPoint) -> Option<CGDirectDisplayID> {
+    let mut display: CGDirectDisplayID = 0;
+    let mut count: u32 = 0;
+    // SAFETY: Room for one display id and a valid count pointer.
+    let status = unsafe { CGGetDisplaysWithPoint(point, 1, &mut display, &mut count) };
+    (status == objc2_core_graphics::CGError::Success && count > 0).then_some(display)
 }
 
 /// Posts a trackpad magnify gesture event (the gesture fields WebKit's event tests use).

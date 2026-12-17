@@ -10,9 +10,10 @@ const STAGE_INPUT_EVENTS = ['pointerdown', 'keydown', 'wheel'];
 
 /**
  * Installs transfer handling. getSession() returns the live session (null when none),
- * getDisplay() the shown display and getHostName() the host's name for messages.
+ * getDisplay() the shown display, getWindow() the shared window of it (or null) and
+ * getHostName() the host's name for messages.
  */
-export function createTransferHub({ stage, viewport, getSession, getDisplay, getHostName }) {
+export function createTransferHub({ stage, viewport, getSession, getDisplay, getWindow, getHostName }) {
   // A running count of stage input. A drop remembers the count, and the automatic paste
   // that follows the upload is skipped when the user has acted on the stage since.
   let stageInputs = 0;
@@ -36,6 +37,7 @@ export function createTransferHub({ stage, viewport, getSession, getDisplay, get
     viewport,
     getSession,
     getDisplay,
+    getWindow,
     showToast: toast.present,
     enqueue,
     inputMark,

@@ -107,6 +107,16 @@ export default {
     driverHint: 'Virtueller Bildschirm wird vorbereitet… fragt Windows nach einem Treiber, bitte zulassen',
     addVirtualHint: 'Einen virtuellen Bildschirm anlegen, der 1:1 zu diesem Bildschirm passt',
   },
+  windows: {
+    heading: 'Fenster',
+    loading: 'Fenster werden gesucht…',
+    none: 'Keine Fenster zum Teilen',
+    unnamed: 'Fenster',
+    gone: 'Dieses Fenster ist nicht mehr offen. Der ganze Bildschirm wird gezeigt.',
+    closed: 'Das geteilte Fenster wurde geschlossen. Der ganze Bildschirm wird gezeigt.',
+    hidden: 'Das geteilte Fenster ist minimiert.',
+    visible: 'Das geteilte Fenster ist wieder da.',
+  },
   stream: {
     mode: 'Qualität',
     max: 'Beste',

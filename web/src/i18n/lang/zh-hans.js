@@ -107,6 +107,16 @@ export default {
     driverHint: '正在准备虚拟显示器… 如果 Windows 请求安装驱动，请允许',
     addVirtualHint: '创建一个与此屏幕 1:1 匹配的虚拟显示器',
   },
+  windows: {
+    heading: '窗口',
+    loading: '正在查找窗口…',
+    none: '没有可共享的窗口',
+    unnamed: '窗口',
+    gone: '该窗口已关闭。正在显示整个显示器。',
+    closed: '共享的窗口已关闭。正在显示整个显示器。',
+    hidden: '共享的窗口已最小化。',
+    visible: '共享的窗口已恢复。',
+  },
   stream: {
     mode: '画质',
     max: '最佳',

@@ -1,5 +1,5 @@
-//! ScreenCaptureKit display capture: stream setup and reconfiguration and frame delivery on the
-//! capture queue. Re-pushes and key frame handling are in the shared frame queue.
+//! ScreenCaptureKit display and window capture: stream setup and reconfiguration and frame
+//! delivery on the capture queue. Re-pushes and key frame handling are in the shared frame queue.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +19,7 @@ use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
     SCStreamDelegate, SCStreamFrameInfoDisplayTime, SCStreamFrameInfoStatus, SCStreamOutput,
-    SCStreamOutputType,
+    SCStreamOutputType, SCWindow,
 };
 
 use crate::cf::first_attachment;
@@ -28,6 +28,7 @@ use crate::error::MediaError;
 use crate::feed::FrameQueue;
 use crate::limits::{even_display_size, fit_pixels, CaptureLimits};
 use crate::pixel::PixelBuffer;
+use crate::source::CaptureSource;
 use crate::trace::FrameJournal;
 use crate::transport::{Callback, MediaTransportSession};
 
@@ -69,8 +70,9 @@ fn wait_for_completion(
     })
 }
 
-/// Current shareable content (on-screen windows only, desktop windows included).
-fn shareable_content() -> Result<Retained<SCShareableContent>, MediaError> {
+/// Current shareable content (desktop windows included; with off-screen windows unless
+/// `on_screen_only`).
+fn shareable_content(on_screen_only: bool) -> Result<Retained<SCShareableContent>, MediaError> {
     type Delivery = Result<SendBox<Retained<SCShareableContent>>, MediaError>;
     let (tx, rx) = mpsc::channel::<Delivery>();
     let block = RcBlock::new(
@@ -89,7 +91,9 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, MediaError> {
     // SAFETY: The block matches the completion handler signature.
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(
-            false, true, &block,
+            false,
+            on_screen_only,
+            &block,
         );
     }
     drop(block);
@@ -108,6 +112,15 @@ fn find_display(content: &SCShareableContent, display_id: u32) -> Option<Retaine
         .iter()
         // SAFETY: Reading an immutable property.
         .find(|display| unsafe { display.displayID() } == display_id)
+}
+
+fn find_window(content: &SCShareableContent, window_id: u32) -> Option<Retained<SCWindow>> {
+    // SAFETY: Reading the immutable window list.
+    let windows = unsafe { content.windows() };
+    windows
+        .iter()
+        // SAFETY: Reading an immutable property.
+        .find(|window| unsafe { window.windowID() } == window_id)
 }
 
 fn display_filter(display: &SCDisplay) -> Retained<SCContentFilter> {
@@ -137,6 +150,87 @@ fn pixel_extent(display: &SCDisplay, filter: &SCContentFilter, display_id: u32) 
         unsafe { (display.width() as f64, display.height() as f64) }
     };
     even_display_size(width, height)
+}
+
+/// Pixels per point of a display, from its current mode (2 when unknown).
+fn display_scale(display_id: u32) -> f64 {
+    objc2_core_graphics::CGDisplayCopyDisplayMode(display_id)
+        .map(|mode| {
+            let points = CGDisplayMode::width(Some(&mode)) as f64;
+            let pixels = CGDisplayMode::pixel_width(Some(&mode)) as f64;
+            if points > 0.0 && pixels > 0.0 {
+                pixels / points
+            } else {
+                2.0
+            }
+        })
+        .unwrap_or(2.0)
+}
+
+/// What a stream is pointed at: its filter, its native even pixel size and, for a window, the
+/// window's size in points.
+struct Target {
+    filter: Retained<SCContentFilter>,
+    native: (i64, i64),
+    window_points: Option<(f64, f64)>,
+}
+
+/// Finds `source` in `content` and builds its filter. A window is captured on its own
+/// (desktop independent), at its own size in pixels.
+fn resolve_target(content: &SCShareableContent, source: CaptureSource) -> Option<Target> {
+    match source {
+        CaptureSource::Display(display_id) => {
+            let display = find_display(content, display_id)?;
+            let filter = display_filter(&display);
+            let native = pixel_extent(&display, &filter, display_id);
+            Some(Target {
+                filter,
+                native,
+                window_points: None,
+            })
+        }
+        CaptureSource::Window { window, display } => {
+            let window = find_window(content, window)?;
+            // SAFETY: A shareable window makes a valid desktop independent filter.
+            let filter = unsafe {
+                SCContentFilter::initWithDesktopIndependentWindow(SCContentFilter::alloc(), &window)
+            };
+            // SAFETY: Reading an immutable property; the frame is in points.
+            let frame = unsafe { window.frame() };
+            let scale = if objc2::available!(macos = 14.0) {
+                // SAFETY: Reading immutable filter geometry (macOS 14+).
+                f64::from(unsafe { filter.pointPixelScale() })
+            } else {
+                display_scale(display)
+            };
+            let native = even_display_size(frame.size.width * scale, frame.size.height * scale);
+            Some(Target {
+                filter,
+                native,
+                window_points: Some((frame.size.width, frame.size.height)),
+            })
+        }
+    }
+}
+
+/// Settings that differ between window and display capture. A window picture always covers the
+/// whole window frame, stretched while the stream size catches up with a resize, so that
+/// normalized pointer positions stay right; it has no shadow and is not clipped by the screen
+/// edges. Child windows are asked for where the system offers the setting.
+fn adopt_source_options(config: &ConfigHandle, source: CaptureSource) {
+    let window = source.window_id().is_some();
+    // SAFETY: Setting documented configuration properties, each on the version that has it.
+    unsafe {
+        config.0.setScalesToFit(window);
+        if objc2::available!(macos = 14.0) {
+            config.0.setPreservesAspectRatio(!window);
+            config.0.setIgnoreShadowsSingleWindow(window);
+            config.0.setIgnoreGlobalClipSingleWindow(window);
+        }
+        if objc2::available!(macos = 14.2) {
+            config.0.setIncludeChildWindows(true);
+        }
+    }
 }
 
 fn shortest_interval(fps: i64) -> CMTime {
@@ -210,7 +304,8 @@ struct MainState {
     limits: Option<CaptureLimits>,
     size_limit: Option<(i64, i64)>,
     show_cursor: bool,
-    display_id: u32,
+    source: CaptureSource,
+    window_points: Option<(f64, f64)>,
 }
 
 struct CaptureInner {
@@ -274,7 +369,7 @@ impl CaptureOutput {
     }
 }
 
-/// Screen capture of one display feeding a transport session.
+/// Screen capture of one display or window feeding a transport session.
 #[derive(Clone)]
 pub struct ScreenFeed {
     inner: Arc<CaptureInner>,
@@ -304,7 +399,8 @@ impl ScreenFeed {
                 limits: None,
                 size_limit: None,
                 show_cursor: false,
-                display_id: 0,
+                source: CaptureSource::Display(0),
+                window_points: None,
             }),
             trace: Mutex::new(None),
             on_feed_stopped: Mutex::new(None),
@@ -332,9 +428,14 @@ impl ScreenFeed {
         lock(&self.inner.main).stream.clone()
     }
 
-    /// Display being captured.
+    /// Display being captured (the fallback display while capturing a window).
     pub fn display_id(&self) -> u32 {
-        lock(&self.inner.main).display_id
+        lock(&self.inner.main).source.display_id()
+    }
+
+    /// Size in points of the captured window when the stream was last pointed at it.
+    pub fn window_size(&self) -> Option<(f64, f64)> {
+        lock(&self.inner.main).window_points
     }
 
     /// The viewer reported a picture: stop keeping the first frame for idle re-pushes.
@@ -391,11 +492,11 @@ impl ScreenFeed {
             .accept_frame(image, timestamp_ns, force_key_frame);
     }
 
-    /// Creates (but does not start) a stream for `display_id` at `fps`, sized for `limits` and
+    /// Creates (but does not start) a stream for `source` at `fps`, sized for `limits` and
     /// `size_limit`. `cancel` aborts after the content query.
     pub fn prepare(
         &self,
-        display_id: u32,
+        source: CaptureSource,
         fps: i64,
         limits: CaptureLimits,
         size_limit: Option<(i64, i64)>,
@@ -410,24 +511,28 @@ impl ScreenFeed {
             main.limits = Some(limits);
             main.size_limit = size_limit;
             main.show_cursor = show_cursor;
-            main.display_id = display_id;
+            main.source = source;
         }
-        let content = shareable_content()?;
+        let content = shareable_content(source.window_id().is_none())?;
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
             return Err(MediaError::Cancelled);
         }
-        let Some(display) = find_display(&content, display_id) else {
-            return Err(MediaError::DisplayUnavailable);
+        let Some(target) = resolve_target(&content, source) else {
+            return Err(match source {
+                CaptureSource::Display(_) => MediaError::DisplayUnavailable,
+                CaptureSource::Window { .. } => MediaError::WindowNotFound,
+            });
         };
-        let filter = display_filter(&display);
-        let native = pixel_extent(&display, &filter, display_id);
+        let filter = target.filter;
         // SAFETY: Creating and configuring a fresh configuration object.
         let config = ConfigHandle(unsafe { SCStreamConfiguration::new() });
         {
             let mut main = lock(&inner.main);
-            main.panel_pixels = native;
+            main.panel_pixels = target.native;
+            main.window_points = target.window_points;
             adopt_fit(&main, &config);
         }
+        adopt_source_options(&config, source);
         // SAFETY: Setting documented configuration properties with constants of the right type.
         unsafe {
             config
@@ -478,8 +583,8 @@ impl ScreenFeed {
         Ok(())
     }
 
-    /// Prepares a new stream for `display_id` with the last prepared settings.
-    pub fn reprepare(&self, display_id: u32) -> Result<(), MediaError> {
+    /// Prepares a new stream for `source` with the last prepared settings.
+    pub fn reprepare(&self, source: CaptureSource) -> Result<(), MediaError> {
         let (fps, limits, size_limit, show_cursor) = {
             let main = lock(&self.inner.main);
             let Some(limits) = main.limits else {
@@ -487,40 +592,43 @@ impl ScreenFeed {
             };
             (main.fps, limits, main.size_limit, main.show_cursor)
         };
-        self.prepare(display_id, fps, limits, size_limit, show_cursor, None)
+        self.prepare(source, fps, limits, size_limit, show_cursor, None)
     }
 
-    /// Re-reads the display geometry and resizes the running stream.
+    /// Re-reads the display or window geometry and resizes the running stream. A display or
+    /// window that is gone is left to the display change and window watch to handle.
     pub fn reload_geometry(&self) -> Result<(), MediaError> {
-        let (stream, config, display_id) = {
+        let (stream, config, source) = {
             let main = lock(&self.inner.main);
             match (&main.stream, &main.config) {
-                (Some(stream), Some(config)) if main.display_id != 0 => {
-                    (stream.clone(), config.clone(), main.display_id)
+                (Some(stream), Some(config)) if main.source != CaptureSource::Display(0) => {
+                    (stream.clone(), config.clone(), main.source)
                 }
                 _ => return Ok(()),
             }
         };
-        let content = shareable_content()?;
-        let Some(display) = find_display(&content, display_id) else {
+        let content = shareable_content(source.window_id().is_none())?;
+        let Some(target) = resolve_target(&content, source) else {
             return Ok(());
         };
-        let filter = display_filter(&display);
-        let native = pixel_extent(&display, &filter, display_id);
         {
             let mut main = lock(&self.inner.main);
-            main.panel_pixels = native;
+            if main.source != source {
+                return Ok(());
+            }
+            main.panel_pixels = target.native;
+            main.window_points = target.window_points;
             adopt_fit(&main, &config);
         }
-        stream.swap_filter(&filter)?;
+        stream.swap_filter(&target.filter)?;
         stream.apply_config(&config)
     }
 
-    /// Moves the running stream to another display, optionally changing rate and cursor;
-    /// restores the previous settings on failure.
-    pub fn switch_display(
+    /// Moves the running stream to another display or window, optionally changing rate and
+    /// cursor; restores the previous settings on failure.
+    pub fn switch_source(
         &self,
-        next_screen_id: u32,
+        next: CaptureSource,
         fps: Option<i64>,
         show_cursor: Option<bool>,
     ) -> Result<(), MediaError> {
@@ -531,19 +639,22 @@ impl ScreenFeed {
                 _ => return Err(MediaError::CaptureNotActive),
             }
         };
-        let content = shareable_content()?;
-        let Some(display) = find_display(&content, next_screen_id) else {
-            return Err(MediaError::DisplayNotFound);
+        let content = shareable_content(next.window_id().is_none())?;
+        let Some(target) = resolve_target(&content, next) else {
+            return Err(match next {
+                CaptureSource::Display(_) => MediaError::DisplayNotFound,
+                CaptureSource::Window { .. } => MediaError::WindowNotFound,
+            });
         };
-        let filter = display_filter(&display);
-        let native = pixel_extent(&display, &filter, next_screen_id);
+        let filter = target.filter;
         // SAFETY: Reading a configuration property.
         let cursor_was_shown = unsafe { config.0.showsCursor() };
-        let (prev_display_id, prev_native_size, prev_fps) = {
+        let (prev_source, prev_window_points, prev_native_size, prev_fps) = {
             let mut main = lock(&self.inner.main);
-            let prev = (main.display_id, main.panel_pixels, main.fps);
-            main.display_id = next_screen_id;
-            main.panel_pixels = native;
+            let prev = (main.source, main.window_points, main.panel_pixels, main.fps);
+            main.source = next;
+            main.window_points = target.window_points;
+            main.panel_pixels = target.native;
             if let Some(fps) = fps {
                 main.fps = fps;
                 // SAFETY: Setting a configuration property.
@@ -557,6 +668,7 @@ impl ScreenFeed {
             adopt_fit(&main, &config);
             prev
         };
+        adopt_source_options(&config, next);
         let mut reconfigured_ok = false;
         let result = (|| {
             stream.apply_config(&config)?;
@@ -568,7 +680,8 @@ impl ScreenFeed {
         if let Err(error) = result {
             {
                 let mut main = lock(&self.inner.main);
-                main.display_id = prev_display_id;
+                main.source = prev_source;
+                main.window_points = prev_window_points;
                 main.panel_pixels = prev_native_size;
                 main.fps = prev_fps;
                 main.show_cursor = cursor_was_shown;
@@ -581,6 +694,7 @@ impl ScreenFeed {
                 }
                 adopt_fit(&main, &config);
             }
+            adopt_source_options(&config, prev_source);
             if reconfigured_ok {
                 let _ = stream.apply_config(&config);
             }

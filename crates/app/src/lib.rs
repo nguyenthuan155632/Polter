@@ -24,5 +24,6 @@ pub mod troubleshoot;
 #[cfg(target_os = "macos")]
 pub mod viewer;
 pub mod web;
+pub mod window;
 #[cfg(target_os = "windows")]
 pub mod windows;

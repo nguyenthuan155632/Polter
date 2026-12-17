@@ -164,7 +164,14 @@ mod probe {
         let (_, limits) = polter_media::resolve_h264_profile_and_limits("640033");
         let started = Instant::now();
         capture
-            .prepare(display, fps, limits, None, show_cursor, None)
+            .prepare(
+                polter_media::CaptureSource::Display(display),
+                fps,
+                limits,
+                None,
+                show_cursor,
+                None,
+            )
             .expect("prepare");
         let stream = capture.stream().expect("stream");
         stream.begin_feed().expect("begin_feed");

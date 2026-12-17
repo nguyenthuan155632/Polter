@@ -21,6 +21,7 @@ use crate::limits::{fit_pixels, CaptureLimits};
 use crate::pixel::PixelBuffer;
 use crate::policy::CursorReport;
 use crate::queue::QueueTimer;
+use crate::source::CaptureSource as Target;
 use crate::trace::FrameJournal;
 use crate::transport::{Callback, MediaTransportSession};
 
@@ -212,6 +213,11 @@ impl ScreenFeed {
         lock(&self.inner.main).display_id
     }
 
+    /// Windows are not captured here.
+    pub fn window_size(&self) -> Option<(f64, f64)> {
+        None
+    }
+
     /// What the viewer should do about the cursor, as the running backend last reported.
     pub fn cursor_report(&self) -> CursorReport {
         *lock(&self.inner.cursor)
@@ -264,17 +270,21 @@ impl ScreenFeed {
             .accept_frame(image, timestamp_ns, force_key_frame);
     }
 
-    /// Creates (but does not start) a stream for `display_id` at `fps`, sized for `limits` and
-    /// `size_limit`. `cancel` aborts after the output lookup.
+    /// Creates (but does not start) a stream for the display of `target` at `fps`, sized for
+    /// `limits` and `size_limit`. `cancel` aborts after the output lookup. Windows cannot be
+    /// captured here.
     pub fn prepare(
         &self,
-        display_id: u32,
+        target: Target,
         fps: i64,
         limits: CaptureLimits,
         size_limit: Option<(i64, i64)>,
         show_cursor: bool,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), MediaError> {
+        let Target::Display(display_id) = target else {
+            return Err(MediaError::WindowNotFound);
+        };
         let inner = &self.inner;
         lock(&inner.main).fps = fps;
         inner.frames.set_rate(fps);
@@ -300,8 +310,8 @@ impl ScreenFeed {
         Ok(())
     }
 
-    /// Prepares a new stream for `display_id` with the last prepared settings.
-    pub fn reprepare(&self, display_id: u32) -> Result<(), MediaError> {
+    /// Prepares a new stream for `target` with the last prepared settings.
+    pub fn reprepare(&self, target: Target) -> Result<(), MediaError> {
         let (fps, limits, size_limit, show_cursor) = {
             let main = lock(&self.inner.main);
             let Some(limits) = main.limits else {
@@ -309,7 +319,7 @@ impl ScreenFeed {
             };
             (main.fps, limits, main.size_limit, main.show_cursor)
         };
-        self.prepare(display_id, fps, limits, size_limit, show_cursor, None)
+        self.prepare(target, fps, limits, size_limit, show_cursor, None)
     }
 
     /// Nothing to do: the backends follow size changes of their output themselves.
@@ -319,12 +329,15 @@ impl ScreenFeed {
 
     /// Moves the running stream to another display, optionally changing rate and cursor;
     /// keeps the previous stream when the new one cannot start.
-    pub fn switch_display(
+    pub fn switch_source(
         &self,
-        next_screen_id: u32,
+        next: Target,
         fps: Option<i64>,
         show_cursor: Option<bool>,
     ) -> Result<(), MediaError> {
+        let Target::Display(next_screen_id) = next else {
+            return Err(MediaError::WindowNotFound);
+        };
         let (old, cur_fps, cur_cursor) = {
             let main = lock(&self.inner.main);
             match &main.stream {

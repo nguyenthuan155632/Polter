@@ -15,7 +15,8 @@ function windowAnchor({ windowId, relX, relY, winW, winH }) {
 /**
  * Plans a drop. `zoneDestination` is the destination of the drop target zone the files were
  * released on (undefined outside the zones); `target` is the host's answer for the drop
- * point, if any; `drop` describes the drop itself: { point, displayId, inputMark, session }.
+ * point, if any; `drop` describes the drop itself: { point, displayId, sharedWindowId,
+ * inputMark, session }, where sharedWindowId names the shared window the point lies on.
  *
  * Resolves to { destination, options } for the upload queue. A zone always wins. Otherwise
  * a folder target with a path receives the files, the desktop target puts them on the
@@ -37,6 +38,7 @@ export function planDrop(zoneDestination, target, drop) {
           pasteInto: {
             point: drop.point,
             display: drop.displayId,
+            sharedWindowId: drop.sharedWindowId || '',
             app: target.label || 'App',
             shortcut: target.pasteShortcut || '',
             inputMark: drop.inputMark,
@@ -54,12 +56,13 @@ export function planDrop(zoneDestination, target, drop) {
  * body next to `files`. `request` is the pasteInto of planDrop; `session` and `inputMark`
  * describe the present. Nothing is asked for in another session, nor after stage input
  * unless the target window is anchored (the host then decides, told by `interacted`).
+ * On a shared window the point is relative to that window, which `windowId` names.
  */
 export function pasteRequestFields(request, session, inputMark) {
   if (!request) return {};
   const sameSession = Boolean(session && request.session) && session === request.session;
   const interacted = inputMark !== request.inputMark;
-  const { anchor, point, display } = request;
+  const { anchor, point, display, sharedWindowId } = request;
   if (!sameSession || (interacted && !anchor)) return {};
   return {
     paste: true,
@@ -67,5 +70,6 @@ export function pasteRequestFields(request, session, inputMark) {
     y: point.y,
     ...(display ? { display } : null),
     ...(anchor ? { ...anchor, interacted } : null),
+    ...(sharedWindowId ? { windowId: sharedWindowId } : null),
   };
 }
