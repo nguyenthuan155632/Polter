@@ -4,84 +4,121 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
 use polter_brand::{APP_NAME, CLI_NAME};
 use polter_json::{Object, Value};
-use polter_net::wake_on_lan::{self, WakeContext};
-use polter_net::{direct_network, peer_discovery, ts_access, DirectNetworkConfig};
+use polter_net::wol::{self, WakeContext};
+use polter_net::{desktops, direct, tailnet, LanAccess};
 
-const SUBCOMMANDS: [&str; 11] = [
-    "start", "stop", "url", "status", "update", "display", "direct", "wake", "help", "--help", "-h",
+/// Runs one command with the arguments after its name; returns the exit code.
+type Handler = fn(&mut Cli, &[String]) -> i32;
+
+/// Every command the binary answers to, with its handler.
+const COMMANDS: &[(&str, Handler)] = &[
+    ("start", Cli::start_host),
+    ("stop", Cli::stop_host),
+    ("url", Cli::show_url),
+    ("status", Cli::show_status),
+    ("update", Cli::self_update),
+    ("display", Cli::display_command),
+    ("direct", Cli::gate_command),
+    ("wake", Cli::wake_command),
+    #[cfg(target_os = "windows")]
+    ("autostart", Cli::autostart_command),
 ];
 
+/// Spellings that print the help text.
+const HELP_WORDS: [&str; 3] = ["help", "--help", "-h"];
+
+/// Usage and description of each help row; `{app}` stands for the product name.
+const HELP_ROWS: &[(&str, &str)] = &[
+    #[cfg(target_os = "macos")]
+    ("", "Open the {app} desktop window"),
+    #[cfg(target_os = "linux")]
+    ("", "Run the {app} host in the foreground"),
+    #[cfg(target_os = "windows")]
+    ("", "Run the {app} host in this console"),
+    (
+        "start [--headless]",
+        "Launch host in background and wait until ready",
+    ),
+    ("stop", "Stop the running {app} host"),
+    (
+        "status",
+        "Show host status, URL, displays, and online peers",
+    ),
+    ("url", "Print this device's HTTPS remote desktop URL"),
+    ("update", "Check for updates and install if available"),
+    (
+        "display add --width W --height H [--hidpi]",
+        "Create a virtual display",
+    ),
+    ("display remove", "Remove the virtual display"),
+    (
+        "direct on [--port N]",
+        "Enable Direct Network (LAN / VPN) listener",
+    ),
+    ("direct off", "Disable Direct Network listener"),
+    (
+        "direct rotate-token",
+        "Generate a new Direct Network access token",
+    ),
+    (
+        "wake <peer|mac>",
+        "Send Wake-on-LAN packet to an offline peer or MAC",
+    ),
+    #[cfg(target_os = "windows")]
+    (
+        "autostart on|off",
+        "Start the {app} host when you sign in, or not",
+    ),
+    ("--help", "Show this help message"),
+];
+
+/// Column at which help descriptions start.
+const HELP_COLUMN: usize = 37;
+
+const SHORT_WAIT: Duration = Duration::from_secs(5);
+const GATE_WAIT: Duration = Duration::from_secs(10);
+const UPDATE_WAIT: Duration = Duration::from_secs(15);
+
+fn handler_for(name: &str) -> Option<Handler> {
+    COMMANDS
+        .iter()
+        .find(|(command, _)| *command == name)
+        .map(|(_, handler)| *handler)
+}
+
 /// True when the arguments name a CLI command (not `--daemon`, `--headless` or `-psn_…`).
-pub fn should_handle(args: &[String]) -> bool {
-    let Some(first) = args.get(1) else {
-        return false;
-    };
-    if first == "--daemon" || first == "--headless" || first.starts_with("-psn_") {
-        return false;
-    }
-    SUBCOMMANDS.contains(&first.as_str())
+pub fn is_command(args: &[String]) -> bool {
+    args.get(1)
+        .is_some_and(|word| HELP_WORDS.contains(&word.as_str()) || handler_for(word).is_some())
 }
 
 /// The help text (without the trailing newline).
 pub fn help_text() -> String {
-    let open = format!("Open the {APP_NAME} desktop window");
-    let stop = format!("Stop the running {APP_NAME} host");
-    let rows: [(&str, &str); 13] = [
-        ("", &open),
-        (
-            "start [--headless]",
-            "Launch host in background and wait until ready",
-        ),
-        ("stop", &stop),
-        (
-            "status",
-            "Show host status, URL, displays, and online peers",
-        ),
-        ("url", "Print this device's HTTPS remote desktop URL"),
-        ("update", "Check for updates and install if available"),
-        ("display add --width W --height H [--hidpi]", ""),
-        ("display remove", "Remove the virtual display"),
-        (
-            "direct on [--port N]",
-            "Enable Direct Network (LAN / VPN) listener",
-        ),
-        ("direct off", "Disable Direct Network listener"),
-        (
-            "direct rotate-token",
-            "Generate a new Direct Network access token",
-        ),
-        (
-            "wake <peer|mac>",
-            "Send Wake-on-LAN packet to an offline peer or MAC",
-        ),
-        ("--help", "Show this help message"),
-    ];
-    // Descriptions start at column 37.
-    const COLUMN: usize = 37;
     let mut text = format!("{APP_NAME} - Remote desktop over Tailscale\n\nUsage:\n");
-    for (command, description) in rows {
-        let head = if command.is_empty() {
-            format!("  {CLI_NAME}")
+    for (usage, description) in HELP_ROWS {
+        let head = format!("  {CLI_NAME} {usage}");
+        let head = head.trim_end();
+        let width = head.chars().count();
+        text.push_str(head);
+        // A usage that reaches the description column pushes its description to the next line.
+        let gap = if width < HELP_COLUMN {
+            HELP_COLUMN - width
         } else {
-            format!("  {CLI_NAME} {command}")
-        };
-        text.push_str(&head);
-        if description.is_empty() {
             text.push('\n');
-            text.push_str(&" ".repeat(COLUMN));
-            text.push_str("Create a virtual display\n");
-            continue;
-        }
-        text.push_str(&" ".repeat(COLUMN.saturating_sub(head.chars().count()).max(1)));
-        text.push_str(description);
+            HELP_COLUMN
+        };
+        text.push_str(&" ".repeat(gap));
+        text.push_str(&description.replace("{app}", APP_NAME));
         text.push('\n');
     }
-    if let Some(url) = crate::troubleshoot::SKILL_URL {
+    if let Some(url) = crate::troubleshoot::GUIDE_URL {
         text.push_str(&format!("\nTroubleshooting & agent guide: {url}\n"));
     }
     text.pop();
@@ -99,23 +136,91 @@ pub enum LocalResult {
     TransportError(String),
 }
 
+/// Why a loopback call did not produce what the command wanted.
+enum CallFailure {
+    /// The host is not running.
+    Stopped,
+    /// The request never completed.
+    Transport(String),
+    /// The host answered with something else; carries its `error` text, if any.
+    Refused(Option<String>),
+}
+
+impl CallFailure {
+    /// The message to print: `stopped` when the host is not running, `fallback` when the host
+    /// refused without saying why.
+    fn text(self, stopped: &str, fallback: &str) -> String {
+        match self {
+            CallFailure::Stopped => stopped.to_string(),
+            CallFailure::Transport(message) => message,
+            CallFailure::Refused(reason) => reason.unwrap_or_else(|| fallback.to_string()),
+        }
+    }
+}
+
+impl LocalResult {
+    /// The body of a 200 response.
+    fn accepted(self) -> Result<Vec<u8>, CallFailure> {
+        match self {
+            LocalResult::Response(200, body) => Ok(body),
+            LocalResult::Response(_, body) => Err(CallFailure::Refused(error_field(&body))),
+            LocalResult::NotRunning => Err(CallFailure::Stopped),
+            LocalResult::TransportError(message) => Err(CallFailure::Transport(message)),
+        }
+    }
+
+    /// The JSON object of a 200 response.
+    fn object(self) -> Result<Object, CallFailure> {
+        let body = self.accepted()?;
+        polter_json::parse_object(&body).ok_or_else(|| CallFailure::Refused(error_field(&body)))
+    }
+}
+
 /// Performs a loopback API call: method, path, JSON body, timeout.
 pub type LocalApi = Box<dyn Fn(&str, &str, Option<&Object>, Duration) -> LocalResult>;
 /// Lines describing tailnet peers, or a discovery error.
-pub type PeerLines = Box<dyn Fn() -> (Vec<String>, Option<String>)>;
+pub type Roster = Box<dyn Fn() -> (Vec<String>, Option<String>)>;
 
 /// What a command needs; replaced in tests.
 pub struct Cli {
     /// Loopback API.
     pub api: LocalApi,
     /// Peer lines for `status`.
-    pub peer_lines: PeerLines,
+    pub roster: Roster,
     /// Settings file.
     pub settings_path: PathBuf,
     /// Standard output.
     pub out: Box<dyn Write>,
     /// Standard error.
     pub err: Box<dyn Write>,
+}
+
+/// A parsed HTTP/1.1 response head.
+struct ResponseHead {
+    status: u16,
+    fields: HashMap<String, String>,
+}
+
+impl ResponseHead {
+    fn parse(head: &str) -> Option<ResponseHead> {
+        let mut lines = head.split("\r\n");
+        let status = lines.next()?.split(' ').nth(1)?.parse().ok()?;
+        let fields = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+            .collect();
+        Some(ResponseHead { status, fields })
+    }
+
+    fn is_chunked(&self) -> bool {
+        self.fields
+            .get("transfer-encoding")
+            .is_some_and(|coding| coding.eq_ignore_ascii_case("chunked"))
+    }
+
+    fn declared_length(&self) -> Option<usize> {
+        self.fields.get("content-length")?.parse().ok()
+    }
 }
 
 /// Reads one HTTP/1.1 response from a `Connection: close` stream.
@@ -125,62 +230,73 @@ fn read_response(stream: &mut TcpStream) -> std::io::Result<(u16, Vec<u8>)> {
     let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err(std::io::ErrorKind::UnexpectedEof.into());
     };
-    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
-    let mut body = raw[split + 4..].to_vec();
-    let mut lines = head.split("\r\n");
-    let status = lines
-        .next()
-        .and_then(|l| l.split(' ').nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
+    let head = ResponseHead::parse(&String::from_utf8_lossy(&raw[..split]))
         .ok_or(std::io::ErrorKind::InvalidData)?;
-    let headers: HashMap<String, String> = lines
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
-        .collect();
-    if headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
-    {
-        body = dechunk(&body).ok_or(std::io::ErrorKind::InvalidData)?;
-    } else if let Some(len) = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-    {
-        body.truncate(len);
-    }
-    Ok((status, body))
+    let payload = &raw[split + 4..];
+    let body = if head.is_chunked() {
+        join_chunks(payload).ok_or(std::io::ErrorKind::InvalidData)?
+    } else {
+        let length = head.declared_length().unwrap_or(payload.len());
+        payload[..length.min(payload.len())].to_vec()
+    };
+    Ok((head.status, body))
 }
 
-fn dechunk(mut data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+/// Decodes a chunked body up to its terminating zero-size chunk.
+fn join_chunks(mut rest: &[u8]) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
     loop {
-        let line_end = data.windows(2).position(|w| w == b"\r\n")?;
-        let size_text = std::str::from_utf8(&data[..line_end]).ok()?;
+        let eol = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size_text = std::str::from_utf8(&rest[..eol]).ok()?;
         let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
-        data = &data[line_end + 2..];
+        rest = &rest[eol + 2..];
         if size == 0 {
-            return Some(out);
+            return Some(body);
         }
-        out.extend_from_slice(data.get(..size)?);
-        data = data.get(size + 2..)?;
+        body.extend_from_slice(rest.get(..size)?);
+        rest = rest.get(size + 2..)?;
     }
 }
 
 fn transport_text(e: &std::io::Error) -> String {
+    use std::io::ErrorKind::{
+        BrokenPipe, ConnectionAborted, ConnectionReset, TimedOut, UnexpectedEof, WouldBlock,
+    };
     match e.kind() {
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
-            "The request timed out.".to_string()
+        TimedOut | WouldBlock => "The request timed out.".to_string(),
+        ConnectionReset | ConnectionAborted | UnexpectedEof | BrokenPipe => {
+            "The network connection was lost.".to_string()
         }
-        std::io::ErrorKind::ConnectionReset
-        | std::io::ErrorKind::ConnectionAborted
-        | std::io::ErrorKind::UnexpectedEof
-        | std::io::ErrorKind::BrokenPipe => "The network connection was lost.".to_string(),
         _ => format!("Could not reach local {APP_NAME} host."),
     }
 }
 
+/// The bytes of one request to `authority`, with its JSON body if any.
+fn request_bytes(authority: &str, method: &str, path: &str, body: Option<&Object>) -> Vec<u8> {
+    let reads_only = matches!(method, "GET" | "HEAD");
+    let payload = body.and_then(|b| polter_json::to_vec(&Value::Object(b.clone())).ok());
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: */*\r\nConnection: close\r\n"
+    );
+    if !reads_only {
+        head.push_str(&format!("Origin: http://{authority}\r\n"));
+    }
+    match &payload {
+        Some(json) => head.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            json.len()
+        )),
+        None if !reads_only => head.push_str("Content-Length: 0\r\n"),
+        None => {}
+    }
+    head.push_str("\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend(payload.unwrap_or_default());
+    bytes
+}
+
 /// Calls the host's loopback API at `127.0.0.1:<port>`.
-pub fn local_request(
+pub fn loopback_call(
     port: u16,
     method: &str,
     path: &str,
@@ -189,7 +305,7 @@ pub fn local_request(
 ) -> LocalResult {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
-        Ok(s) => s,
+        Ok(stream) => stream,
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
             return LocalResult::NotRunning
         }
@@ -197,215 +313,369 @@ pub fn local_request(
     };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let authority = format!("127.0.0.1:{port}");
-    let mut request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: */*\r\nConnection: close\r\n"
-    );
-    if method != "GET" && method != "HEAD" {
-        request.push_str(&format!("Origin: http://{authority}\r\n"));
-    }
-    let payload = body.and_then(|b| polter_json::to_vec(&Value::Object(b.clone())).ok());
-    match &payload {
-        Some(p) => {
-            request.push_str("Content-Type: application/json\r\n");
-            request.push_str(&format!("Content-Length: {}\r\n", p.len()));
-        }
-        None if method != "GET" && method != "HEAD" => {
-            request.push_str("Content-Length: 0\r\n");
-        }
-        None => {}
-    }
-    request.push_str("\r\n");
-    let mut bytes = request.into_bytes();
-    if let Some(p) = payload {
-        bytes.extend_from_slice(&p);
-    }
-    if let Err(e) = stream.write_all(&bytes) {
-        return LocalResult::TransportError(transport_text(&e));
-    }
-    match read_response(&mut stream) {
+    let request = request_bytes(&format!("127.0.0.1:{port}"), method, path, body);
+    let exchange = stream
+        .write_all(&request)
+        .and_then(|()| read_response(&mut stream));
+    match exchange {
         Ok((status, body)) => LocalResult::Response(status, body),
         Err(e) => LocalResult::TransportError(transport_text(&e)),
     }
 }
 
-/// Peer lines from Tailscale and peer discovery.
-pub fn discover_peer_lines(settings_path: &std::path::Path) -> (Vec<String>, Option<String>) {
-    let nodes = match ts_access::peers() {
-        Ok(n) => n,
-        Err(e) => return (Vec::new(), Some(e.message().to_string())),
-    };
-    let peers = match peer_discovery::discover(&HashMap::new(), None, settings_path, None) {
-        Ok(p) => p,
-        Err(e) => return (Vec::new(), Some(e.message().to_string())),
-    };
-    let by_id: HashMap<&str, &polter_net::Node> =
-        nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let lines = peers
-        .iter()
-        .map(|peer| {
-            let node = by_id.get(peer.id.as_str());
-            let url = node.and_then(|n| n.url()).unwrap_or_default();
-            let mut meta: Vec<String> = Vec::new();
-            if let Some(os) = node.map(|n| n.os.as_str()).filter(|o| !o.is_empty()) {
-                meta.push(os.to_string());
-            }
-            meta.push(if peer.available { "online" } else { "offline" }.to_string());
-            if peer.available {
-                let path = peer.network_path.clone().unwrap_or_default();
-                let ms = peer
-                    .latency_ms
-                    .map(|m| format!("{m}ms"))
-                    .unwrap_or_default();
-                let route = [path, ms]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if !route.is_empty() {
-                    meta.push(route);
-                }
-            }
-            let summary = format!("{} ({})", peer.name, meta.join(", "));
-            if url.is_empty() {
-                summary
-            } else {
-                format!("{summary}: {url}")
-            }
-        })
+/// The roster line of one discovered peer, with its tailnet node when known.
+fn roster_line(peer: &polter_net::PeerHost, node: Option<&polter_net::Node>) -> String {
+    let mut traits: Vec<String> = Vec::new();
+    if let Some(os) = node.map(|n| n.os.as_str()).filter(|os| !os.is_empty()) {
+        traits.push(os.to_string());
+    }
+    if peer.available {
+        traits.push("online".to_string());
+        let route: Vec<String> = [
+            peer.route.clone(),
+            peer.probe_ms.map(|ms| format!("{ms}ms")),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
         .collect();
-    (lines, None)
-}
-
-fn trimmed(dict: &Object, key: &str) -> Option<String> {
-    let raw = dict.str(key)?.trim();
-    (!raw.is_empty()).then(|| raw.to_string())
-}
-
-/// An integer field, or a number rounded half away from zero; 0 otherwise.
-fn int_val(dict: &Object, key: &str) -> i64 {
-    match dict.get(key) {
-        Some(Value::Number(n)) => n
-            .as_i64_exact()
-            .unwrap_or_else(|| n.as_f64().round() as i64),
-        _ => 0,
+        if !route.is_empty() {
+            traits.push(route.join(" "));
+        }
+    } else {
+        traits.push("offline".to_string());
+    }
+    let summary = format!("{} ({})", peer.name, traits.join(", "));
+    match node.and_then(|n| n.url()).filter(|url| !url.is_empty()) {
+        Some(url) => format!("{summary}: {url}"),
+        None => summary,
     }
 }
 
-/// `as? Int`: integral numbers only.
-fn exact_int(dict: &Object, key: &str) -> Option<i64> {
-    match dict.get(key) {
-        Some(Value::Number(n)) => n.as_i64_exact(),
-        _ => None,
+/// Peer lines from Tailscale and peer discovery.
+pub fn tailnet_roster(settings_path: &Path) -> (Vec<String>, Option<String>) {
+    let found = tailnet::peers().and_then(|nodes| {
+        desktops::discover(&HashMap::new(), None, settings_path, None).map(|peers| (nodes, peers))
+    });
+    match found {
+        Ok((nodes, peers)) => {
+            let node_index: HashMap<&str, &polter_net::Node> =
+                nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+            let lines = peers
+                .iter()
+                .map(|peer| roster_line(peer, node_index.get(peer.id.as_str()).copied()))
+                .collect();
+            (lines, None)
+        }
+        Err(e) => (Vec::new(), Some(e.message().to_string())),
+    }
+}
+
+/// Typed reads of the loosely typed objects the host reports.
+trait Fields {
+    /// A string field, trimmed; `None` when missing or blank.
+    fn text(&self, key: &str) -> Option<String>;
+    /// A numeric field rounded half away from zero; 0 when missing.
+    fn rounded(&self, key: &str) -> i64;
+    /// A numeric field that holds an integer.
+    fn whole(&self, key: &str) -> Option<i64>;
+    /// True when the field is the boolean `true`.
+    fn flag(&self, key: &str) -> bool;
+    /// The objects of an array field.
+    fn rows(&self, key: &str) -> Vec<Object>;
+}
+
+impl Fields for Object {
+    fn text(&self, key: &str) -> Option<String> {
+        let trimmed = self.str(key)?.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    fn rounded(&self, key: &str) -> i64 {
+        match self.get(key) {
+            Some(Value::Number(n)) => n
+                .as_i64_exact()
+                .unwrap_or_else(|| n.as_f64().round() as i64),
+            _ => 0,
+        }
+    }
+
+    fn whole(&self, key: &str) -> Option<i64> {
+        match self.get(key) {
+            Some(Value::Number(n)) => n.as_i64_exact(),
+            _ => None,
+        }
+    }
+
+    fn flag(&self, key: &str) -> bool {
+        self.bool(key) == Some(true)
+    }
+
+    fn rows(&self, key: &str) -> Vec<Object> {
+        self.get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_object().cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// `name (a, b, c)`, or just `name` when there is nothing to add.
+fn with_details(name: String, details: &[String]) -> String {
+    if details.is_empty() {
+        name
+    } else {
+        format!("{name} ({})", details.join(", "))
     }
 }
 
 /// One line of the `Displays:` section.
-pub fn format_display_line(display: &Object) -> String {
-    let name = trimmed(display, "name")
-        .or_else(|| trimmed(display, "id"))
+pub fn display_summary(display: &Object) -> String {
+    let name = display
+        .text("name")
+        .or_else(|| display.text("id"))
         .unwrap_or_else(|| "Display".to_string());
-    let (width, height) = (int_val(display, "width"), int_val(display, "height"));
-    let (pw, ph) = (
-        int_val(display, "pixelWidth"),
-        int_val(display, "pixelHeight"),
+    let points = (display.rounded("width"), display.rounded("height"));
+    let pixels = (
+        display.rounded("pixelWidth"),
+        display.rounded("pixelHeight"),
     );
-    let hz = int_val(display, "refreshRate");
-    let mut meta: Vec<String> = Vec::new();
-    if width > 0 && height > 0 {
-        meta.push(format!("{width}x{height}"));
+    let hz = display.rounded("refreshRate");
+    let mut details: Vec<String> = Vec::new();
+    if points.0 > 0 && points.1 > 0 {
+        details.push(format!("{}x{}", points.0, points.1));
     }
-    if pw > 0 && ph > 0 && (pw != width || ph != height) {
-        meta.push(format!("{pw}x{ph} px"));
+    if pixels.0 > 0 && pixels.1 > 0 && pixels != points {
+        details.push(format!("{}x{} px", pixels.0, pixels.1));
     }
     if hz > 0 {
-        meta.push(format!("{hz}Hz"));
+        details.push(format!("{hz}Hz"));
     }
-    if display.bool("primary") == Some(true) {
-        meta.push("primary".into());
+    for (key, tag) in [
+        ("primary", "primary"),
+        ("isVirtual", "virtual"),
+        ("hdr", "HDR"),
+    ] {
+        if display.flag(key) {
+            details.push(tag.to_string());
+        }
     }
-    if display.bool("isVirtual") == Some(true) {
-        meta.push("virtual".into());
-    }
-    if display.bool("hdr") == Some(true) {
-        meta.push("HDR".into());
-    }
-    if let Some(gpu) = trimmed(display, "gpu") {
-        meta.push(gpu);
-    }
-    if meta.is_empty() {
-        name
-    } else {
-        format!("{name} ({})", meta.join(", "))
-    }
+    details.extend(display.text("gpu"));
+    with_details(name, &details)
 }
 
 /// One line of the `Sessions:` section.
-pub fn format_session_line(session: &Object) -> String {
-    let (width, height) = (int_val(session, "width"), int_val(session, "height"));
-    let fps = int_val(session, "fps");
-    let is_direct = session.bool("direct") == Some(true);
-    let mut meta: Vec<String> = Vec::new();
+pub fn session_summary(session: &Object) -> String {
+    let (width, height) = (session.rounded("width"), session.rounded("height"));
+    let fps = session.rounded("fps");
+    let mut details: Vec<String> = Vec::new();
     if width > 0 && height > 0 {
-        meta.push(format!("{width}x{height}"));
+        details.push(format!("{width}x{height}"));
     }
     if fps > 0 {
-        meta.push(format!("{fps}fps"));
+        details.push(format!("{fps}fps"));
     }
-    if let Some(enc) = trimmed(session, "encoder").or_else(|| trimmed(session, "codec")) {
-        meta.push(enc);
+    details.extend(session.text("encoder").or_else(|| session.text("codec")));
+    match session.text("networkPath") {
+        Some(route) => details.push(route),
+        None if session.flag("direct") => details.push("direct".to_string()),
+        None => {}
     }
-    if let Some(path) = trimmed(session, "networkPath") {
-        meta.push(path);
-    } else if is_direct {
-        meta.push("direct".into());
-    }
-    if let Some(state) = trimmed(session, "connectionState") {
-        meta.push(state);
-    }
-    if let Some(ice) = trimmed(session, "iceState").filter(|i| i != "connected") {
-        meta.push(format!("ice={ice}"));
+    details.extend(session.text("connectionState"));
+    if let Some(ice) = session.text("iceState").filter(|ice| ice != "connected") {
+        details.push(format!("ice={ice}"));
     }
     if matches!(
         session.get("framesEncoded"),
-        Some(Value::Number(_)) | Some(Value::Bool(_))
+        Some(Value::Number(_) | Value::Bool(_))
     ) {
-        meta.push(format!("frames={}", int_val(session, "framesEncoded")));
+        details.push(format!("frames={}", session.rounded("framesEncoded")));
     }
-    if !meta.is_empty() {
-        return meta.join(", ");
+    if details.is_empty() {
+        session.text("id").unwrap_or_else(|| "active".to_string())
+    } else {
+        details.join(", ")
     }
-    trimmed(session, "id").unwrap_or_else(|| "active".to_string())
 }
 
-fn objects(value: Option<&Value>) -> Vec<Object> {
-    value
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|v| v.as_object().cloned()).collect())
-        .unwrap_or_default()
+fn error_field(body: &[u8]) -> Option<String> {
+    polter_json::parse_object(body).and_then(|o| o.str("error").map(str::to_string))
 }
 
-fn extract_error(data: &[u8]) -> Option<String> {
-    polter_json::parse_object(data).and_then(|o| o.str("error").map(str::to_string))
+/// What `/api/status` says about the gate (the Direct Network listener).
+struct GateStatus {
+    enabled: bool,
+    port: i64,
+    links: Vec<String>,
+    /// Up, with at least one link and no error.
+    usable: bool,
+    problem: Option<String>,
+}
+
+impl GateStatus {
+    fn read(status: &Object) -> GateStatus {
+        let gate = status.object("direct");
+        let enabled = gate.is_some_and(|g| g.flag("enabled"));
+        let links = gate
+            .and_then(|g| g.string_array("urls"))
+            .unwrap_or_default();
+        let error = gate.and_then(|g| g.get("error"));
+        GateStatus {
+            enabled,
+            port: gate
+                .and_then(|g| g.whole("port"))
+                .unwrap_or(i64::from(LanAccess::STANDARD_PORT)),
+            usable: enabled
+                && gate.is_some_and(|g| g.flag("listening"))
+                && !links.is_empty()
+                && error.is_none(),
+            problem: error.and_then(Value::as_str).map(str::to_string),
+            links,
+        }
+    }
+}
+
+/// What the user still has to do before the host can be reached, most pressing first.
+fn pending_actions(status: &Object, gate: &GateStatus, has_displays: bool) -> Vec<String> {
+    let mut actions: Vec<String> = Vec::new();
+    if !status.flag("screenRecording") {
+        actions.push(format!("Enable Screen Recording for {APP_NAME} in System Settings -> Privacy & Security -> Screen Recording."));
+    }
+    if !status.flag("accessibility") {
+        actions.push(format!("Enable Accessibility for {APP_NAME} in System Settings -> Privacy & Security -> Accessibility."));
+    }
+    let tailnet_problem = status.str("networkError");
+    let tailnet_usable =
+        status.str("url").is_some_and(|url| !url.is_empty()) && tailnet_problem.is_none();
+    if !tailnet_usable && !gate.usable {
+        actions.push(
+            gate.problem
+                .clone()
+                .or_else(|| tailnet_problem.map(str::to_string))
+                .unwrap_or_else(|| format!("Connect Tailscale and enable HTTPS on your tailnet, or enable Direct Network (`{CLI_NAME} direct on`).")),
+        );
+    }
+    if !has_displays {
+        actions.push(format!("No display detected. Run `{CLI_NAME} display add --width 1920 --height 1080 --hidpi` to create a virtual display."));
+    }
+    actions
+}
+
+/// The advice printed when a session runs through a DERP relay.
+fn relay_hint(sessions: &[Object]) -> Option<String> {
+    let mut regions: Vec<&str> = sessions
+        .iter()
+        .filter_map(|session| session.str("networkPath")?.strip_prefix("relay:"))
+        .map(str::trim)
+        .collect();
+    if regions.is_empty() {
+        return None;
+    }
+    regions.sort_unstable();
+    regions.dedup();
+    regions.retain(|region| !region.is_empty());
+    let derp = if regions.is_empty() {
+        "DERP".to_string()
+    } else {
+        format!("DERP ({})", regions.join(", "))
+    };
+    Some(format!("Active session is relayed via {derp}. Run `tailscale netcheck` and check proxy bypass (Tailscale app, 100.64.0.0/10, fd7a:115c:a1e0::/48), IPv6, or router UPnP/NAT-PMP."))
+}
+
+/// The `Version:` line, when the host reports its version.
+fn version_line(status: &Object) -> Option<String> {
+    let update = status.object("update")?;
+    let current = update
+        .str("current")
+        .or_else(|| update.str("currentVersion"))
+        .filter(|version| !version.is_empty())?;
+    Some(
+        match update
+            .str("available")
+            .filter(|newer| !newer.is_empty() && *newer != current)
+        {
+            Some(newer) => {
+                format!("Version:  {current} ({newer} available; run `{CLI_NAME} update`)")
+            }
+            None => format!("Version:  {current}"),
+        },
+    )
+}
+
+/// Arguments of `wake`.
+struct WakeRequest {
+    target: Option<String>,
+    broadcast: Option<String>,
+}
+
+/// How parsing the `wake` arguments ended early.
+enum WakeStop {
+    /// `--help` was given.
+    Usage,
+    /// An argument was wrong; carries the message.
+    Invalid(String),
+}
+
+impl WakeRequest {
+    fn parse(args: &[String]) -> Result<WakeRequest, WakeStop> {
+        let mut request = WakeRequest {
+            target: None,
+            broadcast: None,
+        };
+        let mut words = args.iter();
+        while let Some(word) = words.next() {
+            match word.as_str() {
+                "--broadcast" => match words.next() {
+                    Some(address) => request.broadcast = Some(address.clone()),
+                    None => {
+                        return Err(WakeStop::Invalid(
+                            "--broadcast needs an IPv4 address.".to_string(),
+                        ))
+                    }
+                },
+                "--help" | "-h" => return Err(WakeStop::Usage),
+                flag if flag.starts_with('-') => {
+                    return Err(WakeStop::Invalid(format!("Unknown flag: {flag}")))
+                }
+                name if request.target.is_none() => request.target = Some(name.to_string()),
+                extra => return Err(WakeStop::Invalid(format!("Unexpected argument: {extra}"))),
+            }
+        }
+        Ok(request)
+    }
+}
+
+/// Runs `open <flags> <app bundle> <app_args>` and waits for `open` to exit.
+#[cfg(target_os = "macos")]
+fn open_bundle(flags: &[&str], app_args: &[&str]) -> std::io::Result<ExitStatus> {
+    Command::new("/usr/bin/open")
+        .args(flags)
+        .arg(crate::system::resolve_app_bundle_path())
+        .args(app_args)
+        .status()
 }
 
 impl Cli {
     /// The live CLI: the host on its loopback port, the real settings file, stdout and stderr.
     pub fn live() -> Cli {
         let settings_path = polter_net::settings::default_path();
-        let peers_path = settings_path.clone();
+        let roster_settings = settings_path.clone();
         Cli {
             api: Box::new(|method, path, body, timeout| {
-                local_request(ts_access::LOCAL_PORT, method, path, body, timeout)
+                loopback_call(tailnet::LOOPBACK_PORT, method, path, body, timeout)
             }),
-            peer_lines: Box::new(move || discover_peer_lines(&peers_path)),
+            roster: Box::new(move || tailnet_roster(&roster_settings)),
             settings_path,
             out: Box::new(std::io::stdout()),
             err: Box::new(std::io::stderr()),
         }
     }
 
-    fn out(&mut self, line: &str) {
+    fn say(&mut self, line: &str) {
         let _ = writeln!(self.out, "{line}");
     }
 
@@ -414,19 +684,34 @@ impl Cli {
         1
     }
 
-    fn section(&mut self, header: &str, items: &[String], to_err: bool) {
-        let stream: &mut dyn Write = if to_err {
-            &mut *self.err
-        } else {
-            &mut *self.out
-        };
+    /// Prints a header line followed by a bulleted list.
+    fn list(stream: &mut dyn Write, header: &str, items: &[String]) {
         let _ = writeln!(stream, "{header}");
         for item in items {
             let _ = writeln!(stream, "  - {item}");
         }
     }
 
-    fn request(
+    /// Prints the `Peers:` section to stdout, or to stderr when `to_err` is set.
+    fn print_roster(&mut self, to_err: bool) {
+        let (lines, problem) = (self.roster)();
+        let stream: &mut dyn Write = if to_err {
+            &mut *self.err
+        } else {
+            &mut *self.out
+        };
+        match problem.filter(|p| !p.is_empty()) {
+            Some(problem) => {
+                let _ = writeln!(stream, "Peers:    unavailable ({problem})");
+            }
+            None if lines.is_empty() => {
+                let _ = writeln!(stream, "Peers:    (none)");
+            }
+            None => Self::list(stream, "Peers:", &lines),
+        }
+    }
+
+    fn call(
         &self,
         method: &str,
         path: &str,
@@ -436,35 +721,24 @@ impl Cli {
         (self.api)(method, path, body, timeout)
     }
 
-    fn fetch_status(&self) -> Option<Object> {
-        match self.request("GET", "/api/status", None, Duration::from_secs(5)) {
-            LocalResult::Response(200, data) => polter_json::parse_object(&data),
-            _ => None,
-        }
+    fn host_status(&self) -> Option<Object> {
+        self.call("GET", "/api/status", None, SHORT_WAIT)
+            .object()
+            .ok()
     }
 
     /// Runs `args[1]` with the rest as its arguments; returns the exit code.
     pub fn run(&mut self, args: &[String]) -> i32 {
-        let cmd = args.get(1).map(String::as_str).unwrap_or("");
-        let rest: Vec<String> = args.iter().skip(2).cloned().collect();
-        let code = match cmd {
-            "help" | "--help" | "-h" => {
-                let text = help_text();
-                self.out(&text);
-                0
-            }
-            "start" => self.run_start(),
-            "stop" => self.run_stop(),
-            "url" => self.run_url(),
-            "status" => self.run_status(),
-            "update" => self.run_update(),
-            "display" => self.run_display(&rest),
-            "direct" => self.run_direct(&rest),
-            "wake" => self.run_wake(&rest),
-            _ => {
-                let text = help_text();
-                self.out(&text);
-                2
+        let name = args.get(1).map(String::as_str).unwrap_or("");
+        let code = match handler_for(name) {
+            Some(handler) => handler(self, args.get(2..).unwrap_or(&[])),
+            None => {
+                self.say(&help_text());
+                if HELP_WORDS.contains(&name) {
+                    0
+                } else {
+                    2
+                }
             }
         };
         let _ = self.out.flush();
@@ -472,415 +746,376 @@ impl Cli {
         code
     }
 
-    fn not_running_message() -> String {
+    fn stopped_message() -> String {
         format!("{APP_NAME} is not running. Run `{CLI_NAME} start` first.")
     }
 
-    fn run_start(&mut self) -> i32 {
-        if let Some(status) = self.fetch_status() {
-            if status.str("url").is_some() {
-                return self.emit_status(&status, false);
-            }
+    fn start_host(&mut self, _args: &[String]) -> i32 {
+        if let Some(status) = self.host_status().filter(|s| s.str("url").is_some()) {
+            return self.print_report(&status, false);
         }
-        let app = crate::system::resolve_app_bundle_path();
-        // Start headless so agents and scripts never steal window focus.
-        let launched = std::process::Command::new("/usr/bin/open")
-            .arg("-g")
-            .arg("-a")
-            .arg(&app)
-            .args(["--args", "--headless"])
-            .status();
-        if let Err(e) = launched {
+        // Start headless and in the background so agents and scripts never steal window focus.
+        #[cfg(target_os = "macos")]
+        if let Err(e) = open_bundle(&["-g", "-a"], &["--args", "--headless"]) {
             return self.fail(&format!(
                 "Could not launch {APP_NAME}: {}",
                 crate::main_thread::io_text(&e)
             ));
         }
-        let mut last: Option<Object> = None;
+        #[cfg(not(target_os = "macos"))]
+        match crate::linux::launch_in_background() {
+            Ok(how) => self.say(&how),
+            Err(e) => return self.fail(&format!("Could not launch {APP_NAME}: {e}")),
+        }
+        let mut latest: Option<Object> = None;
         for _ in 0..60 {
-            if let Some(status) = self.fetch_status() {
-                let ready = status.str("url").is_some_and(|u| !u.is_empty())
-                    || status.str("networkError").is_some_and(|e| !e.is_empty());
-                if ready {
-                    return self.emit_status(&status, false);
+            if let Some(status) = self.host_status() {
+                let settled = ["url", "networkError"]
+                    .iter()
+                    .any(|key| status.str(key).is_some_and(|text| !text.is_empty()));
+                if settled {
+                    return self.print_report(&status, false);
                 }
-                last = Some(status);
+                latest = Some(status);
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        if let Some(status) = last {
-            return self.emit_status(&status, false);
+        match latest {
+            Some(status) => self.print_report(&status, false),
+            None => self.fail(&format!(
+                "Timed out waiting for {APP_NAME} host on 127.0.0.1:{}.",
+                tailnet::LOOPBACK_PORT
+            )),
         }
-        self.fail(&format!(
-            "Timed out waiting for {APP_NAME} host on 127.0.0.1:{}.",
-            ts_access::LOCAL_PORT
-        ))
     }
 
-    fn run_stop(&mut self) -> i32 {
-        let mut stopped = 0;
-        for app in crate::system::other_running_copies() {
-            if app.terminate() {
-                stopped += 1;
-            }
-        }
+    fn stop_host(&mut self, _args: &[String]) -> i32 {
+        #[cfg(target_os = "macos")]
+        let stopped = crate::system::other_running_copies()
+            .iter()
+            .filter(|copy| copy.terminate())
+            .count();
+        #[cfg(not(target_os = "macos"))]
+        let stopped = match crate::linux::stop_running() {
+            Ok(count) => count,
+            Err(e) => return self.fail(&e),
+        };
         if stopped > 0 {
-            self.out(&format!("Stopped {APP_NAME}."));
+            self.say(&format!("Stopped {APP_NAME}."));
         } else {
-            self.out(&format!("{APP_NAME} is not running."));
+            self.say(&format!("{APP_NAME} is not running."));
         }
         0
     }
 
-    fn run_url(&mut self) -> i32 {
-        let Some(status) = self.fetch_status() else {
-            return self.fail(&Self::not_running_message());
+    fn show_url(&mut self, _args: &[String]) -> i32 {
+        let Some(status) = self.host_status() else {
+            return self.fail(&Self::stopped_message());
         };
-        match status.str("url").filter(|u| !u.is_empty()) {
+        match status.str("url").filter(|url| !url.is_empty()) {
             Some(url) => {
-                let url = url.to_string();
-                self.out(&url);
+                self.say(url);
                 0
             }
-            None => {
-                let reason = status
+            None => self.fail(
+                status
                     .str("networkError")
-                    .unwrap_or("Tailscale HTTPS URL is not ready yet.")
-                    .to_string();
-                self.fail(&reason)
-            }
+                    .unwrap_or("The Tailscale HTTPS address is not ready yet."),
+            ),
         }
     }
 
-    fn run_status(&mut self) -> i32 {
-        let Some(status) = self.fetch_status() else {
-            let _ = writeln!(self.err, "Status:   Not running");
-            let (lines, error) = (self.peer_lines)();
-            match error.filter(|e| !e.is_empty()) {
-                Some(error) => {
-                    let _ = writeln!(self.err, "Peers:    unavailable ({error})");
-                }
-                None if lines.is_empty() => {
-                    let _ = writeln!(self.err, "Peers:    none");
-                }
-                None => self.section("Peers:", &lines, true),
-            }
-            let _ = write!(
-                self.err,
-                "\nAction required:\n  - {APP_NAME} is not running. Run `{CLI_NAME} start`.\n"
-            );
-            return 1;
-        };
-        self.emit_status(&status, true)
+    fn show_status(&mut self, _args: &[String]) -> i32 {
+        if let Some(status) = self.host_status() {
+            return self.print_report(&status, true);
+        }
+        let _ = writeln!(self.err, "Status:   Not running");
+        self.print_roster(true);
+        let _ = write!(
+            self.err,
+            "\nNeeds attention:\n  - {APP_NAME} is not running. Run `{CLI_NAME} start`.\n"
+        );
+        1
     }
 
-    fn run_update(&mut self) -> i32 {
-        let result = self.request("POST", "/api/update/check", None, Duration::from_secs(15));
-        let data = match result {
-            LocalResult::NotRunning => return self.fail(&Self::not_running_message()),
-            LocalResult::TransportError(m) => return self.fail(&m),
-            LocalResult::Response(code, data) => {
-                let obj = if code == 200 {
-                    polter_json::parse_object(&data)
+    /// `autostart on|off`: the host starts when this user signs in (the user's `Run` key, no
+    /// administrator rights), or not.
+    #[cfg(target_os = "windows")]
+    fn autostart_command(&mut self, args: &[String]) -> i32 {
+        let enable = match args.first().map(String::as_str) {
+            Some("on") => true,
+            Some("off") => false,
+            _ => {
+                let state = if crate::system::starts_at_login() {
+                    "on"
                 } else {
-                    None
+                    "off"
                 };
-                match obj {
-                    Some(obj) => obj,
-                    None => {
-                        let message = extract_error(&data)
-                            .unwrap_or_else(|| "Could not check for updates.".to_string());
-                        return self.fail(&message);
-                    }
-                }
+                self.say(&format!(
+                    "Start at sign-in is {state}. Usage: {CLI_NAME} autostart on|off"
+                ));
+                return 2;
             }
         };
-        if data.bool("ok") == Some(false) {
-            let message = data
-                .str("error")
-                .map(|e| e.trim().to_string())
-                .filter(|e| !e.is_empty())
-                .unwrap_or_else(|| "Could not check for updates.".to_string());
-            return self.fail(&message);
+        match polter_win_system::run::set_starts_at_logon(enable) {
+            Ok(()) if enable => {
+                self.say(&format!("{APP_NAME} now starts when you sign in."));
+                0
+            }
+            Ok(()) => {
+                self.say(&format!("{APP_NAME} no longer starts when you sign in."));
+                0
+            }
+            Err(e) => self.fail(&format!("Could not change start at sign-in: {e}")),
         }
-        let update = data.object("update").cloned().unwrap_or_default();
-        let current = update.str("current").unwrap_or("").to_string();
-        let available = update.str("available").unwrap_or("").to_string();
-        let state = update.str("state").unwrap_or("idle");
-        if available.is_empty() || available == current || state == "idle" {
+    }
+
+    fn self_update(&mut self, _args: &[String]) -> i32 {
+        const CHECK_FAILED: &str = "Checking for updates failed.";
+        let stopped = Self::stopped_message();
+        let checked = match self
+            .call("POST", "/api/update/check", None, UPDATE_WAIT)
+            .object()
+        {
+            Ok(checked) => checked,
+            Err(failure) => return self.fail(&failure.text(&stopped, CHECK_FAILED)),
+        };
+        if checked.bool("ok") == Some(false) {
+            let reason = checked
+                .text("error")
+                .unwrap_or_else(|| CHECK_FAILED.to_string());
+            return self.fail(&reason);
+        }
+        let update = checked.object("update").cloned().unwrap_or_default();
+        let current = update.str("current").unwrap_or("");
+        let newer = update.str("available").unwrap_or("");
+        let idle = update.str("state").unwrap_or("idle") == "idle";
+        if newer.is_empty() || newer == current || idle {
             if current.is_empty() {
-                self.out("Up to date.");
+                self.say("Up to date.");
             } else {
-                self.out(&format!("Up to date ({current})."));
+                self.say(&format!("Up to date ({current})."));
             }
             return 0;
         }
-        match self.request("POST", "/api/update/install", None, Duration::from_secs(15)) {
-            LocalResult::NotRunning => self.fail(&Self::not_running_message()),
-            LocalResult::TransportError(m) => self.fail(&m),
-            LocalResult::Response(200, _) => {
-                self.out(&format!("Updating {current} -> {available}..."));
+        match self
+            .call("POST", "/api/update/install", None, UPDATE_WAIT)
+            .accepted()
+        {
+            Ok(_) => {
+                self.say(&format!("Updating {current} -> {newer}..."));
                 0
             }
-            LocalResult::Response(_, data) => {
-                let message =
-                    extract_error(&data).unwrap_or_else(|| "Could not start update.".to_string());
-                self.fail(&message)
-            }
+            Err(failure) => self.fail(&failure.text(&stopped, "The update did not start.")),
         }
     }
 
-    fn run_display(&mut self, args: &[String]) -> i32 {
-        let Some(action) = args.first() else {
-            return self.fail(&format!(
+    fn display_command(&mut self, args: &[String]) -> i32 {
+        match args.first().map(String::as_str) {
+            Some("add") => self.add_display(args),
+            Some("remove") => self.remove_display(),
+            Some(other) => self.fail(&format!("Unknown display subcommand: {other}")),
+            None => self.fail(&format!(
                 "Usage: {CLI_NAME} display add --width W --height H [--hidpi] | remove"
-            ));
-        };
-        match action.as_str() {
-            "add" => {
-                let width = int_flag("--width", args).unwrap_or(1920);
-                let height = int_flag("--height", args).unwrap_or(1080);
-                let hi_dpi = args.iter().any(|a| a == "--hidpi");
-                let body = polter_json::object! {
-                    "width" => width,
-                    "height" => height,
-                    "hiDPI" => hi_dpi,
-                };
-                let result =
-                    self.request("POST", "/api/displays", Some(&body), Duration::from_secs(5));
-                let obj = match &result {
-                    LocalResult::Response(200, data) => polter_json::parse_object(data),
-                    _ => None,
-                };
-                let Some(obj) = obj else {
-                    if let LocalResult::TransportError(m) = &result {
-                        return self.fail(m);
-                    }
-                    if let LocalResult::Response(_, data) = &result {
-                        if let Some(err) = extract_error(data) {
-                            return self.fail(&err);
-                        }
-                    }
-                    return self.fail("Could not create virtual display.");
-                };
-                let w = exact_int(&obj, "width").unwrap_or(width);
-                let h = exact_int(&obj, "height").unwrap_or(height);
-                let pw = exact_int(&obj, "pixelWidth").unwrap_or(w);
-                let ph = exact_int(&obj, "pixelHeight").unwrap_or(h);
-                self.out(&format!("Display:  {w}x{h} ({pw}x{ph} px)"));
-                0
-            }
-            "remove" => {
-                let id = self.fetch_status().and_then(|status| {
-                    objects(status.get("displays"))
-                        .into_iter()
-                        .find(|d| d.bool("isVirtual") == Some(true))
-                        .and_then(|d| d.str("id").map(str::to_string))
-                });
-                let Some(id) = id else {
-                    return self.fail("No virtual display is active.");
-                };
-                let result = self.request(
-                    "DELETE",
-                    &format!("/api/displays/{id}"),
-                    None,
-                    Duration::from_secs(5),
-                );
-                match result {
-                    LocalResult::Response(200, _) => {
-                        self.out("Display:  removed");
-                        0
-                    }
-                    LocalResult::TransportError(m) => self.fail(&m),
-                    LocalResult::Response(_, data) => {
-                        let message = extract_error(&data)
-                            .unwrap_or_else(|| "Could not remove virtual display.".to_string());
-                        self.fail(&message)
-                    }
-                    LocalResult::NotRunning => self.fail("Could not remove virtual display."),
-                }
-            }
-            other => {
-                let message = format!("Unknown display subcommand: {other}");
-                self.fail(&message)
-            }
+            )),
         }
     }
 
-    fn run_direct(&mut self, args: &[String]) -> i32 {
+    fn add_display(&mut self, args: &[String]) -> i32 {
+        const FAILED: &str = "The virtual display was not created.";
+        let width = flag_number("--width", args).unwrap_or(1920);
+        let height = flag_number("--height", args).unwrap_or(1080);
+        let wanted = polter_json::object! {
+            "width" => width,
+            "height" => height,
+            "hiDPI" => args.iter().any(|a| a == "--hidpi"),
+        };
+        let created = match self
+            .call("POST", "/api/displays", Some(&wanted), SHORT_WAIT)
+            .object()
+        {
+            Ok(created) => created,
+            Err(failure) => return self.fail(&failure.text(FAILED, FAILED)),
+        };
+        let w = created.whole("width").unwrap_or(width);
+        let h = created.whole("height").unwrap_or(height);
+        let pw = created.whole("pixelWidth").unwrap_or(w);
+        let ph = created.whole("pixelHeight").unwrap_or(h);
+        self.say(&format!("Display:  {w}x{h} ({pw}x{ph} px)"));
+        0
+    }
+
+    fn remove_display(&mut self) -> i32 {
+        const FAILED: &str = "The virtual display was not removed.";
+        let virtual_id = self.host_status().and_then(|status| {
+            status
+                .rows("displays")
+                .iter()
+                .find(|display| display.flag("isVirtual"))
+                .and_then(|display| display.str("id").map(str::to_string))
+        });
+        let Some(id) = virtual_id else {
+            return self.fail("There is no virtual display right now.");
+        };
+        match self
+            .call("DELETE", &format!("/api/displays/{id}"), None, SHORT_WAIT)
+            .accepted()
+        {
+            Ok(_) => {
+                self.say("Display:  virtual display removed");
+                0
+            }
+            Err(failure) => self.fail(&failure.text(FAILED, FAILED)),
+        }
+    }
+
+    fn gate_command(&mut self, args: &[String]) -> i32 {
         let Some(action) = args.first() else {
             return self.fail(&format!(
                 "Usage: {CLI_NAME} direct on [--port N] | off | rotate-token"
             ));
         };
-        let mut payload = Object::new();
+        let mut change = Object::new();
         match action.as_str() {
             "on" => {
-                payload.insert("enabled", true);
-                if let Some(port) = int_flag("--port", args) {
-                    payload.insert("port", port);
+                change.insert("enabled", true);
+                if let Some(port) = flag_number("--port", args) {
+                    change.insert("port", port);
                 }
             }
             "off" => {
-                payload.insert("enabled", false);
+                change.insert("enabled", false);
             }
             "rotate-token" => {
-                payload.insert("rotateToken", true);
+                change.insert("rotateToken", true);
             }
-            other => {
-                let message = format!("Unknown direct subcommand: {other}");
-                return self.fail(&message);
+            other => return self.fail(&format!("Unknown direct subcommand: {other}")),
+        }
+        let applied = match self
+            .call("POST", "/api/direct", Some(&change), GATE_WAIT)
+            .object()
+        {
+            Ok(applied) => applied,
+            Err(CallFailure::Stopped) => return self.gate_while_stopped(&change),
+            Err(failure) => {
+                return self.fail(&failure.text("", "Direct Network settings were not saved."))
             }
-        }
-        let result = self.request(
-            "POST",
-            "/api/direct",
-            Some(&payload),
-            Duration::from_secs(10),
-        );
-        match result {
-            LocalResult::NotRunning => self.direct_offline(&payload),
-            LocalResult::TransportError(m) => self.fail(&m),
-            LocalResult::Response(code, data) => {
-                let obj = if code == 200 {
-                    polter_json::parse_object(&data)
-                } else {
-                    None
-                };
-                let Some(obj) = obj else {
-                    let message = extract_error(&data)
-                        .unwrap_or_else(|| "Could not update Direct Network settings.".to_string());
-                    return self.fail(&message);
-                };
-                let enabled = obj.bool("enabled") == Some(true);
-                let port =
-                    exact_int(&obj, "port").unwrap_or(i64::from(DirectNetworkConfig::DEFAULT_PORT));
-                self.out(&format!(
-                    "Direct:   {} (port {port})",
-                    if enabled { "enabled" } else { "disabled" }
-                ));
-                if enabled {
-                    if let Some(urls) = obj.string_array("urls").filter(|u| !u.is_empty()) {
-                        self.section("URLs:", &urls, false);
-                    }
-                }
-                0
-            }
-        }
-    }
-
-    /// The host is not running: persist the change for the next launch.
-    fn direct_offline(&mut self, payload: &Object) -> i32 {
-        let mut cfg = polter_net::settings::load_direct_network(&self.settings_path);
-        if let Some(enabled) = payload.bool("enabled") {
-            cfg.enabled = enabled;
-        }
-        if let Some(port) = payload.int("port") {
-            let valid = (1024..=65535).contains(&port)
-                && port != i64::from(ts_access::LOCAL_PORT)
-                && port != i64::from(ts_access::REMOTE_PORT);
-            if !valid {
-                return self.fail(
-                    "Direct port must be between 1024 and 65535 (excluding 7443 and 17581).",
-                );
-            }
-            cfg.port = port as u16;
-        }
-        if payload.bool("rotateToken") == Some(true) || (cfg.enabled && cfg.token.is_empty()) {
-            cfg.token = DirectNetworkConfig::generate_token();
-        }
-        if let Err(e) = polter_net::settings::save_direct_network(&cfg, &self.settings_path) {
-            return self.fail(&crate::main_thread::io_text(&e));
-        }
-        let urls: Vec<String> = direct_network::interfaces()
-            .iter()
-            .map(|i| direct_network::share_url(&i.address, cfg.port, &cfg.token))
-            .collect();
-        self.out(&format!(
-            "Direct:   {} (port {}; starts on next `{CLI_NAME} start`)",
-            if cfg.enabled { "enabled" } else { "disabled" },
-            cfg.port
+        };
+        let enabled = applied.flag("enabled");
+        let port = applied
+            .whole("port")
+            .unwrap_or(i64::from(LanAccess::STANDARD_PORT));
+        self.say(&format!(
+            "Direct:   {} (port {port})",
+            if enabled { "on" } else { "off" }
         ));
-        if cfg.enabled && !urls.is_empty() {
-            self.section("URLs:", &urls, false);
+        if let Some(links) = applied
+            .string_array("urls")
+            .filter(|links| enabled && !links.is_empty())
+        {
+            Self::list(&mut *self.out, "URLs:", &links);
         }
         0
     }
 
-    fn run_wake(&mut self, args: &[String]) -> i32 {
-        let usage = format!("Usage: {CLI_NAME} wake <peer|mac> [--broadcast <ip>]");
-        let mut target: Option<String> = None;
-        let mut broadcast: Option<String> = None;
-        let mut i = 0;
-        while i < args.len() {
-            let arg = &args[i];
-            if arg == "--broadcast" {
-                let Some(value) = args.get(i + 1) else {
-                    return self.fail("Missing IPv4 address after --broadcast.");
-                };
-                broadcast = Some(value.clone());
-                i += 2;
-            } else if arg == "--help" || arg == "-h" {
-                self.out(&usage);
-                return 0;
-            } else if arg.starts_with('-') {
-                let message = format!("Unknown flag: {arg}");
-                return self.fail(&message);
-            } else if target.is_none() {
-                target = Some(arg.clone());
-                i += 1;
-            } else {
-                let message = format!("Unexpected argument: {arg}");
-                return self.fail(&message);
+    /// The host is not running: persist the change for the next launch.
+    fn gate_while_stopped(&mut self, change: &Object) -> i32 {
+        let mut settings = polter_net::settings::read_direct(&self.settings_path);
+        if let Some(enabled) = change.bool("enabled") {
+            settings.enabled = enabled;
+        }
+        if let Some(port) = change.int("port") {
+            let reserved = [tailnet::LOOPBACK_PORT, tailnet::TAILNET_PORT].map(i64::from);
+            match u16::try_from(port) {
+                Ok(valid) if valid >= 1024 && !reserved.contains(&port) => settings.port = valid,
+                _ => {
+                    return self.fail(
+                        "Choose a direct port from 1024 to 65535, other than 7443 and 17581.",
+                    )
+                }
             }
         }
-        let Some(target) = target.filter(|t| !t.is_empty()) else {
+        if change.flag("rotateToken") || (settings.enabled && settings.token.is_empty()) {
+            settings.token = match LanAccess::fresh_token() {
+                Ok(token) => token,
+                Err(e) => {
+                    return self.fail(&format!(
+                        "No access token could be made: {}",
+                        crate::main_thread::io_text(&e)
+                    ))
+                }
+            };
+        }
+        if let Err(e) = polter_net::settings::write_direct(&settings, &self.settings_path) {
+            return self.fail(&crate::main_thread::io_text(&e));
+        }
+        self.say(&format!(
+            "Direct:   {} (port {}; starts on next `{CLI_NAME} start`)",
+            if settings.enabled { "on" } else { "off" },
+            settings.port
+        ));
+        let links: Vec<String> = direct::interfaces()
+            .iter()
+            .map(|nic| direct::invite_url(&nic.address, settings.port, &settings.token))
+            .collect();
+        if settings.enabled && !links.is_empty() {
+            Self::list(&mut *self.out, "URLs:", &links);
+        }
+        0
+    }
+
+    fn wake_command(&mut self, args: &[String]) -> i32 {
+        let usage = format!("Usage: {CLI_NAME} wake <peer|mac> [--broadcast <ip>]");
+        let request = match WakeRequest::parse(args) {
+            Ok(request) => request,
+            Err(WakeStop::Usage) => {
+                self.say(&usage);
+                return 0;
+            }
+            Err(WakeStop::Invalid(message)) => return self.fail(&message),
+        };
+        let Some(target) = request.target.filter(|t| !t.is_empty()) else {
             return self.fail(&usage);
         };
-        if let Some(b) = &broadcast {
-            if !wake_on_lan::is_valid_broadcast_ipv4(b) {
-                let message = format!("Invalid broadcast IPv4 address: {b}");
-                return self.fail(&message);
-            }
+        let broadcast = request.broadcast.as_deref();
+        if let Some(address) = broadcast.filter(|b| !wol::usable_broadcast(b)) {
+            return self.fail(&format!("Invalid broadcast IPv4 address: {address}"));
         }
-        let cached = wake_on_lan::find_cached_peer(&target, &self.settings_path);
-        let interfaces = wake_on_lan::resolve_interfaces(&target, cached.as_ref());
-        let raw_mac = wake_on_lan::normalize_mac(&target);
-        if interfaces.is_empty() {
-            if let Some(mac) = raw_mac {
-                let local_name =
-                    crate::system::computer_name().unwrap_or_else(|| "this Mac".to_string());
-                return match wake_on_lan::send_magic_packet(&mac, broadcast.as_deref(), None) {
-                    Ok(()) => {
-                        self.out(&format!("Wake packet sent via {local_name} ({mac})."));
-                        0
-                    }
-                    Err(e) => self.fail(e.message()),
-                };
-            }
-            let message = format!(
-                "No cached MAC address found for '{target}'. Run `{CLI_NAME} status` while the peer is online first, or pass a MAC address (XX:XX:XX:XX:XX:XX)."
-            );
-            return self.fail(&message);
+        let cached = wol::cached_record(&target, &self.settings_path);
+        let nics = wol::segments_for(&target, cached.as_ref());
+        let this_mac = crate::system::computer_name().unwrap_or_else(|| THIS_HOST.to_string());
+        if nics.is_empty() {
+            // Nothing cached under that name: the target may be a bare MAC address.
+            let Some(mac) = wol::canonical_mac(&target) else {
+                return self.fail(&format!(
+                    "No cached MAC address found for '{target}'. Run `{CLI_NAME} status` while the peer is online first, or pass a MAC address (XX:XX:XX:XX:XX:XX)."
+                ));
+            };
+            return match wol::send_wake_frame(&mac, broadcast, None) {
+                Ok(()) => {
+                    self.say(&format!("Wake packet sent via {this_mac} ({mac})."));
+                    0
+                }
+                Err(e) => self.fail(e.message()),
+            };
         }
-        let local_name = crate::system::computer_name().unwrap_or_else(|| "this Mac".to_string());
-        let local_lans = wake_on_lan::active_lan_interfaces();
-        let has_local_match = interfaces
+        let my_lans = wol::lan_segments();
+        let on_my_subnet = nics
             .iter()
-            .any(|i| wake_on_lan::matches_subnet(&local_lans, Some(&i.subnet), Some(&i.ip)));
-        let online = if has_local_match {
+            .any(|nic| wol::in_subnet(&my_lans, Some(&nic.subnet), Some(&nic.ip)));
+        // A target on another subnet needs an online peer there to relay the packet.
+        let relays = if on_my_subnet {
             Vec::new()
         } else {
-            peer_discovery::discover(&HashMap::new(), None, &self.settings_path, None)
-                .unwrap_or_default()
+            desktops::discover(&HashMap::new(), None, &self.settings_path, None).unwrap_or_default()
         };
-        let mut ctx = WakeContext::new(&online, &local_name);
-        ctx.local_lans = Some(&local_lans);
-        match wake_on_lan::wake_interfaces(&interfaces, broadcast.as_deref(), &ctx) {
-            Ok(result) => {
-                self.out(&format!(
+        let mut context = WakeContext::new(&relays, &this_mac);
+        context.own_segments = Some(&my_lans);
+        match wol::wake_segments(&nics, broadcast, &context) {
+            Ok(sent) => {
+                self.say(&format!(
                     "Wake packet sent via {} ({}).",
-                    result.via, result.mac
+                    sent.via, sent.mac
                 ));
                 0
             }
@@ -889,170 +1124,104 @@ impl Cli {
     }
 
     /// Prints the status report; returns 0.
-    pub fn emit_status(&mut self, status: &Object, include_peers: bool) -> i32 {
-        let screen_recording = status.bool("screenRecording") == Some(true);
-        let accessibility = status.bool("accessibility") == Some(true);
-        let url = status.str("url").map(str::to_string);
-        let network_error = status.str("networkError").map(str::to_string);
-        let displays = objects(status.get("displays"));
-        let direct = status.object("direct").cloned();
-        let direct_enabled = direct.as_ref().and_then(|d| d.bool("enabled")) == Some(true);
-        let direct_urls = direct
-            .as_ref()
-            .and_then(|d| d.string_array("urls"))
-            .unwrap_or_default();
-        let direct_port = direct
-            .as_ref()
-            .and_then(|d| exact_int(d, "port"))
-            .unwrap_or(i64::from(DirectNetworkConfig::DEFAULT_PORT));
-        let update = status.object("update");
-        let version = update
-            .and_then(|u| u.str("current").or_else(|| u.str("currentVersion")))
-            .map(str::to_string);
-        let available_version = update.and_then(|u| u.str("available")).map(str::to_string);
+    pub fn print_report(&mut self, status: &Object, include_peers: bool) -> i32 {
+        let gate = GateStatus::read(status);
+        let displays = status.rows("displays");
+        let sessions = status.rows("sessions");
+        let actions = pending_actions(status, &gate, !displays.is_empty());
+        let hints: Vec<String> = relay_hint(&sessions).into_iter().collect();
 
-        let mut actions: Vec<String> = Vec::new();
-        if !screen_recording {
-            actions.push(format!("Enable Screen Recording for {APP_NAME} in System Settings -> Privacy & Security -> Screen Recording."));
-        }
-        if !accessibility {
-            actions.push(format!("Enable Accessibility for {APP_NAME} in System Settings -> Privacy & Security -> Accessibility."));
-        }
-        let tailscale_ready =
-            url.as_ref().is_some_and(|u| !u.is_empty()) && network_error.is_none();
-        let direct_error = direct.as_ref().and_then(|d| d.get("error"));
-        let direct_ready = direct_enabled
-            && direct.as_ref().and_then(|d| d.bool("listening")) == Some(true)
-            && !direct_urls.is_empty()
-            && direct_error.is_none();
-        if !tailscale_ready && !direct_ready {
-            let action = direct_error
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| network_error.clone())
-                .unwrap_or_else(|| format!("Connect Tailscale and enable HTTPS on your tailnet, or enable Direct Network (`{CLI_NAME} direct on`)."));
-            actions.push(action);
-        }
-        if displays.is_empty() {
-            actions.push(format!("No display detected. Run `{CLI_NAME} display add --width 1920 --height 1080 --hidpi` to create a virtual display."));
-        }
-        let ready = actions.is_empty();
-
-        let sessions = objects(status.get("sessions"));
-        let mut hints: Vec<String> = Vec::new();
-        if status.get("sessions").and_then(Value::as_array).is_some() {
-            let mut regions: Vec<String> = Vec::new();
-            for session in &sessions {
-                let Some(path) = session
-                    .str("networkPath")
-                    .filter(|p| p.starts_with("relay:"))
-                else {
-                    continue;
-                };
-                let region = path["relay:".len()..].trim().to_string();
-                if !regions.contains(&region) {
-                    regions.push(region);
-                }
-            }
-            regions.sort();
-            if !regions.is_empty() {
-                let label = regions
-                    .iter()
-                    .filter(|r| !r.is_empty())
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let derp = if label.is_empty() {
-                    "DERP".to_string()
-                } else {
-                    format!("DERP ({label})")
-                };
-                hints.push(format!("Active session is relayed via {derp}. Run `tailscale netcheck` and check proxy bypass (Tailscale app, 100.64.0.0/10, fd7a:115c:a1e0::/48), IPv6, or router UPnP/NAT-PMP."));
-            }
-        }
-
-        let name = status.str("name").unwrap_or("Mac").to_string();
-        self.out(&format!("Device:   {name}"));
-        if let Some(version) = version.filter(|v| !v.is_empty()) {
-            match available_version.filter(|a| !a.is_empty() && *a != version) {
-                Some(available) => self.out(&format!(
-                    "Version:  {version} ({available} available; run `{CLI_NAME} update`)"
-                )),
-                None => self.out(&format!("Version:  {version}")),
-            }
+        self.say(&format!(
+            "Device:   {}",
+            status.str("name").unwrap_or("Mac")
+        ));
+        if let Some(line) = version_line(status) {
+            self.say(&line);
         }
         let codecs = status.string_array("codecs").unwrap_or_default().join(",");
-        self.out(&format!(
-            "Host:     macOS {} ({}), codecs={}",
-            crate::system::os_version_string(),
+        self.say(&format!(
+            "Host:     {} ({}), codecs={}",
+            host_os(),
             crate::system::arch(),
             if codecs.is_empty() { "none" } else { &codecs }
         ));
-        self.out(&format!(
+        if let Some(desktop) = status.str("desktop") {
+            self.say(&format!("Desktop:  {desktop}"));
+        }
+        self.say(&format!(
             "Status:   {}",
-            if ready { "Ready" } else { "Action required" }
+            if actions.is_empty() {
+                "Ready"
+            } else {
+                "Needs attention"
+            }
         ));
-        self.out(&format!(
+        self.say(&format!(
             "URL:      {}",
-            url.as_deref().unwrap_or("(unavailable)")
+            status.str("url").unwrap_or("(unavailable)")
         ));
-        if direct_enabled {
-            self.section(
-                &format!("Direct:   enabled (port {direct_port})"),
-                &direct_urls,
-                false,
-            );
+        if gate.enabled {
+            let header = format!("Direct:   on (port {})", gate.port);
+            Self::list(&mut *self.out, &header, &gate.links);
         } else {
-            self.out("Direct:   disabled");
+            self.say("Direct:   off");
         }
         if displays.is_empty() {
-            self.out("Displays: none");
+            self.say("Displays: (none)");
         } else {
-            let lines: Vec<String> = displays.iter().map(format_display_line).collect();
-            self.section("Displays:", &lines, false);
+            let lines: Vec<String> = displays.iter().map(display_summary).collect();
+            Self::list(&mut *self.out, "Displays:", &lines);
         }
-        let connections = exact_int(status, "connections").unwrap_or(0);
+        let connections = status.whole("connections").unwrap_or(0);
         if !sessions.is_empty() {
-            let lines: Vec<String> = sessions.iter().map(format_session_line).collect();
-            self.section("Sessions:", &lines, false);
+            let lines: Vec<String> = sessions.iter().map(session_summary).collect();
+            Self::list(&mut *self.out, "Sessions:", &lines);
         } else if connections > 0 {
-            self.out(&format!("Sessions: {connections}"));
+            self.say(&format!("Sessions: {connections}"));
         } else {
-            self.out("Sessions: none");
+            self.say("Sessions: (none)");
         }
-        if let Some(last) = trimmed(status, "lastSessionError") {
-            self.out(&format!("LastError: {last}"));
+        if let Some(last) = status.text("lastSessionError") {
+            self.say(&format!("LastError: {last}"));
         }
-        if let Some(err) = trimmed(status, "displayError") {
-            self.out(&format!("DisplayErr: {err}"));
+        if let Some(problem) = status.text("displayError") {
+            self.say(&format!("DisplayErr: {problem}"));
         }
         if include_peers {
-            let (lines, error) = (self.peer_lines)();
-            match error.filter(|e| !e.is_empty()) {
-                Some(error) => self.out(&format!("Peers:    unavailable ({error})")),
-                None if lines.is_empty() => self.out("Peers:    none"),
-                None => self.section("Peers:", &lines, false),
+            self.print_roster(false);
+        }
+        for (header, items) in [("\nNeeds attention:", &actions), ("\nHints:", &hints)] {
+            if !items.is_empty() {
+                Self::list(&mut *self.out, header, items);
             }
         }
-        if !actions.is_empty() {
-            self.section("\nAction required:", &actions, false);
-        }
-        if !hints.is_empty() {
-            self.section("\nHints:", &hints, false);
-        }
-        if !actions.is_empty() || !hints.is_empty() {
-            if let Some(url) = crate::troubleshoot::SKILL_URL {
-                self.out(&format!("\nHelp:     {url}"));
+        if !(actions.is_empty() && hints.is_empty()) {
+            if let Some(url) = crate::troubleshoot::GUIDE_URL {
+                self.say(&format!("\nHelp:     {url}"));
             }
         }
         0
     }
 }
 
+/// Name of this computer in messages when it has none.
+#[cfg(target_os = "macos")]
+const THIS_HOST: &str = "this Mac";
+#[cfg(not(target_os = "macos"))]
+const THIS_HOST: &str = "this computer";
+
+/// The system and its version for the `Host:` line.
+pub fn host_os() -> String {
+    #[cfg(target_os = "macos")]
+    return format!("macOS {}", crate::system::os_version_string());
+    #[cfg(not(target_os = "macos"))]
+    return crate::system::os_version_string();
+}
+
 /// The integer argument following the first `flag`.
-fn int_flag(flag: &str, args: &[String]) -> Option<i64> {
-    let idx = args.iter().position(|a| a == flag)?;
-    parse_decimal_int(args.get(idx + 1)?)
+fn flag_number(flag: &str, args: &[String]) -> Option<i64> {
+    let at = args.iter().position(|a| a == flag)?;
+    parse_decimal_int(args.get(at + 1)?)
 }
 
 /// Parses a decimal integer: an optional sign and ASCII digits only.
@@ -1066,16 +1235,15 @@ pub fn parse_decimal_int(raw: &str) -> Option<i64> {
 
 /// Brings an already running copy to the front (`open -a <app>`) and exits with its status;
 /// returns when no other copy runs.
-pub fn activate_existing_if_running() {
+#[cfg(target_os = "macos")]
+pub fn raise_running_copy() {
     if crate::system::other_running_copies().is_empty() {
         return;
     }
-    let app = crate::system::resolve_app_bundle_path();
-    let status = std::process::Command::new("/usr/bin/open")
-        .arg("-a")
-        .arg(&app)
-        .status();
-    let code = status.ok().and_then(|s| s.code()).unwrap_or(1);
+    let code = open_bundle(&["-a"], &[])
+        .ok()
+        .and_then(|status| status.code())
+        .unwrap_or(1);
     std::process::exit(code);
 }
 
@@ -1128,7 +1296,7 @@ mod tests {
         (
             Cli {
                 api,
-                peer_lines: Box::new(|| {
+                roster: Box::new(|| {
                     (vec!["Studio (macOS, online, direct 4ms): https://studio.example.ts.net:7443".into()], None)
                 }),
                 settings_path: settings,
@@ -1158,13 +1326,13 @@ mod tests {
 
     #[test]
     fn should_handle_accepts_only_commands() {
-        assert!(!should_handle(&args(&[])));
-        assert!(should_handle(&args(&["status"])));
-        assert!(should_handle(&args(&["-h"])));
-        assert!(!should_handle(&args(&["--daemon"])));
-        assert!(!should_handle(&args(&["--headless"])));
-        assert!(!should_handle(&args(&["-psn_0_1234"])));
-        assert!(!should_handle(&args(&["bogus"])));
+        assert!(!is_command(&args(&[])));
+        assert!(is_command(&args(&["status"])));
+        assert!(is_command(&args(&["-h"])));
+        assert!(!is_command(&args(&["--daemon"])));
+        assert!(!is_command(&args(&["--headless"])));
+        assert!(!is_command(&args(&["-psn_0_1234"])));
+        assert!(!is_command(&args(&["bogus"])));
     }
 
     #[test]
@@ -1172,9 +1340,15 @@ mod tests {
         let text = help_text();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "Polter - Remote desktop over Tailscale");
+        #[cfg(target_os = "macos")]
         assert_eq!(
             lines[3],
             "  polter                             Open the Polter desktop window"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            lines[3],
+            "  polter                             Run the Polter host in the foreground"
         );
         assert_eq!(
             lines[4],
@@ -1230,7 +1404,10 @@ mod tests {
             temp_settings("url3"),
         );
         assert_eq!(c.run(&args(&["url"])), 1);
-        assert_eq!(err.text(), "Error: Tailscale HTTPS URL is not ready yet.\n");
+        assert_eq!(
+            err.text(),
+            "Error: The Tailscale HTTPS address is not ready yet.\n"
+        );
     }
 
     #[test]
@@ -1240,7 +1417,7 @@ mod tests {
         assert_eq!(out.text(), "");
         assert_eq!(
             err.text(),
-            "Status:   Not running\nPeers:\n  - Studio (macOS, online, direct 4ms): https://studio.example.ts.net:7443\n\nAction required:\n  - Polter is not running. Run `polter start`.\n"
+            "Status:   Not running\nPeers:\n  - Studio (macOS, online, direct 4ms): https://studio.example.ts.net:7443\n\nNeeds attention:\n  - Polter is not running. Run `polter start`.\n"
         );
     }
 
@@ -1257,10 +1434,10 @@ mod tests {
         )
         .unwrap();
         let (mut c, out, _, _) = cli(vec![], temp_settings("emit"));
-        assert_eq!(c.emit_status(&status, false), 0);
+        assert_eq!(c.print_report(&status, false), 0);
         let host = format!(
-            "Host:     macOS {} ({}), codecs=H265,H264\n",
-            crate::system::os_version_string(),
+            "Host:     {} ({}), codecs=H265,H264\n",
+            host_os(),
             crate::system::arch()
         );
         let expected = String::new()
@@ -1269,7 +1446,7 @@ mod tests {
             + &host
             + "Status:   Ready\n"
             + "URL:      https://mac.example.ts.net:7443\n"
-            + "Direct:   enabled (port 7444)\n"
+            + "Direct:   on (port 7444)\n"
             + "  - http://192.168.1.2:7444/?token=abc\n"
             + "Displays:\n"
             + "  - Studio Display (2560x1440, 5120x2880 px, 60Hz, primary)\n"
@@ -1285,28 +1462,28 @@ mod tests {
         )
         .unwrap();
         let (mut c, out, _, _) = cli(vec![], temp_settings("emit2"));
-        c.emit_status(&bare, true);
+        c.print_report(&bare, true);
         let text = out.text();
         assert!(text.starts_with(
             "Device:   Mac\nVersion:  2.0.0 (2.1.0 available; run `polter update`)\n"
         ));
-        assert!(text.contains("Status:   Action required\nURL:      (unavailable)\nDirect:   disabled\nDisplays: none\nSessions: 2\nPeers:\n"));
+        assert!(text.contains("Status:   Needs attention\nURL:      (unavailable)\nDirect:   off\nDisplays: (none)\nSessions: 2\nPeers:\n"));
         assert!(text.ends_with(
-            "\nAction required:\n  - Enable Screen Recording for Polter in System Settings -> Privacy & Security -> Screen Recording.\n  - Enable Accessibility for Polter in System Settings -> Privacy & Security -> Accessibility.\n  - bind failed\n  - No display detected. Run `polter display add --width 1920 --height 1080 --hidpi` to create a virtual display.\n"
+            "\nNeeds attention:\n  - Enable Screen Recording for Polter in System Settings -> Privacy & Security -> Screen Recording.\n  - Enable Accessibility for Polter in System Settings -> Privacy & Security -> Accessibility.\n  - bind failed\n  - No display detected. Run `polter display add --width 1920 --height 1080 --hidpi` to create a virtual display.\n"
         ));
     }
 
     #[test]
     fn line_formatters() {
         let d = polter_json::parse_object(br#"{"id":"abc","width":1920,"height":1080,"pixelWidth":1920,"pixelHeight":1080,"isVirtual":true,"hdr":true,"gpu":" M2 "}"#).unwrap();
-        assert_eq!(format_display_line(&d), "abc (1920x1080, virtual, HDR, M2)");
-        assert_eq!(format_display_line(&Object::new()), "Display");
+        assert_eq!(display_summary(&d), "abc (1920x1080, virtual, HDR, M2)");
+        assert_eq!(display_summary(&Object::new()), "Display");
         let s = polter_json::parse_object(br#"{"id":"x","direct":true,"iceState":"connected"}"#)
             .unwrap();
-        assert_eq!(format_session_line(&s), "direct");
+        assert_eq!(session_summary(&s), "direct");
         let s = polter_json::parse_object(br#"{"id":"x"}"#).unwrap();
-        assert_eq!(format_session_line(&s), "x");
-        assert_eq!(format_session_line(&Object::new()), "active");
+        assert_eq!(session_summary(&s), "x");
+        assert_eq!(session_summary(&Object::new()), "active");
     }
 
     #[test]
@@ -1359,12 +1536,12 @@ mod tests {
         let (mut c, _, err, _) = cli(
             vec![LocalResult::Response(
                 400,
-                br#"{"error":"Supply width, height and hiDPI."}"#.to_vec(),
+                br#"{"error":"Send width, height and hiDPI."}"#.to_vec(),
             )],
             temp_settings("disp2"),
         );
         assert_eq!(c.run(&args(&["display", "add"])), 1);
-        assert_eq!(err.text(), "Error: Supply width, height and hiDPI.\n");
+        assert_eq!(err.text(), "Error: Send width, height and hiDPI.\n");
         let (mut c, out, _, calls) = cli(
             vec![
                 LocalResult::Response(
@@ -1376,12 +1553,15 @@ mod tests {
             temp_settings("disp3"),
         );
         assert_eq!(c.run(&args(&["display", "remove"])), 0);
-        assert_eq!(out.text(), "Display:  removed\n");
+        assert_eq!(out.text(), "Display:  virtual display removed\n");
         assert_eq!(calls.borrow()[1].0, "DELETE");
         assert_eq!(calls.borrow()[1].1, "/api/displays/v9");
         let (mut c, _, err, _) = cli(vec![], temp_settings("disp4"));
         assert_eq!(c.run(&args(&["display", "remove"])), 1);
-        assert_eq!(err.text(), "Error: No virtual display is active.\n");
+        assert_eq!(
+            err.text(),
+            "Error: There is no virtual display right now.\n"
+        );
         let (mut c, _, err, _) = cli(vec![], temp_settings("disp5"));
         assert_eq!(c.run(&args(&["display", "spin"])), 1);
         assert_eq!(err.text(), "Error: Unknown display subcommand: spin\n");
@@ -1399,7 +1579,7 @@ mod tests {
         assert_eq!(c.run(&args(&["direct", "on", "--port", "8000"])), 0);
         assert_eq!(
             out.text(),
-            "Direct:   enabled (port 8000)\nURLs:\n  - http://10.0.0.2:8000/?token=t\n"
+            "Direct:   on (port 8000)\nURLs:\n  - http://10.0.0.2:8000/?token=t\n"
         );
         assert_eq!(
             calls.borrow()[0].2.as_deref(),
@@ -1411,20 +1591,20 @@ mod tests {
         assert_eq!(c.run(&args(&["direct", "on", "--port", "7443"])), 1);
         assert_eq!(
             err.text(),
-            "Error: Direct port must be between 1024 and 65535 (excluding 7443 and 17581).\n"
+            "Error: Choose a direct port from 1024 to 65535, other than 7443 and 17581.\n"
         );
         let (mut c, out, _, _) = cli(vec![], path.clone());
         assert_eq!(c.run(&args(&["direct", "off"])), 0);
         assert_eq!(
             out.text(),
-            "Direct:   disabled (port 7444; starts on next `polter start`)\n"
+            "Direct:   off (port 7444; starts on next `polter start`)\n"
         );
         let (mut c, out, _, _) = cli(vec![], path.clone());
         assert_eq!(c.run(&args(&["direct", "on", "--port", "9001"])), 0);
         assert!(out
             .text()
-            .starts_with("Direct:   enabled (port 9001; starts on next `polter start`)\n"));
-        let saved = polter_net::settings::load_direct_network(&path);
+            .starts_with("Direct:   on (port 9001; starts on next `polter start`)\n"));
+        let saved = polter_net::settings::read_direct(&path);
         assert!(saved.enabled);
         assert_eq!(saved.port, 9001);
         assert!(!saved.token.is_empty());
@@ -1446,7 +1626,7 @@ mod tests {
         let cases: [(&[&str], i32, &str, &str); 7] = [
             (&["wake", "--help"], 0, "Usage: polter wake <peer|mac> [--broadcast <ip>]\n", ""),
             (&["wake"], 1, "", "Error: Usage: polter wake <peer|mac> [--broadcast <ip>]\n"),
-            (&["wake", "a", "--broadcast"], 1, "", "Error: Missing IPv4 address after --broadcast.\n"),
+            (&["wake", "a", "--broadcast"], 1, "", "Error: --broadcast needs an IPv4 address.\n"),
             (&["wake", "-x"], 1, "", "Error: Unknown flag: -x\n"),
             (&["wake", "a", "b"], 1, "", "Error: Unexpected argument: b\n"),
             (&["wake", "a", "--broadcast", "127.0.0.1"], 1, "", "Error: Invalid broadcast IPv4 address: 127.0.0.1\n"),
@@ -1459,6 +1639,86 @@ mod tests {
             assert_eq!(err.text(), stderr, "{argv:?}");
             assert!(calls.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn roster_lines_show_route_and_url() {
+        let node = polter_net::Node {
+            id: "n1".into(),
+            node_fqdn: "studio.example.ts.net.".into(),
+            os: "macOS".into(),
+            online: true,
+            active: None,
+            ips: None,
+            endpoint_now: None,
+            relay: None,
+            seen_at: None,
+        };
+        let mut peer = polter_net::PeerHost {
+            id: "n1".into(),
+            name: "Studio".into(),
+            available: true,
+            probe_ms: Some(4),
+            route: Some("direct".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            roster_line(&peer, Some(&node)),
+            "Studio (macOS, online, direct 4ms): https://studio.example.ts.net:7443"
+        );
+        peer.route = None;
+        assert_eq!(roster_line(&peer, None), "Studio (online, 4ms)");
+        peer.probe_ms = None;
+        assert_eq!(roster_line(&peer, None), "Studio (online)");
+        peer.available = false;
+        peer.probe_ms = Some(9);
+        assert_eq!(roster_line(&peer, None), "Studio (offline)");
+    }
+
+    #[test]
+    fn wake_arguments_stop_at_the_first_problem() {
+        let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let parsed = WakeRequest::parse(&words(&["mini", "--broadcast", "10.0.0.255"]));
+        let Ok(request) = parsed else {
+            panic!("valid arguments were rejected");
+        };
+        assert_eq!(request.target.as_deref(), Some("mini"));
+        assert_eq!(request.broadcast.as_deref(), Some("10.0.0.255"));
+        assert!(matches!(
+            WakeRequest::parse(&words(&["--help", "-x"])),
+            Err(WakeStop::Usage)
+        ));
+        assert!(matches!(
+            WakeRequest::parse(&words(&["-x", "--help"])),
+            Err(WakeStop::Invalid(message)) if message == "Unknown flag: -x"
+        ));
+    }
+
+    #[test]
+    fn requests_carry_origin_and_length_only_when_writing() {
+        let get =
+            String::from_utf8(request_bytes("127.0.0.1:9", "GET", "/api/status", None)).unwrap();
+        assert_eq!(
+            get,
+            "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:9\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        );
+        let delete = String::from_utf8(request_bytes("127.0.0.1:9", "DELETE", "/x", None)).unwrap();
+        assert!(delete.contains("Origin: http://127.0.0.1:9\r\n"));
+        assert!(delete.ends_with("Content-Length: 0\r\n\r\n"));
+    }
+
+    #[test]
+    fn response_heads_and_chunked_bodies() {
+        let head = ResponseHead::parse("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX: y").unwrap();
+        assert_eq!(head.status, 200);
+        assert_eq!(head.declared_length(), Some(2));
+        assert!(!head.is_chunked());
+        assert!(ResponseHead::parse("garbage").is_none());
+        assert_eq!(
+            join_chunks(b"3;ext=1\r\nabc\r\n0\r\n\r\n"),
+            Some(b"abc".to_vec())
+        );
+        assert_eq!(join_chunks(b"5\r\nabc"), None);
     }
 
     #[test]
@@ -1485,7 +1745,7 @@ mod tests {
             head
         });
         let body = polter_json::object! { "x" => 1 };
-        let result = local_request(port, "POST", "/api/x", Some(&body), Duration::from_secs(5));
+        let result = loopback_call(port, "POST", "/api/x", Some(&body), Duration::from_secs(5));
         assert_eq!(result, LocalResult::Response(409, b"{\"a\":1}".to_vec()));
         let head = server.join().unwrap();
         assert!(head.starts_with("POST /api/x HTTP/1.1\r\n"));
@@ -1496,7 +1756,7 @@ mod tests {
         let closed = free.local_addr().unwrap().port();
         drop(free);
         assert_eq!(
-            local_request(closed, "GET", "/api/status", None, Duration::from_secs(2)),
+            loopback_call(closed, "GET", "/api/status", None, Duration::from_secs(2)),
             LocalResult::NotRunning
         );
     }

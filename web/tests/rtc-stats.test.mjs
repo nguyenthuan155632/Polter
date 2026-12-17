@@ -158,56 +158,56 @@ test('looksLikeHevcDecodeStall guards against false positives on healthy, partia
   const baseBefore = { framesDecoded: 0, framesReceived: 2, packetsReceived: 20, packetsLost: 0, codec: 'video/H265' };
   const baseAfter = { framesDecoded: 0, framesReceived: 6, packetsReceived: 55, packetsLost: 0, codec: 'video/H265' };
   const base = {
-    diagBefore: baseBefore,
-    diagAfter: baseAfter,
-    keyframeRequested: true,
-    codecPref: 'auto',
-    hostSupportsH264: true,
-    alreadyFellBack: false,
-    streamReady: false,
+    before: baseBefore,
+    after: baseAfter,
+    askedKeyframe: true,
+    codecChoice: 'auto',
+    h264Offered: true,
+    fellBack: false,
+    showing: false,
   };
 
   assert.equal(looksLikeHevcDecodeStall(base), true);
-  assert.equal(looksLikeHevcDecodeStall({ ...base, diagAfter: { ...baseAfter, codec: 'video/HEVC' } }), true);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, after: { ...baseAfter, codec: 'video/HEVC' } }), true);
 
   // Never fall back twice or when healthy
-  assert.equal(looksLikeHevcDecodeStall({ ...base, alreadyFellBack: true }), false);
-  assert.equal(looksLikeHevcDecodeStall({ ...base, diagAfter: { ...baseAfter, framesDecoded: 1 } }), false);
-  assert.equal(looksLikeHevcDecodeStall({ ...base, streamReady: true }), false);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, fellBack: true }), false);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, after: { ...baseAfter, framesDecoded: 1 } }), false);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, showing: true }), false);
 
   // Closed/delayed input channel, partial/stalled delivery, or any packet loss never qualify
-  assert.equal(looksLikeHevcDecodeStall({ ...base, keyframeRequested: false }), false);
-  assert.equal(looksLikeHevcDecodeStall({ ...base, diagAfter: { ...baseAfter, framesReceived: 1 } }), false);
-  assert.equal(looksLikeHevcDecodeStall({ ...base, diagAfter: { ...baseAfter, framesReceived: 3 } }), false);
-  assert.equal(looksLikeHevcDecodeStall({ ...base, diagAfter: { ...baseAfter, packetsReceived: 29 } }), false);
-  assert.equal(looksLikeHevcDecodeStall({ ...base, diagAfter: { ...baseAfter, packetsReceived: 34 } }), false);
-  assert.equal(looksLikeHevcDecodeStall({ ...base, diagBefore: { ...baseBefore, packetsLost: 1 }, diagAfter: { ...baseAfter, packetsLost: 1 } }), false);
-  assert.equal(looksLikeHevcDecodeStall({ ...base, diagAfter: { ...baseAfter, packetsLost: 1 } }), false);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, askedKeyframe: false }), false);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, after: { ...baseAfter, framesReceived: 1 } }), false);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, after: { ...baseAfter, framesReceived: 3 } }), false);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, after: { ...baseAfter, packetsReceived: 29 } }), false);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, after: { ...baseAfter, packetsReceived: 34 } }), false);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, before: { ...baseBefore, packetsLost: 1 }, after: { ...baseAfter, packetsLost: 1 } }), false);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, after: { ...baseAfter, packetsLost: 1 } }), false);
 
   // Explicit user codec preference, non-HEVC codec, or missing host H264 never qualify
-  assert.equal(looksLikeHevcDecodeStall({ ...base, codecPref: 'H265' }), false);
-  assert.equal(looksLikeHevcDecodeStall({ ...base, codecPref: 'H264' }), false);
-  assert.equal(looksLikeHevcDecodeStall({ ...base, diagAfter: { ...baseAfter, codec: 'video/H264' } }), false);
-  assert.equal(looksLikeHevcDecodeStall({ ...base, diagAfter: { ...baseAfter, codec: '' } }), false);
-  assert.equal(looksLikeHevcDecodeStall({ ...base, hostSupportsH264: false }), false);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, codecChoice: 'H265' }), false);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, codecChoice: 'H264' }), false);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, after: { ...baseAfter, codec: 'video/H264' } }), false);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, after: { ...baseAfter, codec: '' } }), false);
+  assert.equal(looksLikeHevcDecodeStall({ ...base, h264Offered: false }), false);
 });
 
 test('createHevcStallCounter enforces failure->success->failure reset and delayed channel guard', () => {
   const before = { framesDecoded: 0, framesReceived: 2, packetsReceived: 20, packetsLost: 0, codec: 'video/H265' };
   const after = { framesDecoded: 0, framesReceived: 6, packetsReceived: 55, packetsLost: 0, codec: 'video/H265' };
   const base = {
-    diagBefore: before,
-    diagAfter: after,
-    keyframeRequested: true,
-    codecPref: 'auto',
-    hostSupportsH264: true,
-    alreadyFellBack: false,
-    streamReady: false,
+    before,
+    after,
+    askedKeyframe: true,
+    codecChoice: 'auto',
+    h264Offered: true,
+    fellBack: false,
+    showing: false,
   };
   const tracker = createHevcStallCounter();
 
-  // Delayed input channel (keyframeRequested=false) must not count
-  assert.equal(tracker.record({ ...base, keyframeRequested: false }), false);
+  // Delayed input channel (askedKeyframe=false) must not count
+  assert.equal(tracker.record({ ...base, askedKeyframe: false }), false);
   assert.equal(tracker.count, 0);
 
   // failure -> success (reset on first frame) -> failure must NOT trigger fallback

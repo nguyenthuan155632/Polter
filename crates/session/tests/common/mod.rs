@@ -4,13 +4,16 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
+#[cfg(target_os = "macos")]
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType};
+#[cfg(target_os = "macos")]
 use objc2_core_video::{
     kCVPixelBufferIOSurfacePropertiesKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
@@ -25,7 +28,7 @@ use polter_media::{
 };
 use polter_sctp::{Sctp, SctpCallbacks, SctpConfig};
 use polter_srtp::Srtp;
-use polter_stun::{demux_packet, stun_build_binding_request, stun_handle_packet, PktKind};
+use polter_stun::{process_message, write_binding_request, DatagramKind};
 
 pub const PEER_UFRAG: &str = "Brws";
 pub const PEER_PWD: &str = "browserIcePassword0123456";
@@ -317,7 +320,7 @@ impl SctpCallbacks for PeerSctpCb<'_> {
         rc
     }
 
-    fn on_dc_message(&mut self, _stream_id: u16, _ppid: u32, data: &[u8]) {
+    fn on_channel_message(&mut self, _stream_id: u16, _ppid: u32, data: &[u8]) {
         self.msgs.push(data.to_vec());
     }
 }
@@ -325,10 +328,10 @@ impl SctpCallbacks for PeerSctpCb<'_> {
 fn srtp_keys(k: &polter_dtls::SrtpKeys) -> polter_srtp::SrtpKeys {
     polter_srtp::SrtpKeys {
         profile: k.profile,
-        local_key: k.local_key,
-        local_key_len: k.local_key_len,
-        remote_key: k.remote_key,
-        remote_key_len: k.remote_key_len,
+        near_key: k.near_key,
+        near_key_len: k.near_key_len,
+        far_key: k.far_key,
+        far_key_len: k.far_key_len,
     }
 }
 
@@ -344,9 +347,9 @@ fn run_peer(sock: UdpSocket, mut dtls: Dtls, link: Link, shared: Arc<PeerShared>
     let server = link.server;
     let mut sctp = Sctp::create(
         &SctpConfig {
-            local_port: 5000,
-            remote_port: 5000,
-            is_client: true,
+            near_port: 5000,
+            far_port: 5000,
+            is_initiator: true,
         },
         &mut |b: &mut [u8]| polter_srtp::random_bytes(b).is_ok(),
     )
@@ -358,7 +361,7 @@ fn run_peer(sock: UdpSocket, mut dtls: Dtls, link: Link, shared: Arc<PeerShared>
     dtls.start(false, &link.srv_fp).unwrap();
 
     let mut req = [0u8; 256];
-    let n = stun_build_binding_request(
+    let n = write_binding_request(
         &link.srv_ufrag,
         PEER_UFRAG,
         &link.srv_pwd,
@@ -384,10 +387,10 @@ fn run_peer(sock: UdpSocket, mut dtls: Dtls, link: Link, shared: Arc<PeerShared>
             continue;
         }
         for mut pkt in datagrams {
-            match demux_packet(&pkt) {
-                PktKind::Stun => {
+            match DatagramKind::of(&pkt) {
+                DatagramKind::Stun => {
                     let mut resp = [0u8; 256];
-                    if let Ok(out) = stun_handle_packet(
+                    if let Ok(out) = process_message(
                         &pkt,
                         Some(&server),
                         PEER_UFRAG,
@@ -397,14 +400,14 @@ fn run_peer(sock: UdpSocket, mut dtls: Dtls, link: Link, shared: Arc<PeerShared>
                         &[],
                         &mut resp,
                     ) {
-                        if out.is_binding_request && out.resp_len > 0 {
-                            let _ = sock.send_to(&resp[..out.resp_len], server);
+                        if out.is_request() && out.reply_len() > 0 {
+                            let _ = sock.send_to(&resp[..out.reply_len()], server);
                             lock(&shared.state).stun_responses += 1;
                         }
                     }
                     kicked = true;
                 }
-                PktKind::Dtls => {
+                DatagramKind::Dtls => {
                     let Ok(r) = dtls.feed_packet(&pkt, now_ms()) else {
                         continue;
                     };
@@ -439,7 +442,7 @@ fn run_peer(sock: UdpSocket, mut dtls: Dtls, link: Link, shared: Arc<PeerShared>
                         FeedResult::Pending => {}
                     }
                 }
-                PktKind::Rtp => {
+                DatagramKind::Rtp => {
                     if let Some(s) = &srtp {
                         if let Ok(n) = s.unprotect_rtp(&mut pkt) {
                             pkt.truncate(n);
@@ -453,7 +456,7 @@ fn run_peer(sock: UdpSocket, mut dtls: Dtls, link: Link, shared: Arc<PeerShared>
                         }
                     }
                 }
-                PktKind::Rtcp | PktKind::Unknown => {}
+                DatagramKind::Rtcp | DatagramKind::Unknown => {}
             }
         }
 
@@ -473,7 +476,7 @@ fn run_peer(sock: UdpSocket, mut dtls: Dtls, link: Link, shared: Arc<PeerShared>
             if !dcep_sent && sctp.is_established() {
                 let mut open = vec![0x03u8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0];
                 open.extend_from_slice(b"input");
-                sctp.send_message(0, 50, &open, now, &mut cb).unwrap();
+                sctp.submit_message(0, 50, &open, now, &mut cb).unwrap();
                 dcep_sent = true;
             }
             if sctp.is_dc_open() {
@@ -481,8 +484,10 @@ fn run_peer(sock: UdpSocket, mut dtls: Dtls, link: Link, shared: Arc<PeerShared>
                 for m in pending {
                     match m {
                         Outgoing::Text(t) if t.len() > 1024 => sctp.enqueue_text(&t).unwrap(),
-                        Outgoing::Text(t) => sctp.send_message(0, 51, &t, now, &mut cb).unwrap(),
-                        Outgoing::Binary(b) => sctp.send_message(0, 53, &b, now, &mut cb).unwrap(),
+                        Outgoing::Text(t) => sctp.submit_message(0, 51, &t, now, &mut cb).unwrap(),
+                        Outgoing::Binary(b) => {
+                            sctp.submit_message(0, 53, &b, now, &mut cb).unwrap()
+                        }
                         Outgoing::Pli => {
                             let mut pli = vec![0x81, 206, 0, 2];
                             pli.extend_from_slice(&PEER_RTCP_SSRC.to_be_bytes());
@@ -549,7 +554,20 @@ impl ToneGenerator {
     }
 }
 
+/// A new BGRX frame with a pattern that moves with `frame_no`.
+#[cfg(not(target_os = "macos"))]
+pub fn synthetic_frame(width: usize, height: usize, frame_no: u64) -> PixelBuffer {
+    let mut bytes = vec![0u8; width * height * 4];
+    for (i, px) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = ((i % width) as u64, (i / width) as u64);
+        let v = ((x + y * 3 + frame_no * 8) & 0xFF) as u8;
+        px.copy_from_slice(&[v, (x ^ y).wrapping_add(frame_no) as u8, 255 - v, 0]);
+    }
+    PixelBuffer::from_bgrx(width, height, width * 4, std::sync::Arc::new(bytes))
+}
+
 /// A new IOSurface-backed NV12 (video range) frame with a pattern that moves with `frame_no`.
+#[cfg(target_os = "macos")]
 pub fn synthetic_frame(width: usize, height: usize, frame_no: u64) -> PixelBuffer {
     // SAFETY: Reading an immutable CoreVideo constant.
     let iosurface_key: &CFString = unsafe { kCVPixelBufferIOSurfacePropertiesKey };
@@ -801,8 +819,8 @@ pub fn connect(
         .unwrap();
     let limits = negotiated.expect("on_negotiated was not invoked");
     assert!(negotiated_before_connected);
-    assert!(limits.block_size > 0 && limits.max_blocks_per_frame > 0);
-    assert!(limits.max_blocks_per_second > 0);
+    assert!(limits.block_edge > 0 && limits.frame_budget > 0);
+    assert!(limits.rate_budget > 0);
     assert_eq!(limits, answer.capture_limits);
     peer.start(&answer.sdp);
     assert!(

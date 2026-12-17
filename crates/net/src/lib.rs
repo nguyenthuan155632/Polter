@@ -5,22 +5,22 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-pub mod direct_network;
+pub mod desktops;
+pub mod direct;
 pub mod error;
 pub mod ffi;
 pub mod http;
-pub mod peer_discovery;
 pub mod recovery;
 pub mod settings;
 pub mod support;
-pub mod ts_access;
-pub mod wake_on_lan;
+pub mod tailnet;
+pub mod wol;
 
-pub use direct_network::{DirectNetworkConfig, DirectNetworkInterface};
-pub use error::{decode_object, AccessError, Error, PlatformError, RECONNECTING_MESSAGE};
-pub use http::{CurlClient, HttpClient, HttpRequest, HttpResponse};
-pub use peer_discovery::{DesktopPeer, ReverseControlActive, SERVICE_ID};
-pub use recovery::{CancelToken, Cancelled, RecoveryTiming, TailnetRecoveryController};
-pub use support::insertion_sorted;
-pub use ts_access::{Link, Node, TsAccess, ValidatedStatus};
-pub use wake_on_lan::{CachedPeerWol, LanInterface, WakeContext, WakeResult};
+pub use desktops::{PeerHost, PeerIsViewing, SERVICE_ID};
+pub use direct::{LanAccess, LanEndpoint};
+pub use error::{decode_object, Error, PlatformError, TailnetFault, RECONNECTING_MESSAGE};
+pub use http::{CurlClient, HttpClient, LoopbackReply, LoopbackRequest};
+pub use recovery::{CancelToken, Cancelled, RecoveryTiming, TailnetMender};
+pub use support::stable_sorted;
+pub use tailnet::{CheckedStatus, Link, Node, TailnetAccess};
+pub use wol::{LanSegment, WakeContext, WakeOutcome, WakeRecord};

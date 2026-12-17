@@ -6,17 +6,17 @@ use objc2_foundation::{NSPoint, NSRect};
 pub type Rect4 = (f64, f64, f64, f64);
 
 /// Window content width.
-pub const WINDOW_WIDTH: f64 = 500.0;
+pub const HOME_WIDTH: f64 = 500.0;
 /// Content height before the first fit.
-pub const INITIAL_HEIGHT: f64 = 420.0;
+pub const OPENING_HEIGHT: f64 = 420.0;
 /// Minimum content height.
-pub const MIN_HEIGHT: f64 = 400.0;
+pub const HEIGHT_FLOOR: f64 = 400.0;
 /// Largest height the window grows to by itself.
-pub const MAX_AUTO_HEIGHT: f64 = 620.0;
+pub const AUTO_HEIGHT_CAP: f64 = 620.0;
 /// Largest height the user can resize to.
-pub const MAX_MANUAL_HEIGHT: f64 = 680.0;
+pub const RESIZE_HEIGHT_CAP: f64 = 680.0;
 /// Height of the header band, which also holds the window buttons.
-pub const TITLEBAR_HEIGHT: f64 = 44.0;
+pub const TITLE_STRIP_HEIGHT: f64 = 44.0;
 /// Side of the plate behind the QR code.
 pub const QR_BADGE_SIZE: f64 = 112.0;
 /// Margin between the plate's edge and the QR code.
@@ -24,11 +24,11 @@ pub const QR_PLATE_INSET: f64 = 10.0;
 /// QR bitmap side in pixels.
 pub const QR_CANVAS_SIZE: f64 = 352.0;
 /// Minimum width of the Connect / Show / Wake pills.
-pub const ACTION_PILL_MIN_WIDTH: f64 = 88.0;
+pub const ROW_BUTTON_MIN_WIDTH: f64 = 88.0;
 
 /// Lit signal bars for a latency (or the path kind when unknown).
-pub fn signal_bar_count(is_relayed: bool, latency_ms: Option<i64>) -> usize {
-    if let Some(ms) = latency_ms {
+pub fn lit_bars(via_derp: bool, ping_ms: Option<i64>) -> usize {
+    if let Some(ms) = ping_ms {
         return if ms < 60 {
             3
         } else if ms < 150 {
@@ -37,7 +37,7 @@ pub fn signal_bar_count(is_relayed: bool, latency_ms: Option<i64>) -> usize {
             1
         };
     }
-    if is_relayed {
+    if via_derp {
         2
     } else {
         3
@@ -54,7 +54,7 @@ pub fn signal_bar_rects() -> [(f64, f64, f64, f64); 3] {
 }
 
 /// True when `p` lies inside `r` (origin inclusive, far edge exclusive).
-pub fn rect_contains(r: NSRect, p: NSPoint) -> bool {
+pub fn rect_holds(r: NSRect, p: NSPoint) -> bool {
     p.x >= r.origin.x
         && p.x < r.origin.x + r.size.width
         && p.y >= r.origin.y
@@ -93,24 +93,24 @@ pub fn modern_h_pad(icon: bool, compact: bool) -> f64 {
 
 /// Minimum button width that fits the widest title and icons.
 pub fn stable_width_target(
-    max_text_width: f64,
-    max_leading_width: f64,
-    max_trailing_width: f64,
+    text_width_cap: f64,
+    lead_width_cap: f64,
+    tail_width_cap: f64,
     spacing: f64,
-    h_pad: f64,
-    min_width: f64,
+    side_pad: f64,
+    width_floor: f64,
 ) -> f64 {
-    let leading = if max_leading_width > 0.0 {
-        max_leading_width.ceil() + spacing
+    let leading = if lead_width_cap > 0.0 {
+        lead_width_cap.ceil() + spacing
     } else {
         0.0
     };
-    let trailing = if max_trailing_width > 0.0 {
-        max_trailing_width.ceil() + spacing
+    let trailing = if tail_width_cap > 0.0 {
+        tail_width_cap.ceil() + spacing
     } else {
         0.0
     };
-    min_width.max(max_text_width + leading + trailing + h_pad * 2.0 + 2.0)
+    width_floor.max(text_width_cap + leading + trailing + side_pad * 2.0 + 2.0)
 }
 
 /// Outcome of fitting the window to its content.
@@ -123,21 +123,20 @@ pub enum HeightFit {
 }
 
 /// Decides the new content height for `desired` content.
-pub fn fit_window_height(
+pub fn fitted_height(
     desired: f64,
     screen_visible_height: Option<f64>,
-    current_content_height: f64,
-    last_target_height: f64,
-    user_resized: bool,
+    content_height_now: f64,
+    previous_target: f64,
+    sized_by_user: bool,
 ) -> HeightFit {
-    let screen_cap = screen_visible_height.unwrap_or(760.0) - 48.0;
-    let max_auto = MAX_AUTO_HEIGHT.min(INITIAL_HEIGHT.max(screen_cap));
-    let clamped = desired.ceil().max(MIN_HEIGHT).min(max_auto);
-    if user_resized && clamped < current_content_height {
+    let screen_limit = screen_visible_height.unwrap_or(760.0) - 48.0;
+    let max_auto = AUTO_HEIGHT_CAP.min(OPENING_HEIGHT.max(screen_limit));
+    let clamped = desired.ceil().max(HEIGHT_FLOOR).min(max_auto);
+    if sized_by_user && clamped < content_height_now {
         return HeightFit::Keep;
     }
-    if (clamped - current_content_height).abs() < 2.0 || (clamped - last_target_height).abs() < 1.0
-    {
+    if (clamped - content_height_now).abs() < 2.0 || (clamped - previous_target).abs() < 1.0 {
         return HeightFit::Keep;
     }
     HeightFit::Resize(clamped)
@@ -145,7 +144,7 @@ pub fn fit_window_height(
 
 /// Content height clamp used by the UI test harness when resizing.
 pub fn clamp_manual_height(raw: f64) -> f64 {
-    raw.clamp(MIN_HEIGHT, MAX_MANUAL_HEIGHT)
+    raw.clamp(HEIGHT_FLOOR, RESIZE_HEIGHT_CAP)
 }
 
 /// X positions of the close, minimize and zoom buttons.
@@ -155,18 +154,18 @@ pub const TRAFFIC_LIGHT_CENTER_FROM_TOP: f64 = 24.0;
 
 /// Y origin of a traffic light of `button_height` in a superview of `superview_height`.
 pub fn traffic_light_y(superview_flipped: bool, superview_height: f64, button_height: f64) -> f64 {
-    let target_top = TRAFFIC_LIGHT_CENTER_FROM_TOP - button_height * 0.5;
+    let button_top = TRAFFIC_LIGHT_CENTER_FROM_TOP - button_height * 0.5;
     if superview_flipped {
-        target_top
+        button_top
     } else {
-        2.0_f64.max(superview_height - target_top - button_height)
+        2.0_f64.max(superview_height - button_top - button_height)
     }
 }
 
 /// Natural window content height from the scroll content and footer heights.
-pub fn natural_content_height(scroll_content_height: f64, footer_fitting_height: f64) -> f64 {
+pub fn ideal_height(scroll_content_height: f64, footer_fitting_height: f64) -> f64 {
     let footer = 44.0_f64.max(footer_fitting_height + 1.0);
-    scroll_content_height + TITLEBAR_HEIGHT + footer
+    scroll_content_height + TITLE_STRIP_HEIGHT + footer
 }
 
 /// True for modules of the three 7x7 finder patterns of a `q`-module QR code.
@@ -210,7 +209,7 @@ pub fn qr_module_rect(x: usize, y: usize, q: usize) -> (f64, f64, f64, f64) {
 
 /// Rounded corner of a finder pattern that faces outward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OuterCorner {
+pub enum CardCorner {
     /// Top-left finder.
     TopLeft,
     /// Top-right finder.
@@ -220,11 +219,11 @@ pub enum OuterCorner {
 }
 
 /// The three finder patterns: module origin (x, y top-down) and outward corner.
-pub fn qr_finders(q: usize) -> [(usize, usize, OuterCorner); 3] {
+pub fn qr_finders(q: usize) -> [(usize, usize, CardCorner); 3] {
     [
-        (0, 0, OuterCorner::TopLeft),
-        (q - 7, 0, OuterCorner::TopRight),
-        (0, q - 7, OuterCorner::BottomLeft),
+        (0, 0, CardCorner::TopLeft),
+        (q - 7, 0, CardCorner::TopRight),
+        (0, q - 7, CardCorner::BottomLeft),
     ]
 }
 

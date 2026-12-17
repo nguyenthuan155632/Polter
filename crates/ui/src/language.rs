@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
-use crate::strings::{ENGLISH_ONLY_STRINGS, RAW_KEYS, RAW_TABLES};
+use crate::strings::{ENGLISH_EXTRAS, KEY_LIST, LANGUAGE_TABLES};
 
 /// Language codes the app ships tables for, in table order.
 pub const SUPPORTED_LANGUAGES: [&str; 9] = [
@@ -26,15 +26,15 @@ fn brand(value: &str) -> String {
 }
 
 fn build_tables() -> Tables {
-    let keys: Vec<&'static str> = RAW_KEYS.split('\n').collect();
-    let mut result: Tables = HashMap::with_capacity(RAW_TABLES.len());
-    for &(code, block) in RAW_TABLES {
-        let mut table = HashMap::with_capacity(keys.len() + ENGLISH_ONLY_STRINGS.len());
+    let keys: Vec<&'static str> = KEY_LIST.split('\n').collect();
+    let mut result: Tables = HashMap::with_capacity(LANGUAGE_TABLES.len());
+    for &(code, block) in LANGUAGE_TABLES {
+        let mut table = HashMap::with_capacity(keys.len() + ENGLISH_EXTRAS.len());
         for (key, value) in keys.iter().zip(block.split('\n')) {
             table.insert(*key, brand(value));
         }
         if code == "en" {
-            for &(key, value) in ENGLISH_ONLY_STRINGS {
+            for &(key, value) in ENGLISH_EXTRAS {
                 table.insert(key, brand(value));
             }
         }
@@ -45,11 +45,11 @@ fn build_tables() -> Tables {
 
 /// Every key of the shared key list, in order.
 pub fn table_keys() -> Vec<&'static str> {
-    RAW_KEYS.split('\n').collect()
+    KEY_LIST.split('\n').collect()
 }
 
 /// Maps a raw locale identifier ("zh-Hant-TW", "pt_BR", ...) to a supported code.
-pub fn match_supported(raw: &str) -> Option<&'static str> {
+pub fn closest_supported(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -86,9 +86,9 @@ pub fn match_supported(raw: &str) -> Option<&'static str> {
 }
 
 /// First supported language among `preferred_languages`, or "en".
-pub fn resolve_system<S: AsRef<str>>(preferred_languages: &[S]) -> &'static str {
+pub fn from_preferences<S: AsRef<str>>(preferred_languages: &[S]) -> &'static str {
     for raw in preferred_languages {
-        if let Some(matched) = match_supported(raw.as_ref()) {
+        if let Some(matched) = closest_supported(raw.as_ref()) {
             return matched;
         }
     }
@@ -172,24 +172,24 @@ impl Drop for LanguageObserver {
 
 /// The app-wide language setting.
 #[derive(Debug, Clone, Copy)]
-pub struct AppLanguage;
+pub struct UiLanguage;
 
-static OVERRIDE_CODE: Mutex<Option<String>> = Mutex::new(None);
+static FORCED_CODE: Mutex<Option<String>> = Mutex::new(None);
 
-impl AppLanguage {
+impl UiLanguage {
     /// The shared instance.
-    pub fn shared() -> AppLanguage {
-        AppLanguage
+    pub fn shared() -> UiLanguage {
+        UiLanguage
     }
 
     /// Language picked by the user, if any.
-    pub fn override_code(&self) -> Option<String> {
-        OVERRIDE_CODE.lock().map(|g| g.clone()).unwrap_or(None)
+    pub fn forced_code(&self) -> Option<String> {
+        FORCED_CODE.lock().map(|g| g.clone()).unwrap_or(None)
     }
 
     /// Sets the override and, when it changed, notifies the listeners on this thread.
-    pub fn set_override_code(&self, code: Option<&str>) {
-        let changed = match OVERRIDE_CODE.lock() {
+    pub fn set_forced_code(&self, code: Option<&str>) {
+        let changed = match FORCED_CODE.lock() {
             Ok(mut guard) => {
                 let new = code.map(str::to_string);
                 if *guard == new {
@@ -226,29 +226,29 @@ impl AppLanguage {
     }
 
     /// The override, or the first supported system language.
-    pub fn resolved_code(&self) -> String {
-        match self.override_code() {
+    pub fn active_code(&self) -> String {
+        match self.forced_code() {
             Some(code) => code,
-            None => resolve_system(&system_preferred_languages()).to_string(),
+            None => from_preferences(&system_preferred_languages()).to_string(),
         }
     }
 
     /// Localized string for `key`.
     pub fn t(&self, key: &str) -> String {
-        translate(&self.resolved_code(), key, &[])
+        translate(&self.active_code(), key, &[])
     }
 
     /// Localized string for `key` with `{name}` placeholders replaced.
     pub fn t_args(&self, key: &str, args: &[(&str, &str)]) -> String {
-        translate(&self.resolved_code(), key, args)
+        translate(&self.active_code(), key, args)
     }
 
     /// Relative time between `date` and `now`.
-    pub fn relative_time(&self, date: SystemTime, now: SystemTime) -> String {
+    pub fn time_ago(&self, date: SystemTime, now: SystemTime) -> String {
         let elapsed = match now.duration_since(date) {
             Ok(d) => d.as_secs() as i64,
             Err(_) => 0,
         };
-        relative_time_secs(&self.resolved_code(), elapsed)
+        relative_time_secs(&self.active_code(), elapsed)
     }
 }

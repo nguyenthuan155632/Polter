@@ -1,0 +1,16 @@
+[Unit]
+Description=Polter remote desktop host
+Documentation=https://github.com/nguyenthuan155632/Polter
+# The desktop session exports DISPLAY or WAYLAND_DISPLAY to the user manager.
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=@BIN@ --headless
+Restart=on-failure
+RestartSec=5
+# 3: this desktop cannot be shared; trying again would not help.
+RestartPreventExitStatus=3
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,33 +1,70 @@
-//! Display and system services of the macOS host: display enumeration and rows, display modes
-//! and "match screen", the virtual display, Screen Recording and Accessibility permissions, and
-//! display sleep prevention.
+//! Display and system services of the host: display enumeration and rows, display modes and
+//! "match screen", the virtual display, capture and control permissions, and display sleep
+//! prevention.
+//!
+//! macOS uses CoreGraphics, AppKit and IOKit. Linux and Windows list their displays and modes
+//! through `polter-desktop` (RandR on X11, the output list of Wayland compositors, the display
+//! list of `polter-win-media` on Windows); the display service, permission report and virtual
+//! display stub they share are in the crate root. Power control lives in `src/linux/` and
+//! `src/windows/`. Everything is re-exported under the same names.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(target_os = "macos")]
 mod cg;
+#[cfg(target_os = "macos")]
 mod display_mode;
+#[cfg(target_os = "macos")]
 mod displays;
+#[cfg(target_os = "linux")]
+mod linux;
+mod mode;
+#[cfg(target_os = "macos")]
 pub mod permissions;
+#[cfg(not(target_os = "macos"))]
+#[path = "permissions_plain.rs"]
+pub mod permissions;
+#[cfg(target_os = "macos")]
 pub mod power;
+#[cfg(not(target_os = "macos"))]
+mod screens;
+mod settings;
+#[cfg(target_os = "macos")]
 mod virtual_monitor;
+#[cfg(not(target_os = "macos"))]
+mod virtual_none;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use std::fmt;
 
-pub use cg::{online_displays, CGDirectDisplayID};
-pub use display_mode::{ModeChoice, PlatformDisplayMode};
-pub use displays::{
-    screen_display_ids, DisplayRow, DisplaySettings, DisplaySettingsStore, MemorySettingsStore,
-    PlatformDisplays, VirtualSpec, VIRTUAL_DISPLAY_KEY,
+#[cfg(target_os = "macos")]
+pub use cg::{connected_screens, CGDirectDisplayID};
+#[cfg(target_os = "macos")]
+pub use displays::{screen_display_ids, ScreenSet};
+#[cfg(target_os = "linux")]
+pub use linux::power;
+pub use mode::{ModeChoice, ScreenMode};
+#[cfg(not(target_os = "macos"))]
+pub use screens::{connected_screens, screen_display_ids, CGDirectDisplayID, ScreenSet};
+pub use settings::{
+    DisplayRow, DisplaySettings, DisplaySettingsStore, MemorySettingsStore, VirtualSize,
+    VIRTUAL_DISPLAY_KEY,
 };
+#[cfg(target_os = "macos")]
 pub use virtual_monitor::{VirtualMonitor, VirtualMonitorError};
+#[cfg(not(target_os = "macos"))]
+pub use virtual_none::{VirtualMonitor, VirtualMonitorError};
+#[cfg(target_os = "windows")]
+pub use windows::power;
 
 /// Error with a user-visible message and the HTTP status the API answers with.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlatformError {
+pub struct SystemError {
     message: String,
     status: u16,
 }
 
-impl PlatformError {
+impl SystemError {
     /// Creates an error with the given message and HTTP status.
     pub fn new(message: impl Into<String>, status: u16) -> Self {
         Self {
@@ -52,10 +89,10 @@ impl PlatformError {
     }
 }
 
-impl fmt::Display for PlatformError {
+impl fmt::Display for SystemError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for PlatformError {}
+impl std::error::Error for SystemError {}

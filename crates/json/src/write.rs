@@ -15,7 +15,7 @@ use crate::value::{Number, Value};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteOptions {
     /// Order object keys like Foundation `.sortedKeys` (numeric, case-insensitive collation).
-    pub sorted_keys: bool,
+    pub ordered_keys: bool,
     /// Indent like Foundation `.prettyPrinted`.
     pub pretty: bool,
     /// Write `/` as `\/` (Foundation's default; off is `.withoutEscapingSlashes`).
@@ -27,7 +27,7 @@ pub struct WriteOptions {
 impl Default for WriteOptions {
     fn default() -> Self {
         WriteOptions {
-            sorted_keys: false,
+            ordered_keys: false,
             pretty: false,
             escape_slashes: true,
             fragments_allowed: false,
@@ -39,7 +39,7 @@ impl WriteOptions {
     /// Options of the settings file: `[.prettyPrinted, .sortedKeys]`.
     pub fn pretty_sorted() -> Self {
         WriteOptions {
-            sorted_keys: true,
+            ordered_keys: true,
             pretty: true,
             ..WriteOptions::default()
         }
@@ -82,7 +82,7 @@ pub fn to_string_with(value: &Value, options: WriteOptions) -> Result<String, Wr
         return Err(WriteError::InvalidTopLevel);
     }
     let mut out = String::new();
-    write_value(&mut out, value, &options, 0)?;
+    emit_value(&mut out, value, &options, 0)?;
     Ok(out)
 }
 
@@ -97,7 +97,7 @@ fn indent(out: &mut String, level: usize) {
     }
 }
 
-fn write_value(
+fn emit_value(
     out: &mut String,
     value: &Value,
     o: &WriteOptions,
@@ -108,7 +108,7 @@ fn write_value(
         Value::Bool(true) => out.push_str("true"),
         Value::Bool(false) => out.push_str("false"),
         Value::Number(n) => write_number(out, *n)?,
-        Value::String(s) => write_string(out, s, o.escape_slashes),
+        Value::String(s) => push_quoted(out, s, o.escape_slashes),
         Value::Array(items) => {
             out.push('[');
             if o.pretty {
@@ -124,7 +124,7 @@ fn write_value(
                 if o.pretty {
                     indent(out, level + 1);
                 }
-                write_value(out, item, o, level + 1)?;
+                emit_value(out, item, o, level + 1)?;
             }
             if o.pretty {
                 out.push('\n');
@@ -134,7 +134,7 @@ fn write_value(
         }
         Value::Object(obj) => {
             let mut entries: Vec<&(String, Value)> = obj.entries().iter().collect();
-            if o.sorted_keys {
+            if o.ordered_keys {
                 entries.sort_by(|a, b| compare_keys(&a.0, &b.0));
             }
             out.push('{');
@@ -151,9 +151,9 @@ fn write_value(
                 if o.pretty {
                     indent(out, level + 1);
                 }
-                write_string(out, k, o.escape_slashes);
+                push_quoted(out, k, o.escape_slashes);
                 out.push_str(if o.pretty { " : " } else { ":" });
-                write_value(out, v, o, level + 1)?;
+                emit_value(out, v, o, level + 1)?;
             }
             if o.pretty {
                 out.push('\n');
@@ -166,7 +166,7 @@ fn write_value(
 }
 
 /// Writes `s` as a quoted JSON string with Foundation's escaping.
-pub fn write_string(out: &mut String, s: &str, escape_slashes: bool) {
+pub fn push_quoted(out: &mut String, s: &str, escape_slashes: bool) {
     out.push('"');
     for c in s.chars() {
         match c {

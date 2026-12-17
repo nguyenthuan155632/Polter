@@ -5,15 +5,15 @@ use std::fmt;
 /// Failure of a capture, encode or session operation; `Display` gives the user-facing message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaError {
-    /// "Session closed."
+    /// "The session has ended."
     SessionClosed,
-    /// "The selected display is no longer available."
+    /// "That display has been disconnected."
     DisplayUnavailable,
-    /// "Capture stream is not configured."
+    /// "Screen capture has not been set up."
     CaptureNotConfigured,
-    /// "Capture stream is not active."
+    /// "Screen capture is not running."
     CaptureNotActive,
-    /// "Display not found."
+    /// "No such display."
     DisplayNotFound,
     /// The surrounding operation was cancelled before it finished.
     Cancelled,
@@ -28,13 +28,11 @@ pub enum MediaError {
 impl fmt::Display for MediaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MediaError::SessionClosed => f.write_str("Session closed."),
-            MediaError::DisplayUnavailable => {
-                f.write_str("The selected display is no longer available.")
-            }
-            MediaError::CaptureNotConfigured => f.write_str("Capture stream is not configured."),
-            MediaError::CaptureNotActive => f.write_str("Capture stream is not active."),
-            MediaError::DisplayNotFound => f.write_str("Display not found."),
+            MediaError::SessionClosed => f.write_str("The session has ended."),
+            MediaError::DisplayUnavailable => f.write_str("That display has been disconnected."),
+            MediaError::CaptureNotConfigured => f.write_str("Screen capture has not been set up."),
+            MediaError::CaptureNotActive => f.write_str("Screen capture is not running."),
+            MediaError::DisplayNotFound => f.write_str("No such display."),
             MediaError::Cancelled => f.write_str("The operation was cancelled."),
             MediaError::BackendNotRegistered(kind) => {
                 write!(f, "Media backend '{kind}' is not registered.")

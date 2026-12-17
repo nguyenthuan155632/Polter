@@ -1,47 +1,55 @@
 // Decides when the stream is congested long enough to suggest Data Saver.
 
+const finiteOr = (value, fallback) => (Number.isFinite(value) ? value : fallback);
+
+// One second of stream readings is congested when, with enough packets to judge, loss is
+// >= 5 %, RTT is >= 220 ms or >= 5 frames were dropped.
+function looksCongested({ rttMs, lossPct, pktsDelta, framesDroppedDelta }) {
+  const packets = finiteOr(pktsDelta, 0);
+  if (packets >= 20 && finiteOr(lossPct, 0) >= 5) return true;
+  if (packets < 10) return false;
+  return finiteOr(rttMs, 0) >= 220 || finiteOr(framesDroppedDelta, 0) >= 5;
+}
+
+class CongestionDetector {
+  #warmupTicks;
+  #requiredStreak;
+  #ticks = 0;
+  #streak = 0;
+  #fired = false;
+
+  constructor(warmupTicks, requiredStreak) {
+    this.#warmupTicks = warmupTicks;
+    this.#requiredStreak = requiredStreak;
+  }
+
+  /** Starts over, warm-up included. */
+  reset() {
+    this.#ticks = this.#streak = 0;
+    this.#fired = false;
+  }
+
+  /**
+   * Takes one second of readings and answers { trigger, congested, streak }. `trigger` is
+   * true once, at the end of a long enough streak, and only when `canTrigger` allows it;
+   * a streak that may not trigger yet keeps waiting.
+   */
+  sample({ canTrigger = true, ...readings } = {}) {
+    if (this.#fired) return { trigger: false, congested: false, streak: this.#streak };
+    this.#ticks += 1;
+    const congested = this.#ticks > this.#warmupTicks && looksCongested(readings);
+    this.#streak = congested ? this.#streak + 1 : 0;
+    const trigger = congested && this.#streak >= this.#requiredStreak && Boolean(canTrigger);
+    this.#fired = trigger;
+    return { trigger, congested, streak: this.#streak };
+  }
+}
+
 /**
- * sample() is fed once per second. The first `warmupTicks` samples are ignored. A sample is
- * congested when, with enough packets to judge, loss is >= 5 %, RTT is >= 220 ms or >= 5
- * frames were dropped. After `requiredStreak` congested samples in a row the detector
- * triggers once (when canTrigger allows it) and stays quiet until reset().
+ * A detector whose sample() is fed once per second. The first `warmupTicks` samples are
+ * ignored; after `requiredStreak` congested samples in a row it triggers once and then
+ * stays quiet until reset().
  */
 export function createCongestionDetector({ warmupTicks = 5, requiredStreak = 4 } = {}) {
-  let ticks = 0;
-  let streak = 0;
-  let triggered = false;
-  return {
-    reset() {
-      ticks = 0;
-      streak = 0;
-      triggered = false;
-    },
-    sample({ rttMs = null, lossPct = 0, pktsDelta = 0, framesDroppedDelta = 0, canTrigger = true } = {}) {
-      if (triggered) return { trigger: false, congested: false, streak };
-      ticks++;
-      if (ticks <= warmupTicks) {
-        streak = 0;
-        return { trigger: false, congested: false, streak: 0 };
-      }
-      const packets = Number.isFinite(pktsDelta) ? pktsDelta : 0;
-      const loss = Number.isFinite(lossPct) ? lossPct : 0;
-      const rtt = Number.isFinite(rttMs) ? rttMs : null;
-      const dropped = Number.isFinite(framesDroppedDelta) ? framesDroppedDelta : 0;
-      const congested =
-        (packets >= 20 && loss >= 5) ||
-        (rtt !== null && rtt >= 220 && packets >= 10) ||
-        (dropped >= 5 && packets >= 10);
-      if (congested) {
-        streak++;
-        if (streak >= requiredStreak) {
-          if (!canTrigger) return { trigger: false, congested: true, streak };
-          triggered = true;
-          return { trigger: true, congested: true, streak };
-        }
-        return { trigger: false, congested: true, streak };
-      }
-      streak = 0;
-      return { trigger: false, congested: false, streak: 0 };
-    },
-  };
+  return new CongestionDetector(warmupTicks, requiredStreak);
 }

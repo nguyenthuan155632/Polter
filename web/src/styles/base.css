@@ -1,0 +1,255 @@
+/*
+ * Polter viewer styles, part 1 of 7: design tokens, element defaults and the remote stage.
+ * The parts load in order (see index.html); later parts may refine rules from earlier ones.
+ */
+
+/* Tokens ----------------------------------------------------------------------------------- */
+:root {
+  color-scheme: dark;
+
+  /* Colour channels, mixed as rgb(var(--c-…) / alpha). */
+  --c-night: 11 12 20;
+  --c-panel: 20 22 36;
+  --c-raised: 28 31 51;
+  --c-paper: 236 235 255;
+  --c-lilac: 200 196 255;
+  --c-violet: 157 140 255;
+  --c-mint: 94 234 212;
+  --c-amber: 255 196 107;
+  --c-rose: 255 122 133;
+  --c-pink: 240 168 230;
+  --c-abyss: 4 4 12;
+  --c-shade: 0 0 0;
+
+  /* Named colours. */
+  --night: #0b0c14;
+  --panel-raised: #1c1f33;
+  --text: #ecebff;
+  --text-dim: #9a9cc0;
+  --rule: #2a2e47;
+  --rule-strong: #3a3f63;
+  --violet: #9d8cff;
+  --violet-bright: #b3a6ff;
+  --violet-text: #c9c0ff;
+  --violet-wash: rgb(var(--c-violet) / 0.16);
+  --on-violet: #14122b;
+  --mint: #5eead4;
+  --mint-text: #8ff2e1;
+  --mint-pale: #a5f5e8;
+  --amber: #ffc46b;
+  --rose: #ff7a85;
+  --rose-text: #ffa3ab;
+  --pink: #f0a8e6;
+  --frosted: rgb(var(--c-panel) / 0.84);
+  --edge: rgb(var(--c-lilac) / 0.1);
+  --top-light: inset 0 1px 0 rgb(var(--c-lilac) / 0.1);
+
+  /* Elevation. */
+  --lift: 0 18px 48px rgb(var(--c-abyss) / 0.55), 0 0 0 1px var(--edge), 0 0 36px rgb(var(--c-violet) / 0.12);
+  --lift-high: 0 30px 80px rgb(var(--c-abyss) / 0.62), 0 0 0 1px var(--edge), 0 0 72px rgb(var(--c-violet) / 0.16);
+
+  /* Frosted-glass recipes for backdrop-filter. */
+  --frost-10: blur(10px) saturate(140%);
+  --frost-12: blur(12px) saturate(140%);
+  --frost-14: blur(14px) saturate(140%);
+  --frost-bar: blur(20px) saturate(150%);
+
+  /* Motion. */
+  --glide: cubic-bezier(0.22, 1, 0.36, 1);
+  --quick: 0.15s ease;
+
+  /* Shapes. */
+  --pill: 999px;
+
+  /* Type. */
+  --face-round: ui-rounded, 'SF Pro Rounded', 'Arial Rounded MT Bold', 'Hiragino Maru Gothic ProN', 'Nunito', system-ui, sans-serif;
+  --face-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
+  --face-ui: -apple-system, BlinkMacSystemFont, 'SF Pro Text', Inter, 'Segoe UI', sans-serif;
+
+  font: 15px/1.5 var(--face-ui);
+  color: var(--text);
+  background: var(--night);
+}
+
+/* Element defaults -------------------------------------------------------------------------- */
+* {
+  box-sizing: border-box;
+}
+
+/* Nothing on the page is selectable except what the user types. */
+body {
+  margin: 0;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+input,
+textarea {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+:is(button, select, input, textarea) {
+  font: inherit;
+  color: inherit;
+}
+
+:is(button, select, summary) {
+  cursor: pointer;
+}
+
+:is(button, select) {
+  padding: 8px 16px;
+  border: 1px solid var(--rule);
+  border-radius: var(--pill);
+  background: var(--panel-raised);
+  font-weight: 550;
+  line-height: 1.4;
+  text-decoration: none;
+  transition: border-color var(--quick), background-color var(--quick), color var(--quick), transform 0.08s ease;
+}
+
+select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 34px;
+  background: var(--panel-raised) no-repeat right 13px center / 12px 12px
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' stroke='%239a9cc0' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+button:hover:not(:disabled),
+select:hover {
+  border-color: var(--rule-strong);
+}
+
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
+:focus-visible {
+  outline: 2px solid var(--violet);
+  outline-offset: 2px;
+}
+
+/* Fingers get no focus rings. */
+@media (hover: none), (pointer: coarse) {
+  :is(button, a, [role='button'], [role='slider']):is(:focus, :focus-visible) {
+    outline: none;
+  }
+}
+
+button:not(:disabled):active {
+  transform: translateY(1px);
+}
+
+p {
+  margin: 0;
+}
+
+.sub {
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+/* Page shell and remote stage --------------------------------------------------------------- */
+body.viewer {
+  overflow: hidden;
+  touch-action: none;
+  color: var(--text);
+  color-scheme: dark;
+  background: var(--night);
+}
+
+#app-shell {
+  position: fixed;
+  inset: 0;
+  touch-action: none;
+}
+
+#remote-stage {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  outline: 0;
+  touch-action: none;
+  -webkit-touch-callout: none;
+}
+
+#remote-stage.desk-mode {
+  display: block;
+}
+
+#remote-stage.desk-mode.native-scale {
+  overflow: auto;
+}
+
+#remote-stage.desk-mode::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+#remote-stage.desk-mode::-webkit-scrollbar-thumb {
+  border-radius: 6px;
+  background: var(--rule-strong);
+}
+
+#remote-stage.desk-mode::-webkit-scrollbar-track,
+#remote-stage.desk-mode::-webkit-scrollbar-corner {
+  background: rgb(var(--c-panel));
+}
+
+/* The host draws its own cursor into the video, or the video carries it already. */
+#remote-stage.cursor-in-video {
+  cursor: none !important;
+}
+
+#remote-stage.cursor-in-video #touch-pointer {
+  display: none;
+}
+
+#remote-stage.cursor-baked:not(.drag-over),
+#remote-stage.cursor-baked:not(.drag-over) * {
+  cursor: none !important;
+}
+
+#scroll-extent {
+  pointer-events: none;
+}
+
+#remote-video {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  transform-origin: 0 0;
+  pointer-events: none;
+}
+
+#remote-video.keys-pan {
+  transition: transform 0.2s var(--glide);
+}
+
+/* The off-screen field that receives on-screen keyboard input. */
+#text-sink {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}

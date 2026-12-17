@@ -123,10 +123,7 @@ fn h264_video_end_to_end() {
     check_video(&h.peer, &pts, false, 40);
 
     let stats = h.session.stats(true);
-    assert_eq!(
-        str_stat(&stats, "encoderImplementation"),
-        "VideoToolbox Low Latency"
-    );
+    assert_h264_encoder(&str_stat(&stats, "encoderImplementation"));
     assert_eq!(int_stat(&stats, "frameWidth"), 1280);
     assert_eq!(int_stat(&stats, "frameHeight"), 720);
     assert!(int_stat(&stats, "framesEncoded") >= 40);
@@ -145,11 +142,37 @@ fn h264_video_end_to_end() {
     assert_eq!(snap.ice_state, "connected");
     assert_eq!(snap.width, Some(1280));
     assert_eq!(snap.height, Some(720));
-    assert_eq!(snap.encoder.as_deref(), Some("VideoToolbox Low Latency"));
+    assert_h264_encoder(snap.encoder.as_deref().unwrap_or_default());
     assert!(snap.fps.unwrap_or(0.0) > 10.0);
     h.session.close();
     assert_eq!(h.session.snapshot().connection_state, "closed");
     assert_eq!(h.rec.disconnected(), 0);
+}
+
+/// The H.264 encoder this system uses: VideoToolbox on macOS; on Linux NVENC, VA-API or
+/// openh264 (reported with its version).
+fn assert_h264_encoder(name: &str) {
+    if cfg!(target_os = "macos") {
+        assert_eq!(name, "VideoToolbox Low Latency");
+    } else {
+        assert!(
+            ["openh264", "NVENC", "VA-API"]
+                .iter()
+                .any(|p| name.starts_with(p)),
+            "{name}"
+        );
+    }
+}
+
+fn assert_hevc_encoder(name: &str) {
+    if cfg!(target_os = "macos") {
+        assert_eq!(name, "VideoToolbox HEVC");
+    } else {
+        assert!(
+            ["NVENC", "VA-API"].iter().any(|p| name.starts_with(p)),
+            "{name}"
+        );
+    }
 }
 
 /// HEVC connect, checked without a browser decoder.
@@ -170,10 +193,7 @@ fn hevc_video_end_to_end() {
     );
     check_video(&h.peer, &pts, true, 30);
     let stats = h.session.stats(true);
-    assert_eq!(
-        str_stat(&stats, "encoderImplementation"),
-        "VideoToolbox HEVC"
-    );
+    assert_hevc_encoder(&str_stat(&stats, "encoderImplementation"));
     assert_eq!(int_stat(&stats, "frameWidth"), 1280);
     assert!(int_stat(&stats, "framesEncoded") >= 30);
     h.session.close();
@@ -360,7 +380,7 @@ fn pending_session_refuses_updates() {
     let snap = pending.snapshot();
     assert_eq!(snap.connection_state, "connecting");
     assert_eq!(snap.ice_state, "checking");
-    assert_eq!(snap.encoder.as_deref(), Some("VideoToolbox Low Latency"));
+    assert_h264_encoder(snap.encoder.as_deref().unwrap_or_default());
     assert_eq!(snap.width, None);
     assert_eq!(snap.frames_encoded, Some(0));
     assert!(!pending.send_data_channel_text("x"));

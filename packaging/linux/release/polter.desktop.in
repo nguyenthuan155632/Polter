@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Polter
+Comment=Share this desktop with your other devices
+Exec=@BIN@ start
+Icon=polter
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=remote;desktop;screen;share;

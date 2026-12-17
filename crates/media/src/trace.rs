@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
+use crate::queue::SerialQueue;
 
 /// Rows buffered before a batch is handed to the writer queue.
 const BATCH_ROWS: usize = 64;
@@ -16,24 +16,24 @@ struct Pending {
 }
 
 /// CSV trace file fed with one row per event.
-pub struct FrameTrace {
-    writer: DispatchRetained<DispatchQueue>,
+pub struct FrameJournal {
+    writer: SerialQueue,
     file: Arc<Mutex<Option<File>>>,
     pending: Mutex<Pending>,
 }
 
-impl FrameTrace {
+impl FrameJournal {
     /// Current host time in milliseconds, the time base of every trace column.
-    pub fn now_ms() -> f64 {
-        crate::clock::now_ms()
+    pub fn host_ms() -> f64 {
+        crate::clock::host_ms()
     }
 
     /// Creates (or truncates) `directory/file` and buffers the `columns` header; `None` when the
     /// file cannot be created.
-    pub fn new(directory: &Path, file: &str, columns: &str) -> Option<FrameTrace> {
+    pub fn new(directory: &Path, file: &str, columns: &str) -> Option<FrameJournal> {
         let handle = File::create(directory.join(file)).ok()?;
-        Some(FrameTrace {
-            writer: DispatchQueue::new("media.frameTrace", DispatchQueueAttr::SERIAL),
+        Some(FrameJournal {
+            writer: SerialQueue::new("media.frameTrace"),
             file: Arc::new(Mutex::new(Some(handle))),
             pending: Mutex::new(Pending {
                 text: format!("{columns}\n"),
@@ -77,7 +77,7 @@ impl FrameTrace {
     }
 }
 
-impl Drop for FrameTrace {
+impl Drop for FrameJournal {
     fn drop(&mut self) {
         {
             let mut pending = lock(&self.pending);
@@ -106,7 +106,7 @@ mod tests {
     fn writes_header_rows_and_batches() {
         let dir = std::env::temp_dir().join(format!("media-trace-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let trace = FrameTrace::new(&dir, "t.csv", "a,b").unwrap();
+        let trace = FrameJournal::new(&dir, "t.csv", "a,b").unwrap();
         for i in 0..70 {
             trace.append(&format!("{i},x"));
         }
@@ -115,7 +115,7 @@ mod tests {
         assert!(text.starts_with("a,b\n0,x\n"));
         assert_eq!(text.lines().count(), 71);
         drop(trace);
-        assert!(FrameTrace::new(&dir.join("missing"), "t.csv", "a").is_none());
+        assert!(FrameJournal::new(&dir.join("missing"), "t.csv", "a").is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

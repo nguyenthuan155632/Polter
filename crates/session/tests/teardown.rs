@@ -1,9 +1,12 @@
 //! Closing a busy session stops its event thread and the
 //! engine's I/O thread and frees its socket; a burst of sessions leaks no file descriptors.
-//! One test only, so that no other session of this process runs at the same time.
+//! One test only, so that no other session of this process runs at the same time. It counts
+//! threads and descriptors the macOS and Linux way; Windows has no `/dev/fd`.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod common;
 
+#[cfg(target_os = "macos")]
 use std::ffi::{c_int, c_void};
 use std::time::Duration;
 
@@ -11,6 +14,7 @@ use common::*;
 use polter_media::MediaTransportBackend;
 use polter_session::{BackendConfig, RtcBackend, EVENT_THREAD_NAME_SUFFIX};
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn proc_pidinfo(
         pid: c_int,
@@ -21,9 +25,12 @@ extern "C" {
     ) -> c_int;
 }
 
+#[cfg(target_os = "macos")]
 const PROC_PIDTHREADINFO: c_int = 5;
+#[cfg(target_os = "macos")]
 const PROC_PIDLISTTHREADS: c_int = 6;
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct ProcThreadInfo {
     pth_user_time: u64,
@@ -40,6 +47,17 @@ struct ProcThreadInfo {
 }
 
 /// Names of this process's threads.
+#[cfg(target_os = "linux")]
+fn thread_names() -> Vec<String> {
+    let tasks = std::fs::read_dir("/proc/self/task").expect("thread list");
+    tasks
+        .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("comm")).ok())
+        .map(|name| name.trim_end().to_string())
+        .collect()
+}
+
+/// Names of this process's threads.
+#[cfg(target_os = "macos")]
 fn thread_names() -> Vec<String> {
     let pid = std::process::id() as c_int;
     let mut ids = vec![0u64; 4096];
@@ -79,6 +97,9 @@ fn thread_names() -> Vec<String> {
 
 fn event_threads() -> usize {
     let name = format!("{}{}", polter_brand::CLI_NAME, EVENT_THREAD_NAME_SUFFIX);
+    // Linux keeps the first 15 bytes of a thread name.
+    #[cfg(target_os = "linux")]
+    let name: String = name.chars().take(15).collect();
     thread_names().iter().filter(|n| **n == name).count()
 }
 

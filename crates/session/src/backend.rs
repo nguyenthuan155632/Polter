@@ -20,15 +20,15 @@ pub struct BackendConfig {
 /// Backend creating [`RtcSession`]s.
 #[derive(Debug, Clone, Copy)]
 pub struct RtcBackend {
-    use_system_audio_capture: bool,
+    system_audio: bool,
     config: BackendConfig,
 }
 
 impl RtcBackend {
-    /// Backend whose sessions capture system audio when `use_system_audio_capture` is set.
-    pub fn new(use_system_audio_capture: bool, config: BackendConfig) -> RtcBackend {
+    /// Backend whose sessions capture system audio when `system_audio` is set.
+    pub fn new(system_audio: bool, config: BackendConfig) -> RtcBackend {
         RtcBackend {
-            use_system_audio_capture,
+            system_audio,
             config,
         }
     }
@@ -44,10 +44,7 @@ impl MediaTransportBackend for RtcBackend {
     }
 
     fn make_session(&self) -> Result<Arc<dyn MediaTransportSession>, MediaError> {
-        let session = RtcSession::new(
-            self.use_system_audio_capture,
-            self.config.allow_software_encoder,
-        )?;
+        let session = RtcSession::new(self.system_audio, self.config.allow_software_encoder)?;
         Ok(Arc::new(session))
     }
 }
@@ -57,9 +54,8 @@ impl MediaTransportBackend for RtcBackend {
 pub fn register(config: BackendConfig) {
     MediaTransportRegistry::shared().register(
         MediaTransportBackendKind::Rtc,
-        Arc::new(move |use_system_audio_capture| {
-            Arc::new(RtcBackend::new(use_system_audio_capture, config))
-                as Arc<dyn MediaTransportBackend>
+        Arc::new(move |system_audio| {
+            Arc::new(RtcBackend::new(system_audio, config)) as Arc<dyn MediaTransportBackend>
         }),
     );
 }

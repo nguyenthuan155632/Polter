@@ -1,144 +1,201 @@
-// Draws the synthetic pointer used in trackpad mode on touch screens, and fades the stats
-// badge and the mouse pad when the pointer passes over them.
+// The pointer drawn on touch screens in trackpad mode: moving it, keeping it in view while
+// zoomed, drawing it, and dimming the mouse pad and the stats badge when it passes over them.
+import { clampUnit } from './keycodes.js';
 
-/** Radius of the rounded top corners of the mouse pad, used to clip its hit area. */
+/** Radius of the mouse pad's rounded top corners, which are cut out of its hit area. */
 const PAD_CORNER_RADIUS = 76;
-/** Extra margin around the stats badge inside which it hides from the pointer. */
-const BADGE_MARGIN = 12;
+/** The stats badge hides while the pointer is within this many pixels of it. */
+const BADGE_MARGIN_PX = 12;
+/** How long a tap shows the pressed look. */
+const CLICK_FLASH_MS = 95;
+/** While zoomed, the view pans to keep the pointer at least this far from its edges. */
+const EDGE_MARGIN_PX = 32;
+const EDGE_MARGIN_SHARE = 0.12;
 
 /**
- * `state.pos` is the pointer position in 0..1 remote coordinates and `state.buttons` the
- * held button mask. Returns the drawing functions used by the touch gesture handlers.
+ * Gain applied to finger travel. Steps up to 3 px are passed through unchanged for
+ * precision; the gain then rises with step size, reaching at 12 px a maximum that grows
+ * with the frame width from 1 (frames up to 450 px) to 1.45 (1100 px and wider).
  */
-export function createTouchPointer({ viewport, touchUi, pointerEl, touchMode, state }) {
-  const mousePad = document.getElementById('mouse-pad');
-  const statsBadge = document.getElementById('stats-badge');
-  let padRect = null;
-  let badgeRect = null;
-  const forgetPadRect = () => {
-    padRect = null;
-  };
-  const forgetBadgeRect = () => {
-    badgeRect = null;
-  };
-  if (mousePad) {
-    window.addEventListener('resize', forgetPadRect, { passive: true });
-    window.visualViewport?.addEventListener('resize', forgetPadRect, { passive: true });
-    new MutationObserver(forgetPadRect).observe(mousePad, { attributes: true, attributeFilter: ['hidden'] });
-  }
-  if (statsBadge) {
-    window.addEventListener('resize', forgetBadgeRect, { passive: true });
-    window.visualViewport?.addEventListener('resize', forgetBadgeRect, { passive: true });
-    new MutationObserver(forgetBadgeRect).observe(statsBadge, {
-      attributes: true,
-      attributeFilter: ['hidden'],
-      childList: true,
-      subtree: true,
-      characterData: true,
-    });
-  }
+export function trackpadAcceleration(frameWidth, stepPx) {
+  if (!Number.isFinite(frameWidth) || !Number.isFinite(stepPx)) return 1;
+  const widthShare = clampUnit((frameWidth - 450) / 650);
+  const speedShare = clampUnit((stepPx - 3) / 9);
+  const topGain = 1 + 0.45 * widthShare;
+  return 1 + (topGain - 1) * speedShare;
+}
 
-  function avoidBadge(clientX, clientY) {
-    if (!statsBadge || statsBadge.hidden) return;
-    if (!badgeRect) badgeRect = statsBadge.getBoundingClientRect();
-    const near =
-      clientX >= badgeRect.left - BADGE_MARGIN &&
-      clientX <= badgeRect.right + BADGE_MARGIN &&
-      clientY >= badgeRect.top - BADGE_MARGIN &&
-      clientY <= badgeRect.bottom + BADGE_MARGIN;
-    statsBadge.classList.toggle('pointer-near', near);
-  }
+// Getter for an element's client rect that measures again only after a resize or after a
+// mutation matching `mutations`.
+function trackedRect(element, mutations) {
+  let rect = null;
+  const forget = () => {
+    rect = null;
+  };
+  window.addEventListener('resize', forget, { passive: true });
+  window.visualViewport?.addEventListener('resize', forget, { passive: true });
+  new MutationObserver(forget).observe(element, mutations);
+  return () => (rect ??= element.getBoundingClientRect());
+}
 
-  // Whether a point lies on the mouse pad, whose top corners are elliptical arcs.
-  function overMousePad(clientX, clientY) {
-    if (!padRect) padRect = mousePad.getBoundingClientRect();
-    const rect = padRect;
-    let inside = clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom;
-    if (inside) {
-      const rx = Math.min(PAD_CORNER_RADIUS, rect.width / 2);
-      const ry = Math.min(PAD_CORNER_RADIUS, rect.height);
-      if (clientY < rect.top + ry) {
-        const leftCenter = rect.left + rx;
-        const rightCenter = rect.right - rx;
-        const arcCenterY = rect.top + ry;
-        if (clientX < leftCenter) {
-          const dx = (clientX - leftCenter) / rx;
-          const dy = (clientY - arcCenterY) / ry;
-          inside = dx * dx + dy * dy <= 1;
-        } else if (clientX > rightCenter) {
-          const dx = (clientX - rightCenter) / rx;
-          const dy = (clientY - arcCenterY) / ry;
-          inside = dx * dx + dy * dy <= 1;
-        }
-      }
+// Whether a point is on a rect whose two top corners are rounded off as elliptical arcs.
+function insideRoundedTop(rect, x, y) {
+  if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return false;
+  const radiusX = Math.min(PAD_CORNER_RADIUS, rect.width / 2);
+  const radiusY = Math.min(PAD_CORNER_RADIUS, rect.height);
+  const arcY = rect.top + radiusY;
+  if (y >= arcY) return true;
+  let arcX = rect.left + radiusX;
+  if (x >= arcX) {
+    arcX = rect.right - radiusX;
+    if (x <= arcX) return true;
+  }
+  const offX = (x - arcX) / radiusX;
+  const offY = (y - arcY) / radiusY;
+  return offX * offX + offY * offY <= 1;
+}
+
+const within = (value, low, high) => Math.max(low, Math.min(high, value));
+// How far `at` must shift to come back between `low` and `high`.
+const edgePull = (at, low, high) => (at < low ? low - at : at > high ? high - at : 0);
+
+export class SyntheticPointer {
+  #viewport;
+  #touchUi;
+  #element;
+  #touchMode;
+  #pointer;
+  #pad = document.getElementById('mouse-pad');
+  #badge = document.getElementById('stats-badge');
+  #padRect = null;
+  #badgeRect = null;
+  #flashTimer = null;
+  /** A real mouse is in use; the drawn pointer stays hidden until the next touch. */
+  #mouseInUse = false;
+
+  /** `pointer` is the remote pointer: `pos` in 0..1 coordinates and the `buttons` mask. */
+  constructor({ viewport, touchUi, pointerEl, touchMode, pointer }) {
+    this.#viewport = viewport;
+    this.#touchUi = touchUi;
+    this.#element = pointerEl;
+    this.#touchMode = touchMode;
+    this.#pointer = pointer;
+    const hiddenOnly = { attributes: true, attributeFilter: ['hidden'] };
+    if (this.#pad) this.#padRect = trackedRect(this.#pad, hiddenOnly);
+    if (this.#badge) {
+      this.#badgeRect = trackedRect(this.#badge, { ...hiddenOnly, childList: true, subtree: true, characterData: true });
     }
-    return inside;
+    if (!touchUi) return;
+    const noticeMouse = (event) => {
+      if (this.#mouseInUse || event.pointerType !== 'mouse') return;
+      this.#mouseInUse = true;
+      this.draw();
+    };
+    window.addEventListener('pointermove', noticeMouse, { passive: true });
+    window.addEventListener('pointerdown', noticeMouse, { passive: true });
+    if ('onChange' in viewport) viewport.onChange = () => this.draw();
   }
 
-  let pulseTimer = null;
-  let hardwarePointer = false;
+  /** A touch brings the drawn pointer back after mouse use. */
+  wake() {
+    if (!this.#mouseInUse) return;
+    this.#mouseInUse = false;
+    this.draw();
+  }
 
-  function render() {
-    if (!pointerEl) return;
-    const { frame, viewport: view } = viewport;
-    const visible = Boolean(touchUi && !hardwarePointer && touchMode() !== 'direct' && frame && view);
-    pointerEl.hidden = !visible;
-    if (!visible) {
-      mousePad?.classList.remove('pointer-under');
-      if (touchUi) statsBadge?.classList.remove('pointer-near');
+  /** Marks the stats badge while a point is on or near it. */
+  avoidBadge(clientX, clientY) {
+    const badge = this.#badge;
+    if (!badge || badge.hidden) return;
+    const rect = this.#badgeRect();
+    const acrossNear = clientX >= rect.left - BADGE_MARGIN_PX && clientX <= rect.right + BADGE_MARGIN_PX;
+    const downNear = clientY >= rect.top - BADGE_MARGIN_PX && clientY <= rect.bottom + BADGE_MARGIN_PX;
+    badge.classList.toggle('pointer-near', acrossNear && downNear);
+  }
+
+  clearBadgeAvoidance() {
+    this.#badge?.classList.remove('pointer-near');
+  }
+
+  /**
+   * Moves the pointer by a finger step, accelerated. While zoomed, the view is panned so the
+   * pointer keeps its margin from the view's edges.
+   */
+  nudge(dx, dy) {
+    const { frame, viewport: view } = this.#viewport;
+    if (!frame || !view) return;
+    const pointer = this.#pointer;
+    const gain = trackpadAcceleration(frame.width, Math.hypot(dx, dy));
+    const x = clampUnit(pointer.pos.x + (dx * gain) / frame.width);
+    const y = clampUnit(pointer.pos.y + (dy * gain) / frame.height);
+    pointer.pos = { x, y };
+    if (this.#viewport.isZoomed && (dx || dy)) {
+      const margin = Math.min(EDGE_MARGIN_PX, view.width * EDGE_MARGIN_SHARE, view.height * EDGE_MARGIN_SHARE);
+      const panX = edgePull(frame.left + frame.width * x, view.left + margin, view.right - margin);
+      const panY = edgePull(frame.top + frame.height * y, view.top + margin, view.bottom - margin);
+      if (panX || panY) this.#viewport.panBy(panX, panY);
+    }
+    this.draw();
+  }
+
+  /** Pulls the pointer back onto the part of the frame that the zoomed view shows. */
+  keepInView() {
+    const { frame, viewport: view } = this.#viewport;
+    if (!frame || !view) return;
+    const pointer = this.#pointer;
+    const toUnitX = (clientX) => (clientX - frame.left) / frame.width;
+    const toUnitY = (clientY) => (clientY - frame.top) / frame.height;
+    pointer.pos = {
+      x: within(pointer.pos.x, Math.max(0, toUnitX(view.left)), Math.min(1, toUnitX(view.right))),
+      y: within(pointer.pos.y, Math.max(0, toUnitY(view.top)), Math.min(1, toUnitY(view.bottom))),
+    };
+    this.draw();
+  }
+
+  /** Shows the pressed look for the length of a tap. */
+  flash() {
+    const element = this.#element;
+    if (!element || element.hidden) return;
+    clearTimeout(this.#flashTimer);
+    element.classList.add('pressed');
+    this.#flashTimer = setTimeout(() => {
+      this.#flashTimer = null;
+      if (this.#pointer.buttons === 0) element.classList.remove('pressed');
+    }, CLICK_FLASH_MS);
+  }
+
+  /** Places the pointer element; it shows only in trackpad mode on a touch screen. */
+  draw() {
+    const element = this.#element;
+    if (!element) return;
+    const { frame, viewport: view } = this.#viewport;
+    const shown = Boolean(this.#touchUi && !this.#mouseInUse && this.#touchMode() !== 'direct' && frame && view);
+    element.hidden = !shown;
+    if (!shown) {
+      this.#pad?.classList.remove('pointer-under');
+      if (this.#touchUi) this.clearBadgeAvoidance();
       return;
     }
-    const x = frame.left - view.left + state.pos.x * frame.width;
-    const y = frame.top - view.top + state.pos.y * frame.height;
-    const zoomLevel = viewport.scale || 1;
-    const pointerScale = 0.42 + 0.58 * Math.min(1, Math.max(0, (zoomLevel - 1) / 2));
-    pointerEl.style.transform =
-      'translate3d(' + x.toFixed(1) + 'px,' + y.toFixed(1) + 'px,0) scale(' + pointerScale.toFixed(3) + ')';
-    if (mousePad && !mousePad.hidden) {
-      mousePad.classList.toggle('pointer-under', overMousePad(view.left + x, view.top + y));
-    }
-    avoidBadge(view.left + x, view.top + y);
-    if (state.buttons !== 0) {
-      clearTimeout(pulseTimer);
-      pointerEl.classList.add('pressed');
-    } else if (!pulseTimer) {
-      pointerEl.classList.remove('pressed');
-    }
-  }
+    const { pos, buttons } = this.#pointer;
+    const left = frame.left - view.left + pos.x * frame.width;
+    const top = frame.top - view.top + pos.y * frame.height;
+    // The pointer is drawn small on the unzoomed view and reaches full size at 3x zoom.
+    const size = 0.42 + 0.58 * clampUnit(((this.#viewport.scale || 1) - 1) / 2);
+    element.style.transform = `translate3d(${left.toFixed(1)}px,${top.toFixed(1)}px,0) scale(${size.toFixed(3)})`;
 
-  // A real mouse or trackpad hides the synthetic pointer until the next touch.
-  function noticeHardwarePointer(event) {
-    if (event.pointerType === 'mouse' && !hardwarePointer) {
-      hardwarePointer = true;
-      render();
+    const clientX = view.left + left;
+    const clientY = view.top + top;
+    const pad = this.#pad;
+    if (pad && !pad.hidden) {
+      pad.classList.toggle('pointer-under', insideRoundedTop(this.#padRect(), clientX, clientY));
+    }
+    this.avoidBadge(clientX, clientY);
+
+    if (buttons !== 0) {
+      clearTimeout(this.#flashTimer);
+      element.classList.add('pressed');
+    } else if (!this.#flashTimer) {
+      element.classList.remove('pressed');
     }
   }
-  if (touchUi) {
-    window.addEventListener('pointermove', noticeHardwarePointer, { passive: true });
-    window.addEventListener('pointerdown', noticeHardwarePointer, { passive: true });
-  }
-  if (touchUi && 'onChange' in viewport) viewport.onChange = render;
-
-  return {
-    render,
-    avoidBadge,
-    clearBadgeAvoidance: () => statsBadge?.classList.remove('pointer-near'),
-    /** Briefly shows the pressed look for a tap click. */
-    pulseClick() {
-      if (!pointerEl || pointerEl.hidden) return;
-      clearTimeout(pulseTimer);
-      pointerEl.classList.add('pressed');
-      pulseTimer = setTimeout(() => {
-        pulseTimer = null;
-        if (state.buttons === 0) pointerEl.classList.remove('pressed');
-      }, 95);
-    },
-    /** Called on touch: brings the synthetic pointer back after hardware pointer use. */
-    resumeAfterHardwarePointer() {
-      if (hardwarePointer) {
-        hardwarePointer = false;
-        render();
-      }
-    },
-  };
 }

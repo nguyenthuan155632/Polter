@@ -26,11 +26,11 @@ pub struct SlabSlot {
     /// Packet length in `data`.
     pub len: u16,
     /// RTP header length including extensions.
-    pub hdr_len: u8,
+    pub preamble_len: u8,
     /// 0 if no TWCC extension, else the byte offset of the 2-byte big-endian TWCC sequence.
-    pub twcc_offset: u8,
+    pub transport_cc_at: u8,
     /// Monotonic milliseconds at which the packet was committed.
-    pub enqueue_ms: u64,
+    pub queued_millis: u64,
 }
 
 const _: () = assert!(std::mem::align_of::<SlabSlot>() >= 4);
@@ -42,9 +42,9 @@ impl Default for SlabSlot {
         SlabSlot {
             data: [0; SLAB_SLOT_SIZE],
             len: 0,
-            hdr_len: 0,
-            twcc_offset: 0,
-            enqueue_ms: 0,
+            preamble_len: 0,
+            transport_cc_at: 0,
+            queued_millis: 0,
         }
     }
 }
@@ -130,22 +130,22 @@ impl Slab {
         &self,
         writer: SlabWriter<'_>,
         len: u16,
-        hdr_len: u8,
-        twcc_offset: u8,
-        enqueue_ms: u64,
+        preamble_len: u8,
+        transport_cc_at: u8,
+        queued_millis: u64,
     ) {
         let SlabWriter { idx, mut slot } = writer;
         slot.len = len;
-        slot.hdr_len = hdr_len;
-        slot.twcc_offset = twcc_offset;
-        slot.enqueue_ms = enqueue_ms;
+        slot.preamble_len = preamble_len;
+        slot.transport_cc_at = transport_cc_at;
+        slot.queued_millis = queued_millis;
         drop(slot);
         self.head.store(idx.wrapping_add(1), Ordering::Release);
     }
 
     /// Publishes the written slot with header length and TWCC offset 0.
-    pub fn commit_write(&self, writer: SlabWriter<'_>, len: u16, enqueue_ms: u64) {
-        self.commit_write_ex(writer, len, 0, 0, enqueue_ms);
+    pub fn commit_write(&self, writer: SlabWriter<'_>, len: u16, queued_millis: u64) {
+        self.commit_write_ex(writer, len, 0, 0, queued_millis);
     }
 
     /// Returns the oldest committed slot without removing it, or `None` when empty.
@@ -159,7 +159,7 @@ impl Slab {
         Some(SlabReader { idx: tail, slot })
     }
 
-    /// Same as `peek_slot`; read the packet through `SlabReader::data`, `len` and `enqueue_ms`.
+    /// Same as `peek_slot`; read the packet through `SlabReader::data`, `len` and `queued_millis`.
     pub fn peek_read(&self) -> Option<SlabReader<'_>> {
         self.peek_slot()
     }
@@ -211,8 +211,8 @@ impl SlabReader<'_> {
     }
 
     /// Monotonic milliseconds at which the packet was committed.
-    pub fn enqueue_ms(&self) -> u64 {
-        self.slot.enqueue_ms
+    pub fn queued_millis(&self) -> u64 {
+        self.slot.queued_millis
     }
 
     /// The packet bytes, `len` long (capped at the slot size).

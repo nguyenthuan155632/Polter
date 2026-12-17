@@ -3,8 +3,9 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::capture::SystemAudioCapture;
-use crate::encoder::{OpusEncoder, FRAME_COUNT_PER_PACKET};
+use crate::framing::PACKET_FRAMES;
+use crate::sys::capture::SystemAudioCapture;
+use crate::sys::encoder::PacketEncoder;
 
 /// Silence gap after which the RTP timestamp is advanced by the elapsed wall time (100 ms).
 pub const GAP_RESYNC_NS: u64 = 100_000_000;
@@ -25,30 +26,53 @@ where
 }
 
 /// Converts a nanosecond duration to 48 kHz sample ticks, wrapping on overflow.
-pub fn samples_48k(ns: u64) -> u32 {
-    let whole_ms = ns / 1_000_000;
-    let rem_ns = ns % 1_000_000;
-    let samples = whole_ms
+pub fn ticks_48k(ns: u64) -> u32 {
+    let millis = ns / 1_000_000;
+    let sub_ms_ns = ns % 1_000_000;
+    let samples = millis
         .wrapping_mul(48)
-        .wrapping_add(rem_ns.wrapping_mul(48) / 1_000_000);
+        .wrapping_add(sub_ms_ns.wrapping_mul(48) / 1_000_000);
     samples as u32
 }
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn clock_gettime_nsec_np(clock_id: u32) -> u64;
 }
+#[cfg(target_os = "macos")]
 const CLOCK_UPTIME_RAW: u32 = 8;
 
 /// Monotonic uptime in nanoseconds (the clock behind `DispatchTime.now().uptimeNanoseconds`).
+#[cfg(target_os = "macos")]
 pub fn uptime_ns() -> u64 {
     // SAFETY: plain libc call with a valid clock id; no pointers involved.
     unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
 }
 
+/// Monotonic time in nanoseconds (`CLOCK_MONOTONIC`, the clock video timestamps use too).
+#[cfg(target_os = "linux")]
+pub fn uptime_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec; CLOCK_MONOTONIC always exists on Linux.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as u64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(ts.tv_nsec as u64)
+}
+
+/// Monotonic time in nanoseconds: the performance counter, the clock video timestamps use too.
+#[cfg(target_os = "windows")]
+pub fn uptime_ns() -> u64 {
+    polter_win_media::clock::now_ns().max(0) as u64
+}
+
 struct AudioState {
     sink: Option<Box<dyn OpusPacketSink>>,
-    encoder: Option<OpusEncoder>,
-    rtp_timestamp: u32,
+    encoder: Option<PacketEncoder>,
+    rtp_clock: u32,
     last_host_time_ns: u64,
 }
 
@@ -79,7 +103,7 @@ impl AudioPipeline {
             audio: Mutex::new(AudioState {
                 sink,
                 encoder: None,
-                rtp_timestamp: 0,
+                rtp_clock: 0,
                 last_host_time_ns: 0,
             }),
             control: Mutex::new(ControlState {
@@ -105,8 +129,8 @@ impl AudioPipeline {
     }
 
     /// Current next RTP timestamp (48 kHz units).
-    pub fn rtp_timestamp(&self) -> u32 {
-        lock(&self.audio).rtp_timestamp
+    pub fn rtp_clock(&self) -> u32 {
+        lock(&self.audio).rtp_clock
     }
 
     /// Replaces the engine handle; `None` mirrors clearing it when the session closes.
@@ -133,15 +157,15 @@ impl AudioPipeline {
 
     /// Encoder part of `enable_audio_pipeline` with an explicit clock reading: when re-enabling
     /// after a pause, advances the RTP timestamp by the time elapsed since the last packet.
-    pub fn enable_encoder_at(&self, now_ns: u64) {
+    pub fn enable_encoder_at(&self, instant_ns: u64) {
         let mut st = lock(&self.audio);
         if st.encoder.is_none() {
-            if st.last_host_time_ns != 0 && now_ns > st.last_host_time_ns {
-                let elapsed = now_ns - st.last_host_time_ns;
-                st.rtp_timestamp = st.rtp_timestamp.wrapping_add(samples_48k(elapsed));
-                st.last_host_time_ns = now_ns;
+            if st.last_host_time_ns != 0 && instant_ns > st.last_host_time_ns {
+                let elapsed = instant_ns - st.last_host_time_ns;
+                st.rtp_clock = st.rtp_clock.wrapping_add(ticks_48k(elapsed));
+                st.last_host_time_ns = instant_ns;
             }
-            st.encoder = OpusEncoder::new().ok();
+            st.encoder = PacketEncoder::new().ok();
         }
     }
 
@@ -164,25 +188,25 @@ impl AudioPipeline {
     }
 
     /// `push_audio_pcm` with an explicit clock reading in nanoseconds.
-    pub fn push_audio_pcm_at(&self, interleaved_int16: &[i16], now_ns: u64) {
+    pub fn push_audio_pcm_at(&self, interleaved_int16: &[i16], instant_ns: u64) {
         let mut guard = lock(&self.audio);
         let st = &mut *guard;
         let (Some(sink), Some(encoder)) = (st.sink.as_mut(), st.encoder.as_mut()) else {
             return;
         };
-        if st.last_host_time_ns != 0 && now_ns > st.last_host_time_ns {
-            let gap_ns = now_ns - st.last_host_time_ns;
-            if gap_ns > GAP_RESYNC_NS {
-                st.rtp_timestamp = st.rtp_timestamp.wrapping_add(samples_48k(gap_ns));
-                st.last_host_time_ns = now_ns;
+        if st.last_host_time_ns != 0 && instant_ns > st.last_host_time_ns {
+            let silence_ns = instant_ns - st.last_host_time_ns;
+            if silence_ns > GAP_RESYNC_NS {
+                st.rtp_clock = st.rtp_clock.wrapping_add(ticks_48k(silence_ns));
+                st.last_host_time_ns = instant_ns;
             }
         }
-        let rtp_timestamp = &mut st.rtp_timestamp;
+        let rtp_clock = &mut st.rtp_clock;
         let last_host_time_ns = &mut st.last_host_time_ns;
-        encoder.push_pcm(interleaved_int16, |opus| {
-            let ts = *rtp_timestamp;
-            *rtp_timestamp = rtp_timestamp.wrapping_add(FRAME_COUNT_PER_PACKET as u32);
-            *last_host_time_ns = now_ns;
+        encoder.feed(interleaved_int16, |opus| {
+            let ts = *rtp_clock;
+            *rtp_clock = rtp_clock.wrapping_add(PACKET_FRAMES as u32);
+            *last_host_time_ns = instant_ns;
             let _ = sink.on_opus_packet(opus, ts);
         });
     }

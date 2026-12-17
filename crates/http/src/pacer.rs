@@ -16,7 +16,7 @@ pub const MIN_BYTES_PER_SEC: u64 = 512 * 1024;
 /// Cap at or above which recovery releases to unlimited, in bytes per second.
 pub const MAX_BYTES_PER_SEC: u64 = 32768 * 1024;
 /// Minimum time between two cap decreases.
-pub const COOLDOWN_NS: u64 = 500_000_000;
+pub const HALVING_HOLD_NS: u64 = 500_000_000;
 /// Calm time after the last congestion before recovery starts.
 pub const RECOVERY_DELAY_NS: u64 = 2_000_000_000;
 /// Interval of one 1.5x recovery step.
@@ -34,11 +34,11 @@ pub const ABORT_SLICE_NS: u64 = 50_000_000;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PacerClock {
     /// Time of the last congestion signal.
-    pub last_congestion_ns: u64,
+    pub pressure_ns: u64,
     /// Time of the last cap change.
-    pub last_adjust_ns: u64,
+    pub ceiling_set_ns: u64,
     /// End of the last reserved slot.
-    pub next_allowed_ns: u64,
+    pub slot_free_ns: u64,
 }
 
 /// True when `current` is at least [`BITRATE_DROP_PERCENT`] below a positive `previous`.
@@ -48,11 +48,11 @@ pub fn bitrate_dropped(previous: i64, current: i64) -> bool {
 
 /// Applies a congestion signal at `now` and returns the new cap.
 pub fn congest(clock: &mut PacerClock, cap: u64, now: u64) -> u64 {
-    clock.last_congestion_ns = now;
-    if cap != 0 && (now < clock.last_adjust_ns || now - clock.last_adjust_ns < COOLDOWN_NS) {
+    clock.pressure_ns = now;
+    if cap != 0 && (now < clock.ceiling_set_ns || now - clock.ceiling_set_ns < HALVING_HOLD_NS) {
         return cap;
     }
-    clock.last_adjust_ns = now;
+    clock.ceiling_set_ns = now;
     if cap == 0 {
         return INITIAL_BYTES_PER_SEC;
     }
@@ -65,13 +65,13 @@ pub fn congest(clock: &mut PacerClock, cap: u64, now: u64) -> u64 {
 
 /// Raises the cap by 1.5x per calm recovery step; returns 0 (unlimited) once it reaches the max.
 pub fn recover(clock: &mut PacerClock, mut cap: u64, now: u64) -> u64 {
-    let start = clock.last_congestion_ns.wrapping_add(RECOVERY_DELAY_NS);
+    let start = clock.pressure_ns.wrapping_add(RECOVERY_DELAY_NS);
     if now < start {
         return cap;
     }
     let mut base = start.wrapping_sub(RECOVERY_STEP_NS);
-    if clock.last_adjust_ns > base {
-        base = clock.last_adjust_ns;
+    if clock.ceiling_set_ns > base {
+        base = clock.ceiling_set_ns;
     }
     if now < base {
         return cap;
@@ -86,7 +86,7 @@ pub fn recover(clock: &mut PacerClock, mut cap: u64, now: u64) -> u64 {
             return 0;
         }
     }
-    clock.last_adjust_ns = base.wrapping_add(steps.wrapping_mul(RECOVERY_STEP_NS));
+    clock.ceiling_set_ns = base.wrapping_add(steps.wrapping_mul(RECOVERY_STEP_NS));
     cap
 }
 
@@ -97,7 +97,7 @@ pub fn reserve(clock: &mut PacerClock, cap: &mut u64, now: u64, bytes: u64) -> u
     }
     *cap = recover(clock, *cap, now);
     if *cap == 0 {
-        clock.next_allowed_ns = 0;
+        clock.slot_free_ns = 0;
         return 0;
     }
     let slot = if bytes > u64::MAX / 1_000_000_000 {
@@ -105,15 +105,15 @@ pub fn reserve(clock: &mut PacerClock, cap: &mut u64, now: u64, bytes: u64) -> u
     } else {
         bytes * 1_000_000_000 / *cap
     };
-    let floor_ns = now.saturating_sub(MAX_BURST_NS);
-    let base = if clock.next_allowed_ns > floor_ns {
-        clock.next_allowed_ns
+    let burst_floor = now.saturating_sub(MAX_BURST_NS);
+    let base = if clock.slot_free_ns > burst_floor {
+        clock.slot_free_ns
     } else {
-        floor_ns
+        burst_floor
     };
-    clock.next_allowed_ns = base.wrapping_add(slot);
-    if clock.next_allowed_ns > now {
-        clock.next_allowed_ns
+    clock.slot_free_ns = base.wrapping_add(slot);
+    if clock.slot_free_ns > now {
+        clock.slot_free_ns
     } else {
         0
     }
@@ -133,27 +133,62 @@ impl std::error::Error for Cancelled {}
 
 #[derive(Default)]
 struct State {
-    active_sessions: i64,
-    cap_bytes_per_sec: u64,
+    live_viewers: i64,
+    ceiling_bps: u64,
     clock: PacerClock,
 }
 
 /// Shared pacer: yields transfer bandwidth to media sessions that report congestion.
 pub struct TransferPacer {
-    now_ns: Box<dyn Fn() -> u64 + Send + Sync>,
+    instant_ns: Box<dyn Fn() -> u64 + Send + Sync>,
     state: Mutex<State>,
 }
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn clock_gettime_nsec_np(clock_id: u32) -> u64;
 }
 
+#[cfg(target_os = "macos")]
 const CLOCK_UPTIME_RAW: u32 = 8;
 
 /// Monotonic uptime in nanoseconds, excluding sleep (the clock of `DispatchTime.now()`).
+#[cfg(target_os = "macos")]
 pub fn uptime_ns() -> u64 {
     // SAFETY: clock_gettime_nsec_np takes a clock id by value and touches no memory.
     unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct Timespec {
+    secs: i64,
+    nanos: i64,
+}
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn clock_gettime(clock_id: i32, tp: *mut Timespec) -> i32;
+}
+
+/// Monotonic uptime in nanoseconds, excluding suspend (`CLOCK_MONOTONIC`).
+#[cfg(target_os = "linux")]
+pub fn uptime_ns() -> u64 {
+    const CLOCK_MONOTONIC: i32 = 1;
+    let mut ts = Timespec { secs: 0, nanos: 0 };
+    // SAFETY: `ts` is a valid, writable timespec (64-bit fields on x86_64 and aarch64) for the
+    // duration of the call; CLOCK_MONOTONIC always exists, so the call cannot fail.
+    unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) };
+    (ts.secs as u64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(ts.nanos as u64)
+}
+
+/// Monotonic uptime in nanoseconds (`QueryPerformanceCounter`). Unlike the other systems it
+/// also counts while the computer sleeps: a cap hold or recovery step simply ends on wake.
+#[cfg(target_os = "windows")]
+pub fn uptime_ns() -> u64 {
+    polter_win_system::clock::uptime_ns()
 }
 
 impl Default for TransferPacer {
@@ -164,15 +199,15 @@ impl Default for TransferPacer {
 
 impl TransferPacer {
     /// Cap set by the first congestion signal.
-    pub const INITIAL_YIELD_CAP_BYTES_PER_SEC: u64 = INITIAL_BYTES_PER_SEC;
+    pub const YIELD_START_BPS: u64 = INITIAL_BYTES_PER_SEC;
     /// Floor of the cap.
-    pub const MIN_YIELD_CAP_BYTES_PER_SEC: u64 = MIN_BYTES_PER_SEC;
+    pub const LOWEST_CEILING_BPS: u64 = MIN_BYTES_PER_SEC;
     /// Minimum time between two cap decreases.
-    pub const DECREASE_COOLDOWN_NS: u64 = COOLDOWN_NS;
+    pub const CUT_HOLD_NS: u64 = HALVING_HOLD_NS;
     /// Interval of one recovery step.
-    pub const RECOVERY_STEP_INTERVAL_NS: u64 = RECOVERY_STEP_NS;
+    pub const YIELD_STEP_NS: u64 = RECOVERY_STEP_NS;
     /// Longest single wait.
-    pub const MAX_SINGLE_WAIT_NS: u64 = MAX_WAIT_NS;
+    pub const LONGEST_NAP_NS: u64 = MAX_WAIT_NS;
 
     /// Pacer on the system uptime clock.
     pub fn new() -> Self {
@@ -180,9 +215,9 @@ impl TransferPacer {
     }
 
     /// Pacer on a caller-supplied nanosecond clock.
-    pub fn with_clock(now_ns: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+    pub fn with_clock(instant_ns: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
         Self {
-            now_ns: Box::new(now_ns),
+            instant_ns: Box::new(instant_ns),
             state: Mutex::new(State::default()),
         }
     }
@@ -204,23 +239,23 @@ impl TransferPacer {
     }
 
     /// Current cap in bytes per second; 0 means unlimited.
-    pub fn current_cap_bytes_per_sec(&self) -> u64 {
-        self.with_state(|s| s.cap_bytes_per_sec)
+    pub fn ceiling(&self) -> u64 {
+        self.with_state(|s| s.ceiling_bps)
     }
 
     /// Counts one more active media session.
     pub fn session_started(&self) {
-        self.with_state(|s| s.active_sessions += 1);
+        self.with_state(|s| s.live_viewers += 1);
     }
 
     /// Counts one session less; the last one resets the pacer to unlimited.
     pub fn session_ended(&self) {
         self.with_state(|s| {
-            if s.active_sessions > 0 {
-                s.active_sessions -= 1;
+            if s.live_viewers > 0 {
+                s.live_viewers -= 1;
             }
-            if s.active_sessions == 0 {
-                s.cap_bytes_per_sec = 0;
+            if s.live_viewers == 0 {
+                s.ceiling_bps = 0;
                 s.clock = PacerClock::default();
             }
         });
@@ -228,65 +263,65 @@ impl TransferPacer {
 
     /// Reports congestion from a media session; ignored while no session is active.
     pub fn note_congestion(&self) {
-        let now = (self.now_ns)();
+        let now = (self.instant_ns)();
         self.with_state(|s| {
-            if s.active_sessions <= 0 {
+            if s.live_viewers <= 0 {
                 return;
             }
-            s.cap_bytes_per_sec = congest(&mut s.clock, s.cap_bytes_per_sec, now);
+            s.ceiling_bps = congest(&mut s.clock, s.ceiling_bps, now);
         });
     }
 
     /// Reserves a slot for `bytes` and returns its deadline, or 0 when no wait is needed.
-    pub fn reserve_deadline_ns(&self, bytes: usize) -> u64 {
+    pub fn slot_deadline(&self, bytes: usize) -> u64 {
         if bytes == 0 {
             return 0;
         }
         self.with_state(|s| {
-            if s.cap_bytes_per_sec == 0 {
+            if s.ceiling_bps == 0 {
                 return 0;
             }
-            let now = (self.now_ns)();
-            reserve(&mut s.clock, &mut s.cap_bytes_per_sec, now, bytes as u64)
+            let now = (self.instant_ns)();
+            reserve(&mut s.clock, &mut s.ceiling_bps, now, bytes as u64)
         })
     }
 
     /// Reserves a slot for `bytes` and returns how long to wait for it.
-    pub fn reserve_delay_ns(&self, bytes: usize) -> u64 {
-        let target = self.reserve_deadline_ns(bytes);
+    pub fn wait_for(&self, bytes: usize) -> u64 {
+        let target = self.slot_deadline(bytes);
         if target == 0 {
             return 0;
         }
-        let now = (self.now_ns)();
+        let now = (self.instant_ns)();
         target.saturating_sub(now)
     }
 
     /// Blocks until `bytes` may be transferred; fails early when `cancel` is raised.
     pub fn pace(&self, bytes: usize, cancel: Option<&AtomicBool>) -> Result<(), Cancelled> {
-        let target = self.reserve_deadline_ns(bytes);
+        let target = self.slot_deadline(bytes);
         if target == 0 {
             return Ok(());
         }
         loop {
-            let now = (self.now_ns)();
-            if now >= target || self.current_cap_bytes_per_sec() == 0 {
+            let now = (self.instant_ns)();
+            if now >= target || self.ceiling() == 0 {
                 return Ok(());
             }
-            let wait_ns = MAX_WAIT_NS.min(target - now);
-            if wait_ns < MIN_WAIT_NS {
+            let nap_ns = MAX_WAIT_NS.min(target - now);
+            if nap_ns < MIN_WAIT_NS {
                 return Ok(());
             }
-            sleep_cancellable(wait_ns, cancel)?;
+            sleep_cancellable(nap_ns, cancel)?;
         }
     }
 }
 
-fn sleep_cancellable(wait_ns: u64, cancel: Option<&AtomicBool>) -> Result<(), Cancelled> {
+fn sleep_cancellable(nap_ns: u64, cancel: Option<&AtomicBool>) -> Result<(), Cancelled> {
     let Some(flag) = cancel else {
-        std::thread::sleep(Duration::from_nanos(wait_ns));
+        std::thread::sleep(Duration::from_nanos(nap_ns));
         return Ok(());
     };
-    let mut left = wait_ns;
+    let mut left = nap_ns;
     while left > 0 {
         if flag.load(Ordering::Acquire) {
             return Err(Cancelled);
@@ -302,225 +337,5 @@ fn sleep_cancellable(wait_ns: u64, cancel: Option<&AtomicBool>) -> Result<(), Ca
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicU64;
-    use std::time::Instant;
-
-    #[test]
-    fn clock_functions_follow_the_pacing_rules() {
-        assert!(!bitrate_dropped(0, 0));
-        assert!(!bitrate_dropped(100_000_000, 95_000_001));
-        assert!(bitrate_dropped(100_000_000, 95_000_000));
-
-        let mut clock = PacerClock::default();
-        let start: u64 = 10_000_000_000;
-        let second: u64 = 1_000_000_000;
-        let chunk: u64 = 65536;
-        let mut cap = congest(&mut clock, 0, start);
-        assert_eq!(cap, 2 * 1024 * 1024);
-        assert_eq!(congest(&mut clock, cap, start + second / 2 - 1), cap);
-        cap = congest(&mut clock, cap, start + second / 2);
-        assert_eq!(cap, 1024 * 1024);
-
-        let last = start + second;
-        cap = congest(&mut clock, cap, last);
-        assert_eq!(cap, 512 * 1024);
-        assert_eq!(
-            reserve(&mut clock, &mut cap, last, chunk),
-            last + 105_000_000
-        );
-        assert_eq!(
-            reserve(&mut clock, &mut cap, last, chunk),
-            last + 230_000_000
-        );
-
-        reserve(&mut clock, &mut cap, last + 2 * second - 1, chunk);
-        assert_eq!(cap, 512 * 1024);
-        reserve(&mut clock, &mut cap, last + 2 * second, chunk);
-        assert_eq!(cap, 768 * 1024);
-        assert_eq!(reserve(&mut clock, &mut cap, last + 60 * second, chunk), 0);
-        assert_eq!(cap, 0);
-    }
-
-    #[test]
-    fn transfer_pacer_state_machine() {
-        let clock = Arc::new(AtomicU64::new(10_000_000_000));
-        let c = clock.clone();
-        let pacer = TransferPacer::with_clock(move || c.load(Ordering::SeqCst));
-        let advance = |ns: u64| {
-            clock.fetch_add(ns, Ordering::SeqCst);
-        };
-
-        assert_eq!(pacer.current_cap_bytes_per_sec(), 0);
-        assert_eq!(pacer.reserve_delay_ns(65536), 0);
-        pacer.note_congestion();
-        assert_eq!(pacer.current_cap_bytes_per_sec(), 0);
-        assert_eq!(pacer.reserve_delay_ns(65536), 0);
-
-        pacer.session_started();
-        assert_eq!(pacer.current_cap_bytes_per_sec(), 0);
-        assert_eq!(pacer.reserve_delay_ns(65536), 0);
-
-        pacer.note_congestion();
-        assert_eq!(
-            pacer.current_cap_bytes_per_sec(),
-            TransferPacer::INITIAL_YIELD_CAP_BYTES_PER_SEC
-        );
-
-        advance(100_000_000);
-        pacer.note_congestion();
-        assert_eq!(
-            pacer.current_cap_bytes_per_sec(),
-            TransferPacer::INITIAL_YIELD_CAP_BYTES_PER_SEC
-        );
-        advance(399_000_000);
-        pacer.note_congestion();
-        assert_eq!(
-            pacer.current_cap_bytes_per_sec(),
-            TransferPacer::INITIAL_YIELD_CAP_BYTES_PER_SEC
-        );
-
-        advance(1_000_000);
-        pacer.note_congestion();
-        assert_eq!(pacer.current_cap_bytes_per_sec(), 1024 * 1024);
-
-        advance(500_000_000);
-        pacer.note_congestion();
-        assert_eq!(
-            pacer.current_cap_bytes_per_sec(),
-            TransferPacer::MIN_YIELD_CAP_BYTES_PER_SEC
-        );
-
-        advance(500_000_000);
-        pacer.note_congestion();
-        assert_eq!(
-            pacer.current_cap_bytes_per_sec(),
-            TransferPacer::MIN_YIELD_CAP_BYTES_PER_SEC
-        );
-
-        let d1 = pacer.reserve_delay_ns(65536);
-        let d2 = pacer.reserve_delay_ns(65536);
-        let d3 = pacer.reserve_delay_ns(65536);
-        assert!(d1 > 0);
-        assert!(d2 > d1);
-        assert!(d3 > TransferPacer::MAX_SINGLE_WAIT_NS);
-
-        advance(1_900_000_000);
-        let _ = pacer.reserve_delay_ns(1);
-        assert_eq!(
-            pacer.current_cap_bytes_per_sec(),
-            TransferPacer::MIN_YIELD_CAP_BYTES_PER_SEC
-        );
-
-        advance(100_000_000);
-        let _ = pacer.reserve_delay_ns(1);
-        assert_eq!(
-            pacer.current_cap_bytes_per_sec(),
-            (TransferPacer::MIN_YIELD_CAP_BYTES_PER_SEC * 3) / 2
-        );
-
-        let mut previous_cap = pacer.current_cap_bytes_per_sec();
-        let mut steps = 0;
-        while pacer.current_cap_bytes_per_sec() > 0 && steps < 30 {
-            advance(TransferPacer::RECOVERY_STEP_INTERVAL_NS);
-            let delay = pacer.reserve_delay_ns(1);
-            let next_cap = pacer.current_cap_bytes_per_sec();
-            if next_cap == 0 {
-                assert_eq!(delay, 0);
-            } else {
-                assert!(next_cap > previous_cap);
-                previous_cap = next_cap;
-            }
-            steps += 1;
-        }
-        assert_eq!(pacer.current_cap_bytes_per_sec(), 0);
-        assert_eq!(pacer.reserve_delay_ns(65536), 0);
-
-        pacer.note_congestion();
-        advance(500_000_000);
-        pacer.note_congestion();
-        advance(500_000_000);
-        pacer.note_congestion();
-        assert_eq!(
-            pacer.current_cap_bytes_per_sec(),
-            TransferPacer::MIN_YIELD_CAP_BYTES_PER_SEC
-        );
-        advance(60_000_000_000);
-        assert_eq!(pacer.reserve_deadline_ns(65536), 0);
-        assert_eq!(pacer.current_cap_bytes_per_sec(), 0);
-
-        pacer.note_congestion();
-        assert_eq!(
-            pacer.current_cap_bytes_per_sec(),
-            TransferPacer::INITIAL_YIELD_CAP_BYTES_PER_SEC
-        );
-        pacer.session_started();
-        pacer.session_ended();
-        assert_eq!(
-            pacer.current_cap_bytes_per_sec(),
-            TransferPacer::INITIAL_YIELD_CAP_BYTES_PER_SEC
-        );
-        pacer.session_ended();
-        assert_eq!(pacer.current_cap_bytes_per_sec(), 0);
-        assert_eq!(pacer.reserve_delay_ns(65536), 0);
-
-        pacer.session_ended();
-        pacer.note_congestion();
-        assert_eq!(pacer.current_cap_bytes_per_sec(), 0);
-    }
-
-    #[test]
-    fn eight_concurrent_streams_respect_floor_cap() {
-        let offset = Arc::new(AtomicU64::new(0));
-        let o = offset.clone();
-        let pacer = Arc::new(TransferPacer::with_clock(move || {
-            uptime_ns().wrapping_add(o.load(Ordering::SeqCst))
-        }));
-        pacer.session_started();
-        pacer.note_congestion();
-        offset.fetch_add(TransferPacer::DECREASE_COOLDOWN_NS, Ordering::SeqCst);
-        pacer.note_congestion();
-        offset.fetch_add(TransferPacer::DECREASE_COOLDOWN_NS, Ordering::SeqCst);
-        pacer.note_congestion();
-        assert_eq!(
-            pacer.current_cap_bytes_per_sec(),
-            TransferPacer::MIN_YIELD_CAP_BYTES_PER_SEC
-        );
-
-        let streams = 8;
-        let chunks_per_stream = 2;
-        let chunk_bytes = 64 * 1024;
-        let total_bytes = streams * chunks_per_stream * chunk_bytes;
-        let start = Instant::now();
-        let workers: Vec<_> = (0..streams)
-            .map(|_| {
-                let pacer = pacer.clone();
-                std::thread::spawn(move || {
-                    for _ in 0..chunks_per_stream {
-                        pacer.pace(chunk_bytes, None).ok();
-                    }
-                })
-            })
-            .collect();
-        for worker in workers {
-            worker.join().ok();
-        }
-        let elapsed = start.elapsed().as_secs_f64();
-        let aggregate_kibs = (total_bytes as f64 / 1024.0) / elapsed.max(0.0001);
-        assert!(elapsed > 1.6, "elapsed {elapsed}");
-        assert!(aggregate_kibs < 650.0, "aggregate {aggregate_kibs}");
-    }
-
-    #[test]
-    fn cancelled_pace_returns_quickly() {
-        let pacer = TransferPacer::new();
-        pacer.session_started();
-        pacer.note_congestion();
-        let _ = pacer.reserve_delay_ns(8 * 1024 * 1024);
-        let flag = AtomicBool::new(true);
-        let start = Instant::now();
-        assert_eq!(pacer.pace(65536, Some(&flag)), Err(Cancelled));
-        assert!(start.elapsed() < Duration::from_millis(100));
-    }
-}
+#[path = "pacer_tests.rs"]
+mod tests;

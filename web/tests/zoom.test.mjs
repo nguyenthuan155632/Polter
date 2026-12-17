@@ -181,7 +181,7 @@ test('keyboardInset adds upward pan slack at scale 1 and restores on dismiss', (
 
   h.view.panBy(0, -180);
   assert.ok(Math.abs(h.view.frame.top - (centeredTop - 180)) < 1e-9);
-  assert.equal(h.video.classList.contains('keyboard-pan'), false);
+  assert.equal(h.video.classList.contains('keys-pan'), false);
 
   // Panning further clamps at centeredTop - 320.
   h.view.panBy(0, -500);
@@ -197,7 +197,7 @@ test('keyboardInset adds upward pan slack at scale 1 and restores on dismiss', (
   h.view.setKeyboardInset(0);
   assert.equal(h.view.keyboardInset, 0);
   assert.ok(Math.abs(h.view.frame.top - centeredTop) < 1e-9);
-  assert.equal(h.video.classList.contains('keyboard-pan'), true);
+  assert.equal(h.video.classList.contains('keys-pan'), true);
 });
 
 test('keyboardInset auto-reveals covered anchor Y and restores cleanly on dismiss', () => {
@@ -208,12 +208,12 @@ test('keyboardInset auto-reveals covered anchor Y and restores cleanly on dismis
   // Anchor at y = 620 is covered by 152px -> frame should shift up by 152px.
   h.view.setKeyboardInset(340, 620);
   assert.ok(Math.abs(h.view.frame.top - (initialTop - 152)) < 1e-9);
-  assert.equal(h.video.classList.contains('keyboard-pan'), true);
+  assert.equal(h.video.classList.contains('keys-pan'), true);
 
   // Dismissing keyboard restores frame back to initialTop.
   h.view.setKeyboardInset(0);
   assert.ok(Math.abs(h.view.frame.top - initialTop) < 1e-9);
-  assert.equal(h.video.classList.contains('keyboard-pan'), true);
+  assert.equal(h.video.classList.contains('keys-pan'), true);
 });
 
 test('keyboardInset rechecks covered anchor after viewport shrink and restores exact zoomed position', () => {
@@ -254,7 +254,7 @@ test('keyboardInset is a no-op when anchor Y is already in upper visible area', 
   // Stage bottom = 844, inset = 340, safeBottom = 468. Anchor at 240 is already visible.
   h.view.setKeyboardInset(340, 240);
   assert.equal(h.view.frame.top, initialTop);
-  assert.equal(h.video.classList.contains('keyboard-pan'), false);
+  assert.equal(h.video.classList.contains('keys-pan'), false);
 });
 
 test('keyboardInset adds bottom pan slack when zoomed in and clamps back on dismiss', () => {

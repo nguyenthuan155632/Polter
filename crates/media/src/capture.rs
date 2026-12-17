@@ -1,5 +1,5 @@
-//! ScreenCaptureKit display capture: stream setup and reconfiguration, frame delivery on the
-//! capture queue, idle/settle re-pushes and dropped-frame retries.
+//! ScreenCaptureKit display capture: stream setup and reconfiguration and frame delivery on the
+//! capture queue. Re-pushes and key frame handling are in the shared frame queue.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,10 +7,6 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use block2::RcBlock;
-use dispatch2::{
-    DispatchObject, DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained,
-    DispatchSource, DispatchTime,
-};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, AnyThread, DefinedClass};
@@ -27,12 +23,12 @@ use objc2_screen_capture_kit::{
 };
 
 use crate::cf::first_attachment;
-use crate::clock::{host_time_ms_from_system_units, monotonic_host_ns};
+use crate::clock::host_time_ms_from_system_units;
 use crate::error::MediaError;
-use crate::limits::{even_display_size, fitted_pixel_size, CaptureLimits};
+use crate::feed::FrameQueue;
+use crate::limits::{even_display_size, fit_pixels, CaptureLimits};
 use crate::pixel::PixelBuffer;
-use crate::policy;
-use crate::trace::FrameTrace;
+use crate::trace::FrameJournal;
 use crate::transport::{Callback, MediaTransportSession};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -123,7 +119,7 @@ fn display_filter(display: &SCDisplay) -> Retained<SCContentFilter> {
 }
 
 /// Native even pixel size of the filtered display.
-fn pixel_size(display: &SCDisplay, filter: &SCContentFilter, display_id: u32) -> (i64, i64) {
+fn pixel_extent(display: &SCDisplay, filter: &SCContentFilter, display_id: u32) -> (i64, i64) {
     let (width, height) = if objc2::available!(macos = 14.0) {
         // SAFETY: Reading immutable filter geometry (macOS 14+).
         let (rect, scale) = unsafe { (filter.contentRect(), filter.pointPixelScale()) };
@@ -143,7 +139,7 @@ fn pixel_size(display: &SCDisplay, filter: &SCContentFilter, display_id: u32) ->
     even_display_size(width, height)
 }
 
-fn minimum_frame_interval(fps: i64) -> CMTime {
+fn shortest_interval(fps: i64) -> CMTime {
     let clamped = fps.max(1);
     // SAFETY: CMTimeMake only builds a value.
     unsafe { CMTime::new(85, (clamped * 100) as i32) }
@@ -166,7 +162,7 @@ impl CaptureStream {
     }
 
     /// Starts capturing and waits for ScreenCaptureKit to confirm.
-    pub fn start_capture(&self) -> Result<(), MediaError> {
+    pub fn begin_feed(&self) -> Result<(), MediaError> {
         // SAFETY: The block matches the completion handler signature.
         wait_for_completion(|block| unsafe {
             self.0.startCaptureWithCompletionHandler(Some(block))
@@ -174,12 +170,12 @@ impl CaptureStream {
     }
 
     /// Stops capturing and waits for ScreenCaptureKit to confirm.
-    pub fn stop_capture(&self) -> Result<(), MediaError> {
+    pub fn end_feed(&self) -> Result<(), MediaError> {
         // SAFETY: The block matches the completion handler signature.
         wait_for_completion(|block| unsafe { self.0.stopCaptureWithCompletionHandler(Some(block)) })
     }
 
-    fn update_configuration(&self, config: &ConfigHandle) -> Result<(), MediaError> {
+    fn apply_config(&self, config: &ConfigHandle) -> Result<(), MediaError> {
         // SAFETY: The block matches the completion handler signature.
         wait_for_completion(|block| unsafe {
             self.0
@@ -187,7 +183,7 @@ impl CaptureStream {
         })
     }
 
-    fn update_content_filter(&self, filter: &SCContentFilter) -> Result<(), MediaError> {
+    fn swap_filter(&self, filter: &SCContentFilter) -> Result<(), MediaError> {
         // SAFETY: The block matches the completion handler signature.
         wait_for_completion(|block| unsafe {
             self.0
@@ -206,82 +202,24 @@ unsafe impl Send for ConfigHandle {}
 // SAFETY: See `Send`.
 unsafe impl Sync for ConfigHandle {}
 
-/// One-shot timer on the capture queue; cancelled when dropped.
-struct QueueTimer(DispatchRetained<DispatchSource>);
-
-impl QueueTimer {
-    fn schedule(
-        queue: &DispatchQueue,
-        delay_ms: i64,
-        leeway_ms: u64,
-        handler: impl Fn() + 'static,
-    ) -> QueueTimer {
-        // SAFETY: The timer source type is a valid libdispatch constant and the queue is live.
-        let source = unsafe {
-            DispatchSource::new(
-                std::ptr::addr_of!(dispatch2::_dispatch_source_type_timer).cast_mut(),
-                0,
-                0,
-                Some(queue),
-            )
-        };
-        let block = RcBlock::new(handler);
-        // SAFETY: libdispatch copies the block; it runs on the capture queue only.
-        unsafe {
-            source.set_event_handler_with_block(RcBlock::as_ptr(&block));
-        }
-        let start = DispatchTime::NOW.time(delay_ms.max(0) * 1_000_000);
-        source.set_timer(start, DispatchTime::FOREVER.0, leeway_ms * 1_000_000);
-        source.resume();
-        QueueTimer(source)
-    }
-}
-
-impl Drop for QueueTimer {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 struct MainState {
     stream: Option<CaptureStream>,
     config: Option<ConfigHandle>,
-    native_pixel_size: (i64, i64),
+    panel_pixels: (i64, i64),
     fps: i64,
     limits: Option<CaptureLimits>,
-    max_size: Option<(i64, i64)>,
+    size_limit: Option<(i64, i64)>,
     show_cursor: bool,
     display_id: u32,
 }
 
-struct QueueState {
-    awaiting_first_picture: bool,
-    force_next_keyframe: bool,
-    first_picture_buffer: Option<PixelBuffer>,
-    last_pixel_buffer: Option<PixelBuffer>,
-    last_submission_ns: i64,
-    last_content_frame_ns: i64,
-    last_content_host_ns: i64,
-    last_frame_was_motion: bool,
-    queue_fps: i64,
-    recent_motion_interval_ms: i64,
-    settle_frames_remaining: usize,
-    settle_timer: Option<QueueTimer>,
-    drop_retries_remaining: i64,
-    drop_retry_timer: Option<QueueTimer>,
-    in_post_stop_phase: bool,
-    active_stream_id: Option<usize>,
-}
-
 struct CaptureInner {
     weak_self: Weak<CaptureInner>,
-    transport: Arc<dyn MediaTransportSession>,
-    queue: DispatchRetained<DispatchQueue>,
+    frames: Arc<FrameQueue>,
     output: Retained<CaptureOutput>,
     main: Mutex<MainState>,
-    q: Mutex<QueueState>,
-    trace: Mutex<Option<Arc<FrameTrace>>>,
-    did_stop: Mutex<Option<Callback>>,
+    trace: Mutex<Option<Arc<FrameJournal>>>,
+    on_feed_stopped: Mutex<Option<Callback>>,
 }
 
 struct OutputIvars {
@@ -308,7 +246,7 @@ define_class!(
             kind: SCStreamOutputType,
         ) {
             if let Some(capture) = self.ivars().capture.upgrade() {
-                capture.did_output_sample_buffer(stream, sample, kind);
+                capture.on_sample(stream, sample, kind);
             }
         }
     }
@@ -317,7 +255,7 @@ define_class!(
         #[unsafe(method(stream:didStopWithError:))]
         fn stream_did_stop_with_error(&self, stream: &SCStream, error: &NSError) {
             if let Some(capture) = self.ivars().capture.upgrade() {
-                capture.did_stop_with_error(stream, error);
+                capture.on_feed_failed(stream, error);
             }
         }
     }
@@ -338,7 +276,7 @@ impl CaptureOutput {
 
 /// Screen capture of one display feeding a transport session.
 #[derive(Clone)]
-pub struct MediaCapture {
+pub struct ScreenFeed {
     inner: Arc<CaptureInner>,
 }
 
@@ -351,67 +289,42 @@ fn decimal_text(value: f64) -> String {
     }
 }
 
-impl MediaCapture {
+impl ScreenFeed {
     /// Creates an idle capture that will push frames to `transport`.
-    pub fn new(transport: Arc<dyn MediaTransportSession>) -> MediaCapture {
-        let attr = DispatchQueueAttr::with_qos_class(
-            DispatchQueueAttr::SERIAL,
-            DispatchQoS::UserInteractive,
-            0,
-        );
-        let queue = DispatchQueue::new("media.capture", Some(&attr));
+    pub fn new(transport: Arc<dyn MediaTransportSession>) -> ScreenFeed {
         let inner = Arc::new_cyclic(|weak: &Weak<CaptureInner>| CaptureInner {
             weak_self: weak.clone(),
-            transport,
-            queue,
+            frames: FrameQueue::new(transport),
             output: CaptureOutput::new(weak.clone()),
             main: Mutex::new(MainState {
                 stream: None,
                 config: None,
-                native_pixel_size: (2, 2),
+                panel_pixels: (2, 2),
                 fps: 60,
                 limits: None,
-                max_size: None,
+                size_limit: None,
                 show_cursor: false,
                 display_id: 0,
             }),
-            q: Mutex::new(QueueState {
-                awaiting_first_picture: true,
-                force_next_keyframe: false,
-                first_picture_buffer: None,
-                last_pixel_buffer: None,
-                last_submission_ns: 0,
-                last_content_frame_ns: 0,
-                last_content_host_ns: 0,
-                last_frame_was_motion: false,
-                queue_fps: 60,
-                recent_motion_interval_ms: 0,
-                settle_frames_remaining: 0,
-                settle_timer: None,
-                drop_retries_remaining: 0,
-                drop_retry_timer: None,
-                in_post_stop_phase: false,
-                active_stream_id: None,
-            }),
             trace: Mutex::new(None),
-            did_stop: Mutex::new(None),
+            on_feed_stopped: Mutex::new(None),
         });
-        MediaCapture { inner }
+        ScreenFeed { inner }
     }
 
     /// Sets the frame trace written from the capture callback.
-    pub fn set_trace(&self, trace: Option<Arc<FrameTrace>>) {
+    pub fn set_trace(&self, trace: Option<Arc<FrameJournal>>) {
         *lock(&self.inner.trace) = trace;
     }
 
     /// The frame trace, if tracing.
-    pub fn trace(&self) -> Option<Arc<FrameTrace>> {
+    pub fn trace(&self) -> Option<Arc<FrameJournal>> {
         lock(&self.inner.trace).clone()
     }
 
     /// Sets the callback fired (on the capture queue) when the active stream stops with an error.
     pub fn set_did_stop(&self, callback: Option<Callback>) {
-        *lock(&self.inner.did_stop) = callback;
+        *lock(&self.inner.on_feed_stopped) = callback;
     }
 
     /// The prepared stream, if any.
@@ -425,62 +338,33 @@ impl MediaCapture {
     }
 
     /// The viewer reported a picture: stop keeping the first frame for idle re-pushes.
-    pub fn viewer_has_picture(&self) {
-        let inner = Arc::clone(&self.inner);
-        self.inner.queue.exec_async(move || {
-            let mut q = lock(&inner.q);
-            q.awaiting_first_picture = false;
-            q.first_picture_buffer = None;
-        });
+    pub fn viewer_painted(&self) {
+        self.inner.frames.viewer_painted();
     }
 
     /// Drops buffered frames and pending re-pushes.
     pub fn stop(&self) {
-        let inner = Arc::clone(&self.inner);
-        self.inner.queue.exec_async(move || {
-            let mut q = lock(&inner.q);
-            cancel_settle_timer_locked(&mut q);
-            q.drop_retry_timer = None;
-            q.in_post_stop_phase = false;
-            q.last_frame_was_motion = false;
-            q.last_content_host_ns = 0;
-            q.first_picture_buffer = None;
-            q.last_pixel_buffer = None;
-        });
+        self.inner.frames.stop();
     }
 
     /// Takes the stream out of the capture so frames from it are ignored.
-    pub fn detach_stream(&self) -> Option<CaptureStream> {
+    pub fn unhook_feed(&self) -> Option<CaptureStream> {
         let current = {
             let mut main = lock(&self.inner.main);
             main.config = None;
             main.stream.take()
         };
-        let inner = Arc::clone(&self.inner);
-        self.inner.queue.exec_sync(move || {
-            lock(&inner.q).active_stream_id = None;
-        });
+        self.inner.frames.set_live_id(None);
         current
     }
 
     /// Resets frame state before a new stream starts; the next frame is a key frame.
-    pub fn reset_frame_state_for_restart(&self) {
-        let inner = Arc::clone(&self.inner);
-        self.inner.queue.exec_sync(move || {
-            let mut q = lock(&inner.q);
-            cancel_settle_timer_locked(&mut q);
-            q.drop_retry_timer = None;
-            q.in_post_stop_phase = false;
-            q.last_frame_was_motion = false;
-            q.last_content_host_ns = 0;
-            q.first_picture_buffer = None;
-            q.last_pixel_buffer = None;
-            q.force_next_keyframe = true;
-        });
+    pub fn clear_frame_state(&self) {
+        self.inner.frames.clear_frame_state();
     }
 
     /// Removes this capture's output from `stream` (errors are ignored).
-    pub fn remove_output(&self, stream: &CaptureStream) {
+    pub fn drop_output(&self, stream: &CaptureStream) {
         let output = ProtocolObject::from_ref(&*self.inner.output);
         // SAFETY: Removing an output from a stream is always allowed; failure is ignored.
         let _ = unsafe {
@@ -492,68 +376,39 @@ impl MediaCapture {
 
     /// Re-pushes the last frame as a forced key frame.
     pub fn request_keyframe(&self) {
-        let inner = Arc::clone(&self.inner);
-        self.inner.queue.exec_async(move || {
-            let mut q = lock(&inner.q);
-            let Some(image) = q.last_pixel_buffer.clone() else {
-                return;
-            };
-            q.drop_retries_remaining = q.drop_retries_remaining.max(policy::MAX_DROP_RETRIES);
-            inner.transport.set_post_stop_settle(false);
-            inner.push_frame_locked(&mut q, &image, monotonic_host_ns(), true);
-        });
+        self.inner.frames.request_keyframe();
     }
 
     /// The encoder dropped a frame: re-push the last frame after a short delay.
-    pub fn note_frame_dropped(&self) {
-        let weak = Arc::downgrade(&self.inner);
-        self.inner.queue.exec_async(move || {
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            inner.note_frame_dropped_locked();
-        });
+    pub fn count_skip(&self) {
+        self.inner.frames.count_skip();
     }
 
     /// Pushes an externally produced frame through the capture pipeline.
-    pub fn push_captured_frame(
-        &self,
-        image: PixelBuffer,
-        timestamp_ns: i64,
-        force_key_frame: bool,
-    ) {
-        let inner = Arc::clone(&self.inner);
-        self.inner.queue.exec_async(move || {
-            let mut q = lock(&inner.q);
-            inner.handle_captured_frame_locked(&mut q, image, timestamp_ns, force_key_frame);
-        });
+    pub fn accept_frame(&self, image: PixelBuffer, timestamp_ns: i64, force_key_frame: bool) {
+        self.inner
+            .frames
+            .accept_frame(image, timestamp_ns, force_key_frame);
     }
 
     /// Creates (but does not start) a stream for `display_id` at `fps`, sized for `limits` and
-    /// `max_size`. `cancel` aborts after the content query.
+    /// `size_limit`. `cancel` aborts after the content query.
     pub fn prepare(
         &self,
         display_id: u32,
         fps: i64,
         limits: CaptureLimits,
-        max_size: Option<(i64, i64)>,
+        size_limit: Option<(i64, i64)>,
         show_cursor: bool,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), MediaError> {
         let inner = &self.inner;
         lock(&inner.main).fps = fps;
-        {
-            let q_inner = Arc::clone(inner);
-            inner.queue.exec_sync(move || {
-                let mut q = lock(&q_inner.q);
-                q.queue_fps = fps.max(1);
-                q.recent_motion_interval_ms = 0;
-            });
-        }
+        inner.frames.set_rate(fps);
         {
             let mut main = lock(&inner.main);
             main.limits = Some(limits);
-            main.max_size = max_size;
+            main.size_limit = size_limit;
             main.show_cursor = show_cursor;
             main.display_id = display_id;
         }
@@ -565,13 +420,13 @@ impl MediaCapture {
             return Err(MediaError::DisplayUnavailable);
         };
         let filter = display_filter(&display);
-        let native = pixel_size(&display, &filter, display_id);
+        let native = pixel_extent(&display, &filter, display_id);
         // SAFETY: Creating and configuring a fresh configuration object.
         let config = ConfigHandle(unsafe { SCStreamConfiguration::new() });
         {
             let mut main = lock(&inner.main);
-            main.native_pixel_size = native;
-            apply_fitted_size(&main, &config);
+            main.panel_pixels = native;
+            adopt_fit(&main, &config);
         }
         // SAFETY: Setting documented configuration properties with constants of the right type.
         unsafe {
@@ -582,9 +437,7 @@ impl MediaCapture {
             config
                 .0
                 .setColorMatrix(kCGDisplayStreamYCbCrMatrix_ITU_R_709_2);
-            config
-                .0
-                .setMinimumFrameInterval(minimum_frame_interval(fps));
+            config.0.setMinimumFrameInterval(shortest_interval(fps));
             config.0.setQueueDepth(6);
             config.0.setShowsCursor(show_cursor);
         }
@@ -599,24 +452,24 @@ impl MediaCapture {
                 Some(delegate),
             )
         });
-        let stream_id = stream.id();
-        inner.set_active_stream_id(Some(stream_id));
+        let feed_id = stream.id();
+        inner.set_active_stream_id(Some(feed_id));
         let output = ProtocolObject::from_ref(&*inner.output);
         // SAFETY: The output and the capture queue are live for the stream's lifetime.
         let added = unsafe {
             stream.0.addStreamOutput_type_sampleHandlerQueue_error(
                 output,
                 SCStreamOutputType::Screen,
-                Some(&inner.queue),
+                Some(inner.frames.queue().dispatch()),
             )
         };
         if let Err(error) = added {
-            inner.clear_active_stream_id_if(stream_id);
+            inner.clear_active_stream_id_if(feed_id);
             return Err(system_error(&error));
         }
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-            inner.clear_active_stream_id_if(stream_id);
-            self.remove_output(&stream);
+            inner.clear_active_stream_id_if(feed_id);
+            self.drop_output(&stream);
             return Err(MediaError::Cancelled);
         }
         let mut main = lock(&inner.main);
@@ -627,18 +480,18 @@ impl MediaCapture {
 
     /// Prepares a new stream for `display_id` with the last prepared settings.
     pub fn reprepare(&self, display_id: u32) -> Result<(), MediaError> {
-        let (fps, limits, max_size, show_cursor) = {
+        let (fps, limits, size_limit, show_cursor) = {
             let main = lock(&self.inner.main);
             let Some(limits) = main.limits else {
                 return Err(MediaError::CaptureNotConfigured);
             };
-            (main.fps, limits, main.max_size, main.show_cursor)
+            (main.fps, limits, main.size_limit, main.show_cursor)
         };
-        self.prepare(display_id, fps, limits, max_size, show_cursor, None)
+        self.prepare(display_id, fps, limits, size_limit, show_cursor, None)
     }
 
     /// Re-reads the display geometry and resizes the running stream.
-    pub fn refresh_geometry(&self) -> Result<(), MediaError> {
+    pub fn reload_geometry(&self) -> Result<(), MediaError> {
         let (stream, config, display_id) = {
             let main = lock(&self.inner.main);
             match (&main.stream, &main.config) {
@@ -653,21 +506,21 @@ impl MediaCapture {
             return Ok(());
         };
         let filter = display_filter(&display);
-        let native = pixel_size(&display, &filter, display_id);
+        let native = pixel_extent(&display, &filter, display_id);
         {
             let mut main = lock(&self.inner.main);
-            main.native_pixel_size = native;
-            apply_fitted_size(&main, &config);
+            main.panel_pixels = native;
+            adopt_fit(&main, &config);
         }
-        stream.update_content_filter(&filter)?;
-        stream.update_configuration(&config)
+        stream.swap_filter(&filter)?;
+        stream.apply_config(&config)
     }
 
     /// Moves the running stream to another display, optionally changing rate and cursor;
     /// restores the previous settings on failure.
     pub fn switch_display(
         &self,
-        new_display_id: u32,
+        next_screen_id: u32,
         fps: Option<i64>,
         show_cursor: Option<bool>,
     ) -> Result<(), MediaError> {
@@ -679,71 +532,57 @@ impl MediaCapture {
             }
         };
         let content = shareable_content()?;
-        let Some(display) = find_display(&content, new_display_id) else {
+        let Some(display) = find_display(&content, next_screen_id) else {
             return Err(MediaError::DisplayNotFound);
         };
         let filter = display_filter(&display);
-        let native = pixel_size(&display, &filter, new_display_id);
+        let native = pixel_extent(&display, &filter, next_screen_id);
         // SAFETY: Reading a configuration property.
-        let prev_shows_cursor = unsafe { config.0.showsCursor() };
+        let cursor_was_shown = unsafe { config.0.showsCursor() };
         let (prev_display_id, prev_native_size, prev_fps) = {
             let mut main = lock(&self.inner.main);
-            let prev = (main.display_id, main.native_pixel_size, main.fps);
-            main.display_id = new_display_id;
-            main.native_pixel_size = native;
+            let prev = (main.display_id, main.panel_pixels, main.fps);
+            main.display_id = next_screen_id;
+            main.panel_pixels = native;
             if let Some(fps) = fps {
                 main.fps = fps;
                 // SAFETY: Setting a configuration property.
-                unsafe {
-                    config
-                        .0
-                        .setMinimumFrameInterval(minimum_frame_interval(fps))
-                };
+                unsafe { config.0.setMinimumFrameInterval(shortest_interval(fps)) };
             }
             if let Some(show_cursor) = show_cursor {
                 main.show_cursor = show_cursor;
                 // SAFETY: Setting a configuration property.
                 unsafe { config.0.setShowsCursor(show_cursor) };
             }
-            apply_fitted_size(&main, &config);
+            adopt_fit(&main, &config);
             prev
         };
-        let mut config_updated = false;
+        let mut reconfigured_ok = false;
         let result = (|| {
-            stream.update_configuration(&config)?;
-            config_updated = true;
-            let queue_fps = lock(&self.inner.main).fps.max(1);
-            let inner = Arc::clone(&self.inner);
-            self.inner.queue.exec_sync(move || {
-                let mut q = lock(&inner.q);
-                q.queue_fps = queue_fps;
-                q.recent_motion_interval_ms = 0;
-                cancel_settle_timer_locked(&mut q);
-                q.drop_retry_timer = None;
-                q.first_picture_buffer = None;
-                q.last_pixel_buffer = None;
-                q.force_next_keyframe = true;
-            });
-            stream.update_content_filter(&filter)
+            stream.apply_config(&config)?;
+            reconfigured_ok = true;
+            let queue_rate = lock(&self.inner.main).fps;
+            self.inner.frames.reset_for_switch(queue_rate);
+            stream.swap_filter(&filter)
         })();
         if let Err(error) = result {
             {
                 let mut main = lock(&self.inner.main);
                 main.display_id = prev_display_id;
-                main.native_pixel_size = prev_native_size;
+                main.panel_pixels = prev_native_size;
                 main.fps = prev_fps;
-                main.show_cursor = prev_shows_cursor;
+                main.show_cursor = cursor_was_shown;
                 // SAFETY: Setting configuration properties.
                 unsafe {
                     config
                         .0
-                        .setMinimumFrameInterval(minimum_frame_interval(prev_fps));
-                    config.0.setShowsCursor(prev_shows_cursor);
+                        .setMinimumFrameInterval(shortest_interval(prev_fps));
+                    config.0.setShowsCursor(cursor_was_shown);
                 }
-                apply_fitted_size(&main, &config);
+                adopt_fit(&main, &config);
             }
-            if config_updated {
-                let _ = stream.update_configuration(&config);
+            if reconfigured_ok {
+                let _ = stream.apply_config(&config);
             }
             return Err(error);
         }
@@ -754,12 +593,7 @@ impl MediaCapture {
     pub fn update(&self, fps: Option<i64>, show_cursor: Option<bool>) -> Result<(), MediaError> {
         if let Some(fps) = fps {
             lock(&self.inner.main).fps = fps;
-            let inner = Arc::clone(&self.inner);
-            self.inner.queue.exec_sync(move || {
-                let mut q = lock(&inner.q);
-                q.queue_fps = fps.max(1);
-                q.recent_motion_interval_ms = 0;
-            });
+            self.inner.frames.set_rate(fps);
         }
         if let Some(show_cursor) = show_cursor {
             lock(&self.inner.main).show_cursor = show_cursor;
@@ -772,32 +606,28 @@ impl MediaCapture {
             }
         };
         if let Some(fps) = fps {
-            apply_fitted_size(&lock(&self.inner.main), &config);
+            adopt_fit(&lock(&self.inner.main), &config);
             // SAFETY: Setting a configuration property.
-            unsafe {
-                config
-                    .0
-                    .setMinimumFrameInterval(minimum_frame_interval(fps))
-            };
+            unsafe { config.0.setMinimumFrameInterval(shortest_interval(fps)) };
         }
         if let Some(show_cursor) = show_cursor {
             // SAFETY: Setting a configuration property.
             unsafe { config.0.setShowsCursor(show_cursor) };
         }
-        stream.update_configuration(&config)
+        stream.apply_config(&config)
     }
 }
 
-fn apply_fitted_size(main: &MainState, config: &ConfigHandle) {
+fn adopt_fit(main: &MainState, config: &ConfigHandle) {
     let Some(limits) = main.limits else {
         return;
     };
-    let (width, height) = fitted_pixel_size(
-        main.native_pixel_size.0,
-        main.native_pixel_size.1,
+    let (width, height) = fit_pixels(
+        main.panel_pixels.0,
+        main.panel_pixels.1,
         main.fps,
         limits,
-        main.max_size,
+        main.size_limit,
     );
     // SAFETY: Setting configuration properties.
     unsafe {
@@ -806,180 +636,18 @@ fn apply_fitted_size(main: &MainState, config: &ConfigHandle) {
     }
 }
 
-fn cancel_settle_timer_locked(q: &mut QueueState) {
-    q.settle_timer = None;
-    q.settle_frames_remaining = 0;
-}
-
 impl CaptureInner {
     fn set_active_stream_id(&self, id: Option<usize>) {
-        let inner = self.weak_self.clone();
-        self.queue.exec_sync(move || {
-            if let Some(inner) = inner.upgrade() {
-                lock(&inner.q).active_stream_id = id;
-            }
-        });
+        self.frames.set_live_id(id);
     }
 
     fn clear_active_stream_id_if(&self, id: usize) {
-        let inner = self.weak_self.clone();
-        self.queue.exec_sync(move || {
-            if let Some(inner) = inner.upgrade() {
-                let mut q = lock(&inner.q);
-                if q.active_stream_id == Some(id) {
-                    q.active_stream_id = None;
-                }
-            }
-        });
+        self.frames.clear_live_id_if(id);
     }
 
-    fn active_frame_interval_ms_locked(q: &QueueState) -> i64 {
-        policy::active_frame_interval_ms(q.queue_fps, q.recent_motion_interval_ms)
-    }
-
-    fn post_stop_quiet_delay_ms_locked(q: &QueueState) -> i64 {
-        policy::post_stop_quiet_delay_ms(
-            Self::active_frame_interval_ms_locked(q),
-            q.last_frame_was_motion,
-        )
-    }
-
-    fn push_frame_locked(
-        &self,
-        q: &mut QueueState,
-        image: &PixelBuffer,
-        timestamp_ns: i64,
-        force_key_frame: bool,
-    ) {
-        let stamp_ns = policy::submission_timestamp_ns(q.last_submission_ns, timestamp_ns);
-        q.last_submission_ns = stamp_ns;
-        self.transport
-            .push_video_frame(image, stamp_ns, force_key_frame);
-    }
-
-    fn note_frame_dropped_locked(&self) {
-        let mut q = lock(&self.q);
-        if q.last_pixel_buffer.is_none() || q.drop_retries_remaining <= 0 {
-            return;
-        }
-        let initial_delay_ms = Self::post_stop_quiet_delay_ms_locked(&q);
-        let delay_ms = if q.in_post_stop_phase {
-            policy::POST_STOP_DROP_RETRY_DELAY_MS
-        } else {
-            initial_delay_ms
-        };
-        q.drop_retries_remaining -= 1;
-        q.settle_timer = None;
-        q.drop_retry_timer = None;
-        let weak = self.weak_self.clone();
-        let timer = QueueTimer::schedule(&self.queue, delay_ms, 2, move || {
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            let mut q = lock(&inner.q);
-            let fired = q.drop_retry_timer.take();
-            let Some(image) = q.last_pixel_buffer.clone() else {
-                drop(q);
-                drop(fired);
-                return;
-            };
-            let now_ns = monotonic_host_ns();
-            let quiet_ms = Self::post_stop_quiet_delay_ms_locked(&q);
-            let is_quiet = q.in_post_stop_phase
-                || !q.last_frame_was_motion
-                || (now_ns - q.last_content_host_ns) >= quiet_ms * 1_000_000;
-            if is_quiet {
-                q.in_post_stop_phase = true;
-                inner.transport.set_post_stop_settle(true);
-            }
-            inner.push_frame_locked(&mut q, &image, now_ns, false);
-            inner.schedule_next_settle_locked(&mut q);
-            drop(q);
-            drop(fired);
-        });
-        q.drop_retry_timer = Some(timer);
-    }
-
-    fn schedule_next_settle_locked(&self, q: &mut QueueState) {
-        q.settle_timer = None;
-        if q.settle_frames_remaining == 0 || q.last_pixel_buffer.is_none() {
-            q.settle_frames_remaining = 0;
-            return;
-        }
-        let step = policy::SETTLE_INTERVALS_MS.len() - q.settle_frames_remaining;
-        let delay_ms = policy::settle_delay_ms(step, Self::post_stop_quiet_delay_ms_locked(q));
-        let weak = self.weak_self.clone();
-        let timer = QueueTimer::schedule(&self.queue, delay_ms, 5, move || {
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            let mut q = lock(&inner.q);
-            let fired = q.settle_timer.take();
-            let image = match q.last_pixel_buffer.clone() {
-                Some(image) if q.settle_frames_remaining > 0 => image,
-                _ => {
-                    q.settle_frames_remaining = 0;
-                    drop(q);
-                    drop(fired);
-                    return;
-                }
-            };
-            q.settle_frames_remaining -= 1;
-            q.in_post_stop_phase = true;
-            inner.transport.set_post_stop_settle(true);
-            inner.push_frame_locked(&mut q, &image, monotonic_host_ns(), false);
-            if q.settle_frames_remaining > 0 {
-                inner.schedule_next_settle_locked(&mut q);
-            }
-            drop(q);
-            drop(fired);
-        });
-        q.settle_timer = Some(timer);
-    }
-
-    fn handle_captured_frame_locked(
-        &self,
-        q: &mut QueueState,
-        image: PixelBuffer,
-        timestamp_ns: i64,
-        force_key_frame: bool,
-    ) {
-        let delta_ns = if q.last_content_frame_ns > 0 {
-            timestamp_ns - q.last_content_frame_ns
-        } else {
-            0
-        };
-        let is_motion = q.last_content_frame_ns > 0 && delta_ns <= 300_000_000;
-        if delta_ns > 0 && delta_ns <= 60_000_000 {
-            q.recent_motion_interval_ms = (delta_ns + 999_999) / 1_000_000;
-        }
-        q.last_content_frame_ns = timestamp_ns;
-        q.last_content_host_ns = monotonic_host_ns();
-        q.last_frame_was_motion = is_motion;
-        q.last_pixel_buffer = Some(image.clone());
-        q.drop_retry_timer = None;
-        q.in_post_stop_phase = false;
-        self.transport.set_post_stop_settle(false);
-        q.drop_retries_remaining = policy::MAX_DROP_RETRIES;
-        if is_motion {
-            q.settle_frames_remaining = policy::SETTLE_INTERVALS_MS.len();
-            self.schedule_next_settle_locked(q);
-        } else {
-            cancel_settle_timer_locked(q);
-        }
-        let keyframe = force_key_frame || q.force_next_keyframe;
-        q.force_next_keyframe = false;
-        self.push_frame_locked(q, &image, timestamp_ns, keyframe);
-    }
-
-    fn did_output_sample_buffer(
-        &self,
-        stream: &SCStream,
-        sample: &CMSampleBuffer,
-        kind: SCStreamOutputType,
-    ) {
-        let mut q = lock(&self.q);
-        if q.active_stream_id != Some(stream as *const SCStream as usize) {
+    fn on_sample(&self, stream: &SCStream, sample: &CMSampleBuffer, kind: SCStreamOutputType) {
+        let mut q = self.frames.state();
+        if q.live_feed_id != Some(stream as *const SCStream as usize) {
             return;
         }
         // SAFETY: `sample` is a live sample buffer for the duration of the callback.
@@ -1011,7 +679,7 @@ impl CaptureInner {
         };
         let trace = lock(&self.trace).clone();
         let entered = if trace.is_some() {
-            FrameTrace::now_ms()
+            FrameJournal::host_ms()
         } else {
             0.0
         };
@@ -1022,11 +690,11 @@ impl CaptureInner {
                 .unwrap_or(0.0),
             None => 0.0,
         };
-        let pts_ms = decimal_text(stamp.value as f64 / 1_000_000.0);
+        let present_ms = decimal_text(stamp.value as f64 / 1_000_000.0);
         let early_row = || {
             if let Some(trace) = &trace {
                 trace.append(&format!(
-                    "{pts_ms},{},0,{status},{}",
+                    "{present_ms},{},0,{status},{}",
                     decimal_text(entered),
                     decimal_text(displayed)
                 ));
@@ -1040,72 +708,50 @@ impl CaptureInner {
                 return;
             };
             let image = PixelBuffer::new(image);
-            if q.awaiting_first_picture {
-                q.first_picture_buffer = Some(image.clone());
+            if q.first_paint_pending {
+                q.opening_image = Some(image.clone());
             }
-            self.handle_captured_frame_locked(&mut q, image, stamp.value, false);
+            self.frames.ingest_frame(&mut q, image, stamp.value, false);
         } else if status_kind == SCFrameStatus::Idle {
-            let first = match &q.first_picture_buffer {
-                Some(first) if stamp.value - q.last_submission_ns >= 250_000_000 => first.clone(),
-                _ => {
-                    early_row();
-                    return;
-                }
-            };
-            let keyframe = q.force_next_keyframe;
-            q.force_next_keyframe = false;
-            self.push_frame_locked(&mut q, &first, stamp.value, keyframe);
+            if !self.frames.repush_opening(&mut q, stamp.value) {
+                early_row();
+                return;
+            }
         } else {
-            cancel_settle_timer_locked(&mut q);
-            q.drop_retry_timer = None;
-            q.first_picture_buffer = None;
-            q.last_pixel_buffer = None;
+            q.forget_pictures();
             early_row();
             return;
         }
         if let Some(trace) = &trace {
             trace.append(&format!(
-                "{pts_ms},{},{},{status},{}",
+                "{present_ms},{},{},{status},{}",
                 decimal_text(entered),
-                decimal_text(FrameTrace::now_ms()),
+                decimal_text(FrameJournal::host_ms()),
                 decimal_text(displayed)
             ));
         }
     }
 
-    fn did_stop_with_error(&self, stream: &SCStream, error: &NSError) {
-        let stopped_id = stream as *const SCStream as usize;
+    fn on_feed_failed(&self, stream: &SCStream, error: &NSError) {
+        let ended_id = stream as *const SCStream as usize;
         let description = error.localizedDescription().to_string();
         let weak = self.weak_self.clone();
-        self.queue.exec_async(move || {
+        self.frames.queue().exec_async(move || {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
             let callback = {
-                let mut q = lock(&inner.q);
-                if q.active_stream_id != Some(stopped_id) {
+                let mut q = inner.frames.state();
+                if !inner.frames.feed_failed(&mut q, ended_id) {
                     return;
                 }
-                q.active_stream_id = None;
-                cancel_settle_timer_locked(&mut q);
-                q.drop_retry_timer = None;
-                q.first_picture_buffer = None;
-                q.last_pixel_buffer = None;
                 eprintln!("Screen capture stopped: {description}");
-                lock(&inner.did_stop).clone()
+                lock(&inner.on_feed_stopped).clone()
             };
             if let Some(callback) = callback {
                 callback();
             }
         });
-    }
-}
-
-impl Drop for CaptureInner {
-    fn drop(&mut self) {
-        let mut q = lock(&self.q);
-        q.settle_timer = None;
-        q.drop_retry_timer = None;
     }
 }
 
@@ -1122,9 +768,9 @@ mod tests {
 
     #[test]
     fn frame_interval() {
-        let t = minimum_frame_interval(60);
+        let t = shortest_interval(60);
         assert_eq!((t.value, t.timescale), (85, 6000));
-        let t = minimum_frame_interval(0);
+        let t = shortest_interval(0);
         assert_eq!((t.value, t.timescale), (85, 100));
     }
 }

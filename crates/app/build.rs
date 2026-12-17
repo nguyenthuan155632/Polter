@@ -66,6 +66,16 @@ fn apple_touch_icon(html: &str) -> Option<String> {
     None
 }
 
+/// `CFBundleShortVersionString` of the bundle's Info.plist: the release version, which the
+/// Linux binary reports as its own.
+fn release_version(plist: &str) -> Option<String> {
+    let after = plist
+        .split("<key>CFBundleShortVersionString</key>")
+        .nth(1)?;
+    let value = after.split("<string>").nth(1)?.split("</string>").next()?;
+    Some(value.trim().to_string())
+}
+
 fn literal(s: &str) -> String {
     format!("{s:?}")
 }
@@ -128,6 +138,20 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default()).join("web_assets.rs");
     if let Err(e) = fs::write(&out, code) {
         println!("cargo:warning=cannot write {}: {e}", out.display());
+    }
+    let plist = manifest.join("../../packaging/Info.plist");
+    println!("cargo:rerun-if-changed={}", plist.display());
+    println!("cargo:rerun-if-env-changed=POLTER_VERSION");
+    let version = std::env::var("POLTER_VERSION")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            fs::read_to_string(&plist)
+                .ok()
+                .and_then(|p| release_version(&p))
+        });
+    if let Some(version) = version {
+        println!("cargo:rustc-env=POLTER_VERSION={version}");
     }
     println!("cargo:rerun-if-changed=build.rs");
 }

@@ -15,28 +15,28 @@ use polter_media::{
     MediaTransportOfferOptions, MediaTransportSession, MediaTransportSessionSnapshot, PixelBuffer,
     ProfileLevel, StatsMap, Value, VideoEncoder,
 };
-use polter_rtc::{Session, SessionCallbacks, SessionConfig, VideoCodec};
+use polter_rtc::{CodecChoice, Session, SessionCallbacks, SessionConfig};
 
 use crate::events::EventThread;
 use crate::sinks::{RtcAudioSink, RtcVideoSink};
 
 /// Most bytes of data-channel events waiting for delivery; later ones are dropped.
-pub const MAX_PENDING_INBOUND_DC_BYTES: usize = 4 * 1024 * 1024;
+pub const INBOX_BYTE_LIMIT: usize = 4 * 1024 * 1024;
 /// Most data-channel events waiting for delivery; later ones are dropped.
-pub const MAX_PENDING_INBOUND_DC_ITEMS: usize = 256;
+pub const INBOX_ITEM_LIMIT: usize = 256;
 /// Period of the liveness watchdog.
-pub const LIVENESS_POLL_INTERVAL_NS: u64 = 1_000_000_000;
+pub const WATCHDOG_PERIOD_NS: u64 = 1_000_000_000;
 /// Silence after which a connected peer that sent RTCP counts as gone.
-pub const CONNECTED_INACTIVITY_TIMEOUT_NS: u64 = 7_500_000_000;
+pub const SILENCE_LIMIT_NS: u64 = 7_500_000_000;
 /// Time the peer has to connect after negotiation.
-pub const HANDSHAKE_TIMEOUT_NS: u64 = 15_000_000_000;
+pub const CONNECT_DEADLINE_NS: u64 = 15_000_000_000;
 /// Capacity of the SDP answer buffer (the answer must be shorter).
-pub const ANSWER_CAP: usize = 16_384;
+pub const ANSWER_LIMIT: usize = 16_384;
 /// Suffix of the event thread's name (after the CLI name).
 pub const EVENT_THREAD_NAME_SUFFIX: &str = ".session-events";
 
-const MIN_BITRATE_BPS: u32 = 300_000;
-const MAX_BITRATE_BPS: u32 = 25_000_000;
+const LOWEST_BPS: u32 = 300_000;
+const HIGHEST_BPS: u32 = 25_000_000;
 const MTU: u16 = 1200;
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -51,11 +51,11 @@ fn bps_u32(bps: i64) -> u32 {
 }
 
 /// Weak, detachable link from the engine's callbacks back to the session.
-struct CallbackBox {
+struct EventLink {
     session: Mutex<Weak<SessionInner>>,
 }
 
-impl CallbackBox {
+impl EventLink {
     fn session(&self) -> Option<Arc<SessionInner>> {
         lock(&self.session).upgrade()
     }
@@ -70,10 +70,10 @@ impl CallbackBox {
 }
 
 /// Engine event sink installed in the RTC session.
-struct RtcEvents(Arc<CallbackBox>);
+struct RtcEvents(Arc<EventLink>);
 
 impl SessionCallbacks for RtcEvents {
-    fn on_connected(&self) {
+    fn on_link_up(&self) {
         let Some(session) = self.0.session() else {
             return;
         };
@@ -82,7 +82,7 @@ impl SessionCallbacks for RtcEvents {
             .post(Box::new(|s: &SessionInner| s.handle_connected()));
     }
 
-    fn on_disconnected(&self) {
+    fn on_link_down(&self) {
         let Some(session) = self.0.session() else {
             return;
         };
@@ -91,48 +91,48 @@ impl SessionCallbacks for RtcEvents {
             .post(Box::new(|s: &SessionInner| s.handle_disconnected()));
     }
 
-    fn on_request_keyframe(&self) {
+    fn on_intra_wanted(&self) {
         let Some(session) = self.0.session() else {
             return;
         };
         session.handle_keyframe_request();
     }
 
-    fn on_target_bitrate(&self, bitrate_bps: u32) {
+    fn on_rate_target(&self, bitrate_bps: u32) {
         let Some(session) = self.0.session() else {
             return;
         };
-        session.refresh_cached_rtt_from_io_thread();
-        session.enqueue_target_bitrate(i64::from(bitrate_bps));
+        session.refresh_rtt_hint();
+        session.forward_rate_target(i64::from(bitrate_bps));
     }
 
-    fn on_datachannel_open(&self, label: &str) {
+    fn on_channel_opened(&self, label: &str) {
         let Some(session) = self.0.session() else {
             return;
         };
-        let label_bytes = label.len();
-        if !session.reserve_inbound_dc_budget(label_bytes) {
+        let label_size = label.len();
+        if !session.inbox_reserve(label_size) {
             eprintln!(
-                "Dropping inbound DataChannel open ({label_bytes} bytes): pending delivery ceiling reached"
+                "Dropping inbound DataChannel open ({label_size} bytes): pending delivery ceiling reached"
             );
             return;
         }
         let label = label.to_owned();
         let posted = session.events.post(Box::new(move |s: &SessionInner| {
             s.handle_data_channel_open(&label);
-            s.release_inbound_dc_budget(label_bytes);
+            s.inbox_release(label_size);
         }));
         if !posted {
-            session.release_inbound_dc_budget(label_bytes);
+            session.inbox_release(label_size);
         }
     }
 
-    fn on_datachannel_message(&self, data: &[u8]) {
+    fn on_channel_data(&self, data: &[u8]) {
         let Some(session) = self.0.session() else {
             return;
         };
         let len = data.len();
-        if !session.reserve_inbound_dc_budget(len) {
+        if !session.inbox_reserve(len) {
             eprintln!(
                 "Dropping inbound DataChannel message ({len} bytes): pending delivery ceiling reached"
             );
@@ -141,65 +141,65 @@ impl SessionCallbacks for RtcEvents {
         let payload = data.to_vec();
         let posted = session.events.post(Box::new(move |s: &SessionInner| {
             s.handle_data_channel_message(&payload);
-            s.release_inbound_dc_budget(len);
+            s.inbox_release(len);
         }));
         if !posted {
-            session.release_inbound_dc_budget(len);
+            session.inbox_release(len);
         }
     }
 }
 
 /// Liveness watchdog state (one per negotiation).
 struct Watchdog {
-    started_ns: u64,
-    next_tick_ns: u64,
-    last_rtcp_rr: u64,
-    last_feedback: u64,
-    saw_peer_rtcp: bool,
+    armed_ns: u64,
+    due_ns: u64,
+    rr_seen: u64,
+    feedback_seen: u64,
+    peer_reported: bool,
 }
 
 /// Connection state, changed only under its lock.
 struct ControlState {
     closed: bool,
-    negotiation_complete: bool,
-    pending_connected_callback: bool,
+    negotiated: bool,
+    link_up_deferred: bool,
     connected: bool,
-    negotiated_host_ips: Vec<String>,
+    answered_hosts: Vec<String>,
     watchdog: Option<Watchdog>,
 }
 
 #[derive(Default)]
 struct EngineCallbacks {
-    on_connected: Option<Callback>,
-    on_disconnected: Option<Callback>,
-    on_data_channel_open: Option<LabelCallback>,
-    on_data_channel_message: Option<DataCallback>,
+    link_up: Option<Callback>,
+    link_down: Option<Callback>,
+    channel_opened: Option<LabelCallback>,
+    channel_data: Option<DataCallback>,
 }
 
-struct KeyFrameState {
-    on_keyframe_request: Option<Callback>,
-    last_keyframe_request_callback_ns: u64,
-    cached_rtt_ms: f64,
+struct IntraGate {
+    intra_wanted: Option<Callback>,
+    forwarded_at_ns: u64,
+    rtt_hint_millis: f64,
 }
 
 #[derive(Default)]
-struct InboundBudget {
-    pending_bytes: usize,
-    pending_items: usize,
+struct InboxBudget {
+    queued_bytes: usize,
+    queued_items: usize,
 }
 
 /// Shared state of a session; engine callbacks reach it through a weak link.
 pub(crate) struct SessionInner {
     rtc: Mutex<Option<Arc<Session>>>,
-    callback_box: Arc<CallbackBox>,
+    link: Arc<EventLink>,
     encoder: VideoEncoder,
     audio: Arc<AudioPipeline>,
     control: Mutex<ControlState>,
     callbacks: Mutex<EngineCallbacks>,
-    key_frame: Mutex<KeyFrameState>,
-    inbound_dc: Mutex<InboundBudget>,
-    last_activity_ns: AtomicU64,
-    pacer_active: AtomicBool,
+    intra_gate: Mutex<IntraGate>,
+    inbox: Mutex<InboxBudget>,
+    heard_at_ns: AtomicU64,
+    in_transfer_pacer: AtomicBool,
     pub(crate) events: EventThread,
 }
 
@@ -217,20 +217,17 @@ impl std::fmt::Debug for RtcSession {
 impl RtcSession {
     /// Creates the engine session (server-only DTLS, 300 kbps..25 Mbps, MTU 1200), the video
     /// encoder and the audio pipeline, and starts a transfer-pacer session.
-    pub fn new(
-        use_system_audio_capture: bool,
-        allow_software_encoder: bool,
-    ) -> Result<RtcSession, MediaError> {
-        let callback_box = Arc::new(CallbackBox {
+    pub fn new(system_audio: bool, allow_software_encoder: bool) -> Result<RtcSession, MediaError> {
+        let link = Arc::new(EventLink {
             session: Mutex::new(Weak::new()),
         });
         let config = SessionConfig {
-            callbacks: Box::new(RtcEvents(Arc::clone(&callback_box))),
-            max_bitrate_bps: MAX_BITRATE_BPS,
-            min_bitrate_bps: MIN_BITRATE_BPS,
+            callbacks: Box::new(RtcEvents(Arc::clone(&link))),
+            highest_bps: HIGHEST_BPS,
+            lowest_bps: LOWEST_BPS,
             mtu: MTU,
-            tailscale_only: false,
-            dtls_server_only: true,
+            tailnet_only: false,
+            server_role_only: true,
         };
         let rtc = match Session::create(config) {
             Ok(rtc) => Arc::new(rtc),
@@ -240,32 +237,30 @@ impl RtcSession {
             Some(Arc::new(RtcVideoSink(Arc::clone(&rtc)))),
             allow_software_encoder,
         );
-        let audio = AudioPipeline::new(
-            use_system_audio_capture,
-            Some(Box::new(RtcAudioSink(Arc::clone(&rtc)))),
-        );
+        let audio =
+            AudioPipeline::new(system_audio, Some(Box::new(RtcAudioSink(Arc::clone(&rtc)))));
         let inner = Arc::new(SessionInner {
             rtc: Mutex::new(Some(rtc)),
-            callback_box: Arc::clone(&callback_box),
+            link: Arc::clone(&link),
             encoder,
             audio,
             control: Mutex::new(ControlState {
                 closed: false,
-                negotiation_complete: false,
-                pending_connected_callback: false,
+                negotiated: false,
+                link_up_deferred: false,
                 connected: false,
-                negotiated_host_ips: Vec::new(),
+                answered_hosts: Vec::new(),
                 watchdog: None,
             }),
             callbacks: Mutex::new(EngineCallbacks::default()),
-            key_frame: Mutex::new(KeyFrameState {
-                on_keyframe_request: None,
-                last_keyframe_request_callback_ns: 0,
-                cached_rtt_ms: 0.0,
+            intra_gate: Mutex::new(IntraGate {
+                intra_wanted: None,
+                forwarded_at_ns: 0,
+                rtt_hint_millis: 0.0,
             }),
-            inbound_dc: Mutex::new(InboundBudget::default()),
-            last_activity_ns: AtomicU64::new(0),
-            pacer_active: AtomicBool::new(false),
+            inbox: Mutex::new(InboxBudget::default()),
+            heard_at_ns: AtomicU64::new(0),
+            in_transfer_pacer: AtomicBool::new(false),
             events: EventThread::new(),
         });
         let thread_name = format!("{}{}", polter_brand::CLI_NAME, EVENT_THREAD_NAME_SUFFIX);
@@ -276,15 +271,17 @@ impl RtcSession {
         {
             return Err(engine_init_error());
         }
-        callback_box.attach(Arc::downgrade(&inner));
-        inner.pacer_active.store(true, Ordering::SeqCst);
+        link.attach(Arc::downgrade(&inner));
+        #[cfg(not(target_os = "macos"))]
+        inner.watch_encoder_failure();
+        inner.in_transfer_pacer.store(true, Ordering::SeqCst);
         TransferPacer::shared().session_started();
         Ok(RtcSession { inner })
     }
 
     /// Bound local UDP port of the engine session (0 once closed).
     pub fn local_port(&self) -> u16 {
-        self.inner.rtc_handle().map_or(0, |rtc| rtc.local_port())
+        self.inner.rtc_handle().map_or(0, |rtc| rtc.near_port())
     }
 }
 
@@ -293,56 +290,69 @@ fn engine_init_error() -> MediaError {
 }
 
 impl SessionInner {
+    /// When no backend can encode the negotiated codec any more (an HEVC GPU encoder failed),
+    /// tells the viewer to connect again with H.264.
+    #[cfg(not(target_os = "macos"))]
+    fn watch_encoder_failure(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        self.encoder.set_on_encoder_failure(Some(Arc::new(move || {
+            if let Some(session) = weak.upgrade() {
+                let reason = session.encoder.failure().unwrap_or_default();
+                eprintln!("Video encoder failed: {reason}");
+                session.send_data_channel_text(&encoder_failed_message(&reason));
+            }
+        })));
+    }
+
     fn rtc_handle(&self) -> Option<Arc<Session>> {
         lock(&self.rtc).clone()
     }
 
-    fn end_pacer_session_if_needed(&self) {
-        if self.pacer_active.swap(false, Ordering::SeqCst) {
+    fn leave_transfer_pacer(&self) {
+        if self.in_transfer_pacer.swap(false, Ordering::SeqCst) {
             TransferPacer::shared().session_ended();
         }
     }
 
-    fn update_cached_rtt_ms(&self, rtt_ms: f64) {
-        if rtt_ms <= 0.0 || rtt_ms.is_nan() {
+    fn note_rtt(&self, round_trip_millis: f64) {
+        if round_trip_millis <= 0.0 || round_trip_millis.is_nan() {
             return;
         }
-        lock(&self.key_frame).cached_rtt_ms = rtt_ms;
+        lock(&self.intra_gate).rtt_hint_millis = round_trip_millis;
     }
 
-    /// RTT refresh from `on_target_bitrate` on the engine's I/O thread.
-    fn refresh_cached_rtt_from_io_thread(&self) {
-        let rtt_ms = match lock(&self.rtc).as_ref() {
-            Some(rtc) => rtc.get_stats().rtt_ms,
+    /// RTT refresh from `on_rate_target` on the engine's I/O thread.
+    fn refresh_rtt_hint(&self) {
+        let round_trip_millis = match lock(&self.rtc).as_ref() {
+            Some(rtc) => rtc.get_stats().round_trip_millis,
             None => 0.0,
         };
-        self.update_cached_rtt_ms(rtt_ms);
+        self.note_rtt(round_trip_millis);
     }
 
-    fn enqueue_target_bitrate(&self, bps: i64) {
+    fn forward_rate_target(&self, bps: i64) {
         if self.encoder.enqueue_target_bitrate(bps) {
             TransferPacer::shared().note_congestion();
         }
     }
 
-    fn note_inbound_activity(&self) {
-        self.last_activity_ns
-            .fetch_max(uptime_ns(), Ordering::SeqCst);
+    fn mark_heard(&self) {
+        self.heard_at_ns.fetch_max(uptime_ns(), Ordering::SeqCst);
     }
 
     /// Key-frame request from the engine, throttled to one per 150..400 ms (1.5 x RTT).
     fn handle_keyframe_request(&self) {
-        let now_ns = uptime_ns();
+        let now = uptime_ns();
         let callback = {
-            let mut k = lock(&self.key_frame);
-            let min_interval_ns = keyframe_min_interval_ns(k.cached_rtt_ms);
-            let last = k.last_keyframe_request_callback_ns;
-            if !(last == 0 || now_ns.wrapping_sub(last) >= min_interval_ns) {
+            let mut k = lock(&self.intra_gate);
+            let spacing_ns = keyframe_min_interval_ns(k.rtt_hint_millis);
+            let last = k.forwarded_at_ns;
+            if !(last == 0 || now.wrapping_sub(last) >= spacing_ns) {
                 return;
             }
             self.encoder.arm_key_frame();
-            k.last_keyframe_request_callback_ns = now_ns;
-            k.on_keyframe_request.clone()
+            k.forwarded_at_ns = now;
+            k.intra_wanted.clone()
         };
         if let Some(callback) = callback {
             callback();
@@ -356,22 +366,22 @@ impl SessionInner {
                 return;
             }
             c.connected = true;
-            self.note_inbound_activity();
+            self.mark_heard();
             self.encoder.arm_key_frame();
-            if c.negotiation_complete {
+            if c.negotiated {
                 true
             } else {
-                c.pending_connected_callback = true;
+                c.link_up_deferred = true;
                 false
             }
         };
         if fire {
-            self.fire_connected();
+            self.announce_link_up();
         }
     }
 
-    fn fire_connected(&self) {
-        let callback = lock(&self.callbacks).on_connected.clone();
+    fn announce_link_up(&self) {
+        let callback = lock(&self.callbacks).link_up.clone();
         if let Some(callback) = callback {
             callback();
         }
@@ -385,9 +395,9 @@ impl SessionInner {
             }
             c.watchdog = None;
             c.connected = false;
-            c.pending_connected_callback = false;
+            c.link_up_deferred = false;
         }
-        let callback = lock(&self.callbacks).on_disconnected.clone();
+        let callback = lock(&self.callbacks).link_down.clone();
         if let Some(callback) = callback {
             callback();
         }
@@ -397,8 +407,8 @@ impl SessionInner {
         if lock(&self.control).closed {
             return;
         }
-        self.note_inbound_activity();
-        let callback = lock(&self.callbacks).on_data_channel_open.clone();
+        self.mark_heard();
+        let callback = lock(&self.callbacks).channel_opened.clone();
         if let Some(callback) = callback {
             callback(label);
         }
@@ -408,23 +418,23 @@ impl SessionInner {
         if lock(&self.control).closed {
             return;
         }
-        self.note_inbound_activity();
-        let callback = lock(&self.callbacks).on_data_channel_message.clone();
+        self.mark_heard();
+        let callback = lock(&self.callbacks).channel_data.clone();
         if let Some(callback) = callback {
             callback(data);
         }
     }
 
     /// Starts (or restarts) the watchdog; the caller holds the control lock.
-    fn start_liveness_watchdog(&self, c: &mut ControlState) {
-        let started_ns = uptime_ns();
-        self.note_inbound_activity();
+    fn arm_watchdog(&self, c: &mut ControlState) {
+        let armed_ns = uptime_ns();
+        self.mark_heard();
         c.watchdog = Some(Watchdog {
-            started_ns,
-            next_tick_ns: started_ns.saturating_add(LIVENESS_POLL_INTERVAL_NS),
-            last_rtcp_rr: 0,
-            last_feedback: 0,
-            saw_peer_rtcp: false,
+            armed_ns,
+            due_ns: armed_ns.saturating_add(WATCHDOG_PERIOD_NS),
+            rr_seen: 0,
+            feedback_seen: 0,
+            peer_reported: false,
         });
         self.events.wake();
     }
@@ -433,9 +443,7 @@ impl SessionInner {
     pub(crate) fn liveness_wait(&self) -> Option<Duration> {
         let c = lock(&self.control);
         let w = c.watchdog.as_ref()?;
-        Some(Duration::from_nanos(
-            w.next_tick_ns.saturating_sub(uptime_ns()),
-        ))
+        Some(Duration::from_nanos(w.due_ns.saturating_sub(uptime_ns())))
     }
 
     /// One watchdog check: a handshake that never completes within 15 s, or a peer that sent
@@ -449,7 +457,7 @@ impl SessionInner {
             let Some(w) = c.watchdog.as_mut() else {
                 return;
             };
-            if uptime_ns() < w.next_tick_ns {
+            if uptime_ns() < w.due_ns {
                 return;
             }
             let rtc = if closed { None } else { self.rtc_handle() };
@@ -458,30 +466,26 @@ impl SessionInner {
                 return;
             };
             let st = rtc.get_stats();
-            let now_ns = uptime_ns();
-            w.next_tick_ns = now_ns.saturating_add(LIVENESS_POLL_INTERVAL_NS);
+            let now = uptime_ns();
+            w.due_ns = now.saturating_add(WATCHDOG_PERIOD_NS);
             let disconnect = if !st.connected {
-                !session_connected
-                    && now_ns >= w.started_ns
-                    && now_ns - w.started_ns >= HANDSHAKE_TIMEOUT_NS
+                !session_connected && now >= w.armed_ns && now - w.armed_ns >= CONNECT_DEADLINE_NS
             } else {
                 let feedback = st
-                    .pli_count
-                    .wrapping_add(st.fir_count)
-                    .wrapping_add(st.nack_count);
-                if st.rtcp_rr_received != w.last_rtcp_rr || feedback != w.last_feedback {
-                    if st.rtcp_rr_received > 0 {
-                        w.saw_peer_rtcp = true;
+                    .pli_seen
+                    .wrapping_add(st.fir_seen)
+                    .wrapping_add(st.nack_seen);
+                if st.rr_count != w.rr_seen || feedback != w.feedback_seen {
+                    if st.rr_count > 0 {
+                        w.peer_reported = true;
                     }
-                    w.last_rtcp_rr = st.rtcp_rr_received;
-                    w.last_feedback = feedback;
-                    self.note_inbound_activity();
+                    w.rr_seen = st.rr_count;
+                    w.feedback_seen = feedback;
+                    self.mark_heard();
                     false
                 } else {
-                    let last_activity_ns = self.last_activity_ns.load(Ordering::SeqCst);
-                    now_ns >= last_activity_ns
-                        && w.saw_peer_rtcp
-                        && now_ns - last_activity_ns >= CONNECTED_INACTIVITY_TIMEOUT_NS
+                    let heard_at_ns = self.heard_at_ns.load(Ordering::SeqCst);
+                    now >= heard_at_ns && w.peer_reported && now - heard_at_ns >= SILENCE_LIMIT_NS
                 }
             };
             if disconnect {
@@ -494,32 +498,30 @@ impl SessionInner {
         }
     }
 
-    fn reserve_inbound_dc_budget(&self, bytes: usize) -> bool {
-        let mut b = lock(&self.inbound_dc);
+    fn inbox_reserve(&self, bytes: usize) -> bool {
+        let mut b = lock(&self.inbox);
         let cost = bytes.max(1);
-        if b.pending_items + 1 > MAX_PENDING_INBOUND_DC_ITEMS
-            || b.pending_bytes + cost > MAX_PENDING_INBOUND_DC_BYTES
-        {
+        if b.queued_items + 1 > INBOX_ITEM_LIMIT || b.queued_bytes + cost > INBOX_BYTE_LIMIT {
             return false;
         }
-        b.pending_items += 1;
-        b.pending_bytes += cost;
+        b.queued_items += 1;
+        b.queued_bytes += cost;
         true
     }
 
-    fn release_inbound_dc_budget(&self, bytes: usize) {
-        let mut b = lock(&self.inbound_dc);
+    fn inbox_release(&self, bytes: usize) {
+        let mut b = lock(&self.inbox);
         let cost = bytes.max(1);
-        b.pending_items = b.pending_items.saturating_sub(1);
-        b.pending_bytes = b.pending_bytes.saturating_sub(cost);
+        b.queued_items = b.queued_items.saturating_sub(1);
+        b.queued_bytes = b.queued_bytes.saturating_sub(cost);
     }
 
     fn negotiate_offer(
         &self,
         options: &MediaTransportOfferOptions,
-        on_negotiated: &mut dyn FnMut(CaptureLimits) -> Result<(), MediaError>,
+        apply_limits: &mut dyn FnMut(CaptureLimits) -> Result<(), MediaError>,
     ) -> Result<MediaTransportAnswerResult, MediaError> {
-        let (answer_sdp, limits, audio_enabled) = {
+        let (answer_text, limits, sends_audio) = {
             let c = lock(&self.control);
             let rtc = if c.closed { None } else { self.rtc_handle() };
             let Some(rtc) = rtc else {
@@ -531,111 +533,111 @@ impl SessionInner {
                 ));
             }
 
-            let cap_mbps = options.max_bitrate_mbps.unwrap_or(25).clamp(1, 50);
-            let cap_bps = cap_mbps * 1_000_000;
-            let fixed_bps = options.fixed_benchmark_bitrate_bps;
-            let initial_bitrate_bps = fixed_bps.unwrap_or(cap_bps.min(4_000_000));
+            let ceiling_mbps = options.max_bitrate_mbps.unwrap_or(25).clamp(1, 50);
+            let ceiling_bps = ceiling_mbps * 1_000_000;
+            let pinned_bps = options.fixed_benchmark_bitrate_bps;
+            let opening_bps = pinned_bps.unwrap_or(ceiling_bps.min(4_000_000));
 
-            let requested_raw = options
+            let requested = options
                 .codec
                 .as_deref()
                 .unwrap_or("auto")
                 .trim()
                 .to_uppercase();
-            let preferred_raw = options
+            let preferred = options
                 .preferred_codec
                 .as_deref()
                 .unwrap_or("H264")
                 .trim()
                 .to_uppercase();
-            let want_hevc = want_hevc(&requested_raw, &preferred_raw, hardware_hevc_supported);
+            let hevc = choose_hevc(&requested, &preferred, hardware_hevc_supported);
 
-            rtc.set_preferred_codec(Some(if want_hevc { "H265" } else { "H264" }));
+            rtc.set_preferred_codec(Some(if hevc { "H265" } else { "H264" }));
             rtc.set_tailscale_only(!options.direct);
-            match fixed_bps {
+            match pinned_bps {
                 Some(fixed) => rtc.set_bitrate_limits(bps_u32(fixed), bps_u32(fixed)),
-                None => rtc.set_bitrate_limits(MIN_BITRATE_BPS, bps_u32(cap_bps)),
+                None => rtc.set_bitrate_limits(LOWEST_BPS, bps_u32(ceiling_bps)),
             }
 
-            let host_ips: Vec<&str> = options.host_ips.iter().map(String::as_str).collect();
+            let hosts: Vec<&str> = options.host_ips.iter().map(String::as_str).collect();
             let answer = rtc
-                .handle_offer(options.sdp.as_bytes(), &host_ips, ANSWER_CAP)
+                .handle_offer(options.sdp.as_bytes(), &hosts, ANSWER_LIMIT)
                 .map_err(|e| {
                     MediaError::Message(format!(
                         "RTC engine failed to negotiate SDP offer (rc={}).",
                         e.code()
                     ))
                 })?;
-            let answer_sdp = String::from_utf8_lossy(&answer).into_owned();
+            let answer_text = String::from_utf8_lossy(&answer).into_owned();
 
             let stats = rtc.get_stats();
-            let negotiated_hevc = stats.negotiated_codec == VideoCodec::H265;
-            let (profile, limits, encoder_name) = if negotiated_hevc {
+            let hevc_chosen = stats.chosen_codec == CodecChoice::H265;
+            let (profile, limits, encoder_name) = if hevc_chosen {
                 (
                     ProfileLevel::HevcMainAuto,
-                    resolve_hevc_limits(&stats.negotiated_fmtp, options.hevc_level),
-                    "VideoToolbox HEVC",
+                    resolve_hevc_limits(&stats.video_format_params, options.hevc_level),
+                    HEVC_ENCODER_NAME,
                 )
             } else {
-                let profile_id = stats.negotiated_profile_level_id.to_lowercase();
-                let (profile, limits) = resolve_h264_profile_and_limits(&profile_id);
-                (profile, limits, "VideoToolbox Low Latency")
+                let profile_text = stats.h264_profile_level.to_lowercase();
+                let (profile, limits) = resolve_h264_profile_and_limits(&profile_text);
+                (profile, limits, H264_ENCODER_NAME)
             };
 
             self.encoder
-                .configure_bitrate(cap_bps, fixed_bps, initial_bitrate_bps);
+                .configure_bitrate(ceiling_bps, pinned_bps, opening_bps);
             self.encoder
-                .configure_codec(negotiated_hevc, options.fps, profile);
+                .configure_codec(hevc_chosen, options.fps, profile);
             self.encoder.set_encoder_display_name(encoder_name);
             self.encoder.arm_key_frame();
-            (answer_sdp, limits, stats.audio_enabled)
+            (answer_text, limits, stats.sends_audio)
         };
 
-        on_negotiated(limits)?;
+        apply_limits(limits)?;
 
-        let fire_connected = {
+        let announce_link_up = {
             let mut c = lock(&self.control);
             if c.closed {
                 return Err(MediaError::SessionClosed);
             }
-            c.negotiated_host_ips = options.host_ips.clone();
-            if audio_enabled {
+            c.answered_hosts = options.host_ips.clone();
+            if sends_audio {
                 self.audio.enable_audio_pipeline();
             }
-            c.negotiation_complete = true;
-            self.start_liveness_watchdog(&mut c);
-            let fire = c.pending_connected_callback && c.connected;
-            c.pending_connected_callback = false;
+            c.negotiated = true;
+            self.arm_watchdog(&mut c);
+            let fire = c.link_up_deferred && c.connected;
+            c.link_up_deferred = false;
             fire
         };
-        if fire_connected {
-            self.fire_connected();
+        if announce_link_up {
+            self.announce_link_up();
         }
 
         Ok(MediaTransportAnswerResult {
-            sdp: answer_sdp,
+            sdp: answer_text,
             capture_limits: limits,
         })
     }
 
     fn renegotiate_audio(&self, offer_sdp: &str) -> Result<Option<String>, MediaError> {
         let c = lock(&self.control);
-        if c.closed || !c.negotiation_complete || c.negotiated_host_ips.is_empty() {
+        if c.closed || !c.negotiated || c.answered_hosts.is_empty() {
             return Ok(None);
         }
         let Some(rtc) = self.rtc_handle() else {
             return Ok(None);
         };
-        let host_ips: Vec<&str> = c.negotiated_host_ips.iter().map(String::as_str).collect();
+        let hosts: Vec<&str> = c.answered_hosts.iter().map(String::as_str).collect();
         let answer = rtc
-            .renegotiate_offer(offer_sdp.as_bytes(), &host_ips, ANSWER_CAP)
+            .renegotiate_offer(offer_sdp.as_bytes(), &hosts, ANSWER_LIMIT)
             .map_err(|e| {
                 MediaError::Message(format!(
                     "RTC engine failed to renegotiate audio offer (rc={}).",
                     e.code()
                 ))
             })?;
-        if rtc.get_stats().audio_enabled {
+        if rtc.get_stats().sends_audio {
             self.audio.enable_audio_pipeline();
         } else {
             self.audio.disable_audio_pipeline();
@@ -643,24 +645,19 @@ impl SessionInner {
         Ok(Some(String::from_utf8_lossy(&answer).into_owned()))
     }
 
-    fn update_stream(
-        &self,
-        max_bitrate_mbps: Option<i64>,
-        update_bitrate: bool,
-        fps: Option<i64>,
-    ) -> bool {
+    fn update_stream(&self, ceiling_mbps: Option<i64>, retarget: bool, fps: Option<i64>) -> bool {
         let c = lock(&self.control);
-        if c.closed || !c.negotiation_complete {
+        if c.closed || !c.negotiated {
             return false;
         }
         let rtc = self.rtc_handle();
         if let Some(fps) = fps {
             self.encoder.set_target_fps(fps);
         }
-        if update_bitrate {
-            if let Some(new_cap_bps) = self.encoder.update_bitrate_cap(max_bitrate_mbps) {
+        if retarget {
+            if let Some(new_cap_bps) = self.encoder.update_bitrate_cap(ceiling_mbps) {
                 if let Some(rtc) = rtc {
-                    rtc.set_bitrate_limits(MIN_BITRATE_BPS, bps_u32(new_cap_bps));
+                    rtc.set_bitrate_limits(LOWEST_BPS, bps_u32(new_cap_bps));
                 }
             }
         }
@@ -704,7 +701,7 @@ impl SessionInner {
             };
         };
         let st = rtc.get_stats();
-        self.update_cached_rtt_ms(st.rtt_ms);
+        self.note_rtt(st.round_trip_millis);
         let enc = self.encoder.encoder_snapshot();
         MediaTransportSessionSnapshot {
             connection_state: if st.connected {
@@ -713,7 +710,7 @@ impl SessionInner {
                 "connecting"
             }
             .to_string(),
-            ice_state: if st.ice_connected {
+            ice_state: if st.ice_ready {
                 "connected"
             } else {
                 "checking"
@@ -732,9 +729,9 @@ impl SessionInner {
             return StatsMap::new();
         };
         let st = rtc.get_stats();
-        self.update_cached_rtt_ms(st.rtt_ms);
+        self.note_rtt(st.round_trip_millis);
         let enc = self.encoder.encoder_snapshot();
-        let current_target_bps = self.encoder.target_bitrate_bps();
+        let encoder_target_bps = self.encoder.target_bitrate_bps();
 
         let mut result = StatsMap::new();
         let mut put = |key: &str, value: Value| {
@@ -751,31 +748,31 @@ impl SessionInner {
         put("qualityLimitationReason", Value::Str("none".to_string()));
         if include_extended {
             let int = |v: u64| Value::Int(i64::try_from(v).unwrap_or(i64::MAX));
-            put("framesSent", int(st.frames_sent));
-            put("keyFramesEncoded", int(st.keyframes_sent));
-            put("packetsSent", int(st.packets_sent));
-            put("bytesSent", int(st.bytes_sent));
-            put("pliCount", int(st.pli_count));
-            put("nackCount", int(st.nack_count));
+            put("framesSent", int(st.frames_packed));
+            put("keyFramesEncoded", int(st.intra_packed));
+            put("packetsSent", int(st.packet_count));
+            put("bytesSent", int(st.wire_bytes));
+            put("pliCount", int(st.pli_seen));
+            put("nackCount", int(st.nack_seen));
+            put("retransmittedPacketsSent", int(st.repair_count));
+            put("retransmittedBytesSent", int(st.repair_bytes));
             put(
-                "retransmittedPacketsSent",
-                int(st.retransmitted_packets_sent),
+                "currentRoundTripTime",
+                Value::Double(st.round_trip_millis / 1000.0),
             );
-            put("retransmittedBytesSent", int(st.retransmitted_bytes_sent));
-            put("currentRoundTripTime", Value::Double(st.rtt_ms / 1000.0));
             put(
                 "availableOutgoingBitrate",
-                Value::Double(f64::from(st.available_outgoing_bitrate_bps)),
+                Value::Double(f64::from(st.estimate_bps)),
             );
-            let target = if st.target_bitrate_bps > 0 {
-                st.target_bitrate_bps
+            let target = if st.encoder_bps > 0 {
+                st.encoder_bps
             } else {
-                bps_u32(current_target_bps)
+                bps_u32(encoder_target_bps)
             };
             put("targetBitrate", Value::Int(i64::from(target)));
-            if st.audio_enabled || st.audio_packets_sent > 0 {
-                put("audioPacketsSent", int(st.audio_packets_sent));
-                put("audioBytesSent", int(st.audio_bytes_sent));
+            if st.sends_audio || st.opus_count > 0 {
+                put("audioPacketsSent", int(st.opus_count));
+                put("audioBytesSent", int(st.opus_bytes));
             }
         }
         result
@@ -789,20 +786,47 @@ impl SessionInner {
             }
             c.closed = true;
             c.watchdog = None;
-            self.end_pacer_session_if_needed();
+            self.leave_transfer_pacer();
             c.connected = false;
-            c.pending_connected_callback = false;
+            c.link_up_deferred = false;
         }
         self.audio.disable_audio_pipeline();
         self.audio.set_sink(None);
         self.encoder.close();
         let rtc = lock(&self.rtc).take();
-        self.callback_box.detach();
-        lock(&self.key_frame).on_keyframe_request = None;
+        self.link.detach();
+        lock(&self.intra_gate).intra_wanted = None;
         self.encoder.set_on_frame_dropped(None);
         destroy_rtc(rtc);
         self.events.shutdown();
     }
+}
+
+/// Encoder names reported until an encoder opens. On Linux and Windows the running backend
+/// then reports its own name (openh264, VA-API, NVENC, the Media Foundation encoder).
+#[cfg(target_os = "macos")]
+const HEVC_ENCODER_NAME: &str = "VideoToolbox HEVC";
+#[cfg(target_os = "macos")]
+const H264_ENCODER_NAME: &str = "VideoToolbox Low Latency";
+#[cfg(not(target_os = "macos"))]
+const HEVC_ENCODER_NAME: &str = "HEVC";
+#[cfg(not(target_os = "macos"))]
+const H264_ENCODER_NAME: &str = "H.264";
+
+/// Control message telling the viewer that the host can no longer encode the negotiated codec
+/// (an HEVC GPU encoder failed and the software encoder only does H.264), so it must connect
+/// again with H.264.
+pub fn encoder_failed_message(reason: &str) -> String {
+    let mut escaped = String::with_capacity(reason.len());
+    for c in reason.chars() {
+        match c {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            c if (c as u32) < 0x20 => escaped.push_str(&format!("\\u{:04x}", c as u32)),
+            c => escaped.push(c),
+        }
+    }
+    format!("{{\"type\":\"encoder-failed\",\"fallback\":\"H264\",\"reason\":\"{escaped}\"}}")
 }
 
 /// Destroys the engine session when this is the last handle (joining its I/O thread);
@@ -818,9 +842,9 @@ fn destroy_rtc(rtc: Option<Arc<Session>>) {
 
 impl Drop for SessionInner {
     fn drop(&mut self) {
-        self.end_pacer_session_if_needed();
-        self.callback_box.detach();
-        lock(&self.key_frame).on_keyframe_request = None;
+        self.leave_transfer_pacer();
+        self.link.detach();
+        lock(&self.intra_gate).intra_wanted = None;
         self.encoder.set_on_frame_dropped(None);
         self.audio.set_sink(None);
         self.encoder.close();
@@ -832,9 +856,9 @@ impl Drop for SessionInner {
 
 /// Whether HEVC is wanted: requested explicitly (`H265`/`HEVC`), or `AUTO` with HEVC preferred,
 /// and only when the machine supports HEVC in hardware.
-fn want_hevc(requested: &str, preferred: &str, hevc_supported: fn() -> bool) -> bool {
-    let is_hevc = |s: &str| s == "H265" || s == "HEVC";
-    if is_hevc(requested) || (requested == "AUTO" && is_hevc(preferred)) {
+fn choose_hevc(requested: &str, preferred: &str, hevc_supported: fn() -> bool) -> bool {
+    let names_hevc = |s: &str| s == "H265" || s == "HEVC";
+    if names_hevc(requested) || (requested == "AUTO" && names_hevc(preferred)) {
         hevc_supported()
     } else {
         false
@@ -842,8 +866,8 @@ fn want_hevc(requested: &str, preferred: &str, hevc_supported: fn() -> bool) -> 
 }
 
 /// Minimum spacing of forwarded key-frame requests: 1.5 x RTT clamped to 150..400 ms.
-fn keyframe_min_interval_ns(cached_rtt_ms: f64) -> u64 {
-    let rtt_part = ((cached_rtt_ms.max(0.0) * 1.5) as u64).saturating_mul(1_000_000);
+fn keyframe_min_interval_ns(rtt_hint_millis: f64) -> u64 {
+    let rtt_part = ((rtt_hint_millis.max(0.0) * 1.5) as u64).saturating_mul(1_000_000);
     rtt_part.clamp(150_000_000, 400_000_000)
 }
 
@@ -853,19 +877,19 @@ impl MediaTransportSession for RtcSession {
     }
 
     fn set_on_connected(&self, callback: Option<Callback>) {
-        lock(&self.inner.callbacks).on_connected = callback;
+        lock(&self.inner.callbacks).link_up = callback;
     }
 
     fn set_on_disconnected(&self, callback: Option<Callback>) {
-        lock(&self.inner.callbacks).on_disconnected = callback;
+        lock(&self.inner.callbacks).link_down = callback;
     }
 
     fn set_on_data_channel_open(&self, callback: Option<LabelCallback>) {
-        lock(&self.inner.callbacks).on_data_channel_open = callback;
+        lock(&self.inner.callbacks).channel_opened = callback;
     }
 
     fn set_on_data_channel_message(&self, callback: Option<DataCallback>) {
-        lock(&self.inner.callbacks).on_data_channel_message = callback;
+        lock(&self.inner.callbacks).channel_data = callback;
     }
 
     fn set_on_frame_dropped(&self, callback: Option<Callback>) {
@@ -873,29 +897,23 @@ impl MediaTransportSession for RtcSession {
     }
 
     fn set_on_keyframe_request(&self, callback: Option<Callback>) {
-        lock(&self.inner.key_frame).on_keyframe_request = callback;
+        lock(&self.inner.intra_gate).intra_wanted = callback;
     }
 
     fn negotiate_offer(
         &self,
         options: &MediaTransportOfferOptions,
-        on_negotiated: &mut dyn FnMut(CaptureLimits) -> Result<(), MediaError>,
+        apply_limits: &mut dyn FnMut(CaptureLimits) -> Result<(), MediaError>,
     ) -> Result<MediaTransportAnswerResult, MediaError> {
-        self.inner.negotiate_offer(options, on_negotiated)
+        self.inner.negotiate_offer(options, apply_limits)
     }
 
     fn renegotiate_audio(&self, offer_sdp: &str) -> Result<Option<String>, MediaError> {
         self.inner.renegotiate_audio(offer_sdp)
     }
 
-    fn update_stream(
-        &self,
-        max_bitrate_mbps: Option<i64>,
-        update_bitrate: bool,
-        fps: Option<i64>,
-    ) -> bool {
-        self.inner
-            .update_stream(max_bitrate_mbps, update_bitrate, fps)
+    fn update_stream(&self, ceiling_mbps: Option<i64>, retarget: bool, fps: Option<i64>) -> bool {
+        self.inner.update_stream(ceiling_mbps, retarget, fps)
     }
 
     fn send_data_channel_text(&self, text: &str) -> bool {
@@ -914,15 +932,8 @@ impl MediaTransportSession for RtcSession {
         self.inner.close();
     }
 
-    fn push_video_frame(
-        &self,
-        pixel_buffer: &PixelBuffer,
-        timestamp_ns: i64,
-        force_key_frame: bool,
-    ) {
-        self.inner
-            .encoder
-            .push_video_frame(pixel_buffer, timestamp_ns, force_key_frame);
+    fn push_video_frame(&self, pixels: &PixelBuffer, pts_ns: i64, intra: bool) {
+        self.inner.encoder.push_video_frame(pixels, pts_ns, intra);
     }
 
     fn push_audio_pcm(&self, interleaved_i16: &[i16], host_time: u64) {
@@ -942,14 +953,14 @@ mod tests {
     fn hevc_choice() {
         let yes = || true;
         let no = || false;
-        assert!(want_hevc("H265", "H264", yes));
-        assert!(want_hevc("HEVC", "H264", yes));
-        assert!(!want_hevc("H265", "H264", no));
-        assert!(want_hevc("AUTO", "HEVC", yes));
-        assert!(want_hevc("AUTO", "H265", yes));
-        assert!(!want_hevc("AUTO", "H264", yes));
-        assert!(!want_hevc("H264", "H265", yes));
-        assert!(!want_hevc("VP8", "H265", yes));
+        assert!(choose_hevc("H265", "H264", yes));
+        assert!(choose_hevc("HEVC", "H264", yes));
+        assert!(!choose_hevc("H265", "H264", no));
+        assert!(choose_hevc("AUTO", "HEVC", yes));
+        assert!(choose_hevc("AUTO", "H265", yes));
+        assert!(!choose_hevc("AUTO", "H264", yes));
+        assert!(!choose_hevc("H264", "H265", yes));
+        assert!(!choose_hevc("VP8", "H265", yes));
     }
 
     #[test]
@@ -968,5 +979,13 @@ mod tests {
         assert_eq!(bps_u32(25_000_000), 25_000_000);
         assert_eq!(bps_u32(-1), 0);
         assert_eq!(bps_u32(i64::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn encoder_failure_message_is_valid_json_text() {
+        assert_eq!(
+            encoder_failed_message("GPU \"lost\"\n"),
+            "{\"type\":\"encoder-failed\",\"fallback\":\"H264\",\"reason\":\"GPU \\\"lost\\\"\\u000a\"}"
+        );
     }
 }

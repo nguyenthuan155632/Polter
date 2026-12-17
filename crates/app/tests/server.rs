@@ -4,6 +4,7 @@
 mod common;
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -261,7 +262,7 @@ fn large_download_digest_utf8_disposition_and_unknown_token() {
     assert_eq!(missing.status, 404);
     assert_eq!(
         missing.json().str("error"),
-        Some("File is no longer available.")
+        Some("The file has been removed.")
     );
 }
 
@@ -289,7 +290,7 @@ fn download_rejects_fifo_without_waiting_for_writer() {
 fn loopback_host_origin_and_funnel_security() {
     let f = ServerFixture::start("loopback");
     f.server
-        .set_remote_url(Some("https://host.tailnet.test:7443"));
+        .set_tailnet_link(Some("https://host.tailnet.test:7443"));
     assert_eq!(
         f.request("/", "GET", &[("Tailscale-Funnel-Request", "true")], b"")
             .status,
@@ -297,7 +298,7 @@ fn loopback_host_origin_and_funnel_security() {
     );
     let unknown = f.request("/", "GET", &[("Host", "unknown.test")], b"");
     assert_eq!(unknown.status, 403);
-    assert_eq!(unknown.json().str("error"), Some("Unknown host."));
+    assert_eq!(unknown.json().str("error"), Some("Unrecognized host name."));
     assert_eq!(
         f.request(
             "/",
@@ -387,7 +388,7 @@ fn loopback_host_origin_and_funnel_security() {
     assert_eq!(response.status, 403);
     assert_eq!(
         response.text(),
-        r#"{"error":"Private connection required."}"#
+        r#"{"error":"This needs a private connection."}"#
     );
 }
 
@@ -608,15 +609,15 @@ fn direct_auth_rate_limit_uses_peer_not_spoofed_forwarded_for() {
     assert_eq!(bootstrap.status, 429);
     assert_eq!(
         bootstrap.json().str("error"),
-        Some("Too many failed attempts. Try again in a minute.")
+        Some("Too many wrong passcodes. Wait a minute and try again.")
     );
 }
 
 #[test]
 fn chunked_json_body_limits() {
     let f = ServerFixture::start("chunked-json");
-    let direct_port = unused_port();
-    f.direct(direct_port);
+    let gate_port = unused_port();
+    f.direct(gate_port);
     let post = |path: &str, port: u16, chunks: &[&str], ending: &str| {
         let mut client = Client::connect(port).unwrap();
         let host = format!("127.0.0.1:{port}");
@@ -635,16 +636,16 @@ fn chunked_json_body_limits() {
     };
     let json = format!("{{\"token\":\"{SECRET}\"}}");
     assert_eq!(
-        post("/api/auth", direct_port, &[&json], "0\r\n\r\n").status,
+        post("/api/auth", gate_port, &[&json], "0\r\n\r\n").status,
         200
     );
     let spaces = " ".repeat(4095);
     assert_eq!(
-        post("/api/auth", direct_port, &["{}", &spaces], "").status,
+        post("/api/auth", gate_port, &["{}", &spaces], "").status,
         413
     );
     assert_eq!(
-        post("/api/auth", direct_port, &["{"], "0\r\n\r\n").status,
+        post("/api/auth", gate_port, &["{"], "0\r\n\r\n").status,
         400
     );
     let response = post("/api/offer", f.port, &["{", "}"], "0\r\n\r\n");
@@ -680,7 +681,7 @@ fn api_body_size_limits() {
     assert_eq!(too_large.status, 413);
     assert_eq!(
         too_large.json().str("error"),
-        Some("Request body too large.")
+        Some("The request body is over the size limit.")
     );
     let accepted = f.request(
         "/api/clipboard",
@@ -772,11 +773,14 @@ fn static_routes_mime_types_head_and_traversal() {
     assert_eq!(f.get("/Info.plist").json().str("error"), Some("Not found."));
     assert_eq!(
         f.get("/missing.js").json().str("error"),
-        Some("Web resource not found.")
+        Some("No such page or file.")
     );
     let post = f.request("/app.js", "POST", &[], b"");
     assert_eq!(post.status, 405);
-    assert_eq!(post.json().str("error"), Some("Method not supported."));
+    assert_eq!(
+        post.json().str("error"),
+        Some("That HTTP method is not allowed here.")
+    );
 }
 
 #[test]
@@ -817,7 +821,7 @@ fn direct_hot_port_swap_and_occupied_port_rollback() {
         200
     );
     assert!(Client::connect(first).is_err());
-    assert_eq!(f.server.direct_port(), Some(second));
+    assert_eq!(f.server.gate_port(), Some(second));
     let occupied = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let occupied_port = occupied.local_addr().unwrap().port();
     assert!(f.direct_with(occupied_port, "replacement-token").is_err());
@@ -841,7 +845,7 @@ fn direct_hot_port_swap_and_occupied_port_rollback() {
         401
     );
     f.server
-        .configure_direct(&polter_net::DirectNetworkConfig::default())
+        .apply_gate(&polter_net::LanAccess::default())
         .unwrap();
     assert!(Client::connect(second).is_err());
     assert_eq!(f.get("/").status, 200);
@@ -955,7 +959,7 @@ fn disabled_direct_listener_answers_disabled() {
     assert_eq!(response.status, 403);
     assert_eq!(
         response.json().str("error"),
-        Some("Direct Network is disabled.")
+        Some("Direct Network is turned off.")
     );
 }
 
@@ -1002,6 +1006,8 @@ fn oversized_header_closes_and_fresh_connection_works() {
     assert_eq!(f.get("/api/status").status, 200);
 }
 
+/// Descriptors of this process open on `path` (through `/dev/fd`, so Unix only).
+#[cfg(unix)]
 fn open_descriptors_for(path: &std::path::Path) -> usize {
     let Ok(expected) = fs::metadata(path) else {
         return 0;
@@ -1019,6 +1025,7 @@ fn open_descriptors_for(path: &std::path::Path) -> usize {
         .count()
 }
 
+#[cfg(unix)]
 #[test]
 fn stalled_download_allows_other_connections_and_releases_file() {
     let f = ServerFixture::start("stalled");
@@ -1126,14 +1133,11 @@ fn stop_unblocks_congested_paced_transfer() {
     pacer.session_started();
     pacer.note_congestion();
     for _ in 0..2 {
-        offset.fetch_add(TransferPacer::DECREASE_COOLDOWN_NS, Ordering::SeqCst);
+        offset.fetch_add(TransferPacer::CUT_HOLD_NS, Ordering::SeqCst);
         pacer.note_congestion();
     }
-    assert_eq!(
-        pacer.current_cap_bytes_per_sec(),
-        TransferPacer::MIN_YIELD_CAP_BYTES_PER_SEC
-    );
-    let delay = pacer.reserve_delay_ns(3 * 1024 * 1024);
+    assert_eq!(pacer.ceiling(), TransferPacer::LOWEST_CEILING_BPS);
+    let delay = pacer.wait_for(3 * 1024 * 1024);
     assert!(delay > 4_000_000_000, "pacer must be in debt: {delay}");
     let mut f = ServerFixture::build("stop-paced", None, pacer.clone());
     fs::write(f.root.join("download.bin"), payload(256 * 1024)).unwrap();

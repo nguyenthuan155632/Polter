@@ -10,3 +10,6 @@ polter-brand = { path = "../brand" }
 polter-json = { path = "../json" }
 
 [workspace]
+
+[target.'cfg(target_os = "windows")'.dependencies]
+polter-win-system = { path = "../win-system" }

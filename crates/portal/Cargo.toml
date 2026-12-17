@@ -1,0 +1,11 @@
+[package]
+name = "polter-portal"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Screen capture, input and clipboard through xdg-desktop-portal and PipeWire (GNOME, KDE Plasma on Wayland)"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[workspace]

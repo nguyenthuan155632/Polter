@@ -1,38 +1,34 @@
 // Per-display viewer preferences, stored in localStorage.
 import { displayPrefsKey } from '../core/storage-keys.js';
 
-export const PREF_DEFAULTS = {
-  codec: 'auto',
-  dataSaver: false,
-  audio: true,
-  touch: 'trackpad',
-  view: 'fit',
-  hud: false,
-};
+export const PREF_DEFAULTS = { codec: 'auto', dataSaver: false, audio: true, touch: 'trackpad', view: 'fit', hud: false };
 
 /** The stored preferences of a display (an empty object when missing or unreadable). */
 export function readStoredPrefs(displayId) {
-  let saved = {};
   try {
-    const parsed = JSON.parse(localStorage.getItem(displayPrefsKey(displayId)) || '{}');
-    if (parsed && typeof parsed === 'object') saved = parsed;
-  } catch {}
-  return saved;
+    const stored = JSON.parse(localStorage.getItem(displayPrefsKey(displayId)) || '{}');
+    return stored && typeof stored === 'object' ? stored : {};
+  } catch {
+    return {};
+  }
+}
+
+// Records written before Data Saver existed imply it through a 1 or 6 Mbit/s cap or at most 30 fps.
+function impliesDataSaver({ maxBitrate, fps }) {
+  return ['1', '6'].includes(String(maxBitrate ?? '')) || (typeof fps === 'number' && fps <= 30);
 }
 
 /**
- * Preferences from stored values over the defaults. Records written before Data Saver
- * existed turn it on when they chose a 1 or 6 Mbit/s cap or at most 30 fps.
- * `fps` is not set here; the caller derives it from the stream profile.
+ * Preferences from stored values over the defaults; a record without a Data Saver choice
+ * gets the one its older fields imply. `fps` is not set here; the caller derives it from
+ * the stream profile.
  */
 export function resolvePrefs(saved) {
-  const prefs = Object.fromEntries(Object.entries(PREF_DEFAULTS).map(([key, value]) => [key, saved[key] ?? value]));
-  if (saved.dataSaver === undefined) {
-    const oldBitrate = String(saved.maxBitrate ?? '');
-    prefs.dataSaver = oldBitrate === '1' || oldBitrate === '6' || (typeof saved.fps === 'number' && saved.fps <= 30);
-  } else {
-    prefs.dataSaver = Boolean(prefs.dataSaver);
+  const prefs = { ...PREF_DEFAULTS };
+  for (const name of Object.keys(PREF_DEFAULTS)) {
+    if (saved[name] != null) prefs[name] = saved[name];
   }
+  prefs.dataSaver = saved.dataSaver === undefined ? impliesDataSaver(saved) : Boolean(prefs.dataSaver);
   return prefs;
 }
 

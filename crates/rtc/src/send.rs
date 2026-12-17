@@ -4,59 +4,59 @@
 use std::sync::atomic::Ordering;
 
 use polter_rtp::{
-    h264_packetize_frame, h265_packetize_frame, PacketSink, RtpError, SlabWriter, SLAB_SLOT_SIZE,
+    packetize_h264, packetize_h265, PacketSink, RtpError, SlabWriter, SLAB_SLOT_SIZE,
 };
-use polter_sdp::VideoCodec;
+use polter_sdp::CodecChoice;
 
 use crate::internal::{lock, Inner, AUDIO_RING_MASK, AUDIO_RING_SLOTS, AUDIO_SLOT_MAX};
-use crate::platform::now_ms;
+use crate::platform::now_millis;
 use crate::{RtcError, Session, VideoFrame};
 
 /// Packet sink writing into the TX slab (capacity `SLAB_SLOT_SIZE - 32`, leaving room for
 /// the SRTP tag) and waking the I/O thread on the first and every 32nd packet.
-struct SlabEmit<'a> {
+struct OutboxSink<'a> {
     inner: &'a Inner,
     cur: Option<SlabWriter<'a>>,
-    hdr_len: u8,
-    twcc_offset: u8,
-    enqueue_ms: u64,
-    pkts_added: u64,
-    emit_failed: bool,
+    preamble_len: u8,
+    transport_cc_at: u8,
+    queued_millis: u64,
+    queued: u64,
+    overflowed: bool,
 }
 
-impl PacketSink for SlabEmit<'_> {
-    fn acquire_buf(&mut self) -> Option<&mut [u8]> {
+impl PacketSink for OutboxSink<'_> {
+    fn reserve(&mut self) -> Option<&mut [u8]> {
         self.cur = None;
-        match self.inner.tx_slab.acquire_write() {
+        match self.inner.outbox.acquire_write() {
             Some(w) => {
                 let w = self.cur.insert(w);
                 Some(&mut w.data_mut()[..SLAB_SLOT_SIZE - 32])
             }
             None => {
-                self.emit_failed = true;
+                self.overflowed = true;
                 None
             }
         }
     }
 
-    fn commit_buf(&mut self, pkt_len: usize) -> Result<(), RtpError> {
-        if pkt_len == 0 || pkt_len > SLAB_SLOT_SIZE - 32 {
-            self.emit_failed = true;
+    fn submit(&mut self, wire_len: usize) -> Result<(), RtpError> {
+        if wire_len == 0 || wire_len > SLAB_SLOT_SIZE - 32 {
+            self.overflowed = true;
             return Err(RtpError::CommitFailed);
         }
         let Some(w) = self.cur.take() else {
-            self.emit_failed = true;
+            self.overflowed = true;
             return Err(RtpError::CommitFailed);
         };
-        self.inner.tx_slab.commit_write_ex(
+        self.inner.outbox.commit_write_ex(
             w,
-            pkt_len as u16,
-            self.hdr_len,
-            self.twcc_offset,
-            self.enqueue_ms,
+            wire_len as u16,
+            self.preamble_len,
+            self.transport_cc_at,
+            self.queued_millis,
         );
-        self.pkts_added += 1;
-        if self.pkts_added == 1 || (self.pkts_added & 31) == 0 {
+        self.queued += 1;
+        if self.queued == 1 || (self.queued & 31) == 0 {
             self.inner.wake_io_thread();
         }
         Ok(())
@@ -73,26 +73,25 @@ impl Session {
         if len == 0 || len > AUDIO_SLOT_MAX - 32 {
             return Err(RtcError::InvalidArgument);
         }
-        if !inner.connected.load(Ordering::Acquire) || !inner.audio_enabled.load(Ordering::Acquire)
-        {
+        if !inner.connected.load(Ordering::Acquire) || !inner.sends_audio.load(Ordering::Acquire) {
             return Ok(());
         }
 
         {
-            let _audio = lock(&inner.audio_lock);
-            let head = inner.audio_head.load(Ordering::Relaxed);
-            let tail = inner.audio_tail.load(Ordering::Acquire);
+            let _audio = lock(&inner.opus_writer);
+            let head = inner.opus_head.load(Ordering::Relaxed);
+            let tail = inner.opus_tail.load(Ordering::Acquire);
             if head.wrapping_sub(tail) >= AUDIO_RING_SLOTS {
                 return Err(RtcError::AudioRingFull);
             }
             {
-                let mut slot = lock(&inner.audio_ring[(head & AUDIO_RING_MASK) as usize]);
+                let mut slot = lock(&inner.opus_ring[(head & AUDIO_RING_MASK) as usize]);
                 slot.data[..len].copy_from_slice(opus_data);
                 slot.len = len as u16;
-                slot.rtp_ts = rtp_ts_48khz;
+                slot.rtp_ticks = rtp_ts_48khz;
             }
             inner
-                .audio_head
+                .opus_head
                 .store(head.wrapping_add(1), Ordering::Release);
         }
 
@@ -107,48 +106,47 @@ impl Session {
         if frame.data.is_empty() {
             return Err(RtcError::InvalidArgument);
         }
-        if !inner.connected.load(Ordering::Acquire) || !inner.video_enabled.load(Ordering::Acquire)
-        {
+        if !inner.connected.load(Ordering::Acquire) || !inner.sends_video.load(Ordering::Acquire) {
             return Ok(0);
         }
         if inner.load_srtp().is_none() {
             return Ok(0);
         }
 
-        let mut ctx = SlabEmit {
+        let mut ctx = OutboxSink {
             inner,
             cur: None,
-            hdr_len: 0,
-            twcc_offset: 0,
-            enqueue_ms: now_ms(),
-            pkts_added: 0,
-            emit_failed: false,
+            preamble_len: 0,
+            transport_cc_at: 0,
+            queued_millis: now_millis(),
+            queued: 0,
+            overflowed: false,
         };
 
         let pkts = {
-            let mut sender = lock(&inner.send_lock);
-            ctx.hdr_len = sender.header_len() as u8;
-            ctx.twcc_offset = sender.twcc_offset();
+            let mut sender = lock(&inner.video_out);
+            ctx.preamble_len = sender.header_len() as u8;
+            ctx.transport_cc_at = sender.transport_cc_at();
 
-            let pkts = if frame.codec == VideoCodec::H265 {
-                h265_packetize_frame(
+            let pkts = if frame.codec == CodecChoice::H265 {
+                packetize_h265(
                     &mut sender,
                     frame.data,
-                    frame.is_avcc,
-                    frame.rtp_timestamp_90khz,
-                    frame.is_keyframe,
+                    frame.length_prefixed,
+                    frame.rtp_ticks,
+                    frame.is_intra,
                     frame.vps,
                     frame.sps,
                     frame.pps,
                     &mut ctx,
                 )
             } else {
-                h264_packetize_frame(
+                packetize_h264(
                     &mut sender,
                     frame.data,
-                    frame.is_avcc,
-                    frame.rtp_timestamp_90khz,
-                    frame.is_keyframe,
+                    frame.length_prefixed,
+                    frame.rtp_ticks,
+                    frame.is_intra,
                     frame.sps,
                     frame.pps,
                     &mut ctx,
@@ -156,17 +154,17 @@ impl Session {
             };
             ctx.cur = None;
             if matches!(pkts, Ok(n) if n > 0) {
-                sender.last_rtp_mono_ms = ctx.enqueue_ms;
+                sender.last_ticks_millis = ctx.queued_millis;
             }
             pkts
         };
 
-        if ctx.pkts_added > 0 {
+        if ctx.queued > 0 {
             if matches!(pkts, Ok(n) if n > 0) {
-                let mut st = lock(&inner.stats_lock);
-                st.frames_sent += 1;
-                if frame.is_keyframe {
-                    st.keyframes_sent += 1;
+                let mut st = lock(&inner.counters);
+                st.frames_packed += 1;
+                if frame.is_intra {
+                    st.intra_packed += 1;
                 }
             }
             inner.wake_io_thread();
@@ -175,7 +173,7 @@ impl Session {
         match pkts {
             Ok(n) => Ok(n),
             Err(_) => {
-                if ctx.emit_failed {
+                if ctx.overflowed {
                     inner.fire_request_keyframe();
                 }
                 Err(RtcError::Packetize)
@@ -187,19 +185,19 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     pub fn send_video_frame(
         &self,
-        frame_data: &[u8],
-        is_avcc: bool,
-        rtp_timestamp_90khz: u32,
-        is_keyframe: bool,
+        data: &[u8],
+        length_prefixed: bool,
+        rtp_ticks: u32,
+        is_intra: bool,
         sps: &[u8],
         pps: &[u8],
     ) -> Result<usize, RtcError> {
         let f = VideoFrame {
-            codec: VideoCodec::H264,
-            data: frame_data,
-            is_avcc,
-            rtp_timestamp_90khz,
-            is_keyframe,
+            codec: CodecChoice::H264,
+            data,
+            length_prefixed,
+            rtp_ticks,
+            is_intra,
             vps: &[],
             sps,
             pps,

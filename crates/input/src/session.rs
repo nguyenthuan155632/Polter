@@ -10,18 +10,18 @@ use objc2_core_graphics::{
     CGScrollEventUnit,
 };
 
-use crate::client::PrivilegedInputClient;
+use crate::client::HelperLink;
 use crate::keymap::{
-    cg_button_number, flags_from_bits, is_modifier_key, key_code, normalized, point_in_bounds,
-    wheel_delta, FN_KEY_CODE, KEY_CODES,
+    flags_from_bits, is_modifier_key, mac_keycode, normalized, point_in_bounds, quartz_button,
+    scroll_amount, FN_VIRTUAL_KEY, VIRTUAL_KEYS,
 };
 use crate::message::{
-    decode_input, BinaryInputFrame, InputEvent, JsonInputMessage, MagnifyPhase, PointerAction,
+    decode_input, seq_delta, InputEvent, JsonInputMessage, MagnifyPhase, PackedInput, PointerAction,
 };
 use crate::sys;
 
 /// Callback that delivers one finished event.
-pub type PostEvent = Box<dyn FnMut(&CGEvent) + Send>;
+pub type EventSink = Box<dyn FnMut(&CGEvent) + Send>;
 
 /// Window within which a second press counts as a multi-click, in seconds.
 const MULTI_CLICK_INTERVAL: f64 = 0.48;
@@ -29,7 +29,7 @@ const MULTI_CLICK_INTERVAL: f64 = 0.48;
 const MULTI_CLICK_DISTANCE: f64 = 5.0;
 
 /// Classification flags the system attaches to some keys (arrows, function, keypad, help).
-const NATIVE_KEY_CLASSIFICATION_FLAGS: CGEventFlags = CGEventFlags::MaskNumericPad
+const KEY_KIND_FLAG_MASK: CGEventFlags = CGEventFlags::MaskNumericPad
     .union(CGEventFlags::MaskHelp)
     .union(CGEventFlags::MaskSecondaryFn);
 
@@ -38,18 +38,17 @@ pub fn post_hid(event: &CGEvent) {
     CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
 }
 
-fn key_classification_flags() -> &'static HashMap<CGKeyCode, CGEventFlags> {
+fn key_kind_flags() -> &'static HashMap<CGKeyCode, CGEventFlags> {
     static MAP: OnceLock<HashMap<CGKeyCode, CGEventFlags>> = OnceLock::new();
     MAP.get_or_init(|| {
         let source = CGEventSource::new(CGEventSourceStateID::Private);
         let mut map = HashMap::new();
-        for &(_, key) in KEY_CODES {
+        for &(_, key) in VIRTUAL_KEYS {
             if is_modifier_key(key) || map.contains_key(&key) {
                 continue;
             }
             if let Some(event) = CGEvent::new_keyboard_event(source.as_deref(), key, true) {
-                let flags =
-                    CGEvent::flags(Some(&event)).intersection(NATIVE_KEY_CLASSIFICATION_FLAGS);
+                let flags = CGEvent::flags(Some(&event)).intersection(KEY_KIND_FLAG_MASK);
                 if !flags.is_empty() {
                     map.insert(key, flags);
                 }
@@ -61,7 +60,7 @@ fn key_classification_flags() -> &'static HashMap<CGKeyCode, CGEventFlags> {
 
 /// Native classification flags for a virtual key, empty for ordinary keys.
 pub fn key_classification(key: CGKeyCode) -> CGEventFlags {
-    key_classification_flags()
+    key_kind_flags()
         .get(&key)
         .copied()
         .unwrap_or(CGEventFlags::empty())
@@ -78,29 +77,29 @@ fn current_cursor_location() -> Option<CGPoint> {
     CGEvent::new(None).map(|event| CGEvent::location(Some(&event)))
 }
 
-fn make_mouse_event(
+fn mouse_event_at(
     ty: CGEventType,
     point: CGPoint,
-    cg_button_number: i64,
+    quartz_button: i64,
 ) -> Option<CFRetained<CGEvent>> {
-    let button = match cg_button_number {
+    let button = match quartz_button {
         0 => CGMouseButton::Left,
         1 => CGMouseButton::Right,
         _ => CGMouseButton::Center,
     };
     let event = CGEvent::new_mouse_event(None, ty, point, button)?;
-    if cg_button_number >= 2 {
+    if quartz_button >= 2 {
         CGEvent::set_integer_value_field(
             Some(&event),
             CGEventField::MouseEventButtonNumber,
-            cg_button_number,
+            quartz_button,
         );
     }
     Some(event)
 }
 
-fn button_event_type(cg_button_number: i64, down: bool) -> CGEventType {
-    match (cg_button_number, down) {
+fn button_event_type(quartz_button: i64, down: bool) -> CGEventType {
+    match (quartz_button, down) {
         (0, true) => CGEventType::LeftMouseDown,
         (0, false) => CGEventType::LeftMouseUp,
         (1, true) => CGEventType::RightMouseDown,
@@ -110,59 +109,54 @@ fn button_event_type(cg_button_number: i64, down: bool) -> CGEventType {
     }
 }
 
-/// Signed distance between two wrapping sequence numbers.
-pub fn seq_delta(seq: u32, last: u32) -> i32 {
-    seq.wrapping_sub(last) as i32
-}
-
 /// One viewer's input on one display. Coordinates are normalized within the captured image.
 pub struct PlatformInputSession {
     session_id: String,
     display: CGDirectDisplayID,
     bounds: CGRect,
-    keys_down: Vec<CGKeyCode>,
-    buttons_down: Vec<i64>,
-    pinch_location: Option<CGPoint>,
-    forwarded_to_daemon: bool,
-    last_pointer_seq: u32,
-    has_pointer_seq: bool,
-    last_pointer_location: Option<CGPoint>,
-    last_click_button: u8,
-    last_click_time: f64,
-    last_click_point: CGPoint,
-    last_click_count: i64,
-    post_event: PostEvent,
+    keys_pressed: Vec<CGKeyCode>,
+    pressed_buttons: Vec<i64>,
+    pinch_anchor: Option<CGPoint>,
+    sent_via_helper: bool,
+    newest_seq: u32,
+    seq_known: bool,
+    pointer_spot: Option<CGPoint>,
+    prev_press_button: u8,
+    prev_press_time: f64,
+    prev_press_spot: CGPoint,
+    prev_click_run: i64,
+    emit_event: EventSink,
 }
 
 impl PlatformInputSession {
-    /// A session on a display, posting at the HID tap. Call [`Self::update_bounds`] when the
+    /// A session on a display, posting at the HID tap. Call [`Self::reload_rect`] when the
     /// screen parameters change.
     pub fn new(display: CGDirectDisplayID) -> Self {
         Self::build(display, CGDisplayBounds(display), Box::new(post_hid))
     }
 
-    /// A session on fixed bounds that hands mouse, wheel and key events to `post_event`.
-    pub fn with_bounds(bounds: CGRect, post_event: PostEvent) -> Self {
-        Self::build(kCGNullDirectDisplay, bounds, post_event)
+    /// A session on fixed bounds that hands mouse, wheel and key events to `emit_event`.
+    pub fn with_bounds(bounds: CGRect, emit_event: EventSink) -> Self {
+        Self::build(kCGNullDirectDisplay, bounds, emit_event)
     }
 
-    fn build(display: CGDirectDisplayID, bounds: CGRect, post_event: PostEvent) -> Self {
+    fn build(display: CGDirectDisplayID, bounds: CGRect, emit_event: EventSink) -> Self {
         Self {
             session_id: new_uuid_string(),
             display,
             bounds,
-            keys_down: Vec::new(),
-            buttons_down: Vec::new(),
-            pinch_location: None,
-            forwarded_to_daemon: false,
-            last_pointer_seq: 0,
-            has_pointer_seq: false,
-            last_pointer_location: None,
-            last_click_button: 0xFF,
-            last_click_time: 0.0,
-            last_click_point: CGPoint::ZERO,
-            last_click_count: 1,
-            post_event,
+            keys_pressed: Vec::new(),
+            pressed_buttons: Vec::new(),
+            pinch_anchor: None,
+            sent_via_helper: false,
+            newest_seq: 0,
+            seq_known: false,
+            pointer_spot: None,
+            prev_press_button: 0xFF,
+            prev_press_time: 0.0,
+            prev_press_spot: CGPoint::ZERO,
+            prev_click_run: 1,
+            emit_event,
         }
     }
 
@@ -182,27 +176,27 @@ impl PlatformInputSession {
     }
 
     /// Re-reads the display bounds (on a screen-parameters change).
-    pub fn update_bounds(&mut self) {
+    pub fn reload_rect(&mut self) {
         self.bounds = CGDisplayBounds(self.display);
     }
 
     /// Switches to another display, releasing anything held first.
-    pub fn set_display(&mut self, new_display: CGDirectDisplayID) {
-        if new_display == self.display {
+    pub fn set_display(&mut self, created_screen: CGDirectDisplayID) {
+        if created_screen == self.display {
             return;
         }
         self.release_held();
-        self.display = new_display;
-        self.bounds = CGDisplayBounds(new_display);
+        self.display = created_screen;
+        self.bounds = CGDisplayBounds(created_screen);
     }
 
     /// Releases the pinch, held keys and held buttons, and the helper's copy of this session.
     pub fn release_held(&mut self) {
-        if let Some(pinch) = self.pinch_location {
-            post_magnify(pinch, 4, 0.0);
+        if let Some(pinch) = self.pinch_anchor {
+            emit_magnify(pinch, 4, 0.0);
         }
-        self.pinch_location = None;
-        for &key in &self.keys_down {
+        self.pinch_anchor = None;
+        for &key in &self.keys_pressed {
             if let Some(event) = CGEvent::new_keyboard_event(None, key, false) {
                 if is_modifier_key(key) {
                     CGEvent::set_type(Some(&event), CGEventType::FlagsChanged);
@@ -211,41 +205,41 @@ impl PlatformInputSession {
                 post_hid(&event);
             }
         }
-        self.keys_down.clear();
-        if !self.buttons_down.is_empty() {
-            if let Some(point) = current_cursor_location().or(self.last_pointer_location) {
-                for &button_number in &self.buttons_down {
+        self.keys_pressed.clear();
+        if !self.pressed_buttons.is_empty() {
+            if let Some(point) = current_cursor_location().or(self.pointer_spot) {
+                for &button_number in &self.pressed_buttons {
                     let up = match button_number {
                         0 => CGEventType::LeftMouseUp,
                         1 => CGEventType::RightMouseUp,
                         _ => CGEventType::OtherMouseUp,
                     };
-                    if let Some(event) = make_mouse_event(up, point, button_number) {
-                        (self.post_event)(&event);
+                    if let Some(event) = mouse_event_at(up, point, button_number) {
+                        (self.emit_event)(&event);
                     }
                 }
             }
         }
-        self.buttons_down.clear();
-        if self.forwarded_to_daemon {
-            self.forwarded_to_daemon = false;
-            PrivilegedInputClient::shared().release(&self.session_id);
+        self.pressed_buttons.clear();
+        if self.sent_via_helper {
+            self.sent_via_helper = false;
+            HelperLink::shared().release(&self.session_id);
         }
     }
 
     /// Handles one data-channel message, through the privileged helper while secure input is on.
     pub fn handle(&mut self, data: &[u8]) {
-        if sys::is_secure_event_input_enabled()
-            && PrivilegedInputClient::shared().forward(&self.session_id, self.display, data)
+        if sys::secure_typing_active()
+            && HelperLink::shared().forward(&self.session_id, self.display, data)
         {
-            self.forwarded_to_daemon = true;
+            self.sent_via_helper = true;
             return;
         }
-        self.handle_direct(data);
+        self.apply_locally(data);
     }
 
     /// Decodes and injects one message in this process.
-    pub fn handle_direct(&mut self, data: &[u8]) {
+    pub fn apply_locally(&mut self, data: &[u8]) {
         if let Some(event) = decode_input(data) {
             self.handle_event(event);
         }
@@ -254,7 +248,7 @@ impl PlatformInputSession {
     /// Injects one decoded message.
     pub fn handle_event(&mut self, event: InputEvent) {
         match event {
-            InputEvent::Binary(frame) => self.handle_binary(frame),
+            InputEvent::Binary(frame) => self.apply_packed(frame),
             InputEvent::Json(message) => self.handle_json(message),
         }
     }
@@ -272,23 +266,23 @@ impl PlatformInputSession {
                 buttons,
                 seq,
                 button,
-                click_count,
+                click_run,
                 modifiers,
             } => {
                 let Some(point) = self.point(x, y) else {
                     return;
                 };
                 if seq != 0 {
-                    let delta = seq_delta(seq, self.last_pointer_seq);
-                    if action == PointerAction::Move && self.has_pointer_seq && delta <= 0 {
+                    let delta = seq_delta(seq, self.newest_seq);
+                    if action == PointerAction::Move && self.seq_known && delta <= 0 {
                         return;
                     }
-                    if !self.has_pointer_seq || delta > 0 {
-                        self.last_pointer_seq = seq;
-                        self.has_pointer_seq = true;
+                    if !self.seq_known || delta > 0 {
+                        self.newest_seq = seq;
+                        self.seq_known = true;
                     }
                 }
-                self.last_pointer_location = Some(point);
+                self.pointer_spot = Some(point);
                 let (button_number, ty) = if action == PointerAction::Move {
                     if buttons & 1 != 0 {
                         (0, CGEventType::LeftMouseDragged)
@@ -307,7 +301,7 @@ impl PlatformInputSession {
                     if action != PointerAction::Down && action != PointerAction::Up {
                         return;
                     }
-                    let Some(mapped) = button.and_then(cg_button_number) else {
+                    let Some(mapped) = button.and_then(quartz_button) else {
                         return;
                     };
                     (
@@ -315,25 +309,25 @@ impl PlatformInputSession {
                         button_event_type(mapped, action == PointerAction::Down),
                     )
                 };
-                let Some(event) = make_mouse_event(ty, point, button_number) else {
+                let Some(event) = mouse_event_at(ty, point, button_number) else {
                     return;
                 };
                 if action != PointerAction::Move {
                     if action == PointerAction::Down {
-                        if !self.buttons_down.contains(&button_number) {
-                            self.buttons_down.push(button_number);
+                        if !self.pressed_buttons.contains(&button_number) {
+                            self.pressed_buttons.push(button_number);
                         }
                     } else {
-                        self.buttons_down.retain(|&b| b != button_number);
+                        self.pressed_buttons.retain(|&b| b != button_number);
                     }
                     CGEvent::set_integer_value_field(
                         Some(&event),
                         CGEventField::MouseEventClickState,
-                        click_count.unwrap_or(1),
+                        click_run.unwrap_or(1),
                     );
                 }
                 CGEvent::set_flags(Some(&event), flags_from_bits(modifiers));
-                (self.post_event)(&event);
+                (self.emit_event)(&event);
             }
             JsonInputMessage::Magnify {
                 x,
@@ -346,16 +340,16 @@ impl PlatformInputSession {
                 };
                 match phase {
                     MagnifyPhase::Begin => {
-                        self.pinch_location = Some(point);
-                        post_magnify(point, 1, 0.0);
+                        self.pinch_anchor = Some(point);
+                        emit_magnify(point, 1, 0.0);
                     }
-                    MagnifyPhase::Change if self.pinch_location.is_some() => {
-                        self.pinch_location = Some(point);
-                        post_magnify(point, 2, amount);
+                    MagnifyPhase::Change if self.pinch_anchor.is_some() => {
+                        self.pinch_anchor = Some(point);
+                        emit_magnify(point, 2, amount);
                     }
-                    MagnifyPhase::End if self.pinch_location.is_some() => {
-                        post_magnify(point, 4, 0.0);
-                        self.pinch_location = None;
+                    MagnifyPhase::End if self.pinch_anchor.is_some() => {
+                        emit_magnify(point, 4, 0.0);
+                        self.pinch_anchor = None;
                     }
                     _ => {}
                 }
@@ -374,61 +368,61 @@ impl PlatformInputSession {
                     None,
                     CGScrollEventUnit::Pixel,
                     2,
-                    wheel_delta(dy),
-                    wheel_delta(dx),
+                    scroll_amount(dy),
+                    scroll_amount(dx),
                     0,
                 ) else {
                     return;
                 };
                 CGEvent::set_location(Some(&event), point);
                 CGEvent::set_flags(Some(&event), flags_from_bits(modifiers));
-                (self.post_event)(&event);
+                (self.emit_event)(&event);
             }
             JsonInputMessage::Key {
                 code,
                 down,
                 modifiers,
-                is_repeat,
-            } => self.post_key(&code, down, modifiers, is_repeat),
+                auto_repeat,
+            } => self.emit_key(&code, down, modifiers, auto_repeat),
             JsonInputMessage::Text { text } => post_text(&text),
         }
     }
 
-    fn handle_binary(&mut self, frame: BinaryInputFrame) {
+    fn apply_packed(&mut self, frame: PackedInput) {
         match frame {
-            BinaryInputFrame::MouseMove {
+            PackedInput::MouseMove {
                 modifiers,
                 x,
                 y,
                 seq,
             } => {
                 if seq != 0 {
-                    if self.has_pointer_seq && seq_delta(seq, self.last_pointer_seq) <= 0 {
+                    if self.seq_known && seq_delta(seq, self.newest_seq) <= 0 {
                         return;
                     }
-                    self.last_pointer_seq = seq;
-                    self.has_pointer_seq = true;
+                    self.newest_seq = seq;
+                    self.seq_known = true;
                 }
                 let Some(point) = self.point(normalized(x), normalized(y)) else {
                     return;
                 };
-                self.last_pointer_location = Some(point);
-                let (button_number, ty) = if self.buttons_down.contains(&0) {
+                self.pointer_spot = Some(point);
+                let (button_number, ty) = if self.pressed_buttons.contains(&0) {
                     (0, CGEventType::LeftMouseDragged)
-                } else if self.buttons_down.contains(&1) {
+                } else if self.pressed_buttons.contains(&1) {
                     (1, CGEventType::RightMouseDragged)
-                } else if let Some(&other) = self.buttons_down.iter().find(|&&b| b >= 2) {
+                } else if let Some(&other) = self.pressed_buttons.iter().find(|&&b| b >= 2) {
                     (other, CGEventType::OtherMouseDragged)
                 } else {
                     (0, CGEventType::MouseMoved)
                 };
-                let Some(event) = make_mouse_event(ty, point, button_number) else {
+                let Some(event) = mouse_event_at(ty, point, button_number) else {
                     return;
                 };
                 CGEvent::set_flags(Some(&event), flags_from_bits(i64::from(modifiers)));
-                (self.post_event)(&event);
+                (self.emit_event)(&event);
             }
-            BinaryInputFrame::MouseButton {
+            PackedInput::MouseButton {
                 down,
                 modifiers,
                 button,
@@ -436,71 +430,70 @@ impl PlatformInputSession {
                 y,
                 seq,
             } => {
-                if seq != 0 && (!self.has_pointer_seq || seq_delta(seq, self.last_pointer_seq) > 0)
-                {
-                    self.last_pointer_seq = seq;
-                    self.has_pointer_seq = true;
+                if seq != 0 && (!self.seq_known || seq_delta(seq, self.newest_seq) > 0) {
+                    self.newest_seq = seq;
+                    self.seq_known = true;
                 }
                 let Some(point) = self.point(normalized(x), normalized(y)) else {
                     return;
                 };
-                self.last_pointer_location = Some(point);
-                let Some(button_number) = cg_button_number(i64::from(button)) else {
+                self.pointer_spot = Some(point);
+                let Some(button_number) = quartz_button(i64::from(button)) else {
                     return;
                 };
                 let ty = button_event_type(button_number, down);
                 if down {
-                    let now = sys::system_uptime();
-                    let adjacent = (point.x - self.last_click_point.x)
-                        .hypot(point.y - self.last_click_point.y)
+                    let now = sys::uptime_seconds();
+                    let adjacent = (point.x - self.prev_press_spot.x)
+                        .hypot(point.y - self.prev_press_spot.y)
                         < MULTI_CLICK_DISTANCE;
-                    if button == self.last_click_button
-                        && (now - self.last_click_time) < MULTI_CLICK_INTERVAL
+                    if button == self.prev_press_button
+                        && (now - self.prev_press_time) < MULTI_CLICK_INTERVAL
                         && adjacent
                     {
-                        self.last_click_count = (self.last_click_count + 1).min(3);
+                        self.prev_click_run = (self.prev_click_run + 1).min(3);
                     } else {
-                        self.last_click_count = 1;
+                        self.prev_click_run = 1;
                     }
-                    self.last_click_button = button;
-                    self.last_click_time = now;
-                    self.last_click_point = point;
-                    if !self.buttons_down.contains(&button_number) {
-                        self.buttons_down.push(button_number);
+                    self.prev_press_button = button;
+                    self.prev_press_time = now;
+                    self.prev_press_spot = point;
+                    if !self.pressed_buttons.contains(&button_number) {
+                        self.pressed_buttons.push(button_number);
                     }
                 } else {
-                    self.buttons_down.retain(|&b| b != button_number);
+                    self.pressed_buttons.retain(|&b| b != button_number);
                 }
-                let Some(event) = make_mouse_event(ty, point, button_number) else {
+                let Some(event) = mouse_event_at(ty, point, button_number) else {
                     return;
                 };
                 CGEvent::set_integer_value_field(
                     Some(&event),
                     CGEventField::MouseEventClickState,
-                    self.last_click_count,
+                    self.prev_click_run,
                 );
                 CGEvent::set_flags(Some(&event), flags_from_bits(i64::from(modifiers)));
-                (self.post_event)(&event);
+                (self.emit_event)(&event);
             }
-            BinaryInputFrame::Wheel {
+            PackedInput::Wheel {
                 modifiers,
-                is_pixel,
-                has_coords,
+                pixel_units,
+                has_position,
                 x,
                 y,
                 dx,
                 dy,
             } => {
-                let location = if has_coords {
+                let location = if has_position {
                     let Some(point) = self.point(normalized(x), normalized(y)) else {
                         return;
                     };
-                    self.last_pointer_location = Some(point);
+                    self.pointer_spot = Some(point);
                     Some(point)
                 } else {
-                    self.last_pointer_location.or_else(current_cursor_location)
+                    self.pointer_spot.or_else(current_cursor_location)
                 };
-                let units = if is_pixel {
+                let units = if pixel_units {
                     CGScrollEventUnit::Pixel
                 } else {
                     CGScrollEventUnit::Line
@@ -509,8 +502,8 @@ impl PlatformInputSession {
                     None,
                     units,
                     2,
-                    wheel_delta(f64::from(dy)),
-                    wheel_delta(f64::from(dx)),
+                    scroll_amount(f64::from(dy)),
+                    scroll_amount(f64::from(dx)),
                     0,
                 ) else {
                     return;
@@ -519,55 +512,55 @@ impl PlatformInputSession {
                     CGEvent::set_location(Some(&event), location);
                 }
                 CGEvent::set_flags(Some(&event), flags_from_bits(i64::from(modifiers)));
-                (self.post_event)(&event);
+                (self.emit_event)(&event);
             }
-            BinaryInputFrame::Key {
+            PackedInput::Key {
                 down,
                 modifiers,
-                is_repeat,
+                auto_repeat,
                 code,
-            } => self.post_key(&code, down, i64::from(modifiers), is_repeat),
+            } => self.emit_key(&code, down, i64::from(modifiers), auto_repeat),
         }
     }
 
-    fn post_key(&mut self, code: &str, down: bool, modifiers: i64, is_repeat: bool) {
-        let Some(key) = key_code(code) else {
+    fn emit_key(&mut self, code: &str, down: bool, modifiers: i64, auto_repeat: bool) {
+        let Some(key) = mac_keycode(code) else {
             return;
         };
         let Some(event) = CGEvent::new_keyboard_event(None, key, down) else {
             return;
         };
         if down {
-            if !self.keys_down.contains(&key) {
-                self.keys_down.push(key);
+            if !self.keys_pressed.contains(&key) {
+                self.keys_pressed.push(key);
             }
         } else {
-            self.keys_down.retain(|&k| k != key);
+            self.keys_pressed.retain(|&k| k != key);
         }
         if is_modifier_key(key) {
             CGEvent::set_type(Some(&event), CGEventType::FlagsChanged);
         }
         let mut flags = flags_from_bits(modifiers);
-        if let Some(&classification) = key_classification_flags().get(&key) {
+        if let Some(&classification) = key_kind_flags().get(&key) {
             flags |= classification;
         }
-        if self.keys_down.contains(&FN_KEY_CODE) {
+        if self.keys_pressed.contains(&FN_VIRTUAL_KEY) {
             flags |= CGEventFlags::MaskSecondaryFn;
         }
         CGEvent::set_flags(Some(&event), flags);
-        if is_repeat {
+        if auto_repeat {
             CGEvent::set_integer_value_field(
                 Some(&event),
                 CGEventField::KeyboardEventAutorepeat,
                 1,
             );
         }
-        (self.post_event)(&event);
+        (self.emit_event)(&event);
     }
 }
 
 /// Posts a trackpad magnify gesture event (the gesture fields WebKit's event tests use).
-fn post_magnify(point: CGPoint, phase: i64, amount: f64) {
+fn emit_magnify(point: CGPoint, phase: i64, amount: f64) {
     let Some(event) = CGEvent::new(None) else {
         return;
     };

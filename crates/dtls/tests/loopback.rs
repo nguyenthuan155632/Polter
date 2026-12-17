@@ -85,8 +85,8 @@ fn run_dtls_handshake(
     let both_ok = err == 0
         && out_client.is_some()
         && out_server.is_some()
-        && p.client.is_connected()
-        && p.server.is_connected();
+        && p.client.handshake_done()
+        && p.server.handshake_done();
 
     if both_ok {
         // Oversized (>2048 B) datagram is discarded without failing the session.
@@ -95,7 +95,7 @@ fn run_dtls_handshake(
             p.server.feed_packet(&oversized, 0).unwrap(),
             FeedResult::Pending
         );
-        assert!(p.server.is_connected());
+        assert!(p.server.handshake_done());
 
         // Oversized outbound app data fails without failing the session.
         let pmtu_probe = [0x5Au8; 1200];
@@ -104,7 +104,7 @@ fn run_dtls_handshake(
             DtlsError::TooLarge
         );
         assert_eq!(DtlsError::TooLarge.code(), -1);
-        assert!(p.server.is_connected());
+        assert!(p.server.handshake_done());
 
         let ok_msg = b"dtls-after-oversized-write\0";
         assert_eq!(p.server.write_app_data(ok_msg).unwrap(), ok_msg.len());
@@ -134,12 +134,12 @@ fn happy_path_handshake_exports_matching_srtp_keys() {
     assert_eq!(run_dtls_handshake(None, None, &mut ck, &mut sk), 0);
     let ck = ck.unwrap();
     let sk = sk.unwrap();
-    assert_eq!(ck.local_key_len, 30);
-    assert_eq!(sk.remote_key_len, 30);
+    assert_eq!(ck.near_key_len, 30);
+    assert_eq!(sk.far_key_len, 30);
     assert_eq!(ck.profile, polter_dtls::SRTP_AES128_CM_HMAC_SHA1_80);
-    assert_eq!(ck.local_key[..30], sk.remote_key[..30]);
-    assert_eq!(sk.local_key[..30], ck.remote_key[..30]);
-    assert_ne!(ck.local_key[..30], ck.remote_key[..30]);
+    assert_eq!(ck.near_key[..30], sk.far_key[..30]);
+    assert_eq!(sk.near_key[..30], ck.far_key[..30]);
+    assert_ne!(ck.near_key[..30], ck.far_key[..30]);
 }
 
 #[test]
@@ -173,7 +173,7 @@ fn lower_case_expected_fingerprint_matches() {
     let lower = p.client.fingerprint().to_ascii_lowercase();
     p.server.start(true, &lower).unwrap();
     let (ck, sk) = complete(&mut p, 0);
-    assert_eq!(ck.local_key, sk.remote_key);
+    assert_eq!(ck.near_key, sk.far_key);
 }
 
 /// A ClientHello split into two handshake fragments, in one datagram or two out of order.
@@ -270,8 +270,8 @@ fn fragmented_client_hello(coalesced: bool) {
     }
     let ck = client_keys.unwrap();
     let sk = server_keys.unwrap();
-    assert_eq!(ck.local_key[..30], sk.remote_key[..30]);
-    assert_eq!(ck.remote_key[..30], sk.local_key[..30]);
+    assert_eq!(ck.near_key[..30], sk.far_key[..30]);
+    assert_eq!(ck.far_key[..30], sk.near_key[..30]);
 }
 
 #[test]
@@ -379,7 +379,7 @@ fn application_data_both_ways() {
     d[last] ^= 1;
     p.client.feed_packet(&d, 0).unwrap();
     assert_eq!(p.client.read_app_data(&mut small).unwrap(), 0);
-    assert!(p.client.is_connected());
+    assert!(p.client.handshake_done());
 }
 
 #[test]
@@ -415,7 +415,7 @@ fn close_notify_reaches_peer() {
     let e = p.client.read_app_data(&mut buf).unwrap_err();
     assert_eq!(e, DtlsError::PeerClosed);
     assert_eq!(e.code(), -10);
-    assert!(!p.client.is_connected());
+    assert!(!p.client.handshake_done());
     assert_eq!(
         p.client.feed_packet(&d, 0).unwrap_err(),
         DtlsError::InvalidState
@@ -492,8 +492,8 @@ fn lost_flights_are_retransmitted_on_timer() {
         }
     }
     let ck = ck.unwrap();
-    assert_eq!(ck.local_key, sk.remote_key);
-    assert_eq!(ck.remote_key, sk.local_key);
+    assert_eq!(ck.near_key, sk.far_key);
+    assert_eq!(ck.far_key, sk.near_key);
 }
 
 #[test]
@@ -526,8 +526,8 @@ fn reordered_and_refragmented_flights_complete() {
     }
     let ck = ck.unwrap();
     let sk = sk.unwrap();
-    assert_eq!(ck.local_key, sk.remote_key);
-    assert_eq!(ck.remote_key, sk.local_key);
+    assert_eq!(ck.near_key, sk.far_key);
+    assert_eq!(ck.far_key, sk.near_key);
 }
 
 /// Splits every record of a datagram into its own datagram; epoch 0 handshake records are cut
@@ -629,7 +629,7 @@ fn not_started_endpoint_rejects_input() {
         DtlsError::InvalidState
     );
     assert_eq!(d.tick(0), Ok(()));
-    assert!(!d.is_connected());
+    assert!(!d.handshake_done());
     assert!(!d.has_pending_rx());
     assert_eq!(d.send_close_notify().unwrap_err(), DtlsError::InvalidState);
 }

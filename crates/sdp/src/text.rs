@@ -3,7 +3,7 @@
 //! scanner and IP address literal checks. Nothing here depends on a locale.
 
 /// ASCII whitespace: space, tab, line feed, vertical tab, form feed, carriage return.
-pub(crate) fn is_space(c: u8) -> bool {
+pub(crate) fn is_blank(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
@@ -54,7 +54,7 @@ fn digit_value(c: u8, base: u32) -> Option<u32> {
 fn scan_number(s: &[u8], base: u32, limit: impl Fn(bool) -> u64) -> (bool, u64, bool, usize) {
     let n = s.len();
     let mut i = 0;
-    while i < n && is_space(s[i]) {
+    while i < n && is_blank(s[i]) {
         i += 1;
     }
     let mut neg = false;
@@ -150,20 +150,20 @@ impl<'a> Scan<'a> {
         Scan { s, i: 0 }
     }
 
-    fn skip_ws(&mut self) {
-        while self.i < self.s.len() && is_space(self.s[self.i]) {
+    fn skip_blanks(&mut self) {
+        while self.i < self.s.len() && is_blank(self.s[self.i]) {
             self.i += 1;
         }
     }
 
     /// Next field: skips whitespace, then takes up to `width` non-whitespace bytes.
     pub(crate) fn string(&mut self, width: usize) -> Option<&'a [u8]> {
-        self.skip_ws();
+        self.skip_blanks();
         if self.i >= self.s.len() {
             return None;
         }
         let start = self.i;
-        while self.i < self.s.len() && self.i - start < width && !is_space(self.s[self.i]) {
+        while self.i < self.s.len() && self.i - start < width && !is_blank(self.s[self.i]) {
             self.i += 1;
         }
         Some(&self.s[start..self.i])
@@ -172,7 +172,7 @@ impl<'a> Scan<'a> {
     /// Next unsigned decimal field: optional sign then digits, reduced to its low 32 bits
     /// (a value beyond 64 bits gives `u32::MAX`).
     pub(crate) fn uint(&mut self) -> Option<u32> {
-        self.skip_ws();
+        self.skip_blanks();
         let s = self.s;
         let start = self.i;
         let mut j = start;

@@ -46,13 +46,13 @@ impl SctpCallbacks for Io {
         packet.len() as i32
     }
 
-    fn on_dc_open(&mut self, stream_id: u16, label: &[u8]) {
+    fn on_channel_open(&mut self, stream_id: u16, label: &[u8]) {
         self.dc_open_count += 1;
         self.dc_stream_id = stream_id;
         self.dc_label = label[..label.len().min(63)].to_vec();
     }
 
-    fn on_dc_message(&mut self, _stream_id: u16, _ppid: u32, data: &[u8]) {
+    fn on_channel_message(&mut self, _stream_id: u16, _ppid: u32, data: &[u8]) {
         self.msg_count += 1;
         self.last_msg = data.to_vec();
         if self.ordered_log.len() < 16 && data.len() < 16 {
@@ -79,9 +79,9 @@ struct Ep {
 
 fn ep(is_client: bool, seed: u64) -> Ep {
     let cfg = SctpConfig {
-        local_port: 5000,
-        remote_port: 5000,
-        is_client,
+        near_port: 5000,
+        far_port: 5000,
+        is_initiator: is_client,
     };
     let mut state = seed | 1;
     let mut rng = |out: &mut [u8]| {
@@ -332,7 +332,7 @@ fn main_flow_handshake_dcep_fragmentation_and_loss() {
     // 2. DATA_CHANNEL_OPEN ("input") -> DATA_CHANNEL_ACK.
     let open = dcep_open(b"input", 0);
     assert_eq!(
-        cli.sctp.send_message(0, 50, &open, now_ms, &mut cli.io),
+        cli.sctp.submit_message(0, 50, &open, now_ms, &mut cli.io),
         Ok(())
     );
     pump(&mut cli, &mut srv, &mut now_ms, 10);
@@ -540,7 +540,7 @@ fn dtls_want_write_retry() {
 
     let open = dcep_open(b"input", 0);
     assert_eq!(
-        cli.sctp.send_message(0, 50, &open, now_ms, &mut cli.io),
+        cli.sctp.submit_message(0, 50, &open, now_ms, &mut cli.io),
         Ok(())
     );
     pump(&mut cli, &mut srv, &mut now_ms, 10);
@@ -574,7 +574,8 @@ fn withdrawn_sack_gap_ack() {
 
     let payload = [b'X'; 2560];
     assert_eq!(
-        srv.sctp.send_message(0, 51, &payload, now_ms, &mut srv.io),
+        srv.sctp
+            .submit_message(0, 51, &payload, now_ms, &mut srv.io),
         Ok(())
     );
     assert_eq!(srv.io.wire.len(), 3);
@@ -607,7 +608,8 @@ fn zero_rwnd_probe() {
 
     let init_msg = b"probe-setup\0";
     assert_eq!(
-        srv.sctp.send_message(0, 51, init_msg, now_ms, &mut srv.io),
+        srv.sctp
+            .submit_message(0, 51, init_msg, now_ms, &mut srv.io),
         Ok(())
     );
     assert_eq!(srv.io.wire.len(), 1);
@@ -621,7 +623,7 @@ fn zero_rwnd_probe() {
     let big_msg = [b'Z'; 5000];
     assert_eq!(
         srv.sctp
-            .send_message(0, 51, &big_msg, now_ms + 20, &mut srv.io),
+            .submit_message(0, 51, &big_msg, now_ms + 20, &mut srv.io),
         Ok(())
     );
     assert_eq!(srv.io.wire.len(), 1);
@@ -669,7 +671,7 @@ fn pr_sctp_and_dual_channel() {
     let open_input = dcep_open(b"input", 0);
     assert_eq!(
         cli.sctp
-            .send_message(0, 50, &open_input, now_ms, &mut cli.io),
+            .submit_message(0, 50, &open_input, now_ms, &mut cli.io),
         Ok(())
     );
     pump(&mut cli, &mut srv, &mut now_ms, 10);
@@ -678,7 +680,7 @@ fn pr_sctp_and_dual_channel() {
     let open_mouse = dcep_open(b"mouse", 0x81);
     assert_eq!(
         cli.sctp
-            .send_message(2, 50, &open_mouse, now_ms, &mut cli.io),
+            .submit_message(2, 50, &open_mouse, now_ms, &mut cli.io),
         Ok(())
     );
     pump(&mut cli, &mut srv, &mut now_ms, 10);
@@ -698,7 +700,7 @@ fn pr_sctp_and_dual_channel() {
     pump(&mut cli, &mut srv, &mut now_ms, 10);
     assert_eq!(
         cli.sctp
-            .send_message(2, 50, &open_mouse, now_ms, &mut cli.io),
+            .submit_message(2, 50, &open_mouse, now_ms, &mut cli.io),
         Ok(())
     );
     pump(&mut cli, &mut srv, &mut now_ms, 10);
@@ -708,7 +710,7 @@ fn pr_sctp_and_dual_channel() {
     assert_eq!(r.map_err(SctpError::code), Err(-2));
     assert_eq!(
         cli.sctp
-            .send_message(0, 50, &open_input, now_ms, &mut cli.io),
+            .submit_message(0, 50, &open_input, now_ms, &mut cli.io),
         Ok(())
     );
     pump(&mut cli, &mut srv, &mut now_ms, 10);
@@ -867,9 +869,9 @@ fn pr_sctp_ooo_and_forward_tsn_edge_cases() {
 #[test]
 fn api_error_paths() {
     let cfg = SctpConfig {
-        local_port: 0,
-        remote_port: 0,
-        is_client: true,
+        near_port: 0,
+        far_port: 0,
+        is_initiator: true,
     };
     // Random source failure.
     let mut fail = |_: &mut [u8]| false;
@@ -890,7 +892,7 @@ fn api_error_paths() {
     assert_eq!(get_be32(&init[28..]), 77);
 
     // Not established yet.
-    let r = s.send_message(0, 51, b"x", 0, &mut io);
+    let r = s.submit_message(0, 51, b"x", 0, &mut io);
     assert_eq!(r.map_err(SctpError::code), Err(-1));
     assert_eq!(s.enqueue_text(b"x"), Err(SctpError::NotOpen));
 
@@ -918,7 +920,7 @@ fn user_queue_limits() {
     pump(&mut cli, &mut srv, &mut now_ms, 10);
     let open = dcep_open(b"input", 0);
     assert_eq!(
-        cli.sctp.send_message(0, 50, &open, now_ms, &mut cli.io),
+        cli.sctp.submit_message(0, 50, &open, now_ms, &mut cli.io),
         Ok(())
     );
     pump(&mut cli, &mut srv, &mut now_ms, 10);

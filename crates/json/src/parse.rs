@@ -71,7 +71,7 @@ pub fn parse_with(input: &[u8], options: ParseOptions) -> Result<Value, ParseErr
         0
     };
     let mut p = Parser { s: input, i: start };
-    p.skip_ws();
+    p.skip_blanks();
     if !options.fragments_allowed {
         match p.peek() {
             Some(b'[') | Some(b'{') => {}
@@ -80,7 +80,7 @@ pub fn parse_with(input: &[u8], options: ParseOptions) -> Result<Value, ParseErr
         }
     }
     let v = p.value(1)?;
-    p.skip_ws();
+    p.skip_blanks();
     if p.i != p.s.len() {
         return Err(p.err(ParseErrorKind::TrailingData));
     }
@@ -112,7 +112,7 @@ impl Parser<'_> {
         self.s.get(self.i).copied()
     }
 
-    fn skip_ws(&mut self) {
+    fn skip_blanks(&mut self) {
         while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.peek() {
             self.i += 1;
         }
@@ -154,19 +154,19 @@ impl Parser<'_> {
     fn array(&mut self, depth: usize) -> Result<Value, ParseError> {
         self.i += 1;
         let mut out = Vec::new();
-        self.skip_ws();
+        self.skip_blanks();
         if self.peek() == Some(b']') {
             self.i += 1;
             return Ok(Value::Array(out));
         }
         loop {
-            self.skip_ws();
+            self.skip_blanks();
             out.push(self.value(depth + 1)?);
-            self.skip_ws();
+            self.skip_blanks();
             match self.peek() {
                 Some(b',') => {
                     self.i += 1;
-                    self.skip_ws();
+                    self.skip_blanks();
                     if self.peek() == Some(b']') {
                         self.i += 1;
                         return Ok(Value::Array(out));
@@ -184,32 +184,32 @@ impl Parser<'_> {
     fn object(&mut self, depth: usize) -> Result<Value, ParseError> {
         self.i += 1;
         let mut out = Object::new();
-        self.skip_ws();
+        self.skip_blanks();
         if self.peek() == Some(b'}') {
             self.i += 1;
             return Ok(Value::Object(out));
         }
         loop {
-            self.skip_ws();
+            self.skip_blanks();
             if self.peek() != Some(b'"') {
                 return Err(self.unexpected());
             }
             let key = self.string()?;
-            self.skip_ws();
+            self.skip_blanks();
             if self.peek() != Some(b':') {
                 return Err(self.unexpected());
             }
             self.i += 1;
-            self.skip_ws();
+            self.skip_blanks();
             let v = self.value(depth + 1)?;
             if !out.contains_key(&key) {
                 out.push_unchecked(key, v);
             }
-            self.skip_ws();
+            self.skip_blanks();
             match self.peek() {
                 Some(b',') => {
                     self.i += 1;
-                    self.skip_ws();
+                    self.skip_blanks();
                     if self.peek() == Some(b'}') {
                         self.i += 1;
                         return Ok(Value::Object(out));
@@ -243,22 +243,22 @@ impl Parser<'_> {
     fn string(&mut self) -> Result<String, ParseError> {
         self.i += 1;
         let mut buf: Vec<u8> = Vec::new();
-        let mut run_start = self.i;
+        let mut span_start = self.i;
         loop {
             let Some(b) = self.peek() else {
                 return Err(self.err(ParseErrorKind::UnexpectedEnd));
             };
             match b {
                 b'"' => {
-                    buf.extend_from_slice(&self.s[run_start..self.i]);
+                    buf.extend_from_slice(&self.s[span_start..self.i]);
                     self.i += 1;
                     return String::from_utf8(buf).map_err(|_| ParseError {
                         kind: ParseErrorKind::InvalidUtf8,
-                        offset: run_start,
+                        offset: span_start,
                     });
                 }
                 b'\\' => {
-                    buf.extend_from_slice(&self.s[run_start..self.i]);
+                    buf.extend_from_slice(&self.s[span_start..self.i]);
                     self.i += 1;
                     let Some(e) = self.peek() else {
                         return Err(self.err(ParseErrorKind::UnexpectedEnd));
@@ -304,7 +304,7 @@ impl Parser<'_> {
                     };
                     let mut tmp = [0u8; 4];
                     buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
-                    run_start = self.i;
+                    span_start = self.i;
                 }
                 0x00..=0x1F => return Err(self.err(ParseErrorKind::ControlCharacter)),
                 _ => self.i += 1,
@@ -338,13 +338,13 @@ impl Parser<'_> {
             }
             _ => return Err(self.err(ParseErrorKind::InvalidNumber)),
         }
-        let mut is_float = false;
+        let mut has_fraction = false;
         if self.peek() == Some(b'.') {
             self.i += 1;
             if self.digits() == 0 {
                 return Err(self.err(ParseErrorKind::InvalidNumber));
             }
-            is_float = true;
+            has_fraction = true;
         }
         if let Some(b'e' | b'E') = self.peek() {
             self.i += 1;
@@ -354,7 +354,7 @@ impl Parser<'_> {
             if self.digits() == 0 {
                 return Err(self.err(ParseErrorKind::InvalidNumber));
             }
-            is_float = true;
+            has_fraction = true;
         }
         let bad = ParseError {
             kind: ParseErrorKind::InvalidNumber,
@@ -362,7 +362,7 @@ impl Parser<'_> {
         };
         // The slice holds only ASCII digits, sign, '.', 'e' and '+'.
         let text = std::str::from_utf8(&self.s[start..self.i]).map_err(|_| bad)?;
-        if !is_float {
+        if !has_fraction {
             if let Ok(i) = text.parse::<i64>() {
                 return Ok(Value::Number(Number::Int(i)));
             }

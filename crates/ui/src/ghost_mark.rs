@@ -6,7 +6,7 @@ use objc2::{define_class, msg_send, AllocAnyThread, MainThreadOnly};
 use objc2_app_kit::{NSBezierPath, NSGradient, NSResponder, NSView};
 use objc2_foundation::{MainThreadMarker, NSObject, NSPoint, NSRect, NSSize};
 
-use crate::components::PinExt;
+use crate::components::Anchoring;
 use crate::palette;
 
 /// Side of the square the outline below is drawn in.
@@ -109,7 +109,7 @@ impl GhostMarkView {
         let view: Retained<GhostMarkView> =
             unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         view.setTranslatesAutoresizingMaskIntoConstraints(false);
-        view.pin_size(Some(size), Some(size));
+        view.fix_size(Some(size), Some(size));
         view
     }
 }

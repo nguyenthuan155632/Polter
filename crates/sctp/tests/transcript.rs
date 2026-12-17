@@ -34,7 +34,7 @@ impl SctpCallbacks for Io {
         packet.len() as i32
     }
 
-    fn on_dc_open(&mut self, stream_id: u16, label: &[u8]) {
+    fn on_channel_open(&mut self, stream_id: u16, label: &[u8]) {
         let _ = writeln!(
             self.log.borrow_mut(),
             "{} OPEN {} {}",
@@ -44,7 +44,7 @@ impl SctpCallbacks for Io {
         );
     }
 
-    fn on_dc_message(&mut self, stream_id: u16, ppid: u32, data: &[u8]) {
+    fn on_channel_message(&mut self, stream_id: u16, ppid: u32, data: &[u8]) {
         let _ = writeln!(
             self.log.borrow_mut(),
             "{} MSG {} {} {} {:08x}",
@@ -119,15 +119,15 @@ fn transcript_known_answer() {
         ctr: 0,
     };
     let c1 = SctpConfig {
-        local_port: 5000,
-        remote_port: 5000,
-        is_client: true,
+        near_port: 5000,
+        far_port: 5000,
+        is_initiator: true,
     };
     let c2 = SctpConfig::default();
     let c3 = SctpConfig {
-        local_port: 5001,
-        remote_port: 5002,
-        is_client: true,
+        near_port: 5001,
+        far_port: 5002,
+        is_initiator: true,
     };
     let mut cli = Ep {
         sctp: Sctp::create(&c1, &mut rng).unwrap(),
@@ -160,13 +160,13 @@ fn transcript_known_answer() {
     let open = [
         3u8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, b'i', b'n', b'p', b'u', b't',
     ];
-    let r = rc(cli.sctp.send_message(0, 50, &open, now, &mut cli.io));
+    let r = rc(cli.sctp.submit_message(0, 50, &open, now, &mut cli.io));
     let _ = writeln!(log.borrow_mut(), "send {r}");
     pump(&mut cli, &mut srv, &log, &mut now, 10);
     let mopen = [
         3u8, 0x81, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, b'm', b'o', b'u', b's', b'e',
     ];
-    let r = rc(cli.sctp.send_message(2, 50, &mopen, now, &mut cli.io));
+    let r = rc(cli.sctp.submit_message(2, 50, &mopen, now, &mut cli.io));
     let _ = writeln!(log.borrow_mut(), "send {r}");
     pump(&mut cli, &mut srv, &log, &mut now, 10);
 
@@ -179,7 +179,7 @@ fn transcript_known_answer() {
     enq(&log, srv.sctp.enqueue_text(b"hello"));
     enq(&log, cli.sctp.enqueue_text(&big[..3000]));
     enq(&log, srv.sctp.enqueue_text(b""));
-    let r = rc(cli.sctp.send_message(3, 53, &[], now, &mut cli.io));
+    let r = rc(cli.sctp.submit_message(3, 53, &[], now, &mut cli.io));
     let _ = writeln!(log.borrow_mut(), "send {r}");
     pump(&mut cli, &mut srv, &log, &mut now, 10);
 

@@ -2,58 +2,58 @@
 import { byId } from '../core/dom.js';
 
 /** Length of the toast's fade-out transition. */
-const HIDE_TRANSITION_MS = 230;
+const FADE_OUT_MS = 230;
 
-export function createToast() {
-  let autoHideTimer = null;
-  let hideTimer = null;
+export class NoticeToast {
+  #box = byId('toast');
+  #label = byId('toast-text');
+  #button = byId('toast-action');
+  #expiry = null;
+  #fade = null;
 
-  function hide() {
-    clearTimeout(autoHideTimer);
-    clearTimeout(hideTimer);
-    const toast = byId('toast');
-    if (toast.hidden) return;
-    toast.classList.remove('visible');
-    hideTimer = setTimeout(() => {
-      toast.hidden = true;
-      byId('toast-action').hidden = true;
-      byId('toast-action').onclick = null;
-    }, HIDE_TRANSITION_MS);
+  constructor() {
+    byId('toast-close').onclick = () => this.dismiss();
+  }
+
+  /** True while a toast with an action button is on screen. */
+  get offersAction() {
+    return !(this.#box.hidden || this.#button.hidden);
+  }
+
+  #stopTimers() {
+    clearTimeout(this.#expiry);
+    clearTimeout(this.#fade);
+  }
+
+  #setAction(label, run) {
+    const offered = Boolean(label && run);
+    if (offered) this.#button.textContent = label;
+    this.#button.hidden = !offered;
+    this.#button.onclick = offered ? () => void run() : null;
   }
 
   /** Shows `text`; options: actionLabel + onAction for a button, autoHideMs to hide later. */
-  function show(text, { actionLabel, onAction, autoHideMs } = {}) {
-    clearTimeout(autoHideTimer);
-    clearTimeout(hideTimer);
-    byId('toast-text').textContent = text;
-    const action = byId('toast-action');
-    if (actionLabel && onAction) {
-      action.textContent = actionLabel;
-      action.hidden = false;
-      action.onclick = () => {
-        onAction();
-      };
-    } else {
-      action.hidden = true;
-      action.onclick = null;
+  present = (text, { actionLabel, onAction, autoHideMs } = {}) => {
+    this.#stopTimers();
+    this.#label.textContent = text;
+    this.#setAction(actionLabel, onAction);
+    if (this.#box.hidden) {
+      this.#box.hidden = false;
+      // Reading the width starts the fade-in from the hidden state.
+      void this.#box.offsetWidth;
     }
-    const toast = byId('toast');
-    if (toast.hidden) {
-      toast.hidden = false;
-      void toast.offsetWidth;
-    }
-    toast.classList.add('visible');
-    if (autoHideMs) {
-      autoHideTimer = setTimeout(hide, autoHideMs);
-    }
-  }
+    this.#box.classList.add('visible');
+    if (autoHideMs) this.#expiry = setTimeout(this.dismiss, autoHideMs);
+  };
 
-  byId('toast-close').onclick = () => hide();
-
-  return {
-    show,
-    hide,
-    /** True while a toast with an action button is on screen. */
-    hasAction: () => !byId('toast').hidden && !byId('toast-action').hidden,
+  /** Fades the toast out; its action button is cleared once the fade has ended. */
+  dismiss = () => {
+    this.#stopTimers();
+    if (this.#box.hidden) return;
+    this.#box.classList.remove('visible');
+    this.#fade = setTimeout(() => {
+      this.#box.hidden = true;
+      this.#setAction(null, null);
+    }, FADE_OUT_MS);
   };
 }

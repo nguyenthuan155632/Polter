@@ -10,7 +10,7 @@ pub(crate) const HS_HDR_LEN: usize = 12;
 /// GCM explicit nonce length carried in each protected record.
 pub(crate) const EXPLICIT_NONCE_LEN: usize = 8;
 /// GCM authentication tag length.
-pub(crate) const TAG_LEN: usize = 16;
+pub(crate) const GCM_TAG_LEN: usize = 16;
 
 pub(crate) const CT_CHANGE_CIPHER_SPEC: u8 = 20;
 pub(crate) const CT_ALERT: u8 = 21;
@@ -175,7 +175,7 @@ impl Cipher {
             ctype,
             epoch,
             seq,
-            EXPLICIT_NONCE_LEN + buf.len() + TAG_LEN,
+            EXPLICIT_NONCE_LEN + buf.len() + GCM_TAG_LEN,
         ));
         out.extend_from_slice(&ctr);
         out.extend_from_slice(&buf);
@@ -185,14 +185,14 @@ impl Cipher {
 
     /// Decrypts and authenticates a protected record; `None` if it does not verify.
     pub(crate) fn open(&self, rec: &Record<'_>) -> Option<Vec<u8>> {
-        if rec.body.len() < EXPLICIT_NONCE_LEN + TAG_LEN {
+        if rec.body.len() < EXPLICIT_NONCE_LEN + GCM_TAG_LEN {
             return None;
         }
         let ctr = ctr_bytes(rec.epoch, rec.seq);
         let mut explicit = [0u8; 8];
         explicit.copy_from_slice(&rec.body[..EXPLICIT_NONCE_LEN]);
         let nonce = gcm_nonce(&self.read_iv, &explicit);
-        let ct_len = rec.body.len() - EXPLICIT_NONCE_LEN - TAG_LEN;
+        let ct_len = rec.body.len() - EXPLICIT_NONCE_LEN - GCM_TAG_LEN;
         let aad = aad(&ctr, rec.ctype, rec.version, ct_len);
         let mut buf = rec.body[EXPLICIT_NONCE_LEN..EXPLICIT_NONCE_LEN + ct_len].to_vec();
         let tag = Tag::<Aes128Gcm>::try_from(&rec.body[EXPLICIT_NONCE_LEN + ct_len..]).ok()?;

@@ -1,0 +1,8 @@
+# Headless Chromium and a DevTools client, the viewer side of the end-to-end tests.
+FROM debian:bookworm-slim
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      chromium python3 python3-websocket python3-pil fonts-dejavu-core ca-certificates \
+    && rm -rf /var/lib/apt/lists/* && useradd -m browser
+USER browser
+WORKDIR /home/browser

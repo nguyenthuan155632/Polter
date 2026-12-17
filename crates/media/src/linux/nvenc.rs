@@ -1,0 +1,1016 @@
+//! H.264 and HEVC encoding on NVIDIA GPUs through the Video Codec SDK encode API (NVENC).
+//!
+//! The CUDA driver library and the encode library are loaded at run time (only in
+//! [`NvLibs::load`], the one place that names files). The driver must offer encode API 12.0 or
+//! newer (driver 520 or newer); this code speaks 12.0, which newer drivers keep accepting.
+//! Frames go to the GPU as ARGB (BGRX bytes) and the encoder converts colour itself. The
+//! session uses the P1 preset tuned for ultra-low latency (low latency as a fallback), CBR,
+//! no B-frames, an infinite GOP with IDRs on request, and repeats SPS/PPS on every IDR.
+
+use std::ffi::{c_int, c_void, CStr};
+use std::sync::{Arc, OnceLock};
+
+use super::backend::{
+    BackendError, BackendKind, Capabilities, Codec, EncodedUnit, EncoderBackend, OpenParams,
+};
+use super::gpu::{self, AvcProfile, Library, ParameterSets};
+use super::nvenc_sys::*;
+use crate::pixel::PixelBuffer;
+
+/// The NVENC backend.
+pub(crate) const KIND: BackendKind = BackendKind {
+    name: "NVENC",
+    probe,
+    open,
+};
+
+static PROBE: OnceLock<Result<Capabilities, String>> = OnceLock::new();
+
+fn probe() -> Result<Capabilities, String> {
+    gpu::cached_probe(&PROBE, "NVENC", gpu::PROBE_TIMEOUT, || {
+        probe_with(&NvLibNames::host())
+    })
+}
+
+fn open(params: &OpenParams) -> Result<Box<dyn EncoderBackend>, BackendError> {
+    let caps = probe().map_err(BackendError::Unavailable)?;
+    if !caps.allows(params.codec, params.width, params.height) {
+        return Err(BackendError::Unsupported(format!(
+            "NVENC cannot encode {:?} at {}x{}",
+            params.codec, params.width, params.height
+        )));
+    }
+    Ok(Box::new(NvEncoder::open(&NvLibNames::host(), params)?))
+}
+
+/// File names of the CUDA driver and encode libraries; tests point them at stand-ins.
+#[derive(Debug, Clone)]
+pub(crate) struct NvLibNames {
+    pub cuda: String,
+    pub encode: String,
+}
+
+impl NvLibNames {
+    /// The names the NVIDIA driver installs.
+    pub(crate) fn host() -> NvLibNames {
+        if cfg!(windows) {
+            NvLibNames {
+                cuda: "nvcuda.dll".into(),
+                encode: "nvEncodeAPI64.dll".into(),
+            }
+        } else {
+            NvLibNames {
+                cuda: "libcuda.so.1".into(),
+                encode: "libnvidia-encode.so.1".into(),
+            }
+        }
+    }
+}
+
+/// CUDA and encode API entry points. The libraries are the last fields so they close after
+/// everything else.
+struct NvLibs {
+    cu_init: FnCuInit,
+    cu_device_get_count: FnCuDeviceGetCount,
+    cu_device_get: FnCuDeviceGet,
+    cu_device_get_name: Option<FnCuDeviceGetName>,
+    cu_ctx_create: FnCuCtxCreate,
+    cu_ctx_destroy: FnCuCtxDestroy,
+    cu_ctx_push: FnCuCtxPushCurrent,
+    cu_ctx_pop: FnCuCtxPopCurrent,
+    cu_mem_alloc_pitch: FnCuMemAllocPitch,
+    cu_mem_free: FnCuMemFree,
+    cu_memcpy_2d: FnCuMemcpy2D,
+    api: Api,
+    _encode: Library,
+    _cuda: Library,
+}
+
+/// The encode API function table, with the entries this code calls checked present.
+struct Api {
+    open_session: PNVENCOPENENCODESESSIONEX,
+    guid_count: PNVENCGETENCODEGUIDCOUNT,
+    guids: PNVENCGETENCODEGUIDS,
+    caps: PNVENCGETENCODECAPS,
+    preset_config: PNVENCGETENCODEPRESETCONFIGEX,
+    initialize: PNVENCINITIALIZEENCODER,
+    create_bitstream: PNVENCCREATEBITSTREAMBUFFER,
+    destroy_bitstream: PNVENCDESTROYBITSTREAMBUFFER,
+    encode_picture: PNVENCENCODEPICTURE,
+    lock_bitstream: PNVENCLOCKBITSTREAM,
+    unlock_bitstream: PNVENCUNLOCKBITSTREAM,
+    map_input: PNVENCMAPINPUTRESOURCE,
+    unmap_input: PNVENCUNMAPINPUTRESOURCE,
+    destroy_encoder: PNVENCDESTROYENCODER,
+    register: PNVENCREGISTERRESOURCE,
+    unregister: PNVENCUNREGISTERRESOURCE,
+    reconfigure: PNVENCRECONFIGUREENCODER,
+    last_error: Option<PNVENCGETLASTERROR>,
+}
+
+/// All-zero value of a C struct.
+fn zeroed<T: Copy>() -> T {
+    // SAFETY: only used for the repr(C) structs of nvenc_sys: integers, raw pointers, optional
+    // function pointers and unions of those, for which all-zero bytes are a valid value.
+    unsafe { std::mem::zeroed() }
+}
+
+/// Encode API version as the driver reports it: major in bits 4.., minor in bits 0..4.
+fn api_version_text(v: u32) -> String {
+    format!("{}.{}", v >> 4, v & 0xf)
+}
+
+impl NvLibs {
+    fn load(names: &NvLibNames) -> Result<NvLibs, String> {
+        let cuda = Library::open(&names.cuda).map_err(|e| format!("{e} (no NVIDIA driver)"))?;
+        let encode = Library::open(&names.encode).map_err(|e| {
+            format!("{e} (install the NVIDIA encode library, e.g. libnvidia-encode)")
+        })?;
+        // SAFETY: each type is the C prototype of the named CUDA driver API / encode API symbol.
+        let (get_max_version, create_instance, mut libs) = unsafe {
+            let get_max_version: FnNvEncodeAPIGetMaxSupportedVersion =
+                encode.function("NvEncodeAPIGetMaxSupportedVersion")?;
+            let create_instance: FnNvEncodeAPICreateInstance =
+                encode.function("NvEncodeAPICreateInstance")?;
+            let libs = NvLibs {
+                cu_init: cuda.function("cuInit")?,
+                cu_device_get_count: cuda.function("cuDeviceGetCount")?,
+                cu_device_get: cuda.function("cuDeviceGet")?,
+                cu_device_get_name: cuda.function("cuDeviceGetName").ok(),
+                cu_ctx_create: cuda.function("cuCtxCreate_v2")?,
+                cu_ctx_destroy: cuda.function("cuCtxDestroy_v2")?,
+                cu_ctx_push: cuda.function("cuCtxPushCurrent_v2")?,
+                cu_ctx_pop: cuda.function("cuCtxPopCurrent_v2")?,
+                cu_mem_alloc_pitch: cuda.function("cuMemAllocPitch_v2")?,
+                cu_mem_free: cuda.function("cuMemFree_v2")?,
+                cu_memcpy_2d: cuda.function("cuMemcpy2D_v2")?,
+                api: Api::placeholder(),
+                _encode: encode,
+                _cuda: cuda,
+            };
+            (get_max_version, create_instance, libs)
+        };
+        // Version negotiation: the driver must know at least the API this code speaks.
+        let mut max = 0u32;
+        // SAFETY: out pointer to a local.
+        let st = unsafe { get_max_version(&mut max) };
+        if st != NV_ENC_SUCCESS {
+            return Err(format!("NvEncodeAPIGetMaxSupportedVersion failed ({st})"));
+        }
+        let ours = (NVENCAPI_MAJOR_VERSION << 4) | NVENCAPI_MINOR_VERSION;
+        if max < ours {
+            return Err(format!(
+                "the NVIDIA driver offers encode API {}, this host needs {} (driver 520 or newer)",
+                api_version_text(max),
+                api_version_text(ours)
+            ));
+        }
+        let mut list: NV_ENCODE_API_FUNCTION_LIST = zeroed();
+        list.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+        // SAFETY: list is a zeroed function table with its version set.
+        let st = unsafe { create_instance(&mut list) };
+        if st != NV_ENC_SUCCESS {
+            return Err(format!("NvEncodeAPICreateInstance failed ({st})"));
+        }
+        libs.api = Api::from_list(&list)?;
+        Ok(libs)
+    }
+
+    fn cuda_check(&self, r: CUresult, what: &str) -> Result<(), String> {
+        if r == CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(format!("{what} failed (CUDA error {r})"))
+        }
+    }
+}
+
+macro_rules! required {
+    ($list:expr, $field:ident) => {
+        $list
+            .$field
+            .ok_or(concat!("the encode API has no ", stringify!($field)))?
+    };
+}
+
+impl Api {
+    /// Stand-in until the real table is read; every entry refuses.
+    fn placeholder() -> Api {
+        unsafe extern "C" fn no_session(
+            _: *mut NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS,
+            _: *mut *mut c_void,
+        ) -> NVENCSTATUS {
+            NV_ENC_ERR_INVALID_VERSION
+        }
+        unsafe extern "C" fn no_count(_: *mut c_void, _: *mut u32) -> NVENCSTATUS {
+            NV_ENC_ERR_INVALID_VERSION
+        }
+        unsafe extern "C" fn no_guids(
+            _: *mut c_void,
+            _: *mut GUID,
+            _: u32,
+            _: *mut u32,
+        ) -> NVENCSTATUS {
+            NV_ENC_ERR_INVALID_VERSION
+        }
+        unsafe extern "C" fn no_caps(
+            _: *mut c_void,
+            _: GUID,
+            _: *mut NV_ENC_CAPS_PARAM,
+            _: *mut c_int,
+        ) -> NVENCSTATUS {
+            NV_ENC_ERR_INVALID_VERSION
+        }
+        unsafe extern "C" fn no_preset(
+            _: *mut c_void,
+            _: GUID,
+            _: GUID,
+            _: i32,
+            _: *mut NV_ENC_PRESET_CONFIG,
+        ) -> NVENCSTATUS {
+            NV_ENC_ERR_INVALID_VERSION
+        }
+        unsafe extern "C" fn no_init(
+            _: *mut c_void,
+            _: *mut NV_ENC_INITIALIZE_PARAMS,
+        ) -> NVENCSTATUS {
+            NV_ENC_ERR_INVALID_VERSION
+        }
+        unsafe extern "C" fn no_bs(
+            _: *mut c_void,
+            _: *mut NV_ENC_CREATE_BITSTREAM_BUFFER,
+        ) -> NVENCSTATUS {
+            NV_ENC_ERR_INVALID_VERSION
+        }
+        unsafe extern "C" fn no_ptr(_: *mut c_void, _: *mut c_void) -> NVENCSTATUS {
+            NV_ENC_ERR_INVALID_VERSION
+        }
+        unsafe extern "C" fn no_pic(_: *mut c_void, _: *mut NV_ENC_PIC_PARAMS) -> NVENCSTATUS {
+            NV_ENC_ERR_INVALID_VERSION
+        }
+        unsafe extern "C" fn no_lock(_: *mut c_void, _: *mut NV_ENC_LOCK_BITSTREAM) -> NVENCSTATUS {
+            NV_ENC_ERR_INVALID_VERSION
+        }
+        unsafe extern "C" fn no_map(
+            _: *mut c_void,
+            _: *mut NV_ENC_MAP_INPUT_RESOURCE,
+        ) -> NVENCSTATUS {
+            NV_ENC_ERR_INVALID_VERSION
+        }
+        unsafe extern "C" fn no_enc(_: *mut c_void) -> NVENCSTATUS {
+            NV_ENC_ERR_INVALID_VERSION
+        }
+        unsafe extern "C" fn no_reg(
+            _: *mut c_void,
+            _: *mut NV_ENC_REGISTER_RESOURCE,
+        ) -> NVENCSTATUS {
+            NV_ENC_ERR_INVALID_VERSION
+        }
+        unsafe extern "C" fn no_reconf(
+            _: *mut c_void,
+            _: *mut NV_ENC_RECONFIGURE_PARAMS,
+        ) -> NVENCSTATUS {
+            NV_ENC_ERR_INVALID_VERSION
+        }
+        Api {
+            open_session: no_session,
+            guid_count: no_count,
+            guids: no_guids,
+            caps: no_caps,
+            preset_config: no_preset,
+            initialize: no_init,
+            create_bitstream: no_bs,
+            destroy_bitstream: no_ptr,
+            encode_picture: no_pic,
+            lock_bitstream: no_lock,
+            unlock_bitstream: no_ptr,
+            map_input: no_map,
+            unmap_input: no_ptr,
+            destroy_encoder: no_enc,
+            register: no_reg,
+            unregister: no_ptr,
+            reconfigure: no_reconf,
+            last_error: None,
+        }
+    }
+
+    fn from_list(l: &NV_ENCODE_API_FUNCTION_LIST) -> Result<Api, String> {
+        Ok(Api {
+            open_session: required!(l, nvEncOpenEncodeSessionEx),
+            guid_count: required!(l, nvEncGetEncodeGUIDCount),
+            guids: required!(l, nvEncGetEncodeGUIDs),
+            caps: required!(l, nvEncGetEncodeCaps),
+            preset_config: required!(l, nvEncGetEncodePresetConfigEx),
+            initialize: required!(l, nvEncInitializeEncoder),
+            create_bitstream: required!(l, nvEncCreateBitstreamBuffer),
+            destroy_bitstream: required!(l, nvEncDestroyBitstreamBuffer),
+            encode_picture: required!(l, nvEncEncodePicture),
+            lock_bitstream: required!(l, nvEncLockBitstream),
+            unlock_bitstream: required!(l, nvEncUnlockBitstream),
+            map_input: required!(l, nvEncMapInputResource),
+            unmap_input: required!(l, nvEncUnmapInputResource),
+            destroy_encoder: required!(l, nvEncDestroyEncoder),
+            register: required!(l, nvEncRegisterResource),
+            unregister: required!(l, nvEncUnregisterResource),
+            reconfigure: required!(l, nvEncReconfigureEncoder),
+            last_error: l.nvEncGetLastErrorString,
+        })
+    }
+}
+
+/// A CUDA context with an open encode session on one GPU. Dropping it destroys the session
+/// (if still open) and then the context.
+struct Session {
+    libs: Arc<NvLibs>,
+    context: CUcontext,
+    encoder: *mut c_void,
+    name: String,
+}
+
+impl Session {
+    /// Creates a context on device `ordinal` and opens a session there. The context is not
+    /// left current on this thread.
+    fn open(libs: &Arc<NvLibs>, ordinal: c_int) -> Result<Session, String> {
+        let mut device: CUdevice = 0;
+        // SAFETY: out pointer to a local.
+        libs.cuda_check(
+            unsafe { (libs.cu_device_get)(&mut device, ordinal) },
+            "cuDeviceGet",
+        )?;
+        let mut name = format!("GPU {ordinal}");
+        if let Some(get_name) = libs.cu_device_get_name {
+            let mut buf = [0 as std::ffi::c_char; 128];
+            // SAFETY: buf has the length passed.
+            if unsafe { get_name(buf.as_mut_ptr(), buf.len() as c_int - 1, device) } == CUDA_SUCCESS
+            {
+                // SAFETY: the last byte is never written, so the string is terminated.
+                name = unsafe { CStr::from_ptr(buf.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
+        let mut context: CUcontext = std::ptr::null_mut();
+        // SAFETY: out pointer to a local; the device came from cuDeviceGet.
+        libs.cuda_check(
+            unsafe { (libs.cu_ctx_create)(&mut context, 0, device) },
+            "cuCtxCreate",
+        )?;
+        let mut session = Session {
+            libs: Arc::clone(libs),
+            context,
+            encoder: std::ptr::null_mut(),
+            name,
+        };
+        // cuCtxCreate made the context current; take it off this thread again.
+        let mut popped: CUcontext = std::ptr::null_mut();
+        // SAFETY: the context is current on this thread.
+        unsafe { (libs.cu_ctx_pop)(&mut popped) };
+        let mut open: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS = zeroed();
+        open.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+        open.deviceType = NV_ENC_DEVICE_TYPE_CUDA;
+        open.device = context;
+        open.apiVersion = NVENCAPI_VERSION;
+        let mut encoder: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the params struct is complete for API 12.0; encoder is an out pointer.
+        let st = unsafe { (libs.api.open_session)(&mut open, &mut encoder) };
+        if st != NV_ENC_SUCCESS || encoder.is_null() {
+            return Err(format!("nvEncOpenEncodeSessionEx failed ({st})"));
+        }
+        session.encoder = encoder;
+        Ok(session)
+    }
+
+    fn supports(&self, codec: GUID) -> bool {
+        let api = &self.libs.api;
+        let mut count = 0u32;
+        // SAFETY: open session; out pointer to a local.
+        if unsafe { (api.guid_count)(self.encoder, &mut count) } != NV_ENC_SUCCESS || count == 0 {
+            return false;
+        }
+        let mut list = vec![
+            GUID {
+                Data1: 0,
+                Data2: 0,
+                Data3: 0,
+                Data4: [0; 8]
+            };
+            count.min(64) as usize
+        ];
+        let mut got = 0u32;
+        // SAFETY: list has room for the size passed.
+        let st =
+            unsafe { (api.guids)(self.encoder, list.as_mut_ptr(), list.len() as u32, &mut got) };
+        st == NV_ENC_SUCCESS && list.iter().take(got as usize).any(|g| *g == codec)
+    }
+
+    fn cap(&self, codec: GUID, which: i32) -> u32 {
+        let mut param: NV_ENC_CAPS_PARAM = zeroed();
+        param.version = NV_ENC_CAPS_PARAM_VER;
+        param.capsToQuery = which;
+        let mut value: c_int = 0;
+        // SAFETY: open session; param and value are live.
+        let st = unsafe { (self.libs.api.caps)(self.encoder, codec, &mut param, &mut value) };
+        if st == NV_ENC_SUCCESS && value > 0 {
+            value as u32
+        } else {
+            4096
+        }
+    }
+
+    fn push(&self) -> Result<(), String> {
+        // SAFETY: the context is alive.
+        self.libs.cuda_check(
+            unsafe { (self.libs.cu_ctx_push)(self.context) },
+            "cuCtxPushCurrent",
+        )
+    }
+
+    fn pop(&self) {
+        let mut popped: CUcontext = std::ptr::null_mut();
+        // SAFETY: called only after a successful push on this thread.
+        unsafe { (self.libs.cu_ctx_pop)(&mut popped) };
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SAFETY: the encoder (if open) is destroyed with its context current, then the
+        // context itself; both exactly once.
+        unsafe {
+            if !self.encoder.is_null() {
+                if (self.libs.cu_ctx_push)(self.context) == CUDA_SUCCESS {
+                    (self.libs.api.destroy_encoder)(self.encoder);
+                    let mut popped: CUcontext = std::ptr::null_mut();
+                    (self.libs.cu_ctx_pop)(&mut popped);
+                } else {
+                    (self.libs.api.destroy_encoder)(self.encoder);
+                }
+            }
+            (self.libs.cu_ctx_destroy)(self.context);
+        }
+    }
+}
+
+fn codec_guid(codec: Codec) -> GUID {
+    match codec {
+        Codec::H264 => NV_ENC_CODEC_H264_GUID,
+        Codec::Hevc => NV_ENC_CODEC_HEVC_GUID,
+    }
+}
+
+fn device_count(libs: &NvLibs) -> Result<c_int, String> {
+    // SAFETY: plain calls with out pointers to locals.
+    unsafe {
+        libs.cuda_check((libs.cu_init)(0), "cuInit")?;
+        let mut count: c_int = 0;
+        libs.cuda_check((libs.cu_device_get_count)(&mut count), "cuDeviceGetCount")?;
+        if count <= 0 {
+            return Err("no NVIDIA GPU".into());
+        }
+        Ok(count.min(16))
+    }
+}
+
+/// Which codecs and sizes any NVIDIA GPU encodes.
+pub(crate) fn probe_with(names: &NvLibNames) -> Result<Capabilities, String> {
+    let libs = Arc::new(NvLibs::load(names).map_err(|e| format!("NVENC: {e}"))?);
+    let count = device_count(&libs).map_err(|e| format!("NVENC: {e}"))?;
+    let mut caps = Capabilities {
+        h264: false,
+        hevc: false,
+        max_width: 0,
+        max_height: 0,
+    };
+    let mut errors = Vec::new();
+    for ordinal in 0..count {
+        let session = match Session::open(&libs, ordinal) {
+            Ok(s) => s,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
+        if session.push().is_err() {
+            continue;
+        }
+        for codec in [Codec::H264, Codec::Hevc] {
+            let guid = codec_guid(codec);
+            if session.supports(guid) {
+                match codec {
+                    Codec::H264 => caps.h264 = true,
+                    Codec::Hevc => caps.hevc = true,
+                }
+                caps.max_width = caps.max_width.max(session.cap(guid, NV_ENC_CAPS_WIDTH_MAX));
+                caps.max_height = caps
+                    .max_height
+                    .max(session.cap(guid, NV_ENC_CAPS_HEIGHT_MAX));
+            }
+        }
+        session.pop();
+    }
+    if caps.h264 || caps.hevc {
+        Ok(caps)
+    } else if !errors.is_empty() {
+        Err(format!("NVENC: {}", errors.join("; ")))
+    } else {
+        Err("NVENC: no GPU can encode H.264 or HEVC".into())
+    }
+}
+
+/// An open NVENC session with its input and output buffers.
+pub(crate) struct NvEncoder {
+    name: String,
+    codec: Codec,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u32,
+    config: Box<NV_ENC_CONFIG>,
+    init: Box<NV_ENC_INITIALIZE_PARAMS>,
+    input: CUdeviceptr,
+    pitch: usize,
+    registered: *mut c_void,
+    bitstream: *mut c_void,
+    staging: Vec<u8>,
+    frame_index: u32,
+    parameter_sets: ParameterSets,
+    /// Last: the encoder and context go after the buffers above are released in `Drop`.
+    session: Session,
+}
+
+// SAFETY: the session is used by one thread at a time; every call pushes the CUDA context
+// on the calling thread first, as the API requires for use from several threads.
+unsafe impl Send for NvEncoder {}
+
+impl NvEncoder {
+    /// Opens a session on the first GPU that encodes the codec at the size.
+    pub(crate) fn open(names: &NvLibNames, params: &OpenParams) -> Result<NvEncoder, BackendError> {
+        let libs = Arc::new(
+            NvLibs::load(names).map_err(|e| BackendError::Unavailable(format!("NVENC: {e}")))?,
+        );
+        let count =
+            device_count(&libs).map_err(|e| BackendError::Unavailable(format!("NVENC: {e}")))?;
+        let width = params.width & !1;
+        let height = params.height & !1;
+        if width < 16 || height < 16 {
+            return Err(BackendError::Unsupported(format!(
+                "{width}x{height} is too small"
+            )));
+        }
+        let guid = codec_guid(params.codec);
+        let mut errors = Vec::new();
+        for ordinal in 0..count {
+            let session = match Session::open(&libs, ordinal) {
+                Ok(s) => s,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+            let usable = session.push().is_ok() && {
+                let ok = session.supports(guid)
+                    && width <= session.cap(guid, NV_ENC_CAPS_WIDTH_MAX)
+                    && height <= session.cap(guid, NV_ENC_CAPS_HEIGHT_MAX);
+                session.pop();
+                ok
+            };
+            if !usable {
+                errors.push(format!(
+                    "{}: cannot encode {:?} at {width}x{height}",
+                    session.name, params.codec
+                ));
+                continue;
+            }
+            let mut enc = NvEncoder {
+                name: format!("NVENC ({})", session.name),
+                codec: params.codec,
+                width,
+                height,
+                fps: params.fps.max(1),
+                bitrate: params.bitrate_bps.max(1),
+                config: Box::new(zeroed()),
+                init: Box::new(zeroed()),
+                input: 0,
+                pitch: 0,
+                registered: std::ptr::null_mut(),
+                bitstream: std::ptr::null_mut(),
+                staging: Vec::new(),
+                frame_index: 0,
+                parameter_sets: ParameterSets::default(),
+                session,
+            };
+            if let Err(e) = enc.session.push() {
+                errors.push(e);
+                continue;
+            }
+            let result = enc.initialize(params);
+            enc.session.pop();
+            match result {
+                Ok(()) => return Ok(enc),
+                // Dropping `enc` releases whatever was created; the next GPU may work.
+                Err(e) => errors.push(format!("{}: {e}", enc.name)),
+            }
+        }
+        Err(BackendError::Failed(format!(
+            "NVENC: {}",
+            errors.join("; ")
+        )))
+    }
+
+    fn api(&self) -> &Api {
+        &self.session.libs.api
+    }
+
+    fn status(&self, st: NVENCSTATUS, what: &str) -> Result<(), String> {
+        if st == NV_ENC_SUCCESS {
+            return Ok(());
+        }
+        let detail = self
+            .api()
+            .last_error
+            // SAFETY: the session is open; the string belongs to the library.
+            .map(|f| unsafe { f(self.session.encoder) })
+            .filter(|p| !p.is_null())
+            // SAFETY: non-null, NUL-terminated.
+            .map(|p| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Err(format!("{what} failed ({st}) {detail}")
+            .trim_end()
+            .to_string())
+    }
+
+    /// Rate control of the session: CBR at the bitrate, short VBV, no lookahead or reordering.
+    fn set_rate_control(&mut self) {
+        let vbv = gpu::vbv_bits(self.bitrate, self.fps);
+        let rc = &mut self.config.rcParams;
+        rc.version = NV_ENC_RC_PARAMS_VER;
+        rc.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        rc.averageBitRate = self.bitrate;
+        rc.maxBitRate = self.bitrate;
+        rc.vbvBufferSize = vbv;
+        rc.vbvInitialDelay = vbv;
+        rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+        rc.lowDelayKeyFrameScale = 1;
+        use NV_ENC_RC_PARAMS_bitfields0 as b;
+        b::enableLookahead.set(&mut rc.bitfields0, 0);
+        b::zeroReorderDelay.set(&mut rc.bitfields0, 1);
+        self.init.frameRateNum = self.fps;
+        self.init.frameRateDen = 1;
+    }
+
+    /// Called with the context current.
+    fn initialize(&mut self, params: &OpenParams) -> Result<(), String> {
+        let api_encoder = self.session.encoder;
+        let guid = codec_guid(self.codec);
+        let mut preset: Box<NV_ENC_PRESET_CONFIG> = Box::new(zeroed());
+        let mut chosen = None;
+        for tuning in [
+            NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+            NV_ENC_TUNING_INFO_LOW_LATENCY,
+        ] {
+            *preset = zeroed();
+            preset.version = NV_ENC_PRESET_CONFIG_VER;
+            preset.presetCfg.version = NV_ENC_CONFIG_VER;
+            // SAFETY: open session; preset is a complete struct with versions set.
+            let st = unsafe {
+                (self.api().preset_config)(
+                    api_encoder,
+                    guid,
+                    NV_ENC_PRESET_P1_GUID,
+                    tuning,
+                    &mut *preset,
+                )
+            };
+            if st == NV_ENC_SUCCESS {
+                chosen = Some(tuning);
+                break;
+            }
+        }
+        let Some(tuning) = chosen else {
+            return Err("nvEncGetEncodePresetConfigEx failed for P1".into());
+        };
+        *self.config = preset.presetCfg;
+        let c = &mut *self.config;
+        c.version = NV_ENC_CONFIG_VER;
+        c.gopLength = NVENC_INFINITE_GOPLENGTH;
+        c.frameIntervalP = 1;
+        c.frameFieldMode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
+        let (avc, negotiated) = gpu::avc_profile(params.profile);
+        let fps = self.fps;
+        match self.codec {
+            Codec::H264 => {
+                c.profileGUID = match avc {
+                    AvcProfile::ConstrainedBaseline => NV_ENC_H264_PROFILE_BASELINE_GUID,
+                    AvcProfile::Main => NV_ENC_H264_PROFILE_MAIN_GUID,
+                    AvcProfile::High => NV_ENC_H264_PROFILE_HIGH_GUID,
+                };
+                // SAFETY: the H.264 member is the active one for an H.264 session.
+                let h = unsafe { &mut c.encodeCodecConfig.h264Config };
+                h.level = u32::from(gpu::avc_level_idc(self.width, self.height, fps, negotiated));
+                h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+                h.chromaFormatIDC = 1;
+                h.maxNumRefFrames = 1;
+                h.sliceMode = 0;
+                h.sliceModeData = 0;
+                h.entropyCodingMode = if avc == AvcProfile::ConstrainedBaseline {
+                    NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC
+                } else {
+                    NV_ENC_H264_ENTROPY_CODING_MODE_CABAC
+                };
+                if avc != AvcProfile::High {
+                    h.adaptiveTransformMode = NV_ENC_H264_ADAPTIVE_TRANSFORM_DISABLE;
+                }
+                use NV_ENC_CONFIG_H264_bitfields0 as b;
+                b::repeatSPSPPS.set(&mut h.bitfields0, 1);
+                b::disableSPSPPS.set(&mut h.bitfields0, 0);
+                colour_vui(&mut h.h264VUIParameters);
+                h.h264VUIParameters.bitstreamRestrictionFlag = 1;
+            }
+            Codec::Hevc => {
+                c.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+                // SAFETY: the HEVC member is the active one for an HEVC session.
+                let h = unsafe { &mut c.encodeCodecConfig.hevcConfig };
+                h.level = u32::from(gpu::hevc_level_idc(self.width, self.height, fps));
+                h.tier = 0;
+                h.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+                h.maxNumRefFramesInDPB = 1;
+                h.sliceMode = 0;
+                h.sliceModeData = 0;
+                use NV_ENC_CONFIG_HEVC_bitfields0 as b;
+                b::repeatSPSPPS.set(&mut h.bitfields0, 1);
+                b::disableSPSPPS.set(&mut h.bitfields0, 0);
+                b::chromaFormatIDC.set(&mut h.bitfields0, 1);
+                b::pixelBitDepthMinus8.set(&mut h.bitfields0, 0);
+                colour_vui(&mut h.hevcVUIParameters);
+            }
+        }
+        let i = &mut *self.init;
+        i.version = NV_ENC_INITIALIZE_PARAMS_VER;
+        i.encodeGUID = guid;
+        i.presetGUID = NV_ENC_PRESET_P1_GUID;
+        i.tuningInfo = tuning;
+        i.encodeWidth = self.width;
+        i.encodeHeight = self.height;
+        i.darWidth = self.width;
+        i.darHeight = self.height;
+        i.maxEncodeWidth = self.width;
+        i.maxEncodeHeight = self.height;
+        i.enableEncodeAsync = 0;
+        i.enablePTD = 1;
+        i.bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB as i32;
+        self.set_rate_control();
+        self.init.encodeConfig = &mut *self.config;
+        // SAFETY: init points at the boxed config, which lives as long as the encoder.
+        let st = unsafe { (self.api().initialize)(api_encoder, &mut *self.init) };
+        self.status(st, "nvEncInitializeEncoder")?;
+
+        let libs = Arc::clone(&self.session.libs);
+        let mut pitch = 0usize;
+        // SAFETY: out pointers to fields; the context is current.
+        let r = unsafe {
+            (libs.cu_mem_alloc_pitch)(
+                &mut self.input,
+                &mut pitch,
+                self.width as usize * 4,
+                self.height as usize,
+                16,
+            )
+        };
+        libs.cuda_check(r, "cuMemAllocPitch")?;
+        self.pitch = pitch;
+
+        let mut reg: Box<NV_ENC_REGISTER_RESOURCE> = Box::new(zeroed());
+        reg.version = NV_ENC_REGISTER_RESOURCE_VER;
+        reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+        reg.width = self.width;
+        reg.height = self.height;
+        reg.pitch = pitch as u32;
+        reg.resourceToRegister = self.input as usize as *mut c_void;
+        reg.bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB as i32;
+        reg.bufferUsage = NV_ENC_INPUT_IMAGE;
+        // SAFETY: open session; reg is complete.
+        let st = unsafe { (self.api().register)(api_encoder, &mut *reg) };
+        self.status(st, "nvEncRegisterResource")?;
+        self.registered = reg.registeredResource;
+
+        let mut bs: Box<NV_ENC_CREATE_BITSTREAM_BUFFER> = Box::new(zeroed());
+        bs.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+        // SAFETY: open session; bs is complete.
+        let st = unsafe { (self.api().create_bitstream)(api_encoder, &mut *bs) };
+        self.status(st, "nvEncCreateBitstreamBuffer")?;
+        if bs.bitstreamBuffer.is_null() {
+            return Err("nvEncCreateBitstreamBuffer gave no buffer".into());
+        }
+        self.bitstream = bs.bitstreamBuffer;
+        Ok(())
+    }
+
+    /// Called with the context current.
+    fn encode_frame(
+        &mut self,
+        frame: &PixelBuffer,
+        force_idr: bool,
+        out: &mut EncodedUnit,
+    ) -> Result<bool, String> {
+        let libs = Arc::clone(&self.session.libs);
+        let encoder = self.session.encoder;
+        let (w, h) = (self.width as usize, self.height as usize);
+        // Same size: copy straight from the frame; otherwise scale into a staging plane.
+        let (src, src_pitch) = if frame.width() == w && frame.height() == h {
+            (frame.bytes().as_ptr(), frame.stride())
+        } else {
+            self.staging.resize(w * h * 4, 0);
+            gpu::copy_bgrx(frame, w, h, &mut self.staging, w * 4)?;
+            (self.staging.as_ptr(), w * 4)
+        };
+        let mut copy: CUDA_MEMCPY2D = zeroed();
+        copy.srcMemoryType = CU_MEMORYTYPE_HOST;
+        copy.srcHost = src as *const c_void;
+        copy.srcPitch = src_pitch;
+        copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+        copy.dstDevice = self.input;
+        copy.dstPitch = self.pitch;
+        copy.WidthInBytes = w * 4;
+        copy.Height = h;
+        // SAFETY: the source holds h rows of src_pitch bytes (checked by PixelBuffer or sized
+        // above); the destination was allocated for this size and pitch.
+        libs.cuda_check(unsafe { (libs.cu_memcpy_2d)(&copy) }, "cuMemcpy2D")?;
+
+        let mut map: Box<NV_ENC_MAP_INPUT_RESOURCE> = Box::new(zeroed());
+        map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
+        map.registeredResource = self.registered;
+        // SAFETY: open session; map is complete.
+        let st = unsafe { (self.api().map_input)(encoder, &mut *map) };
+        self.status(st, "nvEncMapInputResource")?;
+        let mapped = map.mappedResource;
+        let result = self.encode_mapped(mapped, map.mappedBufferFmt, force_idr, out);
+        // SAFETY: mapped above, unmapped once.
+        let st = unsafe { (self.api().unmap_input)(encoder, mapped) };
+        let produced = result?;
+        self.status(st, "nvEncUnmapInputResource")?;
+        Ok(produced)
+    }
+
+    fn encode_mapped(
+        &mut self,
+        mapped: *mut c_void,
+        format: i32,
+        force_idr: bool,
+        out: &mut EncodedUnit,
+    ) -> Result<bool, String> {
+        let encoder = self.session.encoder;
+        let mut pic: Box<NV_ENC_PIC_PARAMS> = Box::new(zeroed());
+        pic.version = NV_ENC_PIC_PARAMS_VER;
+        pic.inputWidth = self.width;
+        pic.inputHeight = self.height;
+        pic.inputPitch = self.pitch as u32;
+        pic.inputBuffer = mapped;
+        pic.outputBitstream = self.bitstream;
+        pic.bufferFmt = format;
+        pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+        pic.frameIdx = self.frame_index;
+        pic.inputTimeStamp = u64::from(self.frame_index);
+        if force_idr || self.frame_index == 0 {
+            pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+        }
+        self.frame_index = self.frame_index.wrapping_add(1);
+        // SAFETY: open session; pic is complete and its buffers are live.
+        let st = unsafe { (self.api().encode_picture)(encoder, &mut *pic) };
+        if st == NV_ENC_ERR_NEED_MORE_INPUT {
+            return Ok(false);
+        }
+        self.status(st, "nvEncEncodePicture")?;
+
+        let mut lock: Box<NV_ENC_LOCK_BITSTREAM> = Box::new(zeroed());
+        lock.version = NV_ENC_LOCK_BITSTREAM_VER;
+        lock.outputBitstream = self.bitstream;
+        // SAFETY: open session; the encode was synchronous so the buffer is ready.
+        let st = unsafe { (self.api().lock_bitstream)(encoder, &mut *lock) };
+        self.status(st, "nvEncLockBitstream")?;
+        out.data.clear();
+        if !lock.bitstreamBufferPtr.is_null() {
+            // SAFETY: a locked bitstream holds bitstreamSizeInBytes bytes until unlocked.
+            out.data.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(
+                    lock.bitstreamBufferPtr as *const u8,
+                    lock.bitstreamSizeInBytes as usize,
+                )
+            });
+        }
+        out.key_frame = lock.pictureType == NV_ENC_PIC_TYPE_IDR;
+        // SAFETY: locked above, unlocked once.
+        let st = unsafe { (self.api().unlock_bitstream)(encoder, self.bitstream) };
+        self.status(st, "nvEncUnlockBitstream")?;
+        if out.data.is_empty() {
+            return Err("the encoder returned an empty picture".into());
+        }
+        if out.key_frame {
+            self.parameter_sets
+                .complete_key_frame(self.codec, &mut out.data)?;
+        }
+        Ok(true)
+    }
+
+    /// Applies the rate and bitrate in place (no IDR, no reset).
+    fn reconfigure(&mut self) -> Result<(), String> {
+        self.set_rate_control();
+        self.init.encodeConfig = &mut *self.config;
+        let mut re: Box<NV_ENC_RECONFIGURE_PARAMS> = Box::new(zeroed());
+        re.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        re.reInitEncodeParams = *self.init;
+        // resetEncoder and forceIDR stay 0.
+        self.session.push()?;
+        // SAFETY: open session; re points at the boxed config.
+        let st = unsafe { (self.api().reconfigure)(self.session.encoder, &mut *re) };
+        self.session.pop();
+        self.status(st, "nvEncReconfigureEncoder")
+    }
+}
+
+fn colour_vui(v: &mut NV_ENC_CONFIG_H264_VUI_PARAMETERS) {
+    v.videoSignalTypePresentFlag = 1;
+    v.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+    v.videoFullRangeFlag = 0;
+    v.colourDescriptionPresentFlag = 1;
+    v.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+    v.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+    v.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+}
+
+impl EncoderBackend for NvEncoder {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn codec(&self) -> Codec {
+        self.codec
+    }
+
+    fn encode(
+        &mut self,
+        frame: &PixelBuffer,
+        force_idr: bool,
+        out: &mut EncodedUnit,
+    ) -> Result<bool, BackendError> {
+        if frame.width() == 0 || frame.height() == 0 {
+            return Err(BackendError::Failed("empty frame".into()));
+        }
+        self.session.push().map_err(BackendError::Failed)?;
+        let result = self.encode_frame(frame, force_idr, out);
+        self.session.pop();
+        result.map_err(|e| BackendError::Failed(format!("{}: {e}", self.name)))
+    }
+
+    fn set_bitrate(&mut self, bps: u32) -> Result<(), BackendError> {
+        if bps == 0 || bps == self.bitrate {
+            return Ok(());
+        }
+        let old = self.bitrate;
+        self.bitrate = bps;
+        self.reconfigure().map_err(|e| {
+            self.bitrate = old;
+            BackendError::Failed(format!("{}: {e}", self.name))
+        })
+    }
+
+    fn set_fps(&mut self, fps: u32) -> Result<(), BackendError> {
+        if fps == 0 || fps == self.fps {
+            return Ok(());
+        }
+        let old = self.fps;
+        self.fps = fps;
+        self.reconfigure().map_err(|e| {
+            self.fps = old;
+            BackendError::Failed(format!("{}: {e}", self.name))
+        })
+    }
+}
+
+impl Drop for NvEncoder {
+    fn drop(&mut self) {
+        let libs = Arc::clone(&self.session.libs);
+        let encoder = self.session.encoder;
+        let pushed = self.session.push().is_ok();
+        // SAFETY: each object is released once, in the order the API asks: input resource
+        // unregistered, bitstream buffer destroyed, session destroyed, then device memory freed;
+        // the context goes when `session` drops.
+        unsafe {
+            if !encoder.is_null() {
+                if !self.registered.is_null() {
+                    (libs.api.unregister)(encoder, self.registered);
+                }
+                if !self.bitstream.is_null() {
+                    (libs.api.destroy_bitstream)(encoder, self.bitstream);
+                }
+                (libs.api.destroy_encoder)(encoder);
+                self.session.encoder = std::ptr::null_mut();
+            }
+            if self.input != 0 {
+                (libs.cu_mem_free)(self.input);
+            }
+        }
+        if pushed {
+            self.session.pop();
+        }
+    }
+}

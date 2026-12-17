@@ -3,7 +3,7 @@ name = "polter"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "The macOS host application: status item, hub window, HTTP API, web viewer and CLI"
+description = "The host application: HTTP API, web viewer and CLI; the status item and hub window on macOS, a foreground host or user service on Linux, a console or start-at-logon host on Windows"
 build = "build.rs"
 
 [lib]
@@ -25,6 +25,8 @@ polter-platform = { path = "../platform" }
 polter-transfer = { path = "../transfer" }
 polter-media = { path = "../media" }
 polter-session = { path = "../session" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 polter-ui = { path = "../ui" }
 objc2 = "0.6.5"
 block2 = "0.6.2"
@@ -33,6 +35,20 @@ objc2-foundation = "0.3.2"
 objc2-app-kit = "0.3.2"
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+polter-audio = { path = "../audio" }
+polter-desktop = { path = "../desktop" }
+polter-portal = { path = "../portal" }
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+polter-audio = { path = "../audio" }
+polter-desktop = { path = "../desktop" }
+polter-win-system = { path = "../win-system" }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+polter-ui = { path = "../ui" }
 
 [profile.release]
 opt-level = "z"

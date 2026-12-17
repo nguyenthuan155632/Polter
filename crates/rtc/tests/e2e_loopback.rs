@@ -12,10 +12,10 @@ use std::sync::Arc;
 
 use common::*;
 use polter_dtls::{Dtls, FeedResult};
-use polter_rtc::{Session, SessionConfig, VideoCodec, VideoFrame};
+use polter_rtc::{CodecChoice, Session, SessionConfig, VideoFrame};
 use polter_sctp::{Sctp, SctpConfig};
 use polter_srtp::Srtp;
-use polter_stun::{demux_packet, stun_build_binding_request, stun_handle_packet, PktKind};
+use polter_stun::{process_message, write_binding_request, DatagramKind};
 
 const PEER_UFRAG: &str = "Brws";
 const PEER_PWD: &str = "browserIcePassword0123456";
@@ -110,11 +110,11 @@ impl Browser {
             return;
         }
         for mut rx in recv_all(&self.sock) {
-            match demux_packet(&rx) {
-                PktKind::Stun => {
+            match DatagramKind::of(&rx) {
+                DatagramKind::Stun => {
                     // Answer the host's connectivity checks like a browser does.
                     let mut resp = [0u8; 256];
-                    if let Ok(out) = stun_handle_packet(
+                    if let Ok(out) = process_message(
                         &rx,
                         Some(&self.server),
                         PEER_UFRAG,
@@ -124,16 +124,16 @@ impl Browser {
                         &[],
                         &mut resp,
                     ) {
-                        if out.is_binding_request && out.resp_len > 0 {
+                        if out.is_request() && out.reply_len() > 0 {
                             self.sock
-                                .send_to(&resp[..out.resp_len], self.server)
+                                .send_to(&resp[..out.reply_len()], self.server)
                                 .unwrap();
                             self.stun_responses_sent += 1;
                         }
                     }
                 }
-                PktKind::Dtls => {
-                    let r = self.dtls.feed_packet(&rx, now_ms()).unwrap();
+                DatagramKind::Dtls => {
+                    let r = self.dtls.feed_packet(&rx, now_millis()).unwrap();
                     flush_dtls(&mut self.dtls, &self.sock, self.server);
                     match r {
                         FeedResult::Connected(k) => {
@@ -145,7 +145,7 @@ impl Browser {
                                 server: self.server,
                                 msgs: &mut self.dc_msgs,
                             };
-                            self.sctp.start(now_ms(), &mut cb);
+                            self.sctp.start(now_millis(), &mut cb);
                         }
                         FeedResult::AppData => {
                             let mut buf = [0u8; 1600];
@@ -160,26 +160,28 @@ impl Browser {
                                     server: self.server,
                                     msgs: &mut self.dc_msgs,
                                 };
-                                self.sctp.feed_packet(&buf[..n], now_ms(), &mut cb).unwrap();
+                                self.sctp
+                                    .feed_packet(&buf[..n], now_millis(), &mut cb)
+                                    .unwrap();
                             }
                         }
                         FeedResult::Pending => {}
                     }
                 }
-                PktKind::Rtp => {
+                DatagramKind::Rtp => {
                     if let Some(srtp) = &self.srtp {
                         let n = srtp.unprotect_rtp(&mut rx).unwrap();
                         rx.truncate(n);
                         self.rtp.push(rx);
                     }
                 }
-                PktKind::Rtcp | PktKind::Unknown => {}
+                DatagramKind::Rtcp | DatagramKind::Unknown => {}
             }
         }
     }
 
     fn tick(&mut self) {
-        let now = now_ms();
+        let now = now_millis();
         if self.keys.is_none() {
             self.dtls.tick(now).unwrap();
             flush_dtls(&mut self.dtls, &self.sock, self.server);
@@ -263,7 +265,7 @@ fn browser_peer_end_to_end() {
     let cb = Arc::new(CbState::default());
     let rtc = Session::create(SessionConfig {
         callbacks: Box::new(Recorder(Arc::clone(&cb))),
-        max_bitrate_bps: 20_000_000,
+        highest_bps: 20_000_000,
         mtu: 1200,
         ..SessionConfig::default()
     })
@@ -285,13 +287,13 @@ fn browser_peer_end_to_end() {
     let srv_ufrag = parse_answer_field(&answer, "a=ice-ufrag:").unwrap();
     let srv_pwd = parse_answer_field(&answer, "a=ice-pwd:").unwrap();
     let srv_fp = parse_answer_field(&answer, "a=fingerprint:sha-256 ").unwrap();
-    let video_ssrc = parse_answer_ssrc(&answer);
+    let video_source_id = parse_answer_ssrc(&answer);
 
-    let server = SocketAddr::from(([127, 0, 0, 1], rtc.local_port()));
+    let server = SocketAddr::from(([127, 0, 0, 1], rtc.near_port()));
     let scfg = SctpConfig {
-        local_port: 5000,
-        remote_port: 5000,
-        is_client: true,
+        near_port: 5000,
+        far_port: 5000,
+        is_initiator: true,
     };
     let sctp = Sctp::create(&scfg, &mut |b: &mut [u8]| {
         polter_srtp::random_bytes(b).is_ok()
@@ -314,7 +316,7 @@ fn browser_peer_end_to_end() {
 
     // ICE: one authenticated Binding Request towards the host.
     let mut req = [0u8; 256];
-    let n = stun_build_binding_request(
+    let n = write_binding_request(
         &srv_ufrag,
         PEER_UFRAG,
         &srv_pwd,
@@ -331,18 +333,18 @@ fn browser_peer_end_to_end() {
     let small_to_peer = br#"{"type":"clipboard","text":"hello"}"#.to_vec();
     let big_to_peer: Vec<u8> = (0..30_000u32).map(|i| b'A' + (i % 26) as u8).collect();
     let (mut kicked, mut dcep_sent, mut peer_sent, mut host_sent) = (false, false, false, false);
-    let deadline = now_ms() + 8000;
-    while now_ms() < deadline
+    let deadline = now_millis() + 8000;
+    while now_millis() < deadline
         && !(cb.dc_msg_count.load(Ordering::SeqCst) >= 2 && br.dc_msgs.len() >= 2)
     {
-        if !kicked && rtc.get_stats().ice_connected {
+        if !kicked && rtc.get_stats().ice_ready {
             kicked = true;
         }
         br.pump();
         if kicked {
             br.tick();
         }
-        let now = now_ms();
+        let now = now_millis();
         if !dcep_sent && br.sctp.is_established() {
             let mut open = vec![0x03u8, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0];
             open.extend_from_slice(b"input");
@@ -352,7 +354,7 @@ fn browser_peer_end_to_end() {
                 server,
                 msgs: &mut br.dc_msgs,
             };
-            br.sctp.send_message(0, 50, &open, now, &mut pcb).unwrap();
+            br.sctp.submit_message(0, 50, &open, now, &mut pcb).unwrap();
             dcep_sent = true;
         }
         if !peer_sent && br.sctp.is_dc_open() {
@@ -373,14 +375,14 @@ fn browser_peer_end_to_end() {
     assert_eq!(br.dc_msgs, vec![small_to_peer, big_to_peer]);
     assert!(br.stun_responses_sent > 0);
     let st = rtc.get_stats();
-    assert!(st.connected && st.ice_connected && st.dtls_connected);
-    assert!(st.sctp_connected && st.datachannel_open);
-    assert_eq!(st.negotiated_codec, VideoCodec::H264);
-    assert_eq!(st.negotiated_video_pt, 102);
-    assert_eq!(st.negotiated_rtx_pt, 103);
-    assert_eq!(st.negotiated_twcc_ext_id, 3);
-    assert!(st.audio_enabled);
-    assert_eq!(st.negotiated_audio_pt, 111);
+    assert!(st.connected && st.ice_ready && st.dtls_ready);
+    assert!(st.association_up && st.channel_open);
+    assert_eq!(st.chosen_codec, CodecChoice::H264);
+    assert_eq!(st.video_payload_type, 102);
+    assert_eq!(st.repair_payload_type, 103);
+    assert_eq!(st.transport_cc_ext, 3);
+    assert!(st.sends_audio);
+    assert_eq!(st.audio_payload_type, 111);
 
     // Video: a keyframe with SPS/PPS and a large IDR slice (FU-A), then two P frames (one
     // Annex B with two slices).
@@ -400,11 +402,11 @@ fn browser_peer_end_to_end() {
     let f1 = avcc(&[&idr]);
     let n1 = rtc
         .send_video_frame_ex(&VideoFrame {
-            codec: VideoCodec::H264,
+            codec: CodecChoice::H264,
             data: &f1,
-            is_avcc: true,
-            rtp_timestamp_90khz: 3000,
-            is_keyframe: true,
+            length_prefixed: true,
+            rtp_ticks: 3000,
+            is_intra: true,
             vps: &[],
             sps: &sps,
             pps: &pps,
@@ -421,8 +423,8 @@ fn browser_peer_end_to_end() {
     let total = n1 + n2 + n3;
     assert!(n1 >= 6 && n2 == 1 && n3 >= 4);
 
-    let deadline = now_ms() + 3000;
-    while now_ms() < deadline && br.rtp.len() < total {
+    let deadline = now_millis() + 3000;
+    while now_millis() < deadline && br.rtp.len() < total {
         br.pump();
         br.tick();
     }
@@ -431,7 +433,10 @@ fn browser_peer_end_to_end() {
     let mut by_seq: BTreeMap<u16, &Vec<u8>> = BTreeMap::new();
     for p in &br.rtp {
         assert_eq!(p[1] & 0x7F, 102);
-        assert_eq!(u32::from_be_bytes([p[8], p[9], p[10], p[11]]), video_ssrc);
+        assert_eq!(
+            u32::from_be_bytes([p[8], p[9], p[10], p[11]]),
+            video_source_id
+        );
         assert!(p[0] & 0x10 != 0, "header extensions expected");
         by_seq.insert(u16::from_be_bytes([p[2], p[3]]), p);
     }
@@ -453,16 +458,16 @@ fn browser_peer_end_to_end() {
     assert_eq!(depacketize_h264(&frames[1]), vec![p1]);
     assert_eq!(depacketize_h264(&frames[2]), vec![p2a, p2b]);
 
-    let deadline = now_ms() + 1000;
+    let deadline = now_millis() + 1000;
     let mut st = rtc.get_stats();
-    while now_ms() < deadline && st.packets_sent < total as u64 {
+    while now_millis() < deadline && st.packet_count < total as u64 {
         usleep(5000);
         st = rtc.get_stats();
     }
-    assert_eq!(st.packets_sent, total as u64);
-    assert_eq!(st.frames_sent, 3);
-    assert_eq!(st.keyframes_sent, 1);
-    assert_eq!(st.slab_drops, 0);
+    assert_eq!(st.packet_count, total as u64);
+    assert_eq!(st.frames_packed, 3);
+    assert_eq!(st.intra_packed, 1);
+    assert_eq!(st.outbox_drops, 0);
 
     rtc.destroy();
     assert_eq!(cb.disconnected_count.load(Ordering::SeqCst), 0);

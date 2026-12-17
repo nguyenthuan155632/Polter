@@ -39,11 +39,11 @@ pub fn status() -> PermissionStatus {
     }
 }
 
-fn screen_prompted_key() -> String {
+fn asked_screen_key() -> String {
     format!("{APP_NAME}.screenPermissionPrompted")
 }
 
-fn control_prompted_key() -> String {
+fn asked_control_key() -> String {
     format!("{APP_NAME}.controlPermissionPrompted")
 }
 
@@ -69,7 +69,7 @@ pub fn request(_mtm: MainThreadMarker, name: &str) -> bool {
                     false, true, &handler,
                 );
             }
-            let key = NSString::from_str(&screen_prompted_key());
+            let key = NSString::from_str(&asked_screen_key());
             if !defaults.boolForKey(&key) {
                 defaults.setBool_forKey(true, &key);
                 return CGRequestScreenCaptureAccess();
@@ -83,7 +83,7 @@ pub fn request(_mtm: MainThreadMarker, name: &str) -> bool {
             if is_process_trusted() {
                 return true;
             }
-            let key = NSString::from_str(&control_prompted_key());
+            let key = NSString::from_str(&asked_control_key());
             if !defaults.boolForKey(&key) {
                 defaults.setBool_forKey(true, &key);
                 // SAFETY: reading an immutable ApplicationServices constant.
@@ -111,11 +111,11 @@ mod tests {
     #[test]
     fn prompted_keys_use_the_app_name() {
         assert_eq!(
-            screen_prompted_key(),
+            asked_screen_key(),
             format!("{APP_NAME}.screenPermissionPrompted")
         );
         assert_eq!(
-            control_prompted_key(),
+            asked_control_key(),
             format!("{APP_NAME}.controlPermissionPrompted")
         );
     }

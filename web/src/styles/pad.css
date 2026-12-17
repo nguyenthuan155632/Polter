@@ -1,0 +1,225 @@
+/*
+ * Part 5 of 7: the on-screen mouse for touch screens (two buttons and a roller under a
+ * half-dome) and the round keyboard button beside it.
+ */
+
+#mouse-pad {
+  --dock-scale: 1;
+  position: absolute;
+  z-index: 2;
+  bottom: 0;
+  left: 50%;
+  display: grid;
+  grid-template-columns: 62px 26px 62px;
+  align-items: stretch;
+  gap: 6px;
+  width: 178px;
+  height: calc(100px + env(safe-area-inset-bottom));
+  padding: 8px 8px calc(22px + env(safe-area-inset-bottom));
+  isolation: isolate;
+  background: transparent;
+  touch-action: none;
+  transform: translateX(-50%) scale(var(--dock-scale));
+  transform-origin: center bottom;
+}
+
+/* The dome behind the controls, fading out towards the bottom edge. */
+#mouse-pad::before {
+  --dome-fade: linear-gradient(to bottom, #000 0%, #000 64px, transparent 100%);
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  border: 1px solid rgb(var(--c-lilac) / 0.24);
+  border-bottom: 0;
+  border-radius: 89px 89px 0 0 / 64px 64px 0 0;
+  background: linear-gradient(180deg, rgb(var(--c-panel) / 0.5) 0%, rgb(var(--c-panel) / 0.22) 100%);
+  -webkit-backdrop-filter: var(--frost-12);
+  backdrop-filter: var(--frost-12);
+  box-shadow: inset 0 1px 0 rgb(var(--c-lilac) / 0.22);
+  -webkit-mask-image: var(--dome-fade);
+  mask-image: var(--dome-fade);
+  pointer-events: none;
+  transition:
+    border-color 0.2s var(--glide),
+    box-shadow 0.2s var(--glide),
+    background-color 0.2s var(--glide);
+}
+
+#pad-keyboard-button {
+  --dock-kb-offset: 101px;
+  position: absolute;
+  z-index: 2;
+  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 16px);
+  left: calc(50% + var(--dock-kb-offset));
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  padding: 0;
+  border: 1px solid rgb(var(--c-lilac) / 0.22);
+  border-radius: var(--pill);
+  color: rgb(var(--c-paper) / 0.92);
+  background: rgb(var(--c-panel) / 0.44);
+  -webkit-backdrop-filter: var(--frost-12);
+  backdrop-filter: var(--frost-12);
+  box-shadow: 0 8px 24px rgb(var(--c-shade) / 0.26), inset 0 1px 0 rgb(var(--c-lilac) / 0.18);
+  touch-action: none;
+  transition: opacity 0.16s ease, transform 0.18s var(--glide);
+}
+
+/* The keyboard button steps aside while a pad button drags. */
+#app-shell:has(#mouse-pad.dragging) #pad-keyboard-button {
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(0.86);
+}
+
+/* Wider phones get a slightly larger pad. */
+@media (min-width: 390px) {
+  #mouse-pad {
+    --dock-scale: 1.12;
+  }
+
+  #pad-keyboard-button {
+    --dock-kb-offset: 112px;
+  }
+}
+
+@media (min-width: 430px) {
+  #mouse-pad {
+    --dock-scale: 1.16;
+  }
+
+  #pad-keyboard-button {
+    --dock-kb-offset: 116px;
+  }
+}
+
+#pad-keyboard-button .icon {
+  width: 20px;
+  height: 20px;
+}
+
+#pad-keyboard-button:active {
+  border-color: rgb(var(--c-violet) / 0.65);
+  background: rgb(var(--c-violet) / 0.36);
+  transform: scale(0.94);
+}
+
+/* Buttons ----------------------------------------------------------------------------------- */
+#mouse-pad .pad-btn {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  touch-action: none;
+}
+
+#mouse-pad .pad-btn:active {
+  transform: none;
+}
+
+#mouse-pad .pad-btn-art {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* The touch area follows the drawn shape; the right button mirrors the left one. */
+#mouse-pad .pad-btn-left {
+  clip-path: path('M0 56A81 56 0 0 1 40.80 7.38A15.5 15.5 0 0 1 62 21.80V60.5A9.5 9.5 0 0 1 52.5 70H14A14 14 0 0 1 0 56Z');
+}
+
+#mouse-pad .pad-btn-right {
+  clip-path: path('M62 56A81 56 0 0 0 21.20 7.38A15.5 15.5 0 0 0 0 21.80V60.5A9.5 9.5 0 0 0 9.5 70H48A14 14 0 0 0 62 56Z');
+}
+
+#mouse-pad .pad-btn-right .pad-btn-art {
+  transform: scaleX(-1);
+}
+
+#mouse-pad .pad-btn .pad-btn-shape {
+  fill: rgb(var(--c-panel) / 0.3);
+  stroke: rgb(var(--c-lilac) / 0.34);
+  stroke-width: 1;
+  transition: fill 0.2s var(--glide), stroke 0.2s var(--glide);
+}
+
+#mouse-pad .pad-btn:is(.held, [aria-pressed='true']) {
+  background: transparent;
+}
+
+#mouse-pad .pad-btn:is(.held, [aria-pressed='true']) .pad-btn-shape {
+  fill: rgb(var(--c-violet) / 0.36);
+  stroke: rgb(var(--c-violet) / 0.72);
+}
+
+/* Roller ------------------------------------------------------------------------------------ */
+#mouse-pad .pad-roller {
+  --roller-dark: rgb(var(--c-night) / 0.42);
+  --roller-mid: rgb(42 46 71 / 0.46);
+  position: relative;
+  margin: 6px 0;
+  overflow: hidden;
+  border: 1px solid rgb(var(--c-lilac) / 0.24);
+  border-radius: var(--pill);
+  background: linear-gradient(180deg, var(--roller-dark) 0%, var(--roller-mid) 32%, rgb(58 63 99 / 0.5) 50%, var(--roller-mid) 68%, var(--roller-dark) 100%);
+  box-shadow: inset 0 2px 4px rgb(var(--c-shade) / 0.36), inset 0 -2px 4px rgb(var(--c-shade) / 0.36);
+  cursor: ns-resize;
+  touch-action: none;
+  transition:
+    background-color 0.2s var(--glide),
+    border-color 0.2s var(--glide),
+    box-shadow 0.2s var(--glide);
+}
+
+/* Grooves that scroll with the finger (--wheel-offset is set while dragging). */
+#mouse-pad .pad-roller .pad-roller-grooves {
+  --groove: rgb(var(--c-lilac) / 0.36);
+  --groove-fade: linear-gradient(to bottom, transparent, #000 22%, #000 78%, transparent);
+  position: absolute;
+  inset: 5px 4px;
+  border-radius: var(--pill);
+  background-image: repeating-linear-gradient(to bottom, var(--groove) 0px, var(--groove) 1.5px, transparent 1.5px, transparent 6px);
+  background-position: 0 var(--wheel-offset, 0px);
+  -webkit-mask-image: var(--groove-fade);
+  mask-image: var(--groove-fade);
+  pointer-events: none;
+  transition: opacity 0.2s var(--glide);
+}
+
+#mouse-pad .pad-roller:is(.held, .scrolling) {
+  border-color: rgb(var(--c-violet) / 0.72);
+  box-shadow:
+    0 0 0 1px rgb(var(--c-violet) / 0.35),
+    inset 0 2px 5px rgb(var(--c-shade) / 0.55),
+    inset 0 -2px 5px rgb(var(--c-shade) / 0.55);
+}
+
+/* With the pointer under it, the pad turns into an outline so the target stays visible. */
+#mouse-pad.pointer-under::before {
+  border-color: rgb(var(--c-lilac) / 0.72);
+  background: transparent;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  box-shadow: 0 0 0 1px rgb(var(--c-shade) / 0.45);
+}
+
+#mouse-pad.pointer-under .pad-btn:not(.held):not([aria-pressed='true']) .pad-btn-shape {
+  fill: transparent;
+  stroke: rgb(var(--c-lilac) / 0.62);
+}
+
+#mouse-pad.pointer-under .pad-roller {
+  border-color: rgb(var(--c-lilac) / 0.68);
+  background: transparent;
+  box-shadow: 0 0 0 1px rgb(var(--c-shade) / 0.4);
+}
+
+#mouse-pad.pointer-under .pad-roller .pad-roller-grooves {
+  opacity: 0.75;
+}

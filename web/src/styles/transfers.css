@@ -1,0 +1,443 @@
+/*
+ * Part 4 of 7: file transfers. The stage outline while files hover over it, the notice stack
+ * (toast and transfer list), the drop shelf and the hint that follows the pointer.
+ */
+
+#remote-stage.drag-over::after {
+  content: '';
+  position: absolute;
+  z-index: 4;
+  inset: 0;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 2px rgb(var(--c-violet) / 0.68), inset 0 0 26px rgb(var(--c-violet) / 0.2);
+}
+
+/* Notices ----------------------------------------------------------------------------------- */
+#notice-stack {
+  position: absolute;
+  z-index: 4;
+  right: max(14px, env(safe-area-inset-right));
+  bottom: max(14px, env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: calc(100% - 28px);
+  pointer-events: none;
+}
+
+#toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(420px, 100%);
+  padding: 7px 10px 7px 13px;
+  border: 1px solid rgb(var(--c-lilac) / 0.14);
+  border-radius: var(--pill);
+  color: var(--text);
+  background: rgb(var(--c-panel) / 0.78);
+  -webkit-backdrop-filter: var(--frost-12);
+  backdrop-filter: var(--frost-12);
+  box-shadow: 0 6px 22px rgb(var(--c-shade) / 0.36);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate3d(0, 6px, 0) scale(0.97);
+  transition:
+    opacity 0.22s var(--glide),
+    transform 0.22s var(--glide);
+}
+
+#toast.visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translate3d(0, 0, 0) scale(1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #toast {
+    transform: none;
+    transition: opacity 0.12s linear;
+  }
+}
+
+#toast-text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* Small borderless buttons inside notices. */
+#toast-action,
+#toast-close,
+#upload-queue-toggle,
+.xfer-cancel {
+  min-height: 0;
+  border: 0;
+  cursor: pointer;
+}
+
+#toast-action {
+  flex: none;
+  padding: 4px 11px;
+  border-radius: var(--pill);
+  color: #e4dfff;
+  background: rgb(var(--c-violet) / 0.34);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+#toast-action:hover {
+  color: #fff;
+  background: rgb(var(--c-violet) / 0.5);
+}
+
+#toast-close {
+  flex: none;
+  padding: 2px 4px;
+  color: rgb(var(--c-paper) / 0.6);
+  background: transparent;
+  font-size: 15px;
+  line-height: 1;
+}
+
+/* Transfer list ----------------------------------------------------------------------------- */
+#upload-queue {
+  width: min(340px, calc(100vw - 28px));
+  overflow: hidden;
+  border: 1px solid rgb(var(--c-lilac) / 0.14);
+  border-radius: 14px;
+  color: var(--text);
+  background: var(--frosted);
+  -webkit-backdrop-filter: var(--frost-14);
+  backdrop-filter: var(--frost-14);
+  box-shadow: 0 10px 28px rgb(var(--c-shade) / 0.45);
+  pointer-events: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.xfer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px 8px 12px;
+  border-bottom: 1px solid rgb(var(--c-lilac) / 0.08);
+  color: rgb(var(--c-paper) / 0.9);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+#upload-queue-toggle {
+  padding: 2px 6px;
+  color: rgb(var(--c-paper) / 0.68);
+  background: transparent;
+  font-size: 12px;
+  line-height: 1;
+  transition: transform 0.16s ease, color 0.16s ease;
+}
+
+#toast-close:hover,
+#upload-queue-toggle:hover {
+  color: #fff;
+}
+
+#upload-queue.collapsed .xfer-head {
+  border-bottom-color: transparent;
+}
+
+#upload-queue.collapsed .xfer-list {
+  display: none;
+}
+
+#upload-queue.collapsed #upload-queue-toggle {
+  transform: rotate(180deg);
+}
+
+.xfer-list {
+  display: flex;
+  flex-direction: column;
+  max-height: min(260px, 40vh);
+  overflow-y: auto;
+}
+
+.xfer-job {
+  --job-tone: var(--violet);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 10px 9px 12px;
+  border-bottom: 1px solid rgb(var(--c-lilac) / 0.06);
+}
+
+.xfer-job:last-child {
+  border-bottom: 0;
+}
+
+.xfer-job.is-done {
+  --job-tone: var(--mint);
+}
+
+.xfer-job:is(.is-error, .is-cancelled) {
+  --job-tone: var(--rose);
+}
+
+.xfer-job-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.xfer-dest {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: var(--pill);
+  color: rgb(var(--c-paper) / 0.88);
+  background: rgb(var(--c-lilac) / 0.1);
+  font-size: 10.5px;
+  font-weight: 650;
+}
+
+.xfer-dest.dest-clipboard {
+  color: #d6cfff;
+  background: rgb(var(--c-violet) / 0.24);
+}
+
+.xfer-dest:is(.dest-desktop, .dest-folder) {
+  color: var(--mint-pale);
+  background: rgb(var(--c-mint) / 0.22);
+}
+
+.xfer-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.xfer-cancel {
+  flex: none;
+  padding: 2px 5px;
+  border-radius: 6px;
+  color: rgb(var(--c-paper) / 0.56);
+  background: transparent;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.xfer-cancel:hover {
+  color: #fff;
+  background: rgb(var(--c-lilac) / 0.1);
+}
+
+.xfer-track {
+  height: 4px;
+  overflow: hidden;
+  border-radius: var(--pill);
+  background: rgb(var(--c-lilac) / 0.12);
+}
+
+.xfer-bar {
+  width: 0%;
+  height: 100%;
+  border-radius: var(--pill);
+  background: var(--job-tone);
+  transition: width 0.12s linear;
+}
+
+.xfer-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: rgb(var(--c-paper) / 0.66);
+  font-size: 11px;
+}
+
+.xfer-job.is-done .xfer-meta {
+  color: var(--mint-pale);
+}
+
+.xfer-job.is-error .xfer-meta {
+  color: var(--rose-text);
+}
+
+.xfer-meta-end {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* Drop shelf -------------------------------------------------------------------------------- */
+#drop-targets {
+  position: absolute;
+  z-index: 5;
+  bottom: max(20px, env(safe-area-inset-bottom));
+  left: 50%;
+  max-width: calc(100% - 24px);
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+
+.drop-shelf {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px;
+  border: 1px solid rgb(var(--c-lilac) / 0.16);
+  border-radius: var(--pill);
+  background: rgb(var(--c-panel) / 0.86);
+  -webkit-backdrop-filter: var(--frost-14);
+  backdrop-filter: var(--frost-14);
+  box-shadow: 0 12px 32px rgb(var(--c-shade) / 0.48);
+  pointer-events: auto;
+}
+
+.drop-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 15px;
+  border: 1.5px solid transparent;
+  border-radius: var(--pill);
+  white-space: nowrap;
+  color: var(--text);
+  background: rgb(var(--c-lilac) / 0.06);
+  transition: transform 0.12s ease, border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.drop-target strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.drop-default-chip {
+  padding: 1px 6px;
+  border-radius: var(--pill);
+  color: rgb(var(--c-paper) / 0.78);
+  background: rgb(var(--c-lilac) / 0.12);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.drop-target.active {
+  border-color: var(--violet);
+  color: #fff;
+  background: rgb(var(--c-violet) / 0.36);
+  transform: translateY(-1px);
+}
+
+/* Drop hint --------------------------------------------------------------------------------- */
+#drop-hint {
+  position: fixed;
+  z-index: 6;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  will-change: transform;
+}
+
+/* The pill's border picks up the colour of the destination under the pointer. */
+.hint-pill {
+  --hint-rgb: var(--c-mint);
+  --hint-edge: 0.44;
+  --hint-inner: rgb(var(--c-lilac) / 0.08);
+  --hint-drop: 0.44;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px 6px 9px;
+  border: 1px solid rgb(var(--hint-rgb) / var(--hint-edge));
+  border-radius: var(--pill);
+  color: var(--text);
+  background: rgb(var(--c-panel) / 0.86);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+  backdrop-filter: blur(16px) saturate(160%);
+  box-shadow: 0 10px 28px rgb(var(--c-shade) / var(--hint-drop)), 0 0 0 0.5px var(--hint-inner) inset;
+  opacity: 0;
+  transform: scale(0.92);
+  transform-origin: top left;
+  transition:
+    opacity 0.14s var(--glide),
+    transform 0.18s var(--glide),
+    border-color 0.14s ease,
+    box-shadow 0.14s ease;
+}
+
+#drop-hint.visible .hint-pill {
+  opacity: 1;
+  transform: scale(1);
+}
+
+#drop-hint:is([data-kind='folder'], [data-kind='desktop'], [data-kind='app']) .hint-pill {
+  --hint-edge: 0.52;
+  --hint-inner: rgb(var(--hint-rgb) / 0.24);
+  --hint-drop: 0.46;
+}
+
+#drop-hint[data-kind='desktop'] .hint-pill {
+  --hint-rgb: var(--c-violet);
+}
+
+#drop-hint[data-kind='app'] .hint-pill {
+  --hint-rgb: var(--c-pink);
+  --hint-edge: 0.54;
+}
+
+.hint-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 14px;
+  height: 14px;
+}
+
+.hint-mark {
+  display: none;
+}
+
+#drop-hint:is([data-kind='folder'], [data-kind='downloads']) .hint-mark-folder {
+  display: block;
+  color: var(--mint);
+}
+
+#drop-hint[data-kind='desktop'] .hint-mark-desktop {
+  display: block;
+  color: var(--violet);
+}
+
+#drop-hint[data-kind='app'] .hint-mark-app {
+  display: block;
+  color: var(--pink);
+}
+
+.hint-text {
+  max-width: 240px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12.5px;
+  font-weight: 560;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+
+@media (max-width: 520px) {
+  .drop-shelf {
+    gap: 4px;
+    padding: 5px;
+  }
+
+  .drop-target {
+    padding: 7px 11px;
+  }
+
+  .drop-default-chip {
+    display: none;
+  }
+}

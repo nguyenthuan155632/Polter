@@ -1,8 +1,23 @@
 // Refresh rates of the viewer and the host, and the frame rates offered from them.
 
+const OFFERED_FRAME_RATES = [30, 60, 90, 120];
+const DEFAULT_HZ = 60;
+/** Animation frame intervals sampled to find the viewer's refresh rate. */
+const SAMPLED_INTERVALS = 14;
+/** Hidden tabs get no animation frames; stop waiting for them after this long. */
+const SAMPLING_TIMEOUT_MS = 400;
+
 /** Snaps a measured or reported refresh rate to 60, 90 or 120 Hz. */
 export function snapRefreshRate(hz) {
-  return hz >= 110 ? 120 : hz >= 82 ? 90 : 60;
+  if (hz >= 110) return 120;
+  if (hz >= 82) return 90;
+  return DEFAULT_HZ;
+}
+
+function rateFromIntervals(intervals) {
+  const ascending = intervals.sort((a, b) => a - b);
+  const median = ascending[Math.floor(ascending.length / 2)];
+  return snapRefreshRate(median > 0 ? 1000 / median : DEFAULT_HZ);
 }
 
 /**
@@ -11,45 +26,37 @@ export function snapRefreshRate(hz) {
  */
 export function measureViewerRefreshRate() {
   return new Promise((resolve) => {
-    let settled = false;
-    const finish = (hz) => {
-      if (settled) return;
-      settled = true;
-      resolve(hz);
-    };
-    const fallback = setTimeout(() => finish(60), 400);
     const intervals = [];
-    let previous = 0;
-    const step = (now) => {
-      if (settled) return;
-      if (previous) intervals.push(now - previous);
-      previous = now;
-      if (intervals.length < 14) {
-        requestAnimationFrame(step);
-        return;
+    let lastFrameAt = 0;
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      resolve(DEFAULT_HZ);
+    }, SAMPLING_TIMEOUT_MS);
+
+    const sample = (frameAt) => {
+      if (timedOut) return;
+      if (lastFrameAt) intervals.push(frameAt - lastFrameAt);
+      lastFrameAt = frameAt;
+      if (intervals.length === SAMPLED_INTERVALS) {
+        clearTimeout(timeout);
+        resolve(rateFromIntervals(intervals));
+      } else {
+        requestAnimationFrame(sample);
       }
-      clearTimeout(fallback);
-      intervals.sort((a, b) => a - b);
-      const median = intervals[Math.floor(intervals.length / 2)];
-      const hz = median > 0 ? 1000 / median : 60;
-      finish(snapRefreshRate(hz));
     };
-    requestAnimationFrame(step);
+    requestAnimationFrame(sample);
   });
 }
 
 /** Frame rates (30, 60, 90, 120) not above the host display's and the viewer's refresh rates. */
 export function frameRateChoices(hostRefreshRate, viewerHz) {
-  const hostHz = snapRefreshRate(Number(hostRefreshRate) || 60);
-  const cap = Math.min(hostHz, viewerHz);
-  return [30, 60, 90, 120].filter((fps) => fps <= cap);
+  const ceiling = Math.min(snapRefreshRate(Number(hostRefreshRate) || DEFAULT_HZ), viewerHz);
+  return OFFERED_FRAME_RATES.filter((fps) => fps <= ceiling);
 }
 
 /** Stream settings for the preferences: 30 fps at 3 Mbit/s in Data Saver, else the highest choice. */
 export function streamProfile(prefs, choices) {
-  const dataSaver = Boolean(prefs?.dataSaver);
-  return {
-    fps: dataSaver ? 30 : choices[choices.length - 1] || 60,
-    maxBitrateMbps: dataSaver ? 3 : null,
-  };
+  if (prefs?.dataSaver) return { fps: 30, maxBitrateMbps: 3 };
+  return { fps: choices.at(-1) || DEFAULT_HZ, maxBitrateMbps: null };
 }

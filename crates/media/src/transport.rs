@@ -77,7 +77,7 @@ pub struct MediaTransportOfferOptions {
     /// Direct (non-tailnet) connection.
     pub direct: bool,
     /// Path of an RTC event log to write, if tracing.
-    pub trace_event_log_path: Option<String>,
+    pub trace_log_file: Option<String>,
     /// Fixed benchmark bitrate replacing the bandwidth estimate.
     pub fixed_benchmark_bitrate_bps: Option<i64>,
 }
@@ -95,7 +95,7 @@ impl MediaTransportOfferOptions {
             audio: false,
             host_ips,
             direct: false,
-            trace_event_log_path: None,
+            trace_log_file: None,
             fixed_benchmark_bitrate_bps: None,
         }
     }
@@ -245,11 +245,11 @@ pub trait VideoFrameSink: Send + Sync {
 }
 
 /// Creates a backend; the argument asks for system audio capture.
-pub type BackendFactory = Arc<dyn Fn(bool) -> Arc<dyn MediaTransportBackend> + Send + Sync>;
+pub type BackendMaker = Arc<dyn Fn(bool) -> Arc<dyn MediaTransportBackend> + Send + Sync>;
 
 /// Registry of transport backend factories selectable by configuration.
 pub struct MediaTransportRegistry {
-    factories: Mutex<Vec<(MediaTransportBackendKind, BackendFactory)>>,
+    factories: Mutex<Vec<(MediaTransportBackendKind, BackendMaker)>>,
 }
 
 impl MediaTransportRegistry {
@@ -262,7 +262,7 @@ impl MediaTransportRegistry {
     }
 
     /// Registers or replaces the factory of a kind.
-    pub fn register(&self, kind: MediaTransportBackendKind, factory: BackendFactory) {
+    pub fn register(&self, kind: MediaTransportBackendKind, factory: BackendMaker) {
         let mut factories = self.factories.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = factories.iter_mut().find(|(k, _)| *k == kind) {
             entry.1 = factory;

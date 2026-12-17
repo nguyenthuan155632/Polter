@@ -7,6 +7,8 @@ description = "Display enumeration, display modes, the virtual display, permissi
 
 [dependencies]
 polter-brand = { path = "../brand" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
 block2 = { version = "0.6.2", default-features = false, features = ["std"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CFArray", "CFCGTypes", "CFDate", "CFDictionary", "CFNumber", "CFRunLoop", "CFString", "CFUUID"] }
@@ -15,8 +17,21 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSGraphics", "NSScreen", "NSWorkspace"] }
 objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "SCShareableContent", "block2"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+polter-desktop = { path = "../desktop" }
+x11rb = { version = "0.13", default-features = false, features = ["dpms", "screensaver"] }
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = { version = "0.13", default-features = false, features = ["screensaver"] }
+
 [[test]]
 name = "main_thread"
 harness = false
 
 [workspace]
+
+[target.'cfg(target_os = "windows")'.dependencies]
+polter-desktop = { path = "../desktop" }
+polter-win-media = { path = "../win-media" }

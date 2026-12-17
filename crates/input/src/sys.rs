@@ -32,7 +32,7 @@ extern "C" {
     pub fn SecCodeCopyStaticCode(
         code: *const CFType,
         flags: u32,
-        static_code: *mut *mut CFType,
+        disk_code: *mut *mut CFType,
     ) -> OSStatus;
     pub fn SecCodeCopyDesignatedRequirement(
         code: *const CFType,
@@ -104,7 +104,7 @@ const CLOCK_UPTIME_RAW: u32 = 8;
 
 /// `struct sockaddr_un`.
 #[repr(C)]
-pub struct SockaddrUn {
+pub struct UnixAddr {
     /// `sun_len`.
     pub sun_len: u8,
     /// `sun_family`.
@@ -114,20 +114,20 @@ pub struct SockaddrUn {
 }
 
 /// Whether some process has secure keyboard entry on (a password field or the Lock Screen).
-pub fn is_secure_event_input_enabled() -> bool {
+pub fn secure_typing_active() -> bool {
     // SAFETY: takes no arguments and only reads system state.
     unsafe { IsSecureEventInputEnabled() != 0 }
 }
 
 /// Seconds since boot, not counting sleep (`ProcessInfo.systemUptime`).
-pub fn system_uptime() -> f64 {
+pub fn uptime_seconds() -> f64 {
     // SAFETY: CLOCK_UPTIME_RAW is a valid clock id; the call has no other inputs.
     let nanos = unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) };
     nanos as f64 / 1e9
 }
 
 /// Declares local user activity so a dark or sleeping display wakes at once.
-pub fn wake_display() {
+pub fn rouse_display() {
     let name = CFString::from_str(&format!("{APP_NAME} remote desktop session"));
     let mut id: u32 = 0;
     // SAFETY: `name` is a live CFString and `id` a valid out pointer; 0 is kIOPMUserActiveLocal.

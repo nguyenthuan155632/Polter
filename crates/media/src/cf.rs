@@ -58,7 +58,7 @@ impl AttachmentDict<'_> {
     }
 
     /// Boolean value of `key`; `None` when absent or not a CFBoolean.
-    pub(crate) fn bool_value(&self, key: *const c_void) -> Option<bool> {
+    pub(crate) fn as_flag(&self, key: *const c_void) -> Option<bool> {
         let value = self.value(key);
         if value.is_null() {
             return None;

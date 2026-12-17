@@ -22,11 +22,12 @@ use objc2_foundation::{
 use objc2_quartz_core::{kCAMediaTimingFunctionEaseInEaseOut, CAMediaTimingFunction};
 
 use crate::controls::ActionTarget;
+use crate::home_view::HomeViewController;
 use crate::layout::{
-    self, HeightFit, INITIAL_HEIGHT, MAX_MANUAL_HEIGHT, MIN_HEIGHT, TITLEBAR_HEIGHT, WINDOW_WIDTH,
+    self, HeightFit, HEIGHT_FLOOR, HOME_WIDTH, OPENING_HEIGHT, RESIZE_HEIGHT_CAP,
+    TITLE_STRIP_HEIGHT,
 };
-use crate::main_window::HubViewController;
-use crate::model::{HubViewModel, Scheduler};
+use crate::model::{HomeModel, Scheduler};
 
 /// Runs closures later on the main run loop with one-shot `NSTimer`s.
 #[derive(Debug, Clone, Copy)]
@@ -70,22 +71,22 @@ define_class!(
     #[unsafe(super(NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     /// Main window that keeps the traffic lights on the center line of the 44-pt header band.
-    pub struct HubWindow;
+    pub struct HomeWindow;
 
-    impl HubWindow {
+    impl HomeWindow {
         #[unsafe(method(layoutIfNeeded))]
         fn layout_if_needed_override(&self) {
             // SAFETY: no arguments, no return value.
             let _: () = unsafe { msg_send![super(self), layoutIfNeeded] };
-            self.reposition_traffic_lights();
+            self.place_window_buttons();
         }
     }
 
-    unsafe impl NSObjectProtocol for HubWindow {}
+    unsafe impl NSObjectProtocol for HomeWindow {}
 );
 
-impl HubWindow {
-    fn create(mtm: MainThreadMarker) -> Retained<HubWindow> {
+impl HomeWindow {
+    fn create(mtm: MainThreadMarker) -> Retained<HomeWindow> {
         let this = Self::alloc(mtm).set_ivars(());
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
@@ -94,7 +95,7 @@ impl HubWindow {
             | NSWindowStyleMask::FullSizeContentView;
         let rect = NSRect::new(
             NSPoint::new(0.0, 0.0),
-            NSSize::new(WINDOW_WIDTH, INITIAL_HEIGHT),
+            NSSize::new(HOME_WIDTH, OPENING_HEIGHT),
         );
         // SAFETY: NSWindow's designated initializer; the window is not released when closed (set below).
         unsafe {
@@ -103,23 +104,23 @@ impl HubWindow {
     }
 
     /// Runs the window's layout pass.
-    pub fn layout_if_needed(&self) {
+    pub fn settle_layout(&self) {
         // SAFETY: no arguments, no return value.
         let _: () = unsafe { msg_send![self, layoutIfNeeded] };
     }
 
     /// Places close / minimize / zoom at x = 18, 38, 58, centered 24 pt from the top.
-    pub fn reposition_traffic_lights(&self) {
+    pub fn place_window_buttons(&self) {
         if let Some(close) = self.standardWindowButton(NSWindowButton::CloseButton) {
             // SAFETY: reading superviews of live views on the main thread.
             if let Some(titlebar_view) = unsafe { close.superview() } {
                 // SAFETY: as above.
                 if let Some(container) = unsafe { titlebar_view.superview() } {
                     let cf = container.frame();
-                    if cf.size.height < TITLEBAR_HEIGHT {
-                        let delta = TITLEBAR_HEIGHT - cf.size.height;
+                    if cf.size.height < TITLE_STRIP_HEIGHT {
+                        let delta = TITLE_STRIP_HEIGHT - cf.size.height;
                         let mut nf = cf;
-                        nf.size.height = TITLEBAR_HEIGHT;
+                        nf.size.height = TITLE_STRIP_HEIGHT;
                         // SAFETY: as above.
                         let flipped =
                             unsafe { container.superview() }.is_some_and(|s| s.isFlipped());
@@ -154,28 +155,28 @@ impl HubWindow {
 
 struct Timers {
     poll: Option<Retained<NSTimer>>,
-    peer: Option<Retained<NSTimer>>,
+    machine: Option<Retained<NSTimer>>,
 }
 
 /// Owns the hub window: creates it on first show, fits its height and polls the host.
-pub struct MainWindowController {
+pub struct HomeWindowController {
     /// The view model.
-    pub model: Rc<HubViewModel>,
-    me: RcWeak<MainWindowController>,
+    pub model: Rc<HomeModel>,
+    me: RcWeak<HomeWindowController>,
     mtm: MainThreadMarker,
-    window: RefCell<Option<Retained<HubWindow>>>,
-    view_controller: RefCell<Option<Rc<HubViewController>>>,
+    window: RefCell<Option<Retained<HomeWindow>>>,
+    view_controller: RefCell<Option<Rc<HomeViewController>>>,
     timers: RefCell<Timers>,
-    user_resized: Cell<bool>,
-    last_target_height: Cell<f64>,
-    suppress_next_become_key_refresh: Cell<bool>,
+    sized_by_user: Cell<bool>,
+    previous_target: Cell<f64>,
+    skip_next_key_reload: Cell<bool>,
     observers: RefCell<Vec<Retained<ActionTarget>>>,
 }
 
-impl MainWindowController {
+impl HomeWindowController {
     /// Creates the controller (the window is created on first [`show`](Self::show)).
-    pub fn new(mtm: MainThreadMarker, model: Rc<HubViewModel>) -> Rc<MainWindowController> {
-        Rc::new_cyclic(|me| MainWindowController {
+    pub fn new(mtm: MainThreadMarker, model: Rc<HomeModel>) -> Rc<HomeWindowController> {
+        Rc::new_cyclic(|me| HomeWindowController {
             model,
             me: me.clone(),
             mtm,
@@ -183,26 +184,26 @@ impl MainWindowController {
             view_controller: RefCell::new(None),
             timers: RefCell::new(Timers {
                 poll: None,
-                peer: None,
+                machine: None,
             }),
-            user_resized: Cell::new(false),
-            last_target_height: Cell::new(INITIAL_HEIGHT),
-            suppress_next_become_key_refresh: Cell::new(false),
+            sized_by_user: Cell::new(false),
+            previous_target: Cell::new(OPENING_HEIGHT),
+            skip_next_key_reload: Cell::new(false),
             observers: RefCell::new(Vec::new()),
         })
     }
 
     /// The window, once shown.
-    pub fn window(&self) -> Option<Retained<HubWindow>> {
+    pub fn window(&self) -> Option<Retained<HomeWindow>> {
         self.window.borrow().clone()
     }
 
     /// The hub view controller, once shown.
-    pub fn view_controller(&self) -> Option<Rc<HubViewController>> {
+    pub fn view_controller(&self) -> Option<Rc<HomeViewController>> {
         self.view_controller.borrow().clone()
     }
 
-    fn observe(&self, window: &HubWindow, name: &NSString, f: impl Fn() + 'static) {
+    fn observe(&self, window: &HomeWindow, name: &NSString, f: impl Fn() + 'static) {
         let target = ActionTarget::new(self.mtm, move |_| f());
         // SAFETY: the observer is retained in `self.observers` and removed in Drop; the selector
         // is implemented by ActionTarget.
@@ -218,20 +219,20 @@ impl MainWindowController {
     }
 
     /// Shows the window, creating it first if needed, and starts polling.
-    pub fn show(&self, refresh_peers: bool) {
+    pub fn show(&self, rescan_machines: bool) {
         let mtm = self.mtm;
         if self.window.borrow().is_none() {
             let weak = self.me.clone();
-            let vc = HubViewController::new(
+            let vc = HomeViewController::new(
                 mtm,
                 self.model.clone(),
                 Some(Rc::new(move |h| {
                     if let Some(this) = weak.upgrade() {
-                        this.fit_window_height(h);
+                        this.fitted_height(h);
                     }
                 })),
             );
-            let win = HubWindow::create(mtm);
+            let win = HomeWindow::create(mtm);
             // SAFETY: the window is owned by this controller; AppKit must not release it on close.
             unsafe { win.setReleasedWhenClosed(false) };
             win.setContentViewController(Some(&vc.controller));
@@ -251,9 +252,9 @@ impl MainWindowController {
             );
             win.setMovableByWindowBackground(true);
             win.setBackgroundColor(Some(&crate::palette::window()));
-            win.setContentSize(NSSize::new(WINDOW_WIDTH, INITIAL_HEIGHT));
-            win.setContentMinSize(NSSize::new(WINDOW_WIDTH, MIN_HEIGHT));
-            win.setContentMaxSize(NSSize::new(WINDOW_WIDTH, MAX_MANUAL_HEIGHT));
+            win.setContentSize(NSSize::new(HOME_WIDTH, OPENING_HEIGHT));
+            win.setContentMinSize(NSSize::new(HOME_WIDTH, HEIGHT_FLOOR));
+            win.setContentMaxSize(NSSize::new(HOME_WIDTH, RESIZE_HEIGHT_CAP));
             win.center();
 
             // SAFETY: reading immutable AppKit constants.
@@ -269,13 +270,13 @@ impl MainWindowController {
             let w = self.me.clone();
             self.observe(&win, did_resize, move || {
                 if let Some(win) = w.upgrade().and_then(|t| t.window()) {
-                    win.reposition_traffic_lights();
+                    win.place_window_buttons();
                 }
             });
             let w = self.me.clone();
             self.observe(&win, did_end_live, move || {
                 if let Some(win) = w.upgrade().and_then(|t| t.window()) {
-                    win.reposition_traffic_lights();
+                    win.place_window_buttons();
                 }
             });
             let w = self.me.clone();
@@ -287,7 +288,7 @@ impl MainWindowController {
             let w = self.me.clone();
             self.observe(&win, will_start_live, move || {
                 if let Some(this) = w.upgrade() {
-                    this.user_resized.set(true);
+                    this.sized_by_user.set(true);
                 }
             });
             let w = self.me.clone();
@@ -296,67 +297,66 @@ impl MainWindowController {
                     this.window_will_close();
                 }
             });
-            win.reposition_traffic_lights();
+            win.place_window_buttons();
             *self.window.borrow_mut() = Some(win);
             *self.view_controller.borrow_mut() = Some(vc.clone());
-            self.fit_window_height(vc.natural_content_height());
+            self.fitted_height(vc.ideal_height());
         }
-        let ui_test_mode = self.model.ui_test_mode();
-        if !ui_test_mode {
-            self.model.refresh_local();
+        let selftest_mode = self.model.selftest_mode();
+        if !selftest_mode {
+            self.model.reload_host();
         }
         if let Some(vc) = self.view_controller() {
-            let state = self.model.make_state();
+            let state = self.model.current_state();
             vc.render(&state, false);
         }
         let window = self.window();
         let is_key = window.as_ref().is_some_and(|w| w.isKeyWindow());
-        self.suppress_next_become_key_refresh
-            .set(!refresh_peers && !is_key);
+        self.skip_next_key_reload.set(!rescan_machines && !is_key);
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
         if let Some(w) = &window {
             w.makeKeyAndOrderFront(None);
-            w.reposition_traffic_lights();
+            w.place_window_buttons();
         }
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
-        if !ui_test_mode {
-            self.start_polling();
+        if !selftest_mode {
+            self.begin_polling();
         }
-        if refresh_peers && !ui_test_mode {
-            self.model.refresh_peers(false, false);
+        if rescan_machines && !selftest_mode {
+            self.model.rescan_machines(false, false);
         }
     }
 
     fn window_did_become_key(&self) {
-        if self.model.ui_test_mode() {
+        if self.model.selftest_mode() {
             return;
         }
-        self.model.refresh_local();
-        if self.suppress_next_become_key_refresh.get() {
-            self.suppress_next_become_key_refresh.set(false);
+        self.model.reload_host();
+        if self.skip_next_key_reload.get() {
+            self.skip_next_key_reload.set(false);
             return;
         }
-        self.model.refresh_viewing_peers();
-        self.model.refresh_peers(false, false);
+        self.model.recheck_viewing();
+        self.model.rescan_machines(false, false);
     }
 
-    fn fit_window_height(&self, desired_content_height: f64) {
+    fn fitted_height(&self, desired_content_height: f64) {
         let Some(window) = self.window() else { return };
         let screen_height = window.screen().map(|s| s.visibleFrame().size.height);
         let current = window.contentRectForFrameRect(window.frame()).size.height;
-        let fit = layout::fit_window_height(
+        let fit = layout::fitted_height(
             desired_content_height,
             screen_height,
             current,
-            self.last_target_height.get(),
-            self.user_resized.get(),
+            self.previous_target.get(),
+            self.sized_by_user.get(),
         );
         let HeightFit::Resize(clamped) = fit else {
             return;
         };
-        self.last_target_height.set(clamped);
+        self.previous_target.set(clamped);
 
         let old = window.frame();
         let new_rect = window.frameRectForContentRect(NSRect::new(
@@ -389,7 +389,7 @@ impl MainWindowController {
             if let Some(p) = t.poll.take() {
                 p.invalidate();
             }
-            if let Some(p) = t.peer.take() {
+            if let Some(p) = t.machine.take() {
                 p.invalidate();
             }
         }
@@ -415,7 +415,7 @@ impl MainWindowController {
         });
     }
 
-    fn start_polling(&self) {
+    fn begin_polling(&self) {
         let mut t = self.timers.borrow_mut();
         if let Some(p) = t.poll.take() {
             p.invalidate();
@@ -423,28 +423,28 @@ impl MainWindowController {
         let weak = Rc::downgrade(&self.model);
         t.poll = Some(schedule_timer(2.0, true, move || {
             if let Some(m) = weak.upgrade() {
-                m.refresh_local();
+                m.reload_host();
             }
         }));
-        if let Some(p) = t.peer.take() {
+        if let Some(p) = t.machine.take() {
             p.invalidate();
         }
         let weak = Rc::downgrade(&self.model);
-        t.peer = Some(schedule_timer(8.0, true, move || {
+        t.machine = Some(schedule_timer(8.0, true, move || {
             if let Some(m) = weak.upgrade() {
-                m.refresh_peers(false, true);
+                m.rescan_machines(false, true);
             }
         }));
     }
 }
 
-impl Drop for MainWindowController {
+impl Drop for HomeWindowController {
     fn drop(&mut self) {
         let t = self.timers.get_mut();
         if let Some(p) = t.poll.take() {
             p.invalidate();
         }
-        if let Some(p) = t.peer.take() {
+        if let Some(p) = t.machine.take() {
             p.invalidate();
         }
         let center = NSNotificationCenter::defaultCenter();

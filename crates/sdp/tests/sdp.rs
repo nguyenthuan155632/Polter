@@ -267,60 +267,60 @@ const LOCAL_FP: &str =
 fn base_params(offer: &SdpOffer) -> SdpAnswerParams<'_> {
     SdpAnswerParams {
         offer,
-        local_ufrag: "locufrag",
-        local_pwd: "localpassword123456789012",
-        local_fingerprint: LOCAL_FP,
-        local_is_dtls_server: true,
-        video_ssrc: 0x1234_5678,
-        rtx_ssrc: 0,
-        audio_ssrc: 0,
-        accept_audio: false,
-        accept_application: false,
-        sdp_version: 0,
-        local_port: 40123,
-        host_ips: HOST_IPS,
+        near_user: "locufrag",
+        near_secret: "localpassword123456789012",
+        near_cert_digest: LOCAL_FP,
+        near_is_dtls_server: true,
+        video_source_id: 0x1234_5678,
+        repair_source_id: 0,
+        audio_source_id: 0,
+        with_audio: false,
+        accept_data_channel: false,
+        answer_version: 0,
+        near_port: 40123,
+        host_addresses: HOST_IPS,
     }
 }
 
 fn parse(s: &str) -> SdpOffer {
-    match sdp_parse_offer(s.as_bytes()) {
+    match parse_offer(s.as_bytes()) {
         Ok(o) => o,
         Err(e) => panic!("parse failed: {e:?}"),
     }
 }
 
 fn parse_ex(s: &str, pref: &str) -> SdpOffer {
-    match sdp_parse_offer_ex(s.as_bytes(), Some(pref)) {
+    match parse_offer_preferring(s.as_bytes(), Some(pref)) {
         Ok(o) => o,
         Err(e) => panic!("parse failed: {e:?}"),
     }
 }
 
 fn answer(ap: &SdpAnswerParams<'_>) -> String {
-    match sdp_generate_answer(ap, 4096) {
+    match write_answer(ap, 4096) {
         Ok(a) => String::from_utf8(a).unwrap_or_default(),
         Err(e) => panic!("answer failed: {e:?}"),
     }
 }
 
 fn fails(s: &str) -> bool {
-    sdp_parse_offer(s.as_bytes()).is_err()
+    parse_offer(s.as_bytes()).is_err()
 }
 
 #[test]
 fn sample_offer_parse_and_answer() {
     let offer = parse(SAMPLE_OFFER);
-    assert!(offer.has_video);
-    assert_eq!(offer.remote_ufrag, b"remufrag");
-    assert_eq!(offer.remote_pwd, b"remotepassword1234567890");
-    assert_eq!(offer.remote_setup, SetupRole::Actpass);
-    assert_eq!(offer.video_mid, b"0");
-    assert!(offer.rtcp_mux);
-    assert_eq!(offer.playout_delay_ext_id, 5);
+    assert!(offer.offers_video);
+    assert_eq!(offer.far_user, b"remufrag");
+    assert_eq!(offer.far_secret, b"remotepassword1234567890");
+    assert_eq!(offer.far_setup, SetupRole::Actpass);
+    assert_eq!(offer.video_media_id, b"0");
+    assert!(offer.muxed_rtcp);
+    assert_eq!(offer.playout_ext, 5);
     // H.264 High 640032 (PT 104) is preferred over Constrained Baseline 42e01f (PT 102).
-    assert_eq!(offer.h264_pt, 104);
-    assert_eq!(offer.h264_profile_level_id, b"640032");
-    assert_eq!(offer.h264_packetization_mode, 1);
+    assert_eq!(offer.h264_payload_type, 104);
+    assert_eq!(offer.h264_profile_level, b"640032");
+    assert_eq!(offer.h264_packet_mode, 1);
     assert_eq!(offer.msections.len(), 2);
     assert_eq!(offer.candidates.len(), 1);
     assert_eq!(offer.candidates[0].ip, b"127.0.0.1");
@@ -342,7 +342,7 @@ fn sample_offer_parse_and_answer() {
 
 #[test]
 fn adversarial_empty_input() {
-    assert_eq!(sdp_parse_offer(b""), Err(SdpError::InvalidOffer));
+    assert_eq!(parse_offer(b""), Err(SdpError::InvalidOffer));
     assert_eq!(SdpError::InvalidOffer.code(), -2);
 }
 
@@ -394,7 +394,7 @@ fn adversarial_malformed_mline_and_extmap_range() {
          a=fmtp:102 packetization-mode=1;profile-level-id=42e01f\r\n",
     );
     assert_eq!(offer.msections.len(), 1);
-    assert_eq!(offer.playout_delay_ext_id, 0);
+    assert_eq!(offer.playout_ext, 0);
 }
 
 #[test]
@@ -407,7 +407,7 @@ fn adversarial_direction_qualified_extmap() {
          a=rtpmap:102 H264/90000\r\n\
          a=fmtp:102 packetization-mode=1;profile-level-id=42e01f\r\n",
     );
-    assert_eq!(offer.playout_delay_ext_id, 7);
+    assert_eq!(offer.playout_ext, 7);
 }
 
 #[test]
@@ -421,9 +421,9 @@ fn adversarial_fmtp_before_rtpmap() {
          a=rtpmap:104 H264/90000\r\n\
          a=rtpmap:102 H264/90000\r\n",
     );
-    assert_eq!(offer.h264_pt, 104);
-    assert_eq!(offer.h264_packetization_mode, 1);
-    assert_eq!(offer.h264_profile_level_id, b"640032");
+    assert_eq!(offer.h264_payload_type, 104);
+    assert_eq!(offer.h264_packet_mode, 1);
+    assert_eq!(offer.h264_profile_level, b"640032");
 }
 
 #[test]
@@ -454,16 +454,13 @@ fn adversarial_truncated_answer_buffer() {
          a=fmtp:102 packetization-mode=1\r\n",
     );
     let ap = base_params(&offer);
-    assert_eq!(
-        sdp_generate_answer(&ap, 100),
-        Err(SdpError::InvalidArgument)
-    );
-    assert_eq!(sdp_generate_answer(&ap, 300), Err(SdpError::BufferTooSmall));
+    assert_eq!(write_answer(&ap, 100), Err(SdpError::InvalidArgument));
+    assert_eq!(write_answer(&ap, 300), Err(SdpError::BufferTooSmall));
     assert_eq!(SdpError::BufferTooSmall.code(), -1);
     // The answer must fit with one byte to spare.
-    let full = sdp_generate_answer(&ap, 4096).unwrap_or_default();
-    assert!(sdp_generate_answer(&ap, full.len()).is_err());
-    assert_eq!(sdp_generate_answer(&ap, full.len() + 1).as_ref(), Ok(&full));
+    let full = write_answer(&ap, 4096).unwrap_or_default();
+    assert!(write_answer(&ap, full.len()).is_err());
+    assert_eq!(write_answer(&ap, full.len() + 1).as_ref(), Ok(&full));
 }
 
 fn long_cred_offer(ufrag: &str, pwd: &str) -> String {
@@ -485,8 +482,8 @@ fn adversarial_256_char_ice_credentials() {
     let u257 = "U".repeat(257);
     let p257 = "P".repeat(257);
     let offer = parse(&long_cred_offer(&u256, &p256));
-    assert_eq!(offer.remote_ufrag, u256.as_bytes());
-    assert_eq!(offer.remote_pwd, p256.as_bytes());
+    assert_eq!(offer.far_user, u256.as_bytes());
+    assert_eq!(offer.far_secret, p256.as_bytes());
     assert!(fails(&long_cred_offer(&u257, &p256)));
     assert!(fails(&long_cred_offer(&u256, &p257)));
 }
@@ -494,16 +491,16 @@ fn adversarial_256_char_ice_credentials() {
 #[test]
 fn hevc_rtx_twcc_feedback() {
     let offer = parse_ex(HEVC_OFFER, "H265");
-    assert_eq!(offer.video_codec, VideoCodec::H265);
-    assert_eq!(offer.video_pt, 108);
-    assert_eq!(offer.rtx_pt, 109);
-    assert_eq!(offer.twcc_ext_id, 3);
-    assert_eq!(offer.playout_delay_ext_id, 5);
-    assert!(offer.fb_nack && offer.fb_nack_pli && offer.fb_transport_cc);
+    assert_eq!(offer.chosen_codec, CodecChoice::H265);
+    assert_eq!(offer.video_payload_type, 108);
+    assert_eq!(offer.repair_payload_type, 109);
+    assert_eq!(offer.transport_cc_ext, 3);
+    assert_eq!(offer.playout_ext, 5);
+    assert!(offer.feedback_nack && offer.feedback_nack_pli && offer.feedback_transport_cc);
 
     let mut ap = base_params(&offer);
-    ap.video_ssrc = 0x1111_2222;
-    ap.rtx_ssrc = 0x3333_4444;
+    ap.video_source_id = 0x1111_2222;
+    ap.repair_source_id = 0x3333_4444;
     let a = answer(&ap);
     assert!(a.contains("m=video 40123 UDP/TLS/RTP/SAVPF 108 109\r\n"));
     assert!(a.contains("a=rtpmap:108 H265/90000\r\n"));
@@ -518,7 +515,7 @@ fn hevc_rtx_twcc_feedback() {
     assert_eq!(a.as_bytes(), include_bytes!("golden/hevc_rtx.sdp"));
 
     // Without RTX, generic NACK is not advertised.
-    ap.rtx_ssrc = 0;
+    ap.repair_source_id = 0;
     let a = answer(&ap);
     assert!(!a.contains("a=rtcp-fb:108 nack\r\n"));
     assert!(a.contains("a=rtcp-fb:108 nack pli\r\n"));
@@ -528,28 +525,28 @@ fn hevc_rtx_twcc_feedback() {
 #[test]
 fn h265_preference_falls_back_to_h264() {
     let offer = parse_ex(SAMPLE_OFFER, "H265");
-    assert_eq!(offer.video_codec, VideoCodec::H264);
-    assert_eq!(offer.video_pt, 104);
+    assert_eq!(offer.chosen_codec, CodecChoice::H264);
+    assert_eq!(offer.video_payload_type, 104);
 }
 
 #[test]
 fn multiple_hevc_prefers_highest_level() {
     let offer = parse_ex(MULTI_HEVC_OFFER, "H265");
-    assert_eq!(offer.video_codec, VideoCodec::H265);
-    assert_eq!(offer.video_pt, 110);
+    assert_eq!(offer.chosen_codec, CodecChoice::H265);
+    assert_eq!(offer.video_payload_type, 110);
 }
 
 #[test]
 fn wildcard_rtcp_fb_and_donl_sanitization() {
     let offer = parse_ex(WILDCARD_DONL_OFFER, "H265");
-    assert_eq!(offer.video_codec, VideoCodec::H265);
-    assert_eq!(offer.video_pt, 108);
-    assert_eq!(offer.rtx_pt, 109);
-    assert!(offer.fb_nack && offer.fb_nack_pli && offer.fb_transport_cc);
+    assert_eq!(offer.chosen_codec, CodecChoice::H265);
+    assert_eq!(offer.video_payload_type, 108);
+    assert_eq!(offer.repair_payload_type, 109);
+    assert!(offer.feedback_nack && offer.feedback_nack_pli && offer.feedback_transport_cc);
 
     let mut ap = base_params(&offer);
-    ap.video_ssrc = 0x1111_2222;
-    ap.rtx_ssrc = 0x3333_4444;
+    ap.video_source_id = 0x1111_2222;
+    ap.repair_source_id = 0x3333_4444;
     let a = answer(&ap);
     assert!(a.contains("a=rtcp-fb:108 nack\r\n"));
     assert!(a.contains("a=rtcp-fb:108 nack pli\r\n"));
@@ -564,22 +561,27 @@ fn wildcard_rtcp_fb_and_donl_sanitization() {
 /// Answer parameters of the BUNDLE scenarios.
 fn bundle_params(offer: &SdpOffer) -> SdpAnswerParams<'_> {
     let mut ap = base_params(offer);
-    ap.video_ssrc = 0x1111_2222;
-    ap.rtx_ssrc = 0;
-    ap.audio_ssrc = 0x5555_6666;
-    ap.accept_application = true;
-    ap.accept_audio = true;
-    ap.sdp_version = 3;
+    ap.video_source_id = 0x1111_2222;
+    ap.repair_source_id = 0;
+    ap.audio_source_id = 0x5555_6666;
+    ap.accept_data_channel = true;
+    ap.with_audio = true;
+    ap.answer_version = 3;
     ap
 }
 
 #[test]
 fn multi_msection_bundle() {
     let offer = parse(BUNDLE_OFFER);
-    assert!(offer.has_video && offer.video_mid == b"0");
-    assert!(offer.has_application && offer.app_mid == b"1" && offer.sctp_port == 5000);
+    assert!(offer.offers_video && offer.video_media_id == b"0");
     assert!(
-        offer.has_audio && offer.audio_mid == b"2" && offer.audio_pt == 111 && offer.audio_stereo
+        offer.offers_data_channel && offer.app_media_id == b"1" && offer.association_port == 5000
+    );
+    assert!(
+        offer.offers_audio
+            && offer.audio_media_id == b"2"
+            && offer.audio_payload_type == 111
+            && offer.stereo_audio
     );
 
     let a = answer(&bundle_params(&offer));
@@ -598,12 +600,12 @@ fn multi_msection_bundle() {
 #[test]
 fn inactive_audio_answered_inactive() {
     let offer = parse(INACTIVE_AUDIO_OFFER);
-    assert!(!offer.has_audio);
-    assert_eq!(offer.audio_mline_idx, Some(1));
+    assert!(!offer.offers_audio);
+    assert_eq!(offer.audio_section_index, Some(1));
     let mut ap = bundle_params(&offer);
-    ap.accept_audio = false;
-    ap.accept_application = false;
-    ap.local_port = 9;
+    ap.with_audio = false;
+    ap.accept_data_channel = false;
+    ap.near_port = 9;
     let a = answer(&ap);
     assert!(a.contains("a=group:BUNDLE 0 1\r\n"));
     assert!(a.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"));
@@ -618,12 +620,20 @@ fn inactive_audio_answered_inactive() {
 #[test]
 fn bundle_only_sections_are_active() {
     let offer = parse(BUNDLE_ONLY_OFFER);
-    assert!(offer.has_audio && offer.audio_mline_idx == Some(1) && offer.audio_pt == 111);
-    assert!(offer.has_application && offer.app_mline_idx == Some(2) && offer.sctp_port == 5000);
+    assert!(
+        offer.offers_audio
+            && offer.audio_section_index == Some(1)
+            && offer.audio_payload_type == 111
+    );
+    assert!(
+        offer.offers_data_channel
+            && offer.app_section_index == Some(2)
+            && offer.association_port == 5000
+    );
     // Omitted a=max-message-size defaults to 65536 (RFC 8841 section 6.1).
-    assert_eq!(offer.max_message_size, 65536);
+    assert_eq!(offer.message_size_limit, 65536);
     let mut ap = bundle_params(&offer);
-    ap.local_port = 9;
+    ap.near_port = 9;
     let a = answer(&ap);
     assert!(a.contains("a=group:BUNDLE 0 1 2\r\n"));
     assert!(a.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"));
@@ -635,11 +645,11 @@ fn bundle_only_sections_are_active() {
 #[test]
 fn stopped_audio_then_replacement_keeps_unique_mids() {
     let offer = parse(REPLACED_AUDIO_OFFER);
-    assert!(offer.has_audio);
-    assert_eq!(offer.audio_mline_idx, Some(2));
-    assert_eq!(offer.audio_mid, b"2");
+    assert!(offer.offers_audio);
+    assert_eq!(offer.audio_section_index, Some(2));
+    assert_eq!(offer.audio_media_id, b"2");
     let mut ap = bundle_params(&offer);
-    ap.accept_application = false;
+    ap.accept_data_channel = false;
     let a = answer(&ap);
     assert!(a.contains("a=group:BUNDLE 0 2\r\n"));
     let rej = a.find("m=audio 0 UDP/TLS/RTP/SAVPF 111\r\n");
@@ -660,18 +670,22 @@ fn stopped_audio_then_replacement_keeps_unique_mids() {
 #[test]
 fn peer_max_message_size() {
     let offer = parse(&format!("{MMS_OFFER_HEAD}a=max-message-size:4096\r\n"));
-    assert!(offer.has_application && offer.max_message_size == 4096);
+    assert!(offer.offers_data_channel && offer.message_size_limit == 4096);
     let offer = parse(&format!("{MMS_OFFER_HEAD}a=max-message-size:0\r\n"));
-    assert!(offer.has_application && offer.max_message_size == SCTP_MAX_MSG_SIZE);
+    assert!(offer.offers_data_channel && offer.message_size_limit == SCTP_MAX_MSG_SIZE);
 }
 
 #[test]
 fn bundle_tag_order_preserved() {
     let offer = parse(BUNDLE_ORDER_OFFER);
-    assert!(offer.has_video && offer.video_mid == b"v" && offer.video_mline_idx == Some(1));
-    assert!(offer.has_audio && offer.audio_mid == b"a" && offer.audio_mline_idx == Some(0));
+    assert!(
+        offer.offers_video && offer.video_media_id == b"v" && offer.video_section_index == Some(1)
+    );
+    assert!(
+        offer.offers_audio && offer.audio_media_id == b"a" && offer.audio_section_index == Some(0)
+    );
     let mut ap = bundle_params(&offer);
-    ap.accept_application = false;
+    ap.accept_data_channel = false;
     let a = answer(&ap);
     assert!(a.contains("a=group:BUNDLE v a\r\n"));
     assert!(a.contains("m=audio 40123 UDP/TLS/RTP/SAVPF 111\r\n"));
@@ -688,22 +702,22 @@ a=fmtp:102 packetization-mode=1\r\n";
 #[test]
 fn defaults_and_fingerprint_case() {
     let offer = parse(MIN_VIDEO);
-    assert_eq!(offer.remote_fingerprint, b"AA:BB");
-    assert_eq!(offer.video_mid, b"0");
-    assert_eq!(offer.h264_profile_level_id, b"42e01f");
-    assert_eq!(offer.video_pt, 102);
-    assert_eq!(offer.h264_pt, 102);
-    assert_eq!(offer.rtx_pt, 0);
+    assert_eq!(offer.far_cert_digest, b"AA:BB");
+    assert_eq!(offer.video_media_id, b"0");
+    assert_eq!(offer.h264_profile_level, b"42e01f");
+    assert_eq!(offer.video_payload_type, 102);
+    assert_eq!(offer.h264_payload_type, 102);
+    assert_eq!(offer.repair_payload_type, 0);
 }
 
 #[test]
 fn input_ends_at_nul() {
     let mut s = MIN_VIDEO.as_bytes().to_vec();
     s.extend_from_slice(b"\0a=setup:passive\r\n");
-    let offer = sdp_parse_offer(&s).unwrap_or_default();
-    assert_eq!(offer.remote_setup, SetupRole::Actpass);
+    let offer = parse_offer(&s).unwrap_or_default();
+    assert_eq!(offer.far_setup, SetupRole::Actpass);
     let s = format!("{MIN_VIDEO}a=setup:PASSIVE\r\n");
-    assert_eq!(parse(&s).remote_setup, SetupRole::Passive);
+    assert_eq!(parse(&s).far_setup, SetupRole::Passive);
 }
 
 #[test]
@@ -737,13 +751,13 @@ fn long_lines_cut_to_1023_bytes() {
          a=fingerprint:sha-256 {fp}\r\na=rtpmap:102 H264/90000\r\n\
          a=fmtp:102 packetization-mode=1\r\n"
     ));
-    assert_eq!(offer.remote_fingerprint.len(), FINGERPRINT_CAP - 1);
+    assert_eq!(offer.far_cert_digest.len(), FINGERPRINT_CAP - 1);
     // An attribute pushed past byte 1023 of its line is not seen.
     let pad = " ".repeat(1100);
     let s = format!("{MIN_VIDEO}a=setup:active\r\na=rtcp-mux{pad}x\r\n");
     let offer = parse(&s);
-    assert_eq!(offer.remote_setup, SetupRole::Active);
-    assert!(!offer.rtcp_mux);
+    assert_eq!(offer.far_setup, SetupRole::Active);
+    assert!(!offer.muxed_rtcp);
 }
 
 #[test]
@@ -751,12 +765,12 @@ fn answer_quirks_port_zero_ipv6_and_rejected_sections() {
     let s =
         format!("{MIN_VIDEO}m=text 9 RTP/AVP 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 0\r\na=sendonly\r\n");
     let offer = parse(&s);
-    assert_eq!(offer.audio_pt, 0);
+    assert_eq!(offer.audio_payload_type, 0);
     let ips = ["fd7a:115c:a1e0::1", "", "100.64.0.2"];
     let mut ap = base_params(&offer);
-    ap.local_port = 0;
-    ap.local_is_dtls_server = false;
-    ap.host_ips = &ips;
+    ap.near_port = 0;
+    ap.near_is_dtls_server = false;
+    ap.host_addresses = &ips;
     let a = answer(&ap);
     assert!(a.contains("m=video 9 UDP/TLS/RTP/SAVPF 102\r\nc=IN IP6 fd7a:115c:a1e0::1\r\n"));
     assert!(a.contains("a=setup:active\r\n"));
@@ -773,11 +787,8 @@ fn answer_quirks_port_zero_ipv6_and_rejected_sections() {
 fn answer_argument_checks() {
     let offer = parse(MIN_VIDEO);
     let mut ap = base_params(&offer);
-    ap.host_ips = &[];
-    assert_eq!(
-        sdp_generate_answer(&ap, 4096),
-        Err(SdpError::InvalidArgument)
-    );
+    ap.host_addresses = &[];
+    assert_eq!(write_answer(&ap, 4096), Err(SdpError::InvalidArgument));
     assert_eq!(SdpError::InvalidArgument.code(), -1);
 }
 
@@ -786,13 +797,13 @@ fn bundle_list_overflow_fails() {
     // Parsed mids are at most 31 bytes, so only a hand-edited offer can overflow the
     // 255-byte BUNDLE tag list (here "v..v d..d 2").
     let mut offer = parse(BUNDLE_OFFER);
-    assert!(sdp_generate_answer(&bundle_params(&offer), 4096).is_ok());
-    offer.video_mid = vec![b'v'; 126];
-    offer.app_mid = vec![b'd'; 126];
-    assert!(sdp_generate_answer(&bundle_params(&offer), 8192).is_ok());
-    offer.app_mid.push(b'd');
+    assert!(write_answer(&bundle_params(&offer), 4096).is_ok());
+    offer.video_media_id = vec![b'v'; 126];
+    offer.app_media_id = vec![b'd'; 126];
+    assert!(write_answer(&bundle_params(&offer), 8192).is_ok());
+    offer.app_media_id.push(b'd');
     assert_eq!(
-        sdp_generate_answer(&bundle_params(&offer), 8192),
+        write_answer(&bundle_params(&offer), 8192),
         Err(SdpError::BufferTooSmall)
     );
 }

@@ -22,79 +22,94 @@ pub use crc32c::crc32c;
 /// Largest user message accepted for sending or reassembled on receive (256 KiB).
 pub const SCTP_MAX_MSG_SIZE: usize = 262_144;
 
-/// Chunk type DATA.
-pub const SCTP_CHUNK_DATA: u8 = 0;
-/// Chunk type INIT.
-pub const SCTP_CHUNK_INIT: u8 = 1;
-/// Chunk type INIT ACK.
-pub const SCTP_CHUNK_INIT_ACK: u8 = 2;
-/// Chunk type SACK.
-pub const SCTP_CHUNK_SACK: u8 = 3;
-/// Chunk type HEARTBEAT.
-pub const SCTP_CHUNK_HEARTBEAT: u8 = 4;
-/// Chunk type HEARTBEAT ACK.
-pub const SCTP_CHUNK_HEARTBEAT_ACK: u8 = 5;
-/// Chunk type ABORT.
-pub const SCTP_CHUNK_ABORT: u8 = 6;
-/// Chunk type SHUTDOWN.
-pub const SCTP_CHUNK_SHUTDOWN: u8 = 7;
-/// Chunk type SHUTDOWN ACK.
-pub const SCTP_CHUNK_SHUTDOWN_ACK: u8 = 8;
-/// Chunk type COOKIE ECHO.
-pub const SCTP_CHUNK_COOKIE_ECHO: u8 = 10;
-/// Chunk type COOKIE ACK.
-pub const SCTP_CHUNK_COOKIE_ACK: u8 = 11;
-/// Chunk type SHUTDOWN COMPLETE.
-pub const SCTP_CHUNK_SHUTDOWN_COMPLETE: u8 = 14;
-/// Chunk type FORWARD TSN (RFC 3758).
-pub const SCTP_CHUNK_FORWARD_TSN: u8 = 192;
+/// Chunk types.
+pub mod chunk {
+    /// DATA.
+    pub const DATA: u8 = 0;
+    /// INIT.
+    pub const INIT: u8 = 1;
+    /// INIT ACK.
+    pub const INIT_ACK: u8 = 2;
+    /// SACK.
+    pub const SACK: u8 = 3;
+    /// HEARTBEAT.
+    pub const HEARTBEAT: u8 = 4;
+    /// HEARTBEAT ACK.
+    pub const HEARTBEAT_ACK: u8 = 5;
+    /// ABORT.
+    pub const ABORT: u8 = 6;
+    /// SHUTDOWN.
+    pub const SHUTDOWN: u8 = 7;
+    /// SHUTDOWN ACK.
+    pub const SHUTDOWN_ACK: u8 = 8;
+    /// COOKIE ECHO.
+    pub const COOKIE_ECHO: u8 = 10;
+    /// COOKIE ACK.
+    pub const COOKIE_ACK: u8 = 11;
+    /// SHUTDOWN COMPLETE.
+    pub const SHUTDOWN_COMPLETE: u8 = 14;
+    /// FORWARD TSN (RFC 3758).
+    pub const FORWARD_TSN: u8 = 192;
+}
 
-/// DATA chunk flag: ending fragment.
-pub const SCTP_DATA_FLAG_E: u8 = 0x01;
-/// DATA chunk flag: beginning fragment.
-pub const SCTP_DATA_FLAG_B: u8 = 0x02;
-/// DATA chunk flag: unordered delivery.
-pub const SCTP_DATA_FLAG_U: u8 = 0x04;
+/// DATA chunk flags.
+pub mod flag {
+    /// Ending fragment.
+    pub const END: u8 = 0x01;
+    /// Beginning fragment.
+    pub const BEGIN: u8 = 0x02;
+    /// Unordered delivery.
+    pub const UNORDERED: u8 = 0x04;
+}
 
-/// PPID of DCEP control messages.
-pub const SCTP_PPID_DCEP: u32 = 50;
-/// PPID of a UTF-8 string message.
-pub const SCTP_PPID_STRING: u32 = 51;
-/// PPID of a binary message.
-pub const SCTP_PPID_BINARY: u32 = 53;
-/// PPID of an empty string message.
-pub const SCTP_PPID_STRING_EMPTY: u32 = 56;
-/// PPID of an empty binary message.
-pub const SCTP_PPID_BINARY_EMPTY: u32 = 57;
+/// Payload protocol identifiers used by data channels.
+pub mod ppid {
+    /// DCEP control messages.
+    pub const DCEP: u32 = 50;
+    /// A UTF-8 string message.
+    pub const STRING: u32 = 51;
+    /// A binary message.
+    pub const BINARY: u32 = 53;
+    /// An empty string message.
+    pub const STRING_EMPTY: u32 = 56;
+    /// An empty binary message.
+    pub const BINARY_EMPTY: u32 = 57;
+}
 
-/// DCEP DATA_CHANNEL_ACK message type.
-pub const DCEP_TYPE_ACK: u8 = 0x02;
-/// DCEP DATA_CHANNEL_OPEN message type.
-pub const DCEP_TYPE_OPEN: u8 = 0x03;
+/// DCEP message types.
+pub mod dcep {
+    /// DATA_CHANNEL_ACK message type.
+    pub const ACK: u8 = 0x02;
+    /// DATA_CHANNEL_OPEN message type.
+    pub const OPEN: u8 = 0x03;
+}
 
 /// Magic value at the start of a state cookie.
-pub const SCTP_COOKIE_MAGIC: u32 = 0x5452_4331;
+pub const COOKIE_MARK: u32 = 0x5452_4331;
 /// Size in bytes of the state cookie sent in INIT ACK.
-pub const SCTP_COOKIE_SIZE: usize = 48;
-/// INIT ACK parameter type of the state cookie.
-pub const SCTP_PARAM_STATE_COOKIE: u16 = 0x0007;
-/// INIT / INIT ACK parameter type of Forward-TSN-Supported.
-pub const SCTP_PARAM_FORWARD_TSN_SUPPORTED: u16 = 0xC000;
+pub const COOKIE_BYTES: usize = 48;
+/// INIT / INIT ACK parameter types.
+pub mod param {
+    /// State cookie (INIT ACK).
+    pub const STATE_COOKIE: u16 = 0x0007;
+    /// Forward-TSN-Supported.
+    pub const FORWARD_TSN_SUPPORTED: u16 = 0xC000;
+}
 
 /// Largest user payload carried in one DATA chunk.
-pub const SCTP_MAX_CHUNK_PAYLOAD: usize = 1024;
+pub const CHUNK_PAYLOAD_LIMIT: usize = 1024;
 /// Number of slots in the outbound in-flight chunk ring.
-pub const SCTP_TX_WINDOW: u32 = 512;
+pub const SEND_QUEUE_SLOTS: u32 = 512;
 /// Number of slots in the inbound out-of-order buffer.
-pub const SCTP_RX_OOO_SLOTS: u32 = 128;
+pub const REORDER_SLOTS: u32 = 128;
 /// Number of messages the user send queue can hold.
-pub const SCTP_TX_MSG_RING_CAP: u32 = 32;
+pub const PENDING_MESSAGE_LIMIT: u32 = 32;
 /// Bytes the user send queue can hold.
-pub const SCTP_TX_MSG_BUF_CAP: u32 = 524_288;
+pub const PENDING_BYTES_LIMIT: u32 = 524_288;
 /// Number of streams advertised and tracked.
-pub const SCTP_MAX_STREAMS: u16 = 64;
+pub const STREAM_LIMIT: u16 = 64;
 /// Advertised receive window and initial peer window.
-pub const SCTP_DEFAULT_RWND: u32 = 262_144;
+pub const DEFAULT_RECEIVE_WINDOW: u32 = 262_144;
 
 /// Errors returned by the association; [`SctpError::code`] gives the numeric code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,33 +175,33 @@ impl std::error::Error for SctpError {}
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SctpConfig {
     /// Local SCTP port; 0 means 5000.
-    pub local_port: u16,
+    pub near_port: u16,
     /// Remote SCTP port; 0 means 5000.
-    pub remote_port: u16,
+    pub far_port: u16,
     /// True for the active initiator (DTLS client), false for the passive side.
-    pub is_client: bool,
+    pub is_initiator: bool,
 }
 
 /// Caller-provided sink for outgoing packets and inbound data-channel events.
 pub trait SctpCallbacks {
     /// Sends one SCTP packet; returns bytes sent (> 0), 0 for "try again later", < 0 on error.
     fn send(&mut self, packet: &[u8]) -> i32;
-    /// A DATA_CHANNEL_OPEN arrived on `stream_id`; `label` stops at the first NUL, at most 127 bytes.
-    fn on_dc_open(&mut self, _stream_id: u16, _label: &[u8]) {}
+    /// A DATA_CHANNEL_OPEN arrived on `stream_no`; `label` stops at the first NUL, at most 127 bytes.
+    fn on_channel_open(&mut self, _stream_id: u16, _label: &[u8]) {}
     /// A complete user message arrived (PPID 51/53 with data, 56/57 with empty data).
-    fn on_dc_message(&mut self, _stream_id: u16, _ppid: u32, _data: &[u8]) {}
+    fn on_channel_message(&mut self, _stream_id: u16, _ppid: u32, _data: &[u8]) {}
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 struct TxMsgDesc {
-    buf_offset: u32,
+    bytes_at: u32,
     len: u32,
     ppid: u32,
-    stream_id: u16,
+    stream_no: u16,
 }
 
 struct TxMsgQueue {
-    msgs: [TxMsgDesc; SCTP_TX_MSG_RING_CAP as usize],
+    msgs: [TxMsgDesc; PENDING_MESSAGE_LIMIT as usize],
     msg_head: u32,
     msg_tail: u32,
     buf_head: u32,
@@ -197,7 +212,7 @@ struct TxMsgQueue {
 /// State shared between the I/O side and other threads: flags and the user text queue.
 pub struct SctpShared {
     established: AtomicBool,
-    dc_open: AtomicBool,
+    channel_ready: AtomicBool,
     dc_stream_id: AtomicU16,
     tx_msg: Mutex<TxMsgQueue>,
 }
@@ -206,15 +221,15 @@ impl SctpShared {
     fn new() -> Self {
         SctpShared {
             established: AtomicBool::new(false),
-            dc_open: AtomicBool::new(false),
+            channel_ready: AtomicBool::new(false),
             dc_stream_id: AtomicU16::new(0),
             tx_msg: Mutex::new(TxMsgQueue {
-                msgs: [TxMsgDesc::default(); SCTP_TX_MSG_RING_CAP as usize],
+                msgs: [TxMsgDesc::default(); PENDING_MESSAGE_LIMIT as usize],
                 msg_head: 0,
                 msg_tail: 0,
                 buf_head: 0,
                 buf_tail: 0,
-                buf: vec![0u8; SCTP_TX_MSG_BUF_CAP as usize],
+                buf: vec![0u8; PENDING_BYTES_LIMIT as usize],
             }),
         }
     }
@@ -229,24 +244,24 @@ impl SctpShared {
         if len > SCTP_MAX_MSG_SIZE {
             return Err(SctpError::MessageTooLarge);
         }
-        if !self.dc_open.load(Ordering::Acquire) {
+        if !self.channel_ready.load(Ordering::Acquire) {
             return Err(SctpError::NotOpen);
         }
         let sid = self.dc_stream_id.load(Ordering::Acquire);
 
         let mut q = self.lock_queue();
-        let msg_used = q.msg_head.wrapping_sub(q.msg_tail);
-        let buf_used = q.buf_head.wrapping_sub(q.buf_tail);
-        if msg_used >= SCTP_TX_MSG_RING_CAP
-            || buf_used.wrapping_add(len as u32) > SCTP_TX_MSG_BUF_CAP
+        let messages_held = q.msg_head.wrapping_sub(q.msg_tail);
+        let bytes_held = q.buf_head.wrapping_sub(q.buf_tail);
+        if messages_held >= PENDING_MESSAGE_LIMIT
+            || bytes_held.wrapping_add(len as u32) > PENDING_BYTES_LIMIT
         {
             return Err(SctpError::QueueFull);
         }
 
-        let bpos = q.buf_head % SCTP_TX_MSG_BUF_CAP;
+        let bpos = q.buf_head % PENDING_BYTES_LIMIT;
         if len > 0 {
             let b = bpos as usize;
-            let first = (SCTP_TX_MSG_BUF_CAP - bpos) as usize;
+            let first = (PENDING_BYTES_LIMIT - bpos) as usize;
             if first >= len {
                 q.buf[b..b + len].copy_from_slice(utf8);
             } else {
@@ -256,16 +271,16 @@ impl SctpShared {
             q.buf_head = q.buf_head.wrapping_add(len as u32);
         }
 
-        let slot = (q.msg_head % SCTP_TX_MSG_RING_CAP) as usize;
+        let slot = (q.msg_head % PENDING_MESSAGE_LIMIT) as usize;
         q.msgs[slot] = TxMsgDesc {
-            buf_offset: bpos,
+            bytes_at: bpos,
             len: len as u32,
             ppid: if len == 0 {
-                SCTP_PPID_STRING_EMPTY
+                ppid::STRING_EMPTY
             } else {
-                SCTP_PPID_STRING
+                ppid::STRING
             },
-            stream_id: sid,
+            stream_no: sid,
         };
         q.msg_head = q.msg_head.wrapping_add(1);
         Ok(())
@@ -278,17 +293,17 @@ impl SctpShared {
 
     /// True once a data channel other than "mouse" (or any DCEP ACK) was seen.
     pub fn is_dc_open(&self) -> bool {
-        self.dc_open.load(Ordering::Acquire)
+        self.channel_ready.load(Ordering::Acquire)
     }
 }
 
 #[inline]
-fn rd_be16(p: &[u8]) -> u16 {
+fn be16(p: &[u8]) -> u16 {
     u16::from_be_bytes([p[0], p[1]])
 }
 
 #[inline]
-fn rd_be32(p: &[u8]) -> u32 {
+fn be32(p: &[u8]) -> u32 {
     u32::from_be_bytes([p[0], p[1], p[2], p[3]])
 }
 
@@ -298,12 +313,12 @@ fn rd_le32(p: &[u8]) -> u32 {
 }
 
 #[inline]
-fn wr_be16(p: &mut [u8], v: u16) {
+fn put_be16(p: &mut [u8], v: u16) {
     p[..2].copy_from_slice(&v.to_be_bytes());
 }
 
 #[inline]
-fn wr_be32(p: &mut [u8], v: u32) {
+fn put_be32(p: &mut [u8], v: u32) {
     p[..4].copy_from_slice(&v.to_be_bytes());
 }
 

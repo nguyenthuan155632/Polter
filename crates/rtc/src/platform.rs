@@ -1,162 +1,142 @@
 //! System calls the standard library does not offer: socket options set before `bind`, the
 //! wake pipe, `poll`/`select` on two descriptors, `inet_pton`, the monotonic clock and the
-//! I/O thread's QoS class. macOS (Darwin) constants and structure layouts.
+//! I/O thread's priority. Constants, structure layouts and the calls whose types differ live in
+//! the per-system module `os`. On Windows `os` is a thin layer over `polter-win-system`, and the
+//! Unix descriptor code below is left out.
 
-use std::ffi::{c_char, c_int, c_long, c_short, c_uint, c_void};
+#[cfg(unix)]
+use std::ffi::{c_char, c_int, c_void};
 use std::net::UdpSocket;
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, RawFd};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const AF_INET: c_int = 2;
-const AF_INET6: c_int = 30;
-const SOCK_DGRAM: c_int = 2;
-const IPPROTO_IPV6: c_int = 41;
-const IPV6_V6ONLY: c_int = 27;
-const SOL_SOCKET: c_int = 0xffff;
-const SO_SNDBUF: c_int = 0x1001;
-const SO_RCVBUF: c_int = 0x1002;
-const F_GETFL: c_int = 3;
-const F_SETFL: c_int = 4;
-const O_NONBLOCK: c_int = 0x0004;
-const POLLIN: c_short = 0x0001;
-const POLLOUT: c_short = 0x0004;
-const CLOCK_MONOTONIC: c_uint = 6;
-const QOS_CLASS_USER_INTERACTIVE: c_uint = 0x21;
-/// `FD_SETSIZE` of Darwin's `fd_set`.
-pub(crate) const FD_SETSIZE: RawFd = 1024;
+#[cfg(target_os = "linux")]
+#[path = "linux.rs"]
+mod os;
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod os;
+#[cfg(target_os = "windows")]
+#[path = "windows.rs"]
+mod os;
 
-/// `EINTR`.
-pub(crate) const EINTR: i32 = 4;
-/// `EAGAIN` / `EWOULDBLOCK`.
-pub(crate) const EAGAIN: i32 = 35;
-/// `ENOBUFS`.
-pub(crate) const ENOBUFS: i32 = 55;
+#[cfg(target_os = "windows")]
+pub(crate) use os::{
+    create_udp_socket, inet_pton4, inet_pton6, poll_sock_and_pipe, select_sock_and_pipe, WakeSignal,
+};
+pub(crate) use os::{EAGAIN, EINTR, ENOBUFS};
 
-#[repr(C)]
-struct SockaddrIn {
-    sin_len: u8,
-    sin_family: u8,
-    sin_port: u16,
-    sin_addr: [u8; 4],
-    sin_zero: [u8; 8],
+/// A socket as the I/O loop waits on it: a descriptor on Unix, a `SOCKET` on Windows.
+#[cfg(unix)]
+pub(crate) type RawSock = RawFd;
+/// A socket as the I/O loop waits on it: a descriptor on Unix, a `SOCKET` on Windows.
+#[cfg(target_os = "windows")]
+pub(crate) type RawSock = std::os::windows::io::RawSocket;
+
+/// True when `select` can take the socket: Unix `fd_set`s hold descriptors below
+/// `SELECT_LIMIT`; a Windows `FD_SET` lists sockets by handle, so any socket fits.
+#[cfg(unix)]
+pub(crate) fn selectable(fd: RawSock) -> bool {
+    (0..os::SELECT_LIMIT).contains(&fd)
 }
 
-#[repr(C)]
-struct SockaddrIn6 {
-    sin6_len: u8,
-    sin6_family: u8,
-    sin6_port: u16,
-    sin6_flowinfo: u32,
-    sin6_addr: [u8; 16],
-    sin6_scope_id: u32,
+/// True when `select` can take the socket: Unix `fd_set`s hold descriptors below
+/// `SELECT_LIMIT`; a Windows `FD_SET` lists sockets by handle, so any socket fits.
+#[cfg(target_os = "windows")]
+pub(crate) fn selectable(_sock: RawSock) -> bool {
+    true
 }
 
+/// True for a receive error that only says one datagram was longer than the buffer: Windows
+/// reports it (`WSAEMSGSIZE`) where Unix truncates silently. The datagram is gone either way.
+#[cfg(target_os = "windows")]
+pub(crate) fn datagram_truncated(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(polter_win_system::net::MSG_TOO_BIG)
+}
+
+/// True for a receive error that only says one datagram was longer than the buffer: Windows
+/// reports it (`WSAEMSGSIZE`) where Unix truncates silently. Never on Unix.
+#[cfg(unix)]
+pub(crate) fn datagram_truncated(_err: &std::io::Error) -> bool {
+    false
+}
+
+#[cfg(unix)]
+const POLLIN: i16 = 0x0001;
+#[cfg(unix)]
+const POLLOUT: i16 = 0x0004;
+
+/// `struct pollfd` (same layout on both systems).
+#[cfg(unix)]
 #[repr(C)]
-struct PollFd {
+pub(crate) struct PollEntry {
     fd: c_int,
-    events: c_short,
-    revents: c_short,
+    events: i16,
+    revents: i16,
 }
 
-#[repr(C)]
-struct Timespec {
-    tv_sec: i64,
-    tv_nsec: c_long,
-}
-
-#[repr(C)]
-struct Timeval {
-    tv_sec: i64,
-    tv_usec: i32,
-}
-
-#[repr(C)]
-struct FdSet {
-    fds_bits: [i32; 32],
-}
-
+#[cfg(unix)]
 extern "C" {
-    fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
     fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int;
-    fn bind(fd: c_int, addr: *const c_void, len: u32) -> c_int;
-    fn getsockname(fd: c_int, addr: *mut c_void, len: *mut u32) -> c_int;
     fn close(fd: c_int) -> c_int;
-    fn pipe(fds: *mut c_int) -> c_int;
-    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
     fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
-    fn poll(fds: *mut PollFd, nfds: c_uint, timeout: c_int) -> c_int;
-    fn select(
-        nfds: c_int,
-        readfds: *mut FdSet,
-        writefds: *mut FdSet,
-        errorfds: *mut FdSet,
-        timeout: *mut Timeval,
-    ) -> c_int;
     fn inet_pton(af: c_int, src: *const c_char, dst: *mut c_void) -> c_int;
-    fn clock_gettime(clock_id: c_uint, tp: *mut Timespec) -> c_int;
-    fn pthread_set_qos_class_self_np(qos: c_uint, relative_priority: c_int) -> c_int;
 }
 
+#[cfg(unix)]
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
-/// Monotonic milliseconds (`CLOCK_MONOTONIC`).
-pub(crate) fn now_ms() -> u64 {
-    let ts = monotonic();
-    (ts.tv_sec as u64) * 1000 + (ts.tv_nsec / 1_000_000) as u64
+/// Monotonic milliseconds.
+pub(crate) fn now_millis() -> u64 {
+    let (secs, nanos) = os::monotonic();
+    (secs as u64) * 1000 + (nanos / 1_000_000) as u64
 }
 
-/// Monotonic microseconds (`CLOCK_MONOTONIC`).
-pub(crate) fn now_us() -> u64 {
-    let ts = monotonic();
-    (ts.tv_sec as u64) * 1_000_000 + (ts.tv_nsec / 1000) as u64
-}
-
-fn monotonic() -> Timespec {
-    let mut ts = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid, writable timespec for the duration of the call.
-    unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) };
-    ts
+/// Monotonic microseconds.
+pub(crate) fn now_micros() -> u64 {
+    let (secs, nanos) = os::monotonic();
+    (secs as u64) * 1_000_000 + (nanos / 1000) as u64
 }
 
 /// Wall-clock microseconds since the Unix epoch.
-pub(crate) fn now_unix_us() -> u64 {
+pub(crate) fn unix_micros() -> u64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_secs() * 1_000_000 + u64::from(d.subsec_micros()),
         Err(_) => 0,
     }
 }
 
-/// Raises the calling thread to the user-interactive QoS class (errors ignored).
+/// Raises the calling thread's scheduling priority as far as the system allows (errors ignored).
 pub(crate) fn set_thread_qos_user_interactive() {
-    // SAFETY: plain call on the current thread with constant arguments.
-    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+    os::raise_thread_priority();
 }
 
 /// `inet_pton(AF_INET, ...)`: the address octets, or `None` when the text is rejected.
+#[cfg(unix)]
 pub(crate) fn inet_pton4(text: &[u8]) -> Option<[u8; 4]> {
     let c = c_text(text)?;
     let mut out = [0u8; 4];
     // SAFETY: `c` is NUL-terminated and `out` has room for an `in_addr` (4 bytes).
-    let rc = unsafe { inet_pton(AF_INET, c.as_ptr().cast(), out.as_mut_ptr().cast()) };
+    let rc = unsafe { inet_pton(os::V4_FAMILY, c.as_ptr().cast(), out.as_mut_ptr().cast()) };
     (rc == 1).then_some(out)
 }
 
 /// `inet_pton(AF_INET6, ...)`: the address octets, or `None` when the text is rejected.
+#[cfg(unix)]
 pub(crate) fn inet_pton6(text: &[u8]) -> Option<[u8; 16]> {
     let c = c_text(text)?;
     let mut out = [0u8; 16];
     // SAFETY: `c` is NUL-terminated and `out` has room for an `in6_addr` (16 bytes).
-    let rc = unsafe { inet_pton(AF_INET6, c.as_ptr().cast(), out.as_mut_ptr().cast()) };
+    let rc = unsafe { inet_pton(os::V6_FAMILY, c.as_ptr().cast(), out.as_mut_ptr().cast()) };
     (rc == 1).then_some(out)
 }
 
 /// Copy of `text` up to its first NUL, NUL-terminated.
+#[cfg(unix)]
 fn c_text(text: &[u8]) -> Option<Vec<u8>> {
     let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
     let mut v = Vec::with_capacity(end + 1);
@@ -165,6 +145,7 @@ fn c_text(text: &[u8]) -> Option<Vec<u8>> {
     Some(v)
 }
 
+#[cfg(unix)]
 fn set_int_opt(fd: RawFd, level: c_int, name: c_int, value: c_int) -> bool {
     // SAFETY: `value` lives across the call and its size is passed.
     unsafe {
@@ -178,6 +159,7 @@ fn set_int_opt(fd: RawFd, level: c_int, name: c_int, value: c_int) -> bool {
     }
 }
 
+#[cfg(unix)]
 fn close_fd(fd: RawFd) {
     // SAFETY: `fd` is a descriptor this module opened and nothing else owns.
     unsafe { close(fd) };
@@ -189,119 +171,79 @@ pub(crate) struct BoundSocket {
     /// The socket.
     pub(crate) sock: UdpSocket,
     /// Its descriptor (owned by `sock`).
-    pub(crate) fd: RawFd,
+    pub(crate) fd: RawSock,
     /// True when bound to the IPv6 wildcard with IPv4-mapped peers.
-    pub(crate) is_dual_stack: bool,
+    pub(crate) v4_mapped: bool,
     /// Bound local port.
-    pub(crate) local_port: u16,
+    pub(crate) near_port: u16,
 }
 
 /// Creates and binds the session socket the way the engine always has.
+#[cfg(unix)]
 pub(crate) fn create_udp_socket() -> Option<BoundSocket> {
-    let mut dual_stack = false;
-    let mut local_port = 0u16;
-    // SAFETY: plain socket(2) call.
-    let mut fd = unsafe { socket(AF_INET6, SOCK_DGRAM, 0) };
+    let mut bound: Option<(RawFd, u16, bool)> = None;
+    let fd = os::datagram_socket(os::V6_FAMILY);
     if fd >= 0 {
-        if set_int_opt(fd, IPPROTO_IPV6, IPV6_V6ONLY, 0) {
-            let mut b6 = SockaddrIn6 {
-                sin6_len: std::mem::size_of::<SockaddrIn6>() as u8,
-                sin6_family: AF_INET6 as u8,
-                sin6_port: 0,
-                sin6_flowinfo: 0,
-                sin6_addr: [0; 16],
-                sin6_scope_id: 0,
-            };
-            let len = std::mem::size_of::<SockaddrIn6>() as u32;
-            // SAFETY: `b6` is a valid sockaddr_in6 of `len` bytes.
-            if unsafe { bind(fd, (&b6 as *const SockaddrIn6).cast(), len) } == 0 {
-                let mut alen = len;
-                // SAFETY: `b6` is writable for `alen` bytes.
-                if unsafe { getsockname(fd, (&mut b6 as *mut SockaddrIn6).cast(), &mut alen) } == 0
-                {
-                    local_port = u16::from_be(b6.sin6_port);
-                    dual_stack = true;
-                }
-            }
-        }
-        if !dual_stack {
-            close_fd(fd);
-            fd = -1;
+        let port = if set_int_opt(fd, os::V6_LEVEL, os::V6_ONLY_OPT, 0) {
+            os::bind_v6_any(fd)
+        } else {
+            None
+        };
+        match port {
+            Some(p) => bound = Some((fd, p, true)),
+            None => close_fd(fd),
         }
     }
-    if !dual_stack {
-        // SAFETY: plain socket(2) call.
-        fd = unsafe { socket(AF_INET, SOCK_DGRAM, 0) };
+    if bound.is_none() {
+        let fd = os::datagram_socket(os::V4_FAMILY);
         if fd < 0 {
             return None;
         }
-        let mut b4 = SockaddrIn {
-            sin_len: std::mem::size_of::<SockaddrIn>() as u8,
-            sin_family: AF_INET as u8,
-            sin_port: 0,
-            sin_addr: [0; 4],
-            sin_zero: [0; 8],
+        let Some(port) = os::bind_v4_any(fd) else {
+            close_fd(fd);
+            return None;
         };
-        let len = std::mem::size_of::<SockaddrIn>() as u32;
-        // SAFETY: `b4` is a valid sockaddr_in of `len` bytes.
-        if unsafe { bind(fd, (&b4 as *const SockaddrIn).cast(), len) } != 0 {
-            close_fd(fd);
-            return None;
-        }
-        let mut alen = len;
-        // SAFETY: `b4` is writable for `alen` bytes.
-        if unsafe { getsockname(fd, (&mut b4 as *mut SockaddrIn).cast(), &mut alen) } != 0 {
-            close_fd(fd);
-            return None;
-        }
-        local_port = u16::from_be(b4.sin_port);
+        bound = Some((fd, port, false));
     }
+    let (fd, near_port, mapped) = bound?;
     // SAFETY: `fd` is an open datagram socket owned by nobody else; the UdpSocket takes it.
     let sock = unsafe { UdpSocket::from_raw_fd(fd) };
     let _ = sock.set_nonblocking(true);
-    let buf_sz: c_int = 1024 * 1024;
-    let _ = set_int_opt(fd, SOL_SOCKET, SO_SNDBUF, buf_sz);
-    let _ = set_int_opt(fd, SOL_SOCKET, SO_RCVBUF, buf_sz);
+    let buffer_bytes: c_int = 1024 * 1024;
+    for (forced, plain) in [
+        (os::SEND_BUFFER_FORCE_OPT, os::SEND_BUFFER_OPT),
+        (os::RECV_BUFFER_FORCE_OPT, os::RECV_BUFFER_OPT),
+    ] {
+        // The forced option passes the system maximum when the process may; else the plain
+        // option asks for as much as the maximum allows.
+        let raised = forced.is_some_and(|opt| set_int_opt(fd, os::SOCKET_LEVEL, opt, buffer_bytes));
+        if !raised {
+            let _ = set_int_opt(fd, os::SOCKET_LEVEL, plain, buffer_bytes);
+        }
+    }
     Some(BoundSocket {
         sock,
         fd,
-        is_dual_stack: dual_stack,
-        local_port,
+        v4_mapped: mapped,
+        near_port,
     })
 }
 
-fn set_nonblocking(fd: RawFd) {
-    // SAFETY: fcntl on a descriptor this module owns.
-    unsafe {
-        let flags = fcntl(fd, F_GETFL, 0);
-        if flags >= 0 {
-            fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-        }
-    }
-}
-
 /// Non-blocking self-pipe that wakes the I/O thread out of `poll`/`select`.
-pub(crate) struct WakePipe {
+#[cfg(unix)]
+pub(crate) struct WakeSignal {
     /// Read end.
     pub(crate) rd: RawFd,
     /// Write end.
     pub(crate) wr: RawFd,
 }
 
-impl WakePipe {
+#[cfg(unix)]
+impl WakeSignal {
     /// Opens the pipe with both ends non-blocking.
-    pub(crate) fn new() -> Option<WakePipe> {
-        let mut fds: [c_int; 2] = [-1, -1];
-        // SAFETY: `fds` has room for the two descriptors pipe(2) writes.
-        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
-            return None;
-        }
-        set_nonblocking(fds[0]);
-        set_nonblocking(fds[1]);
-        Some(WakePipe {
-            rd: fds[0],
-            wr: fds[1],
-        })
+    pub(crate) fn new() -> Option<WakeSignal> {
+        let [rd, wr] = os::nonblocking_pipe()?;
+        Some(WakeSignal { rd, wr })
     }
 
     /// Writes one byte (errors, including a full pipe, are ignored).
@@ -319,7 +261,8 @@ impl WakePipe {
     }
 }
 
-impl Drop for WakePipe {
+#[cfg(unix)]
+impl Drop for WakeSignal {
     fn drop(&mut self) {
         close_fd(self.rd);
         close_fd(self.wr);
@@ -328,27 +271,26 @@ impl Drop for WakePipe {
 
 /// `poll` on the socket (POLLIN, plus POLLOUT when asked) and the wake pipe (POLLIN).
 /// Returns (socket readable, pipe readable), or the errno of a failed call.
+#[cfg(unix)]
 pub(crate) fn poll_sock_and_pipe(
-    sock_fd: RawFd,
+    raw_fd: RawFd,
     want_write: bool,
-    pipe_fd: RawFd,
-    timeout_ms: i32,
+    signal_fd: RawFd,
+    timeout_millis: i32,
 ) -> Result<(bool, bool), i32> {
     let mut fds = [
-        PollFd {
-            fd: sock_fd,
+        PollEntry {
+            fd: raw_fd,
             events: POLLIN | if want_write { POLLOUT } else { 0 },
             revents: 0,
         },
-        PollFd {
-            fd: pipe_fd,
+        PollEntry {
+            fd: signal_fd,
             events: POLLIN,
             revents: 0,
         },
     ];
-    // SAFETY: `fds` is a valid array of two pollfd structures.
-    let pr = unsafe { poll(fds.as_mut_ptr(), 2, timeout_ms) };
-    if pr < 0 {
+    if os::poll_entries(&mut fds, timeout_millis) < 0 {
         return Err(errno());
     }
     Ok((
@@ -357,51 +299,94 @@ pub(crate) fn poll_sock_and_pipe(
     ))
 }
 
-fn fd_set_insert(set: &mut FdSet, fd: RawFd) {
-    let i = fd as usize;
-    set.fds_bits[i / 32] |= 1i32 << (i % 32);
-}
-
-fn fd_set_contains(set: &FdSet, fd: RawFd) -> bool {
-    let i = fd as usize;
-    set.fds_bits[i / 32] & (1i32 << (i % 32)) != 0
-}
-
 /// `select` for readability of the socket and the wake pipe with a microsecond timeout
-/// (both descriptors must be below `FD_SETSIZE`). Returns (ready count, socket readable,
+/// (both descriptors must be below `SELECT_LIMIT`). Returns (ready count, socket readable,
 /// pipe readable), or the errno of a failed call.
+#[cfg(unix)]
 pub(crate) fn select_sock_and_pipe(
-    sock_fd: RawFd,
-    pipe_fd: RawFd,
+    raw_fd: RawFd,
+    signal_fd: RawFd,
     timeout_us: u64,
 ) -> Result<(i32, bool, bool), i32> {
-    let mut rfds = FdSet { fds_bits: [0; 32] };
-    fd_set_insert(&mut rfds, sock_fd);
-    fd_set_insert(&mut rfds, pipe_fd);
-    let max_fd = sock_fd.max(pipe_fd);
-    let mut tv = Timeval {
-        tv_sec: 0,
-        tv_usec: timeout_us as i32,
-    };
-    // SAFETY: `rfds` and `tv` are valid for the call; the other sets are null.
-    let sr = unsafe {
-        select(
-            max_fd + 1,
-            &mut rfds,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut tv,
-        )
-    };
+    if !selectable(raw_fd) || !selectable(signal_fd) {
+        return Err(os::EBADF);
+    }
+    let mut set = os::DescriptorSet::default();
+    set.insert(raw_fd);
+    set.insert(signal_fd);
+    let sr = os::select_read(raw_fd.max(signal_fd) + 1, &mut set, timeout_us.min(999_999));
     if sr < 0 {
         return Err(errno());
     }
     if sr == 0 {
         return Ok((0, false, false));
     }
-    Ok((
-        sr,
-        fd_set_contains(&rfds, sock_fd),
-        fd_set_contains(&rfds, pipe_fd),
-    ))
+    Ok((sr, set.contains(raw_fd), set.contains(signal_fd)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_is_monotonic_and_consistent() {
+        let a = now_micros();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let b = now_micros();
+        assert!(b >= a + 15_000, "{a} -> {b}");
+        let ms = now_millis();
+        assert!(ms >= b / 1000 && ms <= b / 1000 + 1000);
+    }
+
+    #[test]
+    fn socket_binds_nonblocking_with_buffers() {
+        let bound = create_udp_socket().expect("socket");
+        assert!(bound.near_port != 0);
+        let mut buf = [0u8; 16];
+        let err = bound.sock.recv_from(&mut buf).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(EAGAIN));
+        // Loopback datagram through the same socket reaches it.
+        let target: std::net::SocketAddr = if bound.v4_mapped {
+            format!("[::1]:{}", bound.near_port).parse().unwrap()
+        } else {
+            format!("127.0.0.1:{}", bound.near_port).parse().unwrap()
+        };
+        bound.sock.send_to(b"ping", target).unwrap();
+        let wake = WakeSignal::new().unwrap();
+        let (sock_r, pipe_r) = poll_sock_and_pipe(bound.fd, false, wake.rd, 1000).unwrap();
+        assert!(sock_r && !pipe_r);
+        assert_eq!(bound.sock.recv_from(&mut buf).unwrap().0, 4);
+    }
+
+    #[test]
+    fn wake_pipe_wakes_poll_and_select() {
+        let bound = create_udp_socket().expect("socket");
+        let wake = WakeSignal::new().unwrap();
+        assert_eq!(
+            select_sock_and_pipe(bound.fd, wake.rd, 2000).unwrap(),
+            (0, false, false)
+        );
+        wake.wake();
+        let (n, sock_r, pipe_r) = select_sock_and_pipe(bound.fd, wake.rd, 500_000).unwrap();
+        assert_eq!((n, sock_r, pipe_r), (1, false, true));
+        assert_eq!(
+            poll_sock_and_pipe(bound.fd, false, wake.rd, 1000).unwrap(),
+            (false, true)
+        );
+        wake.drain();
+        assert_eq!(
+            poll_sock_and_pipe(bound.fd, false, wake.rd, 0).unwrap(),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn inet_pton_parses_both_families() {
+        assert_eq!(inet_pton4(b"100.64.1.2"), Some([100, 64, 1, 2]));
+        assert_eq!(inet_pton4(b"1.2.3"), None);
+        let six = inet_pton6(b"fd7a:115c:a1e0::1").unwrap();
+        assert_eq!(&six[..4], &[0xfd, 0x7a, 0x11, 0x5c]);
+        assert_eq!(six[15], 1);
+        assert_eq!(inet_pton6(b"zz::1"), None);
+    }
 }

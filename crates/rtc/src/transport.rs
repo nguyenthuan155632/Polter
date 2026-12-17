@@ -10,14 +10,14 @@ use polter_dtls::{Dtls, FeedResult};
 use polter_sctp::SctpCallbacks;
 use polter_srtp::{random_bytes, zeroize, Srtp, SrtpKeys};
 use polter_stun::{
-    demux_packet, sockaddr_eq, stun_build_binding_request, stun_handle_packet, PktKind, StunTx,
+    process_message, same_endpoint, write_binding_request, DatagramKind, PendingCheck,
 };
 
-use crate::internal::{lock, Inner, Io, STUN_TX_RING};
+use crate::internal::{lock, Inner, Io, CHECK_SLOTS};
 use crate::media::{drain_audio_ring, drain_tx_slab, handle_rtcp_packet, maybe_send_rtcp_sr};
 use crate::platform::{
-    now_ms, now_us, poll_sock_and_pipe, select_sock_and_pipe, set_thread_qos_user_interactive,
-    EINTR, FD_SETSIZE,
+    datagram_truncated, now_micros, now_millis, poll_sock_and_pipe, select_sock_and_pipe,
+    selectable, set_thread_qos_user_interactive, EINTR,
 };
 use crate::{RtcError, Session, SCTP_MAX_MSG_SIZE};
 
@@ -48,8 +48,8 @@ pub fn is_tailscale_addr(addr: &SocketAddr) -> bool {
 
 /// Converts a peer address to the family of the session socket: IPv4-mapped IPv6 on a
 /// dual-stack socket, plain IPv4 otherwise (native IPv6 is refused there).
-pub(crate) fn normalize_peer_addr(is_dual_stack: bool, addr: &SocketAddr) -> Option<SocketAddr> {
-    if is_dual_stack {
+pub(crate) fn normalize_peer_addr(v4_mapped: bool, addr: &SocketAddr) -> Option<SocketAddr> {
+    if v4_mapped {
         match addr {
             SocketAddr::V4(sa4) => Some(SocketAddr::V6(SocketAddrV6::new(
                 sa4.ip().to_ipv6_mapped(),
@@ -86,27 +86,27 @@ pub(crate) fn candidate_sockaddr(ip: &[u8], port: u16) -> Option<SocketAddr> {
     None
 }
 
-fn set_active_peer(inner: &Inner, io: &mut Io, peer: &SocketAddr) -> bool {
-    if inner.tailscale_only.load(Ordering::Acquire) && !is_tailscale_addr(peer) {
+fn adopt_peer(inner: &Inner, io: &mut Io, peer: &SocketAddr) -> bool {
+    if inner.tailnet_only.load(Ordering::Acquire) && !is_tailscale_addr(peer) {
         return false;
     }
-    let peer_changed = match &io.remote_addr {
+    let switched = match &io.peer {
         None => true,
-        Some(cur) => !sockaddr_eq(cur, peer),
+        Some(cur) => !same_endpoint(cur, peer),
     };
-    io.remote_addr = Some(*peer);
-    if peer_changed && !inner.dtls_connected.load(Ordering::Acquire) {
-        lock(&inner.stats_lock).rtt_ms = 0.0;
-        io.io_rtt_ms = 0.0;
+    io.peer = Some(*peer);
+    if switched && !inner.dtls_ready.load(Ordering::Acquire) {
+        lock(&inner.counters).round_trip_millis = 0.0;
+        io.path_rtt_millis = 0.0;
     }
     true
 }
 
-fn set_pending_peer(inner: &Inner, io: &mut Io, peer: &SocketAddr) -> bool {
-    if inner.tailscale_only.load(Ordering::Acquire) && !is_tailscale_addr(peer) {
+fn stage_peer(inner: &Inner, io: &mut Io, peer: &SocketAddr) -> bool {
+    if inner.tailnet_only.load(Ordering::Acquire) && !is_tailscale_addr(peer) {
         return false;
     }
-    io.pending_remote_addr = Some(*peer);
+    io.standby_peer = Some(*peer);
     true
 }
 
@@ -116,24 +116,24 @@ impl Inner {
         self.wake.wake();
     }
 
-    /// Calls `on_target_bitrate` unless the session is being destroyed.
+    /// Calls `on_rate_target` unless the session is being destroyed.
     pub(crate) fn fire_target_bitrate(&self, bitrate_bps: u32) {
         if self.stopping() {
             return;
         }
-        self.callbacks.on_target_bitrate(bitrate_bps);
+        self.callbacks.on_rate_target(bitrate_bps);
     }
 
-    /// Calls `on_request_keyframe`, at most once per 300 ms.
+    /// Calls `on_intra_wanted`, at most once per 300 ms.
     pub(crate) fn fire_request_keyframe(&self) {
         if self.stopping() {
             return;
         }
-        let now = now_ms();
-        let mut prev = self.last_kf_req_ms.load(Ordering::Relaxed);
+        let now = now_millis();
+        let mut prev = self.intra_asked_millis.load(Ordering::Relaxed);
         while prev == 0 || (now >= prev && (now - prev) >= 300) {
             let next = if now == 0 { 1 } else { now };
-            match self.last_kf_req_ms.compare_exchange_weak(
+            match self.intra_asked_millis.compare_exchange_weak(
                 prev,
                 next,
                 Ordering::AcqRel,
@@ -141,7 +141,7 @@ impl Inner {
             ) {
                 Ok(_) => {
                     if !self.stopping() {
-                        self.callbacks.on_request_keyframe();
+                        self.callbacks.on_intra_wanted();
                     }
                     return;
                 }
@@ -150,18 +150,18 @@ impl Inner {
         }
     }
 
-    /// Marks the session disconnected and calls `on_disconnected` exactly once.
-    pub(crate) fn notify_disconnected_once(&self) {
+    /// Marks the session disconnected and calls `on_link_down` exactly once.
+    pub(crate) fn report_gone(&self) {
         self.connected.store(false, Ordering::Release);
-        self.dtls_connected.store(false, Ordering::Release);
-        self.dtls_failed.store(true, Ordering::Release);
+        self.dtls_ready.store(false, Ordering::Release);
+        self.dtls_broken.store(true, Ordering::Release);
         if self
-            .disconnected_notified
+            .gone_reported
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
             && !self.stopping()
         {
-            self.callbacks.on_disconnected();
+            self.callbacks.on_link_down();
         }
     }
 }
@@ -185,7 +185,7 @@ pub(crate) struct SctpDtlsGlue<'a> {
 
 impl SctpCallbacks for SctpDtlsGlue<'_> {
     fn send(&mut self, packet: &[u8]) -> i32 {
-        if !self.inner.dtls_connected.load(Ordering::Acquire) {
+        if !self.inner.dtls_ready.load(Ordering::Acquire) {
             return -1;
         }
         let rc = match self.dtls.write_app_data(packet) {
@@ -196,163 +196,163 @@ impl SctpCallbacks for SctpDtlsGlue<'_> {
         rc
     }
 
-    fn on_dc_open(&mut self, _stream_id: u16, label: &[u8]) {
+    fn on_channel_open(&mut self, _stream_id: u16, label: &[u8]) {
         if self.inner.stopping() {
             return;
         }
         let label = String::from_utf8_lossy(label);
-        self.inner.callbacks.on_datachannel_open(&label);
+        self.inner.callbacks.on_channel_opened(&label);
     }
 
-    fn on_dc_message(&mut self, _stream_id: u16, _ppid: u32, data: &[u8]) {
+    fn on_channel_message(&mut self, _stream_id: u16, _ppid: u32, data: &[u8]) {
         if self.inner.stopping() {
             return;
         }
-        self.inner.callbacks.on_datachannel_message(data);
+        self.inner.callbacks.on_channel_data(data);
     }
 }
 
-fn drain_dtls_rx(inner: &Inner, io: &mut Io) {
-    let mut sctp_buf = [0u8; 1600];
+fn pump_dtls_records(inner: &Inner, io: &mut Io) {
+    let mut record = [0u8; 1600];
     loop {
-        match io.dtls.read_app_data(&mut sctp_buf) {
+        match io.dtls.read_app_data(&mut record) {
             Ok(slen) if slen > 0 => {
                 if let Some(sctp) = io.sctp.as_mut() {
                     let mut glue = SctpDtlsGlue {
                         inner,
                         dtls: &mut io.dtls,
-                        remote: io.remote_addr,
+                        remote: io.peer,
                     };
-                    let _ = sctp.feed_packet(&sctp_buf[..slen], now_ms(), &mut glue);
+                    let _ = sctp.feed_packet(&record[..slen], now_millis(), &mut glue);
                 }
                 continue;
             }
             Ok(_) => {}
-            Err(_) => inner.notify_disconnected_once(),
+            Err(_) => inner.report_gone(),
         }
         break;
     }
 }
 
-fn maybe_apply_initial_rtt_bwe(inner: &Inner, io: &mut Io, rtt_ms: f64) {
-    if let Some(new_bps) = io.bwe.on_initial_rtt(rtt_ms) {
+fn seed_estimator_rtt(inner: &Inner, io: &mut Io, round_trip_millis: f64) {
+    if let Some(new_bps) = io.bwe.on_initial_rtt(round_trip_millis) {
         {
-            let mut st = lock(&inner.stats_lock);
-            st.available_outgoing_bitrate_bps = io.bwe.target_bps;
-            st.target_bitrate_bps = io.bwe.target_bps;
+            let mut st = lock(&inner.counters);
+            st.estimate_bps = io.bwe.allowed_bps;
+            st.encoder_bps = io.bwe.allowed_bps;
         }
         inner.fire_target_bitrate(new_bps);
     }
 }
 
-fn on_dtls_completed(inner: &Inner, io: &mut Io, mut keys: polter_dtls::SrtpKeys) {
+fn start_secure_media(inner: &Inner, io: &mut Io, mut keys: polter_dtls::SrtpKeys) {
     let mut sk = SrtpKeys {
         profile: keys.profile,
-        local_key: keys.local_key,
-        local_key_len: keys.local_key_len,
-        remote_key: keys.remote_key,
-        remote_key_len: keys.remote_key_len,
+        near_key: keys.near_key,
+        near_key_len: keys.near_key_len,
+        far_key: keys.far_key,
+        far_key_len: keys.far_key_len,
     };
     let srtp = Srtp::create(&sk);
-    zeroize(&mut sk.local_key);
-    zeroize(&mut sk.remote_key);
-    zeroize(&mut keys.local_key);
-    zeroize(&mut keys.remote_key);
+    zeroize(&mut sk.near_key);
+    zeroize(&mut sk.far_key);
+    zeroize(&mut keys.near_key);
+    zeroize(&mut keys.far_key);
     let srtp = match srtp {
         Ok(s) => s,
         Err(_) => {
-            inner.notify_disconnected_once();
+            inner.report_gone();
             return;
         }
     };
 
-    if io.last_consent_ms == 0 {
-        io.last_consent_ms = now_ms();
+    if io.consent_millis == 0 {
+        io.consent_millis = now_millis();
     }
     *lock(&inner.srtp) = Some(Arc::new(srtp));
-    inner.dtls_connected.store(true, Ordering::Release);
+    inner.dtls_ready.store(true, Ordering::Release);
     inner.connected.store(true, Ordering::Release);
 
     if let Some(sctp) = io.sctp.as_mut() {
         let mut glue = SctpDtlsGlue {
             inner,
             dtls: &mut io.dtls,
-            remote: io.remote_addr,
+            remote: io.peer,
         };
-        sctp.start(now_ms(), &mut glue);
+        sctp.start(now_millis(), &mut glue);
     }
 
-    let init_rtt = lock(&inner.stats_lock).rtt_ms;
-    maybe_apply_initial_rtt_bwe(inner, io, init_rtt);
+    let first_rtt = lock(&inner.counters).round_trip_millis;
+    seed_estimator_rtt(inner, io, first_rtt);
 
     if !inner.stopping() {
-        inner.callbacks.on_connected();
+        inner.callbacks.on_link_up();
     }
 }
 
-fn send_stun_check_to(inner: &Inner, io: &mut Io, dest: &SocketAddr) {
-    if inner.tailscale_only.load(Ordering::Acquire) && !is_tailscale_addr(dest) {
+fn send_check(inner: &Inner, io: &mut Io, dest: &SocketAddr) {
+    if inner.tailnet_only.load(Ordering::Acquire) && !is_tailscale_addr(dest) {
         return;
     }
     let mut req = [0u8; 640];
-    let mut tx_id = [0u8; 12];
-    if random_bytes(&mut tx_id).is_err() {
+    let mut txn = [0u8; 12];
+    if random_bytes(&mut txn).is_err() {
         return;
     }
-    if tx_id.iter().fold(0u8, |acc, &b| acc | b) == 0 {
-        tx_id[0] = 1;
+    if txn.iter().fold(0u8, |acc, &b| acc | b) == 0 {
+        txn[0] = 1;
     }
 
-    let req_len = match stun_build_binding_request(
-        &io.remote_ufrag,
-        &inner.local_ufrag,
-        &io.remote_pwd,
-        inner.ice_tie_breaker,
-        &tx_id,
+    let request_len = match write_binding_request(
+        &io.far_user,
+        &inner.near_user,
+        &io.far_secret,
+        inner.tie_break,
+        &txn,
         &mut req,
     ) {
         Ok(n) if n > 0 => n,
         _ => return,
     };
 
-    io.stun_txs[io.stun_tx_next] = StunTx {
-        id: tx_id,
-        dest: Some(*dest),
-        sent_us: now_us(),
+    io.checks[io.check_cursor] = PendingCheck {
+        txn,
+        target: Some(*dest),
+        sent_micros: now_micros(),
     };
-    io.stun_tx_next = (io.stun_tx_next + 1) % STUN_TX_RING;
-    if io.stun_tx_count < STUN_TX_RING {
-        io.stun_tx_count += 1;
+    io.check_cursor = (io.check_cursor + 1) % CHECK_SLOTS;
+    if io.check_count < CHECK_SLOTS {
+        io.check_count += 1;
     }
 
-    let _ = inner.sock.send_to(&req[..req_len], *dest);
+    let _ = inner.sock.send_to(&req[..request_len], *dest);
 }
 
-fn send_outbound_stun_checks(inner: &Inner, io: &mut Io) {
-    if inner.ice_connected.load(Ordering::Relaxed) {
-        if let Some(remote) = io.remote_addr {
-            send_stun_check_to(inner, io, &remote);
-            if let Some(pending) = io.pending_remote_addr {
-                send_stun_check_to(inner, io, &pending);
+fn run_checks(inner: &Inner, io: &mut Io) {
+    if inner.ice_ready.load(Ordering::Relaxed) {
+        if let Some(remote) = io.peer {
+            send_check(inner, io, &remote);
+            if let Some(pending) = io.standby_peer {
+                send_check(inner, io, &pending);
             }
             return;
         }
     }
 
-    for i in 0..io.remote_candidates.len() {
-        let cand = io.remote_candidates[i];
-        send_stun_check_to(inner, io, &cand);
+    for i in 0..io.far_candidates.len() {
+        let cand = io.far_candidates[i];
+        send_check(inner, io, &cand);
     }
 }
 
 fn same_addr(a: &SocketAddr, b: Option<&SocketAddr>) -> bool {
-    b.is_some_and(|b| sockaddr_eq(a, b))
+    b.is_some_and(|b| same_endpoint(a, b))
 }
 
 fn set_ice_connected_with_consent(inner: &Inner, io: &mut Io) {
-    if !inner.ice_connected.load(Ordering::Relaxed) {
-        io.last_consent_ms = now_ms();
-        inner.ice_connected.store(true, Ordering::Release);
+    if !inner.ice_ready.load(Ordering::Relaxed) {
+        io.consent_millis = now_millis();
+        inner.ice_ready.store(true, Ordering::Release);
     }
 }
 
@@ -362,105 +362,105 @@ fn handle_stun_packet(
     io: &mut Io,
     pkt: &[u8],
     from: &SocketAddr,
-    stun_resp: &mut [u8],
+    reply: &mut [u8],
 ) -> bool {
-    let out = match stun_handle_packet(
+    let out = match process_message(
         pkt,
         Some(from),
-        &inner.local_ufrag,
-        &inner.local_pwd,
-        &io.remote_ufrag,
-        &io.remote_pwd,
-        &io.stun_txs[..io.stun_tx_count],
-        stun_resp,
+        &inner.near_user,
+        &inner.near_secret,
+        &io.far_user,
+        &io.far_secret,
+        &io.checks[..io.check_count],
+        reply,
     ) {
         Ok(o) => o,
         Err(_) => return false,
     };
-    if out.resp_len > 0 {
-        let _ = inner.sock.send_to(&stun_resp[..out.resp_len], *from);
+    if out.reply_len() > 0 {
+        let _ = inner.sock.send_to(&reply[..out.reply_len()], *from);
     }
 
-    let mut matched_sent_us = 0u64;
-    if let Some(i) = out.matched_tx_idx {
-        if i < STUN_TX_RING {
-            matched_sent_us = io.stun_txs[i].sent_us;
-            io.stun_txs[i] = StunTx::default();
+    let mut answered_sent_micros = 0u64;
+    if let Some(i) = out.answered_check() {
+        if i < CHECK_SLOTS {
+            answered_sent_micros = io.checks[i].sent_micros;
+            io.checks[i] = PendingCheck::default();
         }
     }
 
-    if out.error_code == 403 {
-        if same_addr(from, io.remote_addr.as_ref()) {
-            inner.notify_disconnected_once();
+    if out.failure_code() == 403 {
+        if same_addr(from, io.peer.as_ref()) {
+            inner.report_gone();
             let _ = drain_tx_slab(inner, io);
             if inner.stopping() {
                 return true;
             }
-        } else if same_addr(from, io.pending_remote_addr.as_ref()) {
-            io.pending_remote_addr = None;
+        } else if same_addr(from, io.standby_peer.as_ref()) {
+            io.standby_peer = None;
         }
-    } else if out.is_binding_request {
-        let use_cand = out.use_candidate;
-        if io.remote_addr.is_none() {
-            if set_active_peer(inner, io, from) {
-                io.remote_nominated = use_cand;
-                io.pending_remote_addr = None;
+    } else if out.is_request() {
+        let nominated = out.nominated();
+        if io.peer.is_none() {
+            if adopt_peer(inner, io, from) {
+                io.peer_nominated = nominated;
+                io.standby_peer = None;
                 set_ice_connected_with_consent(inner, io);
             }
-        } else if use_cand {
-            if same_addr(from, io.remote_addr.as_ref()) {
-                io.remote_nominated = true;
-                io.pending_remote_addr = None;
+        } else if nominated {
+            if same_addr(from, io.peer.as_ref()) {
+                io.peer_nominated = true;
+                io.standby_peer = None;
                 set_ice_connected_with_consent(inner, io);
-            } else if !inner.ice_connected.load(Ordering::Relaxed)
-                || (!io.remote_nominated && !inner.dtls_connected.load(Ordering::Acquire))
+            } else if !inner.ice_ready.load(Ordering::Relaxed)
+                || (!io.peer_nominated && !inner.dtls_ready.load(Ordering::Acquire))
             {
-                if set_active_peer(inner, io, from) {
-                    io.remote_nominated = true;
-                    io.pending_remote_addr = None;
-                    io.last_consent_ms = now_ms();
-                    inner.ice_connected.store(true, Ordering::Release);
+                if adopt_peer(inner, io, from) {
+                    io.peer_nominated = true;
+                    io.standby_peer = None;
+                    io.consent_millis = now_millis();
+                    inner.ice_ready.store(true, Ordering::Release);
                 }
-            } else if set_pending_peer(inner, io, from) {
-                send_stun_check_to(inner, io, from);
+            } else if stage_peer(inner, io, from) {
+                send_check(inner, io, from);
             }
         }
-    } else if out.is_binding_response {
-        if io.remote_addr.is_none() {
-            if set_active_peer(inner, io, from) {
-                io.pending_remote_addr = None;
-                io.last_consent_ms = now_ms();
-                inner.ice_connected.store(true, Ordering::Release);
+    } else if out.is_success() {
+        if io.peer.is_none() {
+            if adopt_peer(inner, io, from) {
+                io.standby_peer = None;
+                io.consent_millis = now_millis();
+                inner.ice_ready.store(true, Ordering::Release);
             }
-        } else if same_addr(from, io.pending_remote_addr.as_ref()) {
-            if set_active_peer(inner, io, from) {
-                io.pending_remote_addr = None;
-                io.last_consent_ms = now_ms();
+        } else if same_addr(from, io.standby_peer.as_ref()) {
+            if adopt_peer(inner, io, from) {
+                io.standby_peer = None;
+                io.consent_millis = now_millis();
             }
-        } else if same_addr(from, io.remote_addr.as_ref()) {
-            io.last_consent_ms = now_ms();
-            if !inner.ice_connected.load(Ordering::Relaxed) {
-                inner.ice_connected.store(true, Ordering::Release);
+        } else if same_addr(from, io.peer.as_ref()) {
+            io.consent_millis = now_millis();
+            if !inner.ice_ready.load(Ordering::Relaxed) {
+                inner.ice_ready.store(true, Ordering::Release);
             }
         }
-        if matched_sent_us > 0 && same_addr(from, io.remote_addr.as_ref()) {
-            let now_us = now_us();
-            if now_us >= matched_sent_us {
-                let stun_rtt_ms = if now_us > matched_sent_us {
-                    (now_us - matched_sent_us) as f64 / 1000.0
+        if answered_sent_micros > 0 && same_addr(from, io.peer.as_ref()) {
+            let now = now_micros();
+            if now >= answered_sent_micros {
+                let check_rtt = if now > answered_sent_micros {
+                    (now - answered_sent_micros) as f64 / 1000.0
                 } else {
                     0.001
                 };
                 {
-                    let mut st = lock(&inner.stats_lock);
-                    if st.rtt_ms <= 0.0 {
-                        st.rtt_ms = stun_rtt_ms;
-                        io.io_rtt_ms = stun_rtt_ms;
+                    let mut st = lock(&inner.counters);
+                    if st.round_trip_millis <= 0.0 {
+                        st.round_trip_millis = check_rtt;
+                        io.path_rtt_millis = check_rtt;
                     }
                 }
-                lock(&inner.send_lock).update_playout_delay(stun_rtt_ms);
+                lock(&inner.video_out).update_playout_delay(check_rtt);
                 if inner.connected.load(Ordering::Acquire) {
-                    maybe_apply_initial_rtt_bwe(inner, io, stun_rtt_ms);
+                    seed_estimator_rtt(inner, io, check_rtt);
                 }
             }
         }
@@ -469,47 +469,45 @@ fn handle_stun_packet(
 }
 
 fn handle_dtls_packet(inner: &Inner, io: &mut Io, pkt: &[u8], from: &SocketAddr) {
-    if inner.dtls_failed.load(Ordering::Relaxed)
-        || !inner.ice_connected.load(Ordering::Acquire)
-        || !same_addr(from, io.remote_addr.as_ref())
+    if inner.dtls_broken.load(Ordering::Relaxed)
+        || !inner.ice_ready.load(Ordering::Acquire)
+        || !same_addr(from, io.peer.as_ref())
     {
         return;
     }
-    let drc = io.dtls.feed_packet(pkt, now_ms());
-    dtls_udp_send(inner, &mut io.dtls, io.remote_addr);
+    let drc = io.dtls.feed_packet(pkt, now_millis());
+    dtls_udp_send(inner, &mut io.dtls, io.peer);
     match drc {
-        Ok(FeedResult::Connected(keys)) => on_dtls_completed(inner, io, keys),
-        Ok(FeedResult::AppData) => drain_dtls_rx(inner, io),
+        Ok(FeedResult::Connected(keys)) => start_secure_media(inner, io, keys),
+        Ok(FeedResult::AppData) => pump_dtls_records(inner, io),
         Ok(FeedResult::Pending) => {}
-        Err(_) => inner.notify_disconnected_once(),
+        Err(_) => inner.report_gone(),
     }
 }
 
-fn io_thread_main(inner: Arc<Inner>, mut io: Box<Io>) {
+fn run_io_loop(inner: Arc<Inner>, mut io: Box<Io>) {
     let inner: &Inner = &inner;
     let io: &mut Io = &mut io;
     set_thread_qos_user_interactive();
-    drop(lock(&inner.send_lock));
+    drop(lock(&inner.video_out));
 
-    let mut rx_buf = [0u8; 2048];
-    let mut stun_resp = [0u8; 128];
+    let mut inbox = [0u8; 2048];
+    let mut reply = [0u8; 128];
 
-    let mut last_stun_ms = 0u64;
-    let mut last_dtls_tick_ms = 0u64;
-    let mut last_sr_ms = 0u64;
-    let mut tx_backpressure = 0i32;
+    let mut checked_millis = 0u64;
+    let mut dtls_ticked_millis = 0u64;
+    let mut reported_millis = 0u64;
+    let mut pressure = 0i32;
 
     while !inner.stopping() {
-        let mut sock_readable = false;
-        if tx_backpressure == 3
-            && io.pacer_next_wait_us > 0
-            && io.pacer_next_wait_us < 15000
-            && inner.sock_fd >= 0
-            && inner.sock_fd < FD_SETSIZE
-            && inner.wake.rd >= 0
-            && inner.wake.rd < FD_SETSIZE
+        let mut readable = false;
+        if pressure == 3
+            && io.pacer.wait_micros > 0
+            && io.pacer.wait_micros < 15000
+            && selectable(inner.raw_fd)
+            && selectable(inner.wake.rd)
         {
-            match select_sock_and_pipe(inner.sock_fd, inner.wake.rd, io.pacer_next_wait_us) {
+            match select_sock_and_pipe(inner.raw_fd, inner.wake.rd, io.pacer.wait_micros) {
                 Err(e) if e != EINTR => break,
                 Err(_) => {}
                 Ok((sr, sock_r, wake_r)) => {
@@ -517,59 +515,55 @@ fn io_thread_main(inner: Arc<Inner>, mut io: Box<Io>) {
                         if wake_r {
                             inner.wake.drain();
                         }
-                        sock_readable = sock_r;
+                        readable = sock_r;
                     }
                 }
             }
         } else {
-            let poll_timeout_ms = match tx_backpressure {
+            let poll_millis = match pressure {
                 3 => 1,
                 2 => 2,
                 _ => 15,
             };
-            match poll_sock_and_pipe(
-                inner.sock_fd,
-                tx_backpressure == 1,
-                inner.wake.rd,
-                poll_timeout_ms,
-            ) {
+            match poll_sock_and_pipe(inner.raw_fd, pressure == 1, inner.wake.rd, poll_millis) {
                 Err(e) if e != EINTR => break,
                 Err(_) => {}
                 Ok((sock_r, wake_r)) => {
                     if wake_r {
                         inner.wake.drain();
                     }
-                    sock_readable = sock_r;
+                    readable = sock_r;
                 }
             }
         }
 
-        if sock_readable {
+        if readable {
             loop {
                 if inner.stopping() {
                     break;
                 }
-                let (n, raw_from) = match inner.sock.recv_from(&mut rx_buf) {
+                let (n, raw_from) = match inner.sock.recv_from(&mut inbox) {
                     Ok((n, a)) if n > 0 => (n, a),
+                    Err(e) if datagram_truncated(&e) => continue,
                     _ => break,
                 };
 
-                if inner.tailscale_only.load(Ordering::Acquire) && !is_tailscale_addr(&raw_from) {
+                if inner.tailnet_only.load(Ordering::Acquire) && !is_tailscale_addr(&raw_from) {
                     continue;
                 }
-                let Some(from) = normalize_peer_addr(inner.is_dual_stack, &raw_from) else {
+                let Some(from) = normalize_peer_addr(inner.v4_mapped, &raw_from) else {
                     continue;
                 };
 
-                match demux_packet(&rx_buf[..n]) {
-                    PktKind::Stun => {
-                        if handle_stun_packet(inner, io, &rx_buf[..n], &from, &mut stun_resp) {
+                match DatagramKind::of(&inbox[..n]) {
+                    DatagramKind::Stun => {
+                        if handle_stun_packet(inner, io, &inbox[..n], &from, &mut reply) {
                             break;
                         }
                     }
-                    PktKind::Dtls => handle_dtls_packet(inner, io, &rx_buf[..n], &from),
-                    PktKind::Rtcp => handle_rtcp_packet(inner, io, &mut rx_buf[..n]),
-                    PktKind::Rtp | PktKind::Unknown => {}
+                    DatagramKind::Dtls => handle_dtls_packet(inner, io, &inbox[..n], &from),
+                    DatagramKind::Rtcp => handle_rtcp_packet(inner, io, &mut inbox[..n]),
+                    DatagramKind::Rtp | DatagramKind::Unknown => {}
                 }
             }
         }
@@ -578,15 +572,15 @@ fn io_thread_main(inner: Arc<Inner>, mut io: Box<Io>) {
             break;
         }
 
-        let now = now_ms();
+        let now = now_millis();
 
         // RFC 7675 section 5.1: 30-second STUN consent freshness, enforced before the TX drain.
         if inner.connected.load(Ordering::Relaxed)
-            && io.last_consent_ms > 0
-            && now > io.last_consent_ms
-            && (now - io.last_consent_ms) > 30000
+            && io.consent_millis > 0
+            && now > io.consent_millis
+            && (now - io.consent_millis) > 30000
         {
-            inner.notify_disconnected_once();
+            inner.report_gone();
             if inner.stopping() {
                 break;
             }
@@ -594,59 +588,58 @@ fn io_thread_main(inner: Arc<Inner>, mut io: Box<Io>) {
 
         drain_audio_ring(inner, io);
 
-        if io.sctp.is_some() && inner.dtls_connected.load(Ordering::Acquire) {
+        if io.sctp.is_some() && inner.dtls_ready.load(Ordering::Acquire) {
             match io.dtls.flush_tx() {
-                Err(_) => inner.notify_disconnected_once(),
-                Ok(true) if io.dtls.has_pending_rx() => drain_dtls_rx(inner, io),
+                Err(_) => inner.report_gone(),
+                Ok(true) if io.dtls.has_pending_rx() => pump_dtls_records(inner, io),
                 Ok(_) => {}
             }
-            if inner.dtls_connected.load(Ordering::Acquire) {
+            if inner.dtls_ready.load(Ordering::Acquire) {
                 if let Some(sctp) = io.sctp.as_mut() {
                     let mut glue = SctpDtlsGlue {
                         inner,
                         dtls: &mut io.dtls,
-                        remote: io.remote_addr,
+                        remote: io.peer,
                     };
                     sctp.tick(now, &mut glue);
                 }
             }
         }
 
-        tx_backpressure = drain_tx_slab(inner, io);
+        pressure = drain_tx_slab(inner, io);
 
-        let stun_interval =
-            if inner.ice_connected.load(Ordering::Relaxed) && io.pending_remote_addr.is_none() {
-                5000
-            } else {
-                50
-            };
-        if now.wrapping_sub(last_stun_ms) >= stun_interval {
-            send_outbound_stun_checks(inner, io);
-            last_stun_ms = now;
+        let check_every = if inner.ice_ready.load(Ordering::Relaxed) && io.standby_peer.is_none() {
+            5000
+        } else {
+            50
+        };
+        if now.wrapping_sub(checked_millis) >= check_every {
+            run_checks(inner, io);
+            checked_millis = now;
         }
 
-        if inner.ice_connected.load(Ordering::Relaxed)
-            && io.remote_addr.is_some()
-            && !inner.dtls_connected.load(Ordering::Relaxed)
-            && !inner.dtls_failed.load(Ordering::Relaxed)
-            && now.wrapping_sub(last_dtls_tick_ms) >= 25
+        if inner.ice_ready.load(Ordering::Relaxed)
+            && io.peer.is_some()
+            && !inner.dtls_ready.load(Ordering::Relaxed)
+            && !inner.dtls_broken.load(Ordering::Relaxed)
+            && now.wrapping_sub(dtls_ticked_millis) >= 25
         {
             let drc = io.dtls.tick(now);
-            dtls_udp_send(inner, &mut io.dtls, io.remote_addr);
+            dtls_udp_send(inner, &mut io.dtls, io.peer);
             if drc.is_err() {
-                inner.notify_disconnected_once();
+                inner.report_gone();
             }
-            last_dtls_tick_ms = now;
+            dtls_ticked_millis = now;
         }
 
         if inner.stopping() {
             break;
         }
 
-        if (last_sr_ms == 0 || now.wrapping_sub(last_sr_ms) >= 500)
-            && (maybe_send_rtcp_sr(inner, io) > 0 || last_sr_ms != 0)
+        if (reported_millis == 0 || now.wrapping_sub(reported_millis) >= 500)
+            && (maybe_send_rtcp_sr(inner, io) > 0 || reported_millis != 0)
         {
-            last_sr_ms = now;
+            reported_millis = now;
         }
     }
 }
@@ -656,10 +649,10 @@ pub(crate) fn transport_start_io(
     inner: &Arc<Inner>,
     io: Box<Io>,
 ) -> Result<JoinHandle<()>, RtcError> {
-    let _guard = lock(&inner.send_lock);
+    let _guard = lock(&inner.video_out);
     let thread_inner = Arc::clone(inner);
     std::thread::Builder::new()
-        .spawn(move || io_thread_main(thread_inner, io))
+        .spawn(move || run_io_loop(thread_inner, io))
         .map_err(|_| RtcError::ThreadSpawn)
 }
 
@@ -671,11 +664,11 @@ impl Session {
         let Some(shared) = lock(&inner.sctp_shared).clone() else {
             return Err(RtcError::InvalidArgument);
         };
-        let mut effective_max = inner.peer_max_dc_msg_size.load(Ordering::Acquire);
-        if effective_max == 0 || effective_max > SCTP_MAX_MSG_SIZE {
-            effective_max = SCTP_MAX_MSG_SIZE;
+        let mut limit = inner.far_message_limit.load(Ordering::Acquire);
+        if limit == 0 || limit > SCTP_MAX_MSG_SIZE {
+            limit = SCTP_MAX_MSG_SIZE;
         }
-        if utf8.len() > effective_max as usize {
+        if utf8.len() > limit as usize {
             return Err(RtcError::MessageTooLarge);
         }
         if !inner.connected.load(Ordering::Acquire) {

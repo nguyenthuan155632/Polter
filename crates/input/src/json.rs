@@ -46,13 +46,13 @@ pub fn parse(bytes: &[u8]) -> Option<Value> {
         bytes: text.as_bytes(),
         pos: 0,
     };
-    parser.skip_ws();
+    parser.skip_blanks();
     match parser.peek()? {
         b'{' | b'[' => {}
         _ => return None,
     }
     let value = parser.value(0)?;
-    parser.skip_ws();
+    parser.skip_blanks();
     if parser.pos != parser.bytes.len() {
         return None;
     }
@@ -161,7 +161,7 @@ impl Parser<'_> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn skip_ws(&mut self) {
+    fn skip_blanks(&mut self) {
         while let Some(b' ' | b'\t' | b'\n' | b'\r') = self.peek() {
             self.pos += 1;
         }
@@ -204,24 +204,24 @@ impl Parser<'_> {
         }
         self.eat(b'{')?;
         let mut members: Vec<Member> = Vec::new();
-        self.skip_ws();
+        self.skip_blanks();
         if self.peek()? == b'}' {
             self.pos += 1;
             return Some(Value::Object(members));
         }
         loop {
-            self.skip_ws();
+            self.skip_blanks();
             let key = self.string()?;
-            self.skip_ws();
+            self.skip_blanks();
             self.eat(b':')?;
-            self.skip_ws();
+            self.skip_blanks();
             let start = self.pos;
             let value = self.value(depth)?;
             let span = start..self.pos;
             if !members.iter().any(|m| m.key == key) {
                 members.push(Member { key, value, span });
             }
-            self.skip_ws();
+            self.skip_blanks();
             match self.peek()? {
                 b',' => self.pos += 1,
                 b'}' => {
@@ -239,15 +239,15 @@ impl Parser<'_> {
         }
         self.eat(b'[')?;
         let mut items = Vec::new();
-        self.skip_ws();
+        self.skip_blanks();
         if self.peek()? == b']' {
             self.pos += 1;
             return Some(Value::Array(items));
         }
         loop {
-            self.skip_ws();
+            self.skip_blanks();
             items.push(self.value(depth)?);
-            self.skip_ws();
+            self.skip_blanks();
             match self.peek()? {
                 b',' => self.pos += 1,
                 b']' => {
@@ -379,7 +379,7 @@ impl Parser<'_> {
 }
 
 /// Appends `s` as a JSON string literal, escaping as the platform JSON writer does.
-pub fn write_string(out: &mut String, s: &str) {
+pub fn push_quoted(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -529,7 +529,7 @@ mod tests {
             .unwrap();
         assert_eq!(v.get("s").unwrap().as_str(), Some("a/b\u{1}é😀\n"));
         let mut out = String::new();
-        write_string(&mut out, "a/b\u{1}é\"");
+        push_quoted(&mut out, "a/b\u{1}é\"");
         assert_eq!(out, r#""a\/b\u0001é\"""#);
     }
 

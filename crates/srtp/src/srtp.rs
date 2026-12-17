@@ -15,33 +15,33 @@ use crate::crypto::zeroize;
 /// DTLS-SRTP protection profile id of AES_CM_128_HMAC_SHA1_80 (RFC 5764).
 pub const SRTP_AES128_CM_HMAC_SHA1_80: u16 = 0x0001;
 
-const SRTP_MASTER_KEY_LEN: usize = 16;
-const SRTP_MASTER_SALT_LEN: usize = 14;
-const SRTP_SESSION_KEY_LEN: usize = 16;
-const SRTP_AUTH_KEY_LEN: usize = 20;
-const SRTP_SALT_LEN: usize = 14;
+const ROOT_KEY_LEN: usize = 16;
+const ROOT_SALT_LEN: usize = 14;
+const SESSION_KEY_LEN: usize = 16;
+const AUTH_KEY_LEN: usize = 20;
+const SESSION_SALT_LEN: usize = 14;
 /// Length of the HMAC-SHA1-80 authentication tag appended to SRTP and SRTCP packets.
-pub const SRTP_AUTH_TAG_LEN: usize = 10;
+pub const AUTH_TAG_LEN: usize = 10;
 /// Length of the E flag + SRTCP index word appended to SRTCP packets.
-pub const SRTCP_INDEX_LEN: usize = 4;
+pub const RTCP_INDEX_LEN: usize = 4;
 /// Total bytes appended to an RTCP packet by SRTCP protection.
-pub const SRTCP_TRAILER_LEN: usize = SRTCP_INDEX_LEN + SRTP_AUTH_TAG_LEN;
+pub const RTCP_TRAILER_LEN: usize = RTCP_INDEX_LEN + AUTH_TAG_LEN;
 
-const SRTP_LABEL_RTP_ENC: u8 = 0x00;
-const SRTP_LABEL_RTP_AUTH: u8 = 0x01;
-const SRTP_LABEL_RTP_SALT: u8 = 0x02;
-const SRTP_LABEL_RTCP_ENC: u8 = 0x03;
-const SRTP_LABEL_RTCP_AUTH: u8 = 0x04;
-const SRTP_LABEL_RTCP_SALT: u8 = 0x05;
+const LABEL_RTP_CIPHER: u8 = 0x00;
+const LABEL_RTP_MAC: u8 = 0x01;
+const LABEL_RTP_SALT: u8 = 0x02;
+const LABEL_RTCP_CIPHER: u8 = 0x03;
+const LABEL_RTCP_MAC: u8 = 0x04;
+const LABEL_RTCP_SALT: u8 = 0x05;
 
 /// Number of SSRCs tracked per direction (separately for RTP and RTCP).
-pub const SRTP_MAX_SSRCS: usize = 16;
+pub const TRACKED_SOURCES: usize = 16;
 /// Size of the replay window in packets.
-pub const SRTP_REPLAY_WINDOW: u64 = 64;
+pub const REPLAY_SPAN: u64 = 64;
 
 type Aes128Ctr = ctr::Ctr128BE<Aes128>;
 type Aes128CtrCore = ctr::CtrCore<Aes128, ctr::flavors::Ctr128BE>;
-type HmacSha1 = Hmac<Sha1>;
+type Sha1Mac = Hmac<Sha1>;
 
 /// Error of an SRTP operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,29 +91,29 @@ pub struct SrtpKeys {
     /// Negotiated protection profile, `SRTP_AES128_CM_HMAC_SHA1_80`.
     pub profile: u16,
     /// Local master key (16 bytes) followed by local master salt (14 bytes).
-    pub local_key: [u8; 32],
-    /// Number of valid bytes in `local_key` (key + salt).
-    pub local_key_len: usize,
+    pub near_key: [u8; 32],
+    /// Number of valid bytes in `near_key` (key + salt).
+    pub near_key_len: usize,
     /// Remote master key (16 bytes) followed by remote master salt (14 bytes).
-    pub remote_key: [u8; 32],
-    /// Number of valid bytes in `remote_key` (key + salt).
-    pub remote_key_len: usize,
+    pub far_key: [u8; 32],
+    /// Number of valid bytes in `far_key` (key + salt).
+    pub far_key_len: usize,
 }
 
 impl core::fmt::Debug for SrtpKeys {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SrtpKeys")
             .field("profile", &self.profile)
-            .field("local_key_len", &self.local_key_len)
-            .field("remote_key_len", &self.remote_key_len)
+            .field("local_key_len", &self.near_key_len)
+            .field("remote_key_len", &self.far_key_len)
             .finish_non_exhaustive()
     }
 }
 
 impl Drop for SrtpKeys {
     fn drop(&mut self) {
-        zeroize(&mut self.local_key);
-        zeroize(&mut self.remote_key);
+        zeroize(&mut self.near_key);
+        zeroize(&mut self.far_key);
     }
 }
 
@@ -125,7 +125,7 @@ struct RtpSsrc {
     roc: u32,
     s_l: u16,
     /// bit 0 = (roc, s_l); bit k = top - k
-    replay_mask: u64,
+    replay_bits: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -134,30 +134,30 @@ struct RtcpSsrc {
     ssrc: u32,
     initialized: bool,
     /// TX: next 31-bit SRTCP index
-    next_index: u32,
+    upcoming_index: u32,
     /// RX: highest authenticated 31-bit SRTCP index
-    max_index: u32,
-    /// RX: bit 0 = max_index; bit k = max_index - k
-    replay_mask: u64,
+    highest_index: u32,
+    /// RX: bit 0 = highest_index; bit k = highest_index - k
+    replay_bits: u64,
 }
 
 struct DirCtx {
-    rtp_aes: Aes128,
-    rtcp_aes: Aes128,
-    rtp_hmac: HmacSha1,
-    rtcp_hmac: HmacSha1,
-    rtp_salt: [u8; SRTP_SALT_LEN],
-    rtcp_salt: [u8; SRTP_SALT_LEN],
-    rtp_ssrcs: [RtpSsrc; SRTP_MAX_SSRCS],
-    rtcp_ssrcs: [RtcpSsrc; SRTP_MAX_SSRCS],
+    rtp_cipher: Aes128,
+    rtcp_cipher: Aes128,
+    rtp_mac: Sha1Mac,
+    rtcp_mac: Sha1Mac,
+    rtp_session_salt: [u8; SESSION_SALT_LEN],
+    rtcp_session_salt: [u8; SESSION_SALT_LEN],
+    rtp_sources: [RtpSsrc; TRACKED_SOURCES],
+    rtcp_sources: [RtcpSsrc; TRACKED_SOURCES],
 }
 
 impl Drop for DirCtx {
     fn drop(&mut self) {
-        zeroize(&mut self.rtp_salt);
-        zeroize(&mut self.rtcp_salt);
-        self.rtp_ssrcs = [RtpSsrc::default(); SRTP_MAX_SSRCS];
-        self.rtcp_ssrcs = [RtcpSsrc::default(); SRTP_MAX_SSRCS];
+        zeroize(&mut self.rtp_session_salt);
+        zeroize(&mut self.rtcp_session_salt);
+        self.rtp_sources = [RtpSsrc::default(); TRACKED_SOURCES];
+        self.rtcp_sources = [RtcpSsrc::default(); TRACKED_SOURCES];
     }
 }
 
@@ -174,21 +174,21 @@ impl core::fmt::Debug for Srtp {
 }
 
 #[inline]
-fn read_be16(p: &[u8]) -> u16 {
+fn be16(p: &[u8]) -> u16 {
     u16::from_be_bytes([p[0], p[1]])
 }
 
 #[inline]
-fn read_be32(p: &[u8]) -> u32 {
+fn be32(p: &[u8]) -> u32 {
     u32::from_be_bytes([p[0], p[1], p[2], p[3]])
 }
 
 #[inline]
-fn write_be32(p: &mut [u8], v: u32) {
+fn put_be32(p: &mut [u8], v: u32) {
     p[..4].copy_from_slice(&v.to_be_bytes());
 }
 
-fn ct_memcmp(a: &[u8], b: &[u8]) -> bool {
+fn ct_compare(a: &[u8], b: &[u8]) -> bool {
     let mut diff = 0u8;
     for (x, y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
@@ -202,9 +202,9 @@ fn aes_ctr(aes: &Aes128, iv: &[u8; 16]) -> Aes128Ctr {
 }
 
 /// RFC 3711 §4.3.1 & §4.3.3 PRF_n(k_master, x) with key_derivation_rate = 0 (r = 0).
-fn srtp_kdf(
-    master_aes: &Aes128,
-    master_salt: &[u8; SRTP_MASTER_SALT_LEN],
+fn derive_key(
+    root_cipher: &Aes128,
+    root_salt: &[u8; ROOT_SALT_LEN],
     label: u8,
     out: &mut [u8],
 ) -> Result<(), SrtpError> {
@@ -212,11 +212,11 @@ fn srtp_kdf(
         return Err(SrtpError::Crypto);
     }
     let mut iv = [0u8; 16];
-    iv[..SRTP_MASTER_SALT_LEN].copy_from_slice(master_salt);
-    // (label << 48) XOR master_salt in 14-byte big-endian salt
+    iv[..ROOT_SALT_LEN].copy_from_slice(root_salt);
+    // (label << 48) XOR root_salt in 14-byte big-endian salt
     iv[7] ^= label;
     out.fill(0);
-    let mut c = aes_ctr(master_aes, &iv);
+    let mut c = aes_ctr(root_cipher, &iv);
     c.apply_keystream(out);
     zeroize(&mut iv);
     Ok(())
@@ -224,8 +224,8 @@ fn srtp_kdf(
 
 /// Builds the RFC 3711 §4.1.1 16-byte AES-CM IV:
 /// IV = (k_s << 16) XOR (ssrc << 64) XOR (index << 16).
-fn srtp_build_iv(salt: &[u8; SRTP_SALT_LEN], ssrc: u32, index: u64, iv: &mut [u8; 16]) {
-    iv[..SRTP_SALT_LEN].copy_from_slice(salt);
+fn counter_block(salt: &[u8; SESSION_SALT_LEN], ssrc: u32, index: u64, iv: &mut [u8; 16]) {
+    iv[..SESSION_SALT_LEN].copy_from_slice(salt);
     iv[14] = 0;
     iv[15] = 0;
 
@@ -241,9 +241,9 @@ fn srtp_build_iv(salt: &[u8; SRTP_SALT_LEN], ssrc: u32, index: u64, iv: &mut [u8
     }
 }
 
-fn srtp_ctr_crypt_inplace(
+fn xor_keystream(
     aes: &Aes128,
-    salt: &[u8; SRTP_SALT_LEN],
+    salt: &[u8; SESSION_SALT_LEN],
     ssrc: u32,
     index: u64,
     data: &mut [u8],
@@ -252,40 +252,35 @@ fn srtp_ctr_crypt_inplace(
         return Ok(());
     }
     let mut iv = [0u8; 16];
-    srtp_build_iv(salt, ssrc, index, &mut iv);
+    counter_block(salt, ssrc, index, &mut iv);
     let mut c = aes_ctr(aes, &iv);
     c.apply_keystream(data);
     zeroize(&mut iv);
     Ok(())
 }
 
-fn srtp_compute_rtp_tag(
-    hmac: &HmacSha1,
-    pkt: &[u8],
-    roc: u32,
-    tag_out: &mut [u8],
-) -> Result<(), SrtpError> {
+fn rtp_tag(hmac: &Sha1Mac, pkt: &[u8], roc: u32, tag_bytes: &mut [u8]) -> Result<(), SrtpError> {
     let mut m = hmac.clone();
     m.update(pkt);
     m.update(&roc.to_be_bytes());
     let mut digest: [u8; 20] = m.finalize().into_bytes().into();
-    tag_out[..SRTP_AUTH_TAG_LEN].copy_from_slice(&digest[..SRTP_AUTH_TAG_LEN]);
+    tag_bytes[..AUTH_TAG_LEN].copy_from_slice(&digest[..AUTH_TAG_LEN]);
     zeroize(&mut digest);
     Ok(())
 }
 
-fn srtp_compute_rtcp_tag(hmac: &HmacSha1, pkt: &[u8], tag_out: &mut [u8]) -> Result<(), SrtpError> {
+fn rtcp_tag(hmac: &Sha1Mac, pkt: &[u8], tag_bytes: &mut [u8]) -> Result<(), SrtpError> {
     let mut m = hmac.clone();
     m.update(pkt);
     let mut digest: [u8; 20] = m.finalize().into_bytes().into();
-    tag_out[..SRTP_AUTH_TAG_LEN].copy_from_slice(&digest[..SRTP_AUTH_TAG_LEN]);
+    tag_bytes[..AUTH_TAG_LEN].copy_from_slice(&digest[..AUTH_TAG_LEN]);
     zeroize(&mut digest);
     Ok(())
 }
 
 /// Validates an RTP header per RFC 3550 within `limit` bytes of `buf`; returns
 /// (header length, sequence number, SSRC).
-fn srtp_parse_rtp_header(buf: &[u8], limit: usize) -> Result<(usize, u16, u32), SrtpError> {
+fn locate_rtp_payload(buf: &[u8], limit: usize) -> Result<(usize, u16, u32), SrtpError> {
     if limit < 12 || buf.len() < limit {
         return Err(SrtpError::MalformedHeader);
     }
@@ -294,28 +289,28 @@ fn srtp_parse_rtp_header(buf: &[u8], limit: usize) -> Result<(usize, u16, u32), 
     }
 
     let cc = (buf[0] & 0x0F) as usize;
-    let has_ext = (buf[0] & 0x10) != 0;
-    let mut hdr_len = 12 + cc * 4;
-    if hdr_len > limit {
+    let extended = (buf[0] & 0x10) != 0;
+    let mut preamble_len = 12 + cc * 4;
+    if preamble_len > limit {
         return Err(SrtpError::MalformedHeader);
     }
-    if has_ext {
-        if hdr_len + 4 > limit {
+    if extended {
+        if preamble_len + 4 > limit {
             return Err(SrtpError::MalformedHeader);
         }
-        let ext_words = read_be16(&buf[hdr_len + 2..]) as usize;
-        let ext_bytes = ext_words * 4;
-        if ext_bytes > limit - (hdr_len + 4) {
+        let extension_words = be16(&buf[preamble_len + 2..]) as usize;
+        let extension_bytes = extension_words * 4;
+        if extension_bytes > limit - (preamble_len + 4) {
             return Err(SrtpError::MalformedHeader);
         }
-        hdr_len += 4 + ext_bytes;
+        preamble_len += 4 + extension_bytes;
     }
 
-    Ok((hdr_len, read_be16(&buf[2..]), read_be32(&buf[8..])))
+    Ok((preamble_len, be16(&buf[2..]), be32(&buf[8..])))
 }
 
 /// RFC 3711 Appendix A rollover counter estimation.
-fn srtp_estimate_roc(roc: u32, s_l: u16, seq: u16) -> Result<u32, SrtpError> {
+fn guess_rollover(roc: u32, s_l: u16, seq: u16) -> Result<u32, SrtpError> {
     if s_l < 32768 {
         if seq as i32 - s_l as i32 > 32768 {
             if roc == 0 {
@@ -335,20 +330,20 @@ fn srtp_estimate_roc(roc: u32, s_l: u16, seq: u16) -> Result<u32, SrtpError> {
     }
 }
 
-fn find_rtp_ssrc(dir: &mut DirCtx, ssrc: u32, create: bool) -> Option<usize> {
-    let mut free_slot = None;
-    for (i, s) in dir.rtp_ssrcs.iter().enumerate() {
+fn rtp_slot_for(dir: &mut DirCtx, ssrc: u32, create: bool) -> Option<usize> {
+    let mut vacant_slot = None;
+    for (i, s) in dir.rtp_sources.iter().enumerate() {
         if s.used {
             if s.ssrc == ssrc {
                 return Some(i);
             }
-        } else if free_slot.is_none() {
-            free_slot = Some(i);
+        } else if vacant_slot.is_none() {
+            vacant_slot = Some(i);
         }
     }
     if create {
-        if let Some(i) = free_slot {
-            dir.rtp_ssrcs[i] = RtpSsrc {
+        if let Some(i) = vacant_slot {
+            dir.rtp_sources[i] = RtpSsrc {
                 used: true,
                 ssrc,
                 ..RtpSsrc::default()
@@ -359,24 +354,24 @@ fn find_rtp_ssrc(dir: &mut DirCtx, ssrc: u32, create: bool) -> Option<usize> {
     None
 }
 
-fn has_free_rtp_ssrc(dir: &DirCtx) -> bool {
-    dir.rtp_ssrcs.iter().any(|s| !s.used)
+fn rtp_has_room(dir: &DirCtx) -> bool {
+    dir.rtp_sources.iter().any(|s| !s.used)
 }
 
-fn find_rtcp_ssrc(dir: &mut DirCtx, ssrc: u32, create: bool) -> Option<usize> {
-    let mut free_slot = None;
-    for (i, s) in dir.rtcp_ssrcs.iter().enumerate() {
+fn rtcp_slot_for(dir: &mut DirCtx, ssrc: u32, create: bool) -> Option<usize> {
+    let mut vacant_slot = None;
+    for (i, s) in dir.rtcp_sources.iter().enumerate() {
         if s.used {
             if s.ssrc == ssrc {
                 return Some(i);
             }
-        } else if free_slot.is_none() {
-            free_slot = Some(i);
+        } else if vacant_slot.is_none() {
+            vacant_slot = Some(i);
         }
     }
     if create {
-        if let Some(i) = free_slot {
-            dir.rtcp_ssrcs[i] = RtcpSsrc {
+        if let Some(i) = vacant_slot {
+            dir.rtcp_sources[i] = RtcpSsrc {
                 used: true,
                 ssrc,
                 ..RtcpSsrc::default()
@@ -387,18 +382,18 @@ fn find_rtcp_ssrc(dir: &mut DirCtx, ssrc: u32, create: bool) -> Option<usize> {
     None
 }
 
-fn has_free_rtcp_ssrc(dir: &DirCtx) -> bool {
-    dir.rtcp_ssrcs.iter().any(|s| !s.used)
+fn rtcp_has_room(dir: &DirCtx) -> bool {
+    dir.rtcp_sources.iter().any(|s| !s.used)
 }
 
 /// Checks a packet index delta against the replay window: too old or already seen fails.
-fn replay_check(replay_mask: u64, delta: i64) -> Result<(), SrtpError> {
-    if delta <= -(SRTP_REPLAY_WINDOW as i64) {
+fn replay_check(replay_bits: u64, delta: i64) -> Result<(), SrtpError> {
+    if delta <= -(REPLAY_SPAN as i64) {
         return Err(SrtpError::TooOld);
     }
     if delta <= 0 {
         let shift = (-delta) as u32;
-        if (replay_mask >> shift) & 1 != 0 {
+        if (replay_bits >> shift) & 1 != 0 {
             return Err(SrtpError::Replayed);
         }
     }
@@ -406,15 +401,15 @@ fn replay_check(replay_mask: u64, delta: i64) -> Result<(), SrtpError> {
 }
 
 /// Updates a replay mask for an accepted packet `delta` away from the current top.
-fn replay_mask_update(replay_mask: u64, delta: i64) -> u64 {
+fn replay_mask_update(replay_bits: u64, delta: i64) -> u64 {
     if delta > 0 {
-        if delta as u64 >= SRTP_REPLAY_WINDOW {
+        if delta as u64 >= REPLAY_SPAN {
             1
         } else {
-            (replay_mask << (delta as u32)) | 1
+            (replay_bits << (delta as u32)) | 1
         }
     } else {
-        replay_mask | (1u64 << ((-delta) as u32))
+        replay_bits | (1u64 << ((-delta) as u32))
     }
 }
 
@@ -423,98 +418,87 @@ fn rtp_slot_commit(slot: &mut RtpSsrc, v: u32, seq: u16, delta: i64) {
         slot.initialized = true;
         slot.roc = v;
         slot.s_l = seq;
-        slot.replay_mask = 1;
+        slot.replay_bits = 1;
     } else {
         if delta > 0 {
             slot.roc = v;
             slot.s_l = seq;
         }
-        slot.replay_mask = replay_mask_update(slot.replay_mask, delta);
+        slot.replay_bits = replay_mask_update(slot.replay_bits, delta);
     }
 }
 
-fn srtp_dir_setup(master_key_salt: &[u8]) -> Result<DirCtx, SrtpError> {
-    if master_key_salt.len() < SRTP_MASTER_KEY_LEN + SRTP_MASTER_SALT_LEN {
+fn derive_direction(master_key_salt: &[u8]) -> Result<DirCtx, SrtpError> {
+    if master_key_salt.len() < ROOT_KEY_LEN + ROOT_SALT_LEN {
         return Err(SrtpError::InvalidArgument);
     }
-    let master_key = &master_key_salt[..SRTP_MASTER_KEY_LEN];
-    let mut master_salt = [0u8; SRTP_MASTER_SALT_LEN];
-    master_salt.copy_from_slice(
-        &master_key_salt[SRTP_MASTER_KEY_LEN..SRTP_MASTER_KEY_LEN + SRTP_MASTER_SALT_LEN],
-    );
+    let root_key = &master_key_salt[..ROOT_KEY_LEN];
+    let mut root_salt = [0u8; ROOT_SALT_LEN];
+    root_salt.copy_from_slice(&master_key_salt[ROOT_KEY_LEN..ROOT_KEY_LEN + ROOT_SALT_LEN]);
 
-    let master_aes = Aes128::new_from_slice(master_key).map_err(|_| SrtpError::Crypto)?;
+    let root_cipher = Aes128::new_from_slice(root_key).map_err(|_| SrtpError::Crypto)?;
 
-    let mut rtp_enc_key = [0u8; SRTP_SESSION_KEY_LEN];
-    let mut rtp_auth_key = [0u8; SRTP_AUTH_KEY_LEN];
-    let mut rtcp_enc_key = [0u8; SRTP_SESSION_KEY_LEN];
-    let mut rtcp_auth_key = [0u8; SRTP_AUTH_KEY_LEN];
-    let mut rtp_salt = [0u8; SRTP_SALT_LEN];
-    let mut rtcp_salt = [0u8; SRTP_SALT_LEN];
+    let mut rtp_cipher_key = [0u8; SESSION_KEY_LEN];
+    let mut rtp_mac_key = [0u8; AUTH_KEY_LEN];
+    let mut rtcp_cipher_key = [0u8; SESSION_KEY_LEN];
+    let mut rtcp_mac_key = [0u8; AUTH_KEY_LEN];
+    let mut rtp_session_salt = [0u8; SESSION_SALT_LEN];
+    let mut rtcp_session_salt = [0u8; SESSION_SALT_LEN];
 
     let result = (|| {
-        srtp_kdf(
-            &master_aes,
-            &master_salt,
-            SRTP_LABEL_RTP_ENC,
-            &mut rtp_enc_key,
+        derive_key(
+            &root_cipher,
+            &root_salt,
+            LABEL_RTP_CIPHER,
+            &mut rtp_cipher_key,
         )?;
-        srtp_kdf(
-            &master_aes,
-            &master_salt,
-            SRTP_LABEL_RTP_AUTH,
-            &mut rtp_auth_key,
+        derive_key(&root_cipher, &root_salt, LABEL_RTP_MAC, &mut rtp_mac_key)?;
+        derive_key(
+            &root_cipher,
+            &root_salt,
+            LABEL_RTP_SALT,
+            &mut rtp_session_salt,
         )?;
-        srtp_kdf(
-            &master_aes,
-            &master_salt,
-            SRTP_LABEL_RTP_SALT,
-            &mut rtp_salt,
+        derive_key(
+            &root_cipher,
+            &root_salt,
+            LABEL_RTCP_CIPHER,
+            &mut rtcp_cipher_key,
         )?;
-        srtp_kdf(
-            &master_aes,
-            &master_salt,
-            SRTP_LABEL_RTCP_ENC,
-            &mut rtcp_enc_key,
-        )?;
-        srtp_kdf(
-            &master_aes,
-            &master_salt,
-            SRTP_LABEL_RTCP_AUTH,
-            &mut rtcp_auth_key,
-        )?;
-        srtp_kdf(
-            &master_aes,
-            &master_salt,
-            SRTP_LABEL_RTCP_SALT,
-            &mut rtcp_salt,
+        derive_key(&root_cipher, &root_salt, LABEL_RTCP_MAC, &mut rtcp_mac_key)?;
+        derive_key(
+            &root_cipher,
+            &root_salt,
+            LABEL_RTCP_SALT,
+            &mut rtcp_session_salt,
         )?;
 
-        let rtp_aes = Aes128::new_from_slice(&rtp_enc_key).map_err(|_| SrtpError::Crypto)?;
-        let rtcp_aes = Aes128::new_from_slice(&rtcp_enc_key).map_err(|_| SrtpError::Crypto)?;
-        let rtp_hmac =
-            <HmacSha1 as KeyInit>::new_from_slice(&rtp_auth_key).map_err(|_| SrtpError::Crypto)?;
-        let rtcp_hmac =
-            <HmacSha1 as KeyInit>::new_from_slice(&rtcp_auth_key).map_err(|_| SrtpError::Crypto)?;
+        let rtp_cipher = Aes128::new_from_slice(&rtp_cipher_key).map_err(|_| SrtpError::Crypto)?;
+        let rtcp_cipher =
+            Aes128::new_from_slice(&rtcp_cipher_key).map_err(|_| SrtpError::Crypto)?;
+        let rtp_mac =
+            <Sha1Mac as KeyInit>::new_from_slice(&rtp_mac_key).map_err(|_| SrtpError::Crypto)?;
+        let rtcp_mac =
+            <Sha1Mac as KeyInit>::new_from_slice(&rtcp_mac_key).map_err(|_| SrtpError::Crypto)?;
         Ok(DirCtx {
-            rtp_aes,
-            rtcp_aes,
-            rtp_hmac,
-            rtcp_hmac,
-            rtp_salt,
-            rtcp_salt,
-            rtp_ssrcs: [RtpSsrc::default(); SRTP_MAX_SSRCS],
-            rtcp_ssrcs: [RtcpSsrc::default(); SRTP_MAX_SSRCS],
+            rtp_cipher,
+            rtcp_cipher,
+            rtp_mac,
+            rtcp_mac,
+            rtp_session_salt,
+            rtcp_session_salt,
+            rtp_sources: [RtpSsrc::default(); TRACKED_SOURCES],
+            rtcp_sources: [RtcpSsrc::default(); TRACKED_SOURCES],
         })
     })();
 
-    zeroize(&mut master_salt);
-    zeroize(&mut rtp_enc_key);
-    zeroize(&mut rtp_auth_key);
-    zeroize(&mut rtcp_enc_key);
-    zeroize(&mut rtcp_auth_key);
-    zeroize(&mut rtp_salt);
-    zeroize(&mut rtcp_salt);
+    zeroize(&mut root_salt);
+    zeroize(&mut rtp_cipher_key);
+    zeroize(&mut rtp_mac_key);
+    zeroize(&mut rtcp_cipher_key);
+    zeroize(&mut rtcp_mac_key);
+    zeroize(&mut rtp_session_salt);
+    zeroize(&mut rtcp_session_salt);
     result
 }
 
@@ -530,11 +514,11 @@ fn lock(m: &Mutex<DirCtx>) -> MutexGuard<'_, DirCtx> {
 impl Srtp {
     /// Derives the session keys of both directions from DTLS-exported master keys.
     pub fn create(keys: &SrtpKeys) -> Result<Srtp, SrtpError> {
-        if keys.local_key_len < 30 || keys.remote_key_len < 30 {
+        if keys.near_key_len < 30 || keys.far_key_len < 30 {
             return Err(SrtpError::InvalidArgument);
         }
-        let tx = srtp_dir_setup(&keys.local_key)?;
-        let rx = srtp_dir_setup(&keys.remote_key)?;
+        let tx = derive_direction(&keys.near_key)?;
+        let rx = derive_direction(&keys.far_key)?;
         Ok(Srtp {
             tx: Mutex::new(tx),
             rx: Mutex::new(rx),
@@ -544,223 +528,228 @@ impl Srtp {
     /// Encrypts and authenticates the RTP packet in `buf[..len]` in place, appending the
     /// 10-byte tag; `buf.len()` is the capacity. Returns the protected length.
     pub fn protect_rtp(&self, buf: &mut [u8], len: usize) -> Result<usize, SrtpError> {
-        let max_cap = buf.len();
-        if len < 12 || max_cap < SRTP_AUTH_TAG_LEN || len > max_cap - SRTP_AUTH_TAG_LEN {
+        let room_limit = buf.len();
+        if len < 12 || room_limit < AUTH_TAG_LEN || len > room_limit - AUTH_TAG_LEN {
             return Err(SrtpError::InvalidArgument);
         }
 
-        let pkt_len = len;
-        let (hdr_len, seq, ssrc) = srtp_parse_rtp_header(buf, pkt_len)?;
+        let packet_len = len;
+        let (preamble_len, seq, ssrc) = locate_rtp_payload(buf, packet_len)?;
 
         let mut guard = lock(&self.tx);
         let dir = &mut *guard;
 
-        let idx = find_rtp_ssrc(dir, ssrc, true).ok_or(SrtpError::NoSsrcSlot)?;
-        let slot = dir.rtp_ssrcs[idx];
+        let idx = rtp_slot_for(dir, ssrc, true).ok_or(SrtpError::NoSsrcSlot)?;
+        let slot = dir.rtp_sources[idx];
 
         let mut v = 0u32;
         let mut delta = 0i64;
         if slot.initialized {
-            v = srtp_estimate_roc(slot.roc, slot.s_l, seq)?;
-            let pkt_idx_chk = ((v as u64) << 16) | seq as u64;
-            let top_idx = ((slot.roc as u64) << 16) | slot.s_l as u64;
-            delta = pkt_idx_chk as i64 - top_idx as i64;
-            replay_check(slot.replay_mask, delta)?;
+            v = guess_rollover(slot.roc, slot.s_l, seq)?;
+            let packet_index_check = ((v as u64) << 16) | seq as u64;
+            let top_index = ((slot.roc as u64) << 16) | slot.s_l as u64;
+            delta = packet_index_check as i64 - top_index as i64;
+            replay_check(slot.replay_bits, delta)?;
         }
 
-        let pkt_idx = ((v as u64) << 16) | seq as u64;
+        let packet_index = ((v as u64) << 16) | seq as u64;
 
-        srtp_ctr_crypt_inplace(
-            &dir.rtp_aes,
-            &dir.rtp_salt,
+        xor_keystream(
+            &dir.rtp_cipher,
+            &dir.rtp_session_salt,
             ssrc,
-            pkt_idx,
-            &mut buf[hdr_len..pkt_len],
+            packet_index,
+            &mut buf[preamble_len..packet_len],
         )?;
-        let (pkt, tail) = buf.split_at_mut(pkt_len);
-        srtp_compute_rtp_tag(&dir.rtp_hmac, pkt, v, tail)?;
+        let (pkt, tail) = buf.split_at_mut(packet_len);
+        rtp_tag(&dir.rtp_mac, pkt, v, tail)?;
 
-        rtp_slot_commit(&mut dir.rtp_ssrcs[idx], v, seq, delta);
-        Ok(pkt_len + SRTP_AUTH_TAG_LEN)
+        rtp_slot_commit(&mut dir.rtp_sources[idx], v, seq, delta);
+        Ok(packet_len + AUTH_TAG_LEN)
     }
 
     /// Verifies and decrypts the SRTP packet `buf` in place. Returns the RTP length (the
     /// tag is stripped).
     pub fn unprotect_rtp(&self, buf: &mut [u8]) -> Result<usize, SrtpError> {
-        let total_len = buf.len();
-        if total_len < 12 + SRTP_AUTH_TAG_LEN {
+        let whole_len = buf.len();
+        if whole_len < 12 + AUTH_TAG_LEN {
             return Err(SrtpError::InvalidArgument);
         }
 
-        let auth_len = total_len - SRTP_AUTH_TAG_LEN;
-        let (hdr_len, seq, ssrc) = srtp_parse_rtp_header(buf, auth_len)?;
+        let authenticated_len = whole_len - AUTH_TAG_LEN;
+        let (preamble_len, seq, ssrc) = locate_rtp_payload(buf, authenticated_len)?;
 
         let mut guard = lock(&self.rx);
         let dir = &mut *guard;
 
-        let found = find_rtp_ssrc(dir, ssrc, false);
-        if found.is_none() && !has_free_rtp_ssrc(dir) {
+        let found = rtp_slot_for(dir, ssrc, false);
+        if found.is_none() && !rtp_has_room(dir) {
             return Err(SrtpError::NoSsrcSlot);
         }
 
         let mut v = 0u32;
         let mut delta = 0i64;
         if let Some(i) = found {
-            let slot = dir.rtp_ssrcs[i];
+            let slot = dir.rtp_sources[i];
             if slot.initialized {
-                v = srtp_estimate_roc(slot.roc, slot.s_l, seq)?;
-                let pkt_idx = ((v as u64) << 16) | seq as u64;
-                let top_idx = ((slot.roc as u64) << 16) | slot.s_l as u64;
-                delta = pkt_idx as i64 - top_idx as i64;
-                replay_check(slot.replay_mask, delta)?;
+                v = guess_rollover(slot.roc, slot.s_l, seq)?;
+                let packet_index = ((v as u64) << 16) | seq as u64;
+                let top_index = ((slot.roc as u64) << 16) | slot.s_l as u64;
+                delta = packet_index as i64 - top_index as i64;
+                replay_check(slot.replay_bits, delta)?;
             }
         }
 
         // Verify the HMAC-SHA1-80 tag in constant time before decrypting or updating state.
-        let mut expected_tag = [0u8; SRTP_AUTH_TAG_LEN];
-        let auth = srtp_compute_rtp_tag(&dir.rtp_hmac, &buf[..auth_len], v, &mut expected_tag);
-        if auth.is_err() || ct_memcmp(&expected_tag, &buf[auth_len..]) {
-            zeroize(&mut expected_tag);
+        let mut computed_tag = [0u8; AUTH_TAG_LEN];
+        let auth = rtp_tag(
+            &dir.rtp_mac,
+            &buf[..authenticated_len],
+            v,
+            &mut computed_tag,
+        );
+        if auth.is_err() || ct_compare(&computed_tag, &buf[authenticated_len..]) {
+            zeroize(&mut computed_tag);
             return Err(SrtpError::AuthFailed);
         }
-        zeroize(&mut expected_tag);
+        zeroize(&mut computed_tag);
 
-        let pkt_idx = ((v as u64) << 16) | seq as u64;
-        srtp_ctr_crypt_inplace(
-            &dir.rtp_aes,
-            &dir.rtp_salt,
+        let packet_index = ((v as u64) << 16) | seq as u64;
+        xor_keystream(
+            &dir.rtp_cipher,
+            &dir.rtp_session_salt,
             ssrc,
-            pkt_idx,
-            &mut buf[hdr_len..auth_len],
+            packet_index,
+            &mut buf[preamble_len..authenticated_len],
         )?;
 
         // Commit SSRC state and replay window only after authentication and decryption.
         let slot = match found {
             Some(i) => Some(i),
-            None => find_rtp_ssrc(dir, ssrc, true),
+            None => rtp_slot_for(dir, ssrc, true),
         };
         if let Some(i) = slot {
-            rtp_slot_commit(&mut dir.rtp_ssrcs[i], v, seq, delta);
+            rtp_slot_commit(&mut dir.rtp_sources[i], v, seq, delta);
         }
 
-        Ok(auth_len)
+        Ok(authenticated_len)
     }
 
     /// Encrypts and authenticates the RTCP packet in `buf[..len]` in place, appending the
     /// E flag + SRTCP index and the 10-byte tag; `buf.len()` is the capacity. Returns the
     /// protected length.
     pub fn protect_rtcp(&self, buf: &mut [u8], len: usize) -> Result<usize, SrtpError> {
-        let max_cap = buf.len();
-        if len < 8 || max_cap < SRTCP_TRAILER_LEN || len > max_cap - SRTCP_TRAILER_LEN {
+        let room_limit = buf.len();
+        if len < 8 || room_limit < RTCP_TRAILER_LEN || len > room_limit - RTCP_TRAILER_LEN {
             return Err(SrtpError::InvalidArgument);
         }
         if (buf[0] >> 6) != 2 {
             return Err(SrtpError::MalformedHeader);
         }
 
-        let rtcp_len = len;
-        let ssrc = read_be32(&buf[4..]);
+        let report_len = len;
+        let ssrc = be32(&buf[4..]);
 
         let mut guard = lock(&self.tx);
         let dir = &mut *guard;
 
-        let idx = find_rtcp_ssrc(dir, ssrc, true).ok_or(SrtpError::NoSsrcSlot)?;
-        if dir.rtcp_ssrcs[idx].next_index >= 0x8000_0000 {
+        let idx = rtcp_slot_for(dir, ssrc, true).ok_or(SrtpError::NoSsrcSlot)?;
+        if dir.rtcp_sources[idx].upcoming_index >= 0x8000_0000 {
             return Err(SrtpError::IndexExhausted);
         }
 
-        let srtcp_index = dir.rtcp_ssrcs[idx].next_index;
-        srtp_ctr_crypt_inplace(
-            &dir.rtcp_aes,
-            &dir.rtcp_salt,
+        let report_index = dir.rtcp_sources[idx].upcoming_index;
+        xor_keystream(
+            &dir.rtcp_cipher,
+            &dir.rtcp_session_salt,
             ssrc,
-            srtcp_index as u64,
-            &mut buf[8..rtcp_len],
+            report_index as u64,
+            &mut buf[8..report_len],
         )?;
-        write_be32(&mut buf[rtcp_len..], 0x8000_0000 | srtcp_index);
-        let (pkt, tail) = buf.split_at_mut(rtcp_len + SRTCP_INDEX_LEN);
-        srtp_compute_rtcp_tag(&dir.rtcp_hmac, pkt, tail)?;
+        put_be32(&mut buf[report_len..], 0x8000_0000 | report_index);
+        let (pkt, tail) = buf.split_at_mut(report_len + RTCP_INDEX_LEN);
+        rtcp_tag(&dir.rtcp_mac, pkt, tail)?;
 
-        let slot = &mut dir.rtcp_ssrcs[idx];
+        let slot = &mut dir.rtcp_sources[idx];
         slot.initialized = true;
-        slot.next_index = srtcp_index + 1;
-        Ok(rtcp_len + SRTCP_TRAILER_LEN)
+        slot.upcoming_index = report_index + 1;
+        Ok(report_len + RTCP_TRAILER_LEN)
     }
 
     /// Verifies and (if the E flag is set) decrypts the SRTCP packet `buf` in place.
     /// Returns the RTCP length (index and tag are stripped).
     pub fn unprotect_rtcp(&self, buf: &mut [u8]) -> Result<usize, SrtpError> {
-        let total_len = buf.len();
-        if total_len < 8 + SRTCP_TRAILER_LEN {
+        let whole_len = buf.len();
+        if whole_len < 8 + RTCP_TRAILER_LEN {
             return Err(SrtpError::InvalidArgument);
         }
         if (buf[0] >> 6) != 2 {
             return Err(SrtpError::MalformedHeader);
         }
 
-        let auth_len = total_len - SRTP_AUTH_TAG_LEN;
-        let rtcp_len = auth_len - SRTCP_INDEX_LEN;
-        let ssrc = read_be32(&buf[4..]);
-        let e_and_index = read_be32(&buf[rtcp_len..]);
-        let encrypted = (e_and_index & 0x8000_0000) != 0;
-        let srtcp_index = e_and_index & 0x7FFF_FFFF;
+        let authenticated_len = whole_len - AUTH_TAG_LEN;
+        let report_len = authenticated_len - RTCP_INDEX_LEN;
+        let ssrc = be32(&buf[4..]);
+        let flagged_index = be32(&buf[report_len..]);
+        let encrypted = (flagged_index & 0x8000_0000) != 0;
+        let report_index = flagged_index & 0x7FFF_FFFF;
 
         let mut guard = lock(&self.rx);
         let dir = &mut *guard;
 
-        let found = find_rtcp_ssrc(dir, ssrc, false);
-        if found.is_none() && !has_free_rtcp_ssrc(dir) {
+        let found = rtcp_slot_for(dir, ssrc, false);
+        if found.is_none() && !rtcp_has_room(dir) {
             return Err(SrtpError::NoSsrcSlot);
         }
 
         let mut delta = 0i64;
         if let Some(i) = found {
-            let slot = dir.rtcp_ssrcs[i];
+            let slot = dir.rtcp_sources[i];
             if slot.initialized {
-                delta = srtcp_index as i64 - slot.max_index as i64;
-                replay_check(slot.replay_mask, delta)?;
+                delta = report_index as i64 - slot.highest_index as i64;
+                replay_check(slot.replay_bits, delta)?;
             }
         }
 
         // Verify the HMAC-SHA1-80 tag in constant time before decrypting or updating state.
-        let mut expected_tag = [0u8; SRTP_AUTH_TAG_LEN];
-        let auth = srtp_compute_rtcp_tag(&dir.rtcp_hmac, &buf[..auth_len], &mut expected_tag);
-        if auth.is_err() || ct_memcmp(&expected_tag, &buf[auth_len..]) {
-            zeroize(&mut expected_tag);
+        let mut computed_tag = [0u8; AUTH_TAG_LEN];
+        let auth = rtcp_tag(&dir.rtcp_mac, &buf[..authenticated_len], &mut computed_tag);
+        if auth.is_err() || ct_compare(&computed_tag, &buf[authenticated_len..]) {
+            zeroize(&mut computed_tag);
             return Err(SrtpError::AuthFailed);
         }
-        zeroize(&mut expected_tag);
+        zeroize(&mut computed_tag);
 
-        if encrypted && rtcp_len > 8 {
-            srtp_ctr_crypt_inplace(
-                &dir.rtcp_aes,
-                &dir.rtcp_salt,
+        if encrypted && report_len > 8 {
+            xor_keystream(
+                &dir.rtcp_cipher,
+                &dir.rtcp_session_salt,
                 ssrc,
-                srtcp_index as u64,
-                &mut buf[8..rtcp_len],
+                report_index as u64,
+                &mut buf[8..report_len],
             )?;
         }
 
         // Commit SSRC state and replay window only after authentication and decryption.
         let slot = match found {
             Some(i) => Some(i),
-            None => find_rtcp_ssrc(dir, ssrc, true),
+            None => rtcp_slot_for(dir, ssrc, true),
         };
         if let Some(i) = slot {
-            let slot = &mut dir.rtcp_ssrcs[i];
+            let slot = &mut dir.rtcp_sources[i];
             if !slot.initialized {
                 slot.initialized = true;
-                slot.max_index = srtcp_index;
-                slot.replay_mask = 1;
+                slot.highest_index = report_index;
+                slot.replay_bits = 1;
             } else {
                 if delta > 0 {
-                    slot.max_index = srtcp_index;
+                    slot.highest_index = report_index;
                 }
-                slot.replay_mask = replay_mask_update(slot.replay_mask, delta);
+                slot.replay_bits = replay_mask_update(slot.replay_bits, delta);
             }
         }
 
-        Ok(rtcp_len)
+        Ok(report_len)
     }
 }
 
@@ -790,7 +779,7 @@ mod tests {
         let salt: [u8; 14] = hex("F0F1F2F3F4F5F6F7F8F9FAFBFCFD").try_into().unwrap();
         let aes = Aes128::new(&key.into());
         let mut ks = [0u8; 48];
-        srtp_ctr_crypt_inplace(&aes, &salt, 0, 0, &mut ks).unwrap();
+        xor_keystream(&aes, &salt, 0, 0, &mut ks).unwrap();
         let expected = hex("E03EAD0935C95E80E166B16DD92B4EB4
              D23513162B02D0F72A43A2FE4A5F97AB
              41E95B3BB0A2E8DD477901E4FCA894C0");
@@ -803,20 +792,20 @@ mod tests {
 
     #[test]
     fn rfc3711_b3_key_derivation() {
-        let master_key = hex("E1F97A0D3E018BE0D64FA32C06DE4139");
-        let master_salt: [u8; 14] = hex("0EC675AD498AFEEBB6960B3AABE6").try_into().unwrap();
-        let aes = Aes128::new_from_slice(&master_key).unwrap();
+        let root_key = hex("E1F97A0D3E018BE0D64FA32C06DE4139");
+        let root_salt: [u8; 14] = hex("0EC675AD498AFEEBB6960B3AABE6").try_into().unwrap();
+        let aes = Aes128::new_from_slice(&root_key).unwrap();
 
         let mut k_e = [0u8; 16];
-        srtp_kdf(&aes, &master_salt, SRTP_LABEL_RTP_ENC, &mut k_e).unwrap();
+        derive_key(&aes, &root_salt, LABEL_RTP_CIPHER, &mut k_e).unwrap();
         assert_eq!(&k_e[..], &hex("C61E7A93744F39EE10734AFE3FF7A087")[..]);
 
         let mut k_s = [0u8; 14];
-        srtp_kdf(&aes, &master_salt, SRTP_LABEL_RTP_SALT, &mut k_s).unwrap();
+        derive_key(&aes, &root_salt, LABEL_RTP_SALT, &mut k_s).unwrap();
         assert_eq!(&k_s[..], &hex("30CBBC08863D8C85D49DB34A9AE1")[..]);
 
         let mut k_a = [0u8; 32];
-        srtp_kdf(&aes, &master_salt, SRTP_LABEL_RTP_AUTH, &mut k_a).unwrap();
+        derive_key(&aes, &root_salt, LABEL_RTP_MAC, &mut k_a).unwrap();
         assert_eq!(
             &k_a[..],
             &hex("CEBE321F6FF7716B6FD4AB49AF256A156D38BAA48F0A0ACF3C34E2359E6CDBCE")[..]
@@ -824,7 +813,7 @@ mod tests {
 
         let mut too_long = [0u8; 33];
         assert_eq!(
-            srtp_kdf(&aes, &master_salt, SRTP_LABEL_RTP_AUTH, &mut too_long),
+            derive_key(&aes, &root_salt, LABEL_RTP_MAC, &mut too_long),
             Err(SrtpError::Crypto)
         );
     }
@@ -833,7 +822,7 @@ mod tests {
     fn build_iv_layout() {
         let salt = [0u8; 14];
         let mut iv = [0u8; 16];
-        srtp_build_iv(&salt, 0xCAFEBABE, 0x0000_1234_5678_9ABC, &mut iv);
+        counter_block(&salt, 0xCAFEBABE, 0x0000_1234_5678_9ABC, &mut iv);
         assert_eq!(
             iv,
             [0, 0, 0, 0, 0xCA, 0xFE, 0xBA, 0xBE, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0, 0]
@@ -842,18 +831,18 @@ mod tests {
 
     #[test]
     fn estimate_roc_appendix_a() {
-        assert_eq!(srtp_estimate_roc(5, 100, 200), Ok(5));
-        assert_eq!(srtp_estimate_roc(5, 100, 100 + 32768), Ok(5));
-        assert_eq!(srtp_estimate_roc(5, 100, 100 + 32769), Ok(4));
+        assert_eq!(guess_rollover(5, 100, 200), Ok(5));
+        assert_eq!(guess_rollover(5, 100, 100 + 32768), Ok(5));
+        assert_eq!(guess_rollover(5, 100, 100 + 32769), Ok(4));
         assert_eq!(
-            srtp_estimate_roc(0, 100, 100 + 32769),
+            guess_rollover(0, 100, 100 + 32769),
             Err(SrtpError::RocOverflow)
         );
-        assert_eq!(srtp_estimate_roc(5, 65535, 0), Ok(6));
-        assert_eq!(srtp_estimate_roc(5, 40000, 40000 - 32768), Ok(5));
-        assert_eq!(srtp_estimate_roc(5, 40000, 40000 - 32769), Ok(6));
+        assert_eq!(guess_rollover(5, 65535, 0), Ok(6));
+        assert_eq!(guess_rollover(5, 40000, 40000 - 32768), Ok(5));
+        assert_eq!(guess_rollover(5, 40000, 40000 - 32769), Ok(6));
         assert_eq!(
-            srtp_estimate_roc(u32::MAX, 65535, 0),
+            guess_rollover(u32::MAX, 65535, 0),
             Err(SrtpError::RocOverflow)
         );
     }
@@ -861,13 +850,13 @@ mod tests {
     fn test_keys() -> SrtpKeys {
         let mut k = SrtpKeys {
             profile: SRTP_AES128_CM_HMAC_SHA1_80,
-            local_key_len: 30,
-            remote_key_len: 30,
+            near_key_len: 30,
+            far_key_len: 30,
             ..SrtpKeys::default()
         };
         for i in 0..30 {
-            k.local_key[i] = i as u8;
-            k.remote_key[i] = 0x80 | i as u8;
+            k.near_key[i] = i as u8;
+            k.far_key[i] = 0x80 | i as u8;
         }
         k
     }
@@ -882,14 +871,14 @@ mod tests {
         assert_eq!(s.protect_rtcp(&mut pkt, 8), Ok(22));
         {
             let mut g = lock(&s.tx);
-            let i = find_rtcp_ssrc(&mut g, 1, false).unwrap();
-            g.rtcp_ssrcs[i].next_index = 0x7FFF_FFFF;
+            let i = rtcp_slot_for(&mut g, 1, false).unwrap();
+            g.rtcp_sources[i].upcoming_index = 0x7FFF_FFFF;
         }
         let mut pkt2 = [0u8; 64];
         pkt2[0] = 0x80;
         pkt2[7] = 1;
         assert_eq!(s.protect_rtcp(&mut pkt2, 8), Ok(22));
-        assert_eq!(read_be32(&pkt2[8..]), 0xFFFF_FFFF);
+        assert_eq!(be32(&pkt2[8..]), 0xFFFF_FFFF);
         pkt2[0] = 0x80;
         assert_eq!(s.protect_rtcp(&mut pkt2, 8), Err(SrtpError::IndexExhausted));
     }
@@ -905,8 +894,8 @@ mod tests {
         assert!(s.protect_rtp(&mut pkt, 12).is_ok());
         {
             let mut g = lock(&s.tx);
-            let i = find_rtp_ssrc(&mut g, 7, false).unwrap();
-            g.rtp_ssrcs[i].roc = u32::MAX;
+            let i = rtp_slot_for(&mut g, 7, false).unwrap();
+            g.rtp_sources[i].roc = u32::MAX;
         }
         let mut pkt2 = [0u8; 64];
         pkt2[0] = 0x80;

@@ -2,23 +2,22 @@
 //! state, and the engine's sizes.
 
 use std::net::{SocketAddr, UdpSocket};
-use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use polter_bwe::Bwe;
 use polter_dtls::Dtls;
-use polter_rtp::{RtcpFirState, RtpSender, Slab, SLAB_SLOT_SIZE};
+use polter_rtp::{FirTracker, OutboundStream, Slab, SLAB_SLOT_SIZE};
 use polter_sctp::{Sctp, SctpShared};
-use polter_sdp::{SdpOffer, VideoCodec};
+use polter_sdp::{CodecChoice, SdpOffer};
 use polter_srtp::Srtp;
-use polter_stun::StunTx;
+use polter_stun::PendingCheck;
 
-use crate::platform::WakePipe;
+use crate::platform::{RawSock, WakeSignal};
 use crate::SessionCallbacks;
 
 /// Outstanding outbound STUN transactions remembered for response matching.
-pub(crate) const STUN_TX_RING: usize = 32;
+pub(crate) const CHECK_SLOTS: usize = 32;
 /// Sent-packet history slots kept for NACK / RTX.
 pub(crate) const HISTORY_SLOTS: usize = 2048;
 /// Mask mapping an RTP sequence number to a history slot.
@@ -43,7 +42,7 @@ pub(crate) struct AudioSlot {
     /// Payload length.
     pub(crate) len: u16,
     /// RTP timestamp (48 kHz).
-    pub(crate) rtp_ts: u32,
+    pub(crate) rtp_ticks: u32,
 }
 
 impl Default for AudioSlot {
@@ -51,41 +50,41 @@ impl Default for AudioSlot {
         AudioSlot {
             data: [0; AUDIO_SLOT_MAX],
             len: 0,
-            rtp_ts: 0,
+            rtp_ticks: 0,
         }
     }
 }
 
 /// An unencrypted sent RTP packet kept for retransmission.
-pub(crate) struct RtpHistEntry {
+pub(crate) struct HistorySlot {
     /// RTP sequence number.
     pub(crate) seq: u16,
     /// Header length including extensions.
-    pub(crate) hdr_len: u16,
+    pub(crate) preamble_len: u16,
     /// Payload length.
-    pub(crate) payload_len: u16,
+    pub(crate) content_len: u16,
     /// Slot holds a packet.
     pub(crate) valid: bool,
     /// Offset of the TWCC sequence number, 0 if none.
-    pub(crate) twcc_offset: u8,
+    pub(crate) transport_cc_at: u8,
     /// Monotonic ms when the packet was first sent.
-    pub(crate) send_ms: u64,
+    pub(crate) send_millis: u64,
     /// Monotonic ms of the last retransmission, 0 if none.
-    pub(crate) last_rtx_ms: u64,
+    pub(crate) repaired_millis: u64,
     /// Packet bytes.
     pub(crate) data: [u8; SLAB_SLOT_SIZE],
 }
 
-impl Default for RtpHistEntry {
+impl Default for HistorySlot {
     fn default() -> Self {
-        RtpHistEntry {
+        HistorySlot {
             seq: 0,
-            hdr_len: 0,
-            payload_len: 0,
+            preamble_len: 0,
+            content_len: 0,
             valid: false,
-            twcc_offset: 0,
-            send_ms: 0,
-            last_rtx_ms: 0,
+            transport_cc_at: 0,
+            send_millis: 0,
+            repaired_millis: 0,
             data: [0; SLAB_SLOT_SIZE],
         }
     }
@@ -94,29 +93,29 @@ impl Default for RtpHistEntry {
 /// Counters and negotiated values guarded by the stats lock.
 #[derive(Debug, Default)]
 pub(crate) struct StatsState {
-    pub(crate) packets_sent: u64,
-    pub(crate) bytes_sent: u64,
-    pub(crate) frames_sent: u64,
-    pub(crate) keyframes_sent: u64,
-    pub(crate) pli_count: u64,
-    pub(crate) fir_count: u64,
-    pub(crate) nack_count: u64,
-    pub(crate) retransmitted_packets_sent: u64,
-    pub(crate) retransmitted_bytes_sent: u64,
-    pub(crate) rtcp_sr_sent: u64,
-    pub(crate) rtcp_rr_received: u64,
-    pub(crate) audio_packets_sent: u64,
-    pub(crate) audio_bytes_sent: u64,
-    pub(crate) rtt_ms: f64,
-    pub(crate) available_outgoing_bitrate_bps: u32,
-    pub(crate) target_bitrate_bps: u32,
-    pub(crate) negotiated_codec: VideoCodec,
-    pub(crate) negotiated_h264_pt: u8,
-    pub(crate) negotiated_video_pt: u8,
-    pub(crate) negotiated_rtx_pt: u8,
-    pub(crate) negotiated_twcc_ext_id: u8,
-    pub(crate) negotiated_profile_level_id: Vec<u8>,
-    pub(crate) negotiated_fmtp: Vec<u8>,
+    pub(crate) packet_count: u64,
+    pub(crate) wire_bytes: u64,
+    pub(crate) frames_packed: u64,
+    pub(crate) intra_packed: u64,
+    pub(crate) pli_seen: u64,
+    pub(crate) fir_seen: u64,
+    pub(crate) nack_seen: u64,
+    pub(crate) repair_count: u64,
+    pub(crate) repair_bytes: u64,
+    pub(crate) sr_count: u64,
+    pub(crate) rr_count: u64,
+    pub(crate) opus_count: u64,
+    pub(crate) opus_bytes: u64,
+    pub(crate) round_trip_millis: f64,
+    pub(crate) estimate_bps: u32,
+    pub(crate) encoder_bps: u32,
+    pub(crate) chosen_codec: CodecChoice,
+    pub(crate) h264_payload_type: u8,
+    pub(crate) video_payload_type: u8,
+    pub(crate) repair_payload_type: u8,
+    pub(crate) transport_cc_ext: u8,
+    pub(crate) h264_profile_level: Vec<u8>,
+    pub(crate) video_format_params: Vec<u8>,
 }
 
 /// State reachable from every thread: immutable identity, the socket, atomics, and the
@@ -125,52 +124,52 @@ pub(crate) struct Inner {
     pub(crate) callbacks: Box<dyn SessionCallbacks>,
 
     pub(crate) sock: UdpSocket,
-    pub(crate) sock_fd: RawFd,
-    pub(crate) is_dual_stack: bool,
-    pub(crate) local_port: u16,
-    pub(crate) wake: WakePipe,
-    pub(crate) tailscale_only: AtomicBool,
+    pub(crate) raw_fd: RawSock,
+    pub(crate) v4_mapped: bool,
+    pub(crate) near_port: u16,
+    pub(crate) wake: WakeSignal,
+    pub(crate) tailnet_only: AtomicBool,
 
-    pub(crate) local_ufrag: String,
-    pub(crate) local_pwd: String,
-    pub(crate) local_fingerprint: String,
-    pub(crate) ice_tie_breaker: u64,
-    pub(crate) video_ssrc: u32,
-    pub(crate) rtx_ssrc: u32,
-    pub(crate) audio_ssrc: u32,
+    pub(crate) near_user: String,
+    pub(crate) near_secret: String,
+    pub(crate) near_cert_digest: String,
+    pub(crate) tie_break: u64,
+    pub(crate) video_source_id: u32,
+    pub(crate) repair_source_id: u32,
+    pub(crate) audio_source_id: u32,
 
     pub(crate) sctp_shared: Mutex<Option<Arc<SctpShared>>>,
-    pub(crate) peer_max_dc_msg_size: AtomicU32,
+    pub(crate) far_message_limit: AtomicU32,
     pub(crate) srtp: Mutex<Option<Arc<Srtp>>>,
 
     /// The video RTP sender; the send lock of the engine.
-    pub(crate) send_lock: Mutex<RtpSender>,
-    pub(crate) tx_slab: Slab,
+    pub(crate) video_out: Mutex<OutboundStream>,
+    pub(crate) outbox: Slab,
 
-    pub(crate) audio_lock: Mutex<()>,
-    pub(crate) audio_ring: Box<[Mutex<AudioSlot>]>,
-    pub(crate) audio_head: AtomicU32,
-    pub(crate) audio_tail: AtomicU32,
-    pub(crate) video_enabled: AtomicBool,
-    pub(crate) audio_enabled: AtomicBool,
-    pub(crate) audio_pt: AtomicU8,
-    pub(crate) audio_stereo: AtomicBool,
+    pub(crate) opus_writer: Mutex<()>,
+    pub(crate) opus_ring: Box<[Mutex<AudioSlot>]>,
+    pub(crate) opus_head: AtomicU32,
+    pub(crate) opus_tail: AtomicU32,
+    pub(crate) sends_video: AtomicBool,
+    pub(crate) sends_audio: AtomicBool,
+    pub(crate) audio_payload_type: AtomicU8,
+    pub(crate) stereo_audio: AtomicBool,
 
-    pub(crate) desired_min_bps: AtomicU32,
-    pub(crate) desired_max_bps: AtomicU32,
-    pub(crate) limits_dirty: AtomicBool,
+    pub(crate) lowest_bps: AtomicU32,
+    pub(crate) highest_bps: AtomicU32,
+    pub(crate) limits_changed: AtomicBool,
 
-    pub(crate) stop_flag: AtomicBool,
-    pub(crate) destroy_deferred: AtomicBool,
+    pub(crate) stop_requested: AtomicBool,
+    pub(crate) teardown_detached: AtomicBool,
 
     pub(crate) connected: AtomicBool,
-    pub(crate) ice_connected: AtomicBool,
-    pub(crate) dtls_connected: AtomicBool,
-    pub(crate) dtls_failed: AtomicBool,
-    pub(crate) disconnected_notified: AtomicBool,
-    pub(crate) last_kf_req_ms: AtomicU64,
+    pub(crate) ice_ready: AtomicBool,
+    pub(crate) dtls_ready: AtomicBool,
+    pub(crate) dtls_broken: AtomicBool,
+    pub(crate) gone_reported: AtomicBool,
+    pub(crate) intra_asked_millis: AtomicU64,
 
-    pub(crate) stats_lock: Mutex<StatsState>,
+    pub(crate) counters: Mutex<StatsState>,
 }
 
 impl Inner {
@@ -181,47 +180,77 @@ impl Inner {
 
     /// True once `destroy` asked the I/O thread to stop.
     pub(crate) fn stopping(&self) -> bool {
-        self.stop_flag.load(Ordering::Acquire)
+        self.stop_requested.load(Ordering::Acquire)
+    }
+}
+
+/// A TX slab slot protected in place but not sent yet (the socket pushed back).
+#[derive(Clone, Copy)]
+pub(crate) struct SealedSlot {
+    /// Slab index of the slot.
+    pub(crate) index: u32,
+    /// Transport-wide sequence number stamped into it, if it carries one.
+    pub(crate) transport_seqno: Option<u16>,
+}
+
+/// Token bucket of the video pacer.
+#[derive(Default)]
+pub(crate) struct Pacer {
+    /// Bytes that may still be sent; negative while in debt.
+    pub(crate) tokens: f64,
+    /// Monotonic microseconds of the last refill, 0 before the first.
+    pub(crate) refilled_micros: u64,
+    /// Microseconds the I/O loop should wait for tokens, 0 when not throttled.
+    pub(crate) wait_micros: u64,
+}
+
+impl Pacer {
+    /// Adds the tokens earned at `pace_bps` since the last refill (at most 50 ms worth),
+    /// capped at the bucket `depth`; the first refill fills the bucket.
+    pub(crate) fn refill(&mut self, now_micros: u64, pace_bps: f64, depth: f64) {
+        if self.refilled_micros == 0 {
+            self.refilled_micros = now_micros;
+            self.tokens = depth;
+        }
+        let elapsed = now_micros.saturating_sub(self.refilled_micros).min(50_000);
+        self.refilled_micros = now_micros;
+        self.tokens = (self.tokens + (pace_bps / 8.0) * (elapsed as f64 / 1e6)).min(depth);
     }
 }
 
 /// State only the I/O thread touches once it runs (built by `handle_offer`).
 pub(crate) struct Io {
     pub(crate) offer: SdpOffer,
-    pub(crate) remote_ufrag: String,
-    pub(crate) remote_pwd: String,
+    pub(crate) far_user: String,
+    pub(crate) far_secret: String,
 
-    pub(crate) stun_txs: [StunTx; STUN_TX_RING],
-    pub(crate) stun_tx_count: usize,
-    pub(crate) stun_tx_next: usize,
+    pub(crate) checks: [PendingCheck; CHECK_SLOTS],
+    pub(crate) check_count: usize,
+    pub(crate) check_cursor: usize,
 
-    pub(crate) remote_candidates: Vec<SocketAddr>,
-    pub(crate) remote_addr: Option<SocketAddr>,
-    pub(crate) remote_nominated: bool,
-    pub(crate) pending_remote_addr: Option<SocketAddr>,
-    pub(crate) last_consent_ms: u64,
+    pub(crate) far_candidates: Vec<SocketAddr>,
+    pub(crate) peer: Option<SocketAddr>,
+    pub(crate) peer_nominated: bool,
+    pub(crate) standby_peer: Option<SocketAddr>,
+    pub(crate) consent_millis: u64,
 
     pub(crate) dtls: Dtls,
     pub(crate) sctp: Option<Sctp>,
 
-    pub(crate) audio_rtp_sender: RtpSender,
-    pub(crate) fir_state: RtcpFirState,
+    pub(crate) audio_out: OutboundStream,
+    pub(crate) fir_tracker: FirTracker,
 
-    pub(crate) rtx_seq: u16,
-    pub(crate) twcc_seq: u16,
-    pub(crate) has_protected_slot: bool,
-    pub(crate) protected_slot_idx: u32,
-    pub(crate) protected_slot_twcc_seq: u16,
-    pub(crate) protected_slot_has_twcc: bool,
-    pub(crate) pacer_tokens_bytes: f64,
-    pub(crate) pacer_last_us: u64,
-    pub(crate) pacer_next_wait_us: u64,
-    pub(crate) io_rtt_ms: f64,
-    pub(crate) tx_mid_frame: bool,
-    pub(crate) tx_mid_frame_ts: u32,
-    pub(crate) socket_stall_since_ms: u64,
+    pub(crate) repair_seqno: u16,
+    pub(crate) transport_seqno: u16,
+    /// The slab slot at the head that is already SRTP-protected, if any.
+    pub(crate) sealed: Option<SealedSlot>,
+    pub(crate) pacer: Pacer,
+    pub(crate) path_rtt_millis: f64,
+    pub(crate) in_frame: bool,
+    pub(crate) frame_ticks: u32,
+    pub(crate) stalled_since_millis: u64,
     pub(crate) bwe: Bwe,
-    pub(crate) rtp_history: Box<[RtpHistEntry]>,
+    pub(crate) history: Box<[HistorySlot]>,
 }
 
 impl Io {
@@ -230,46 +259,72 @@ impl Io {
         offer: SdpOffer,
         dtls: Dtls,
         sctp: Option<Sctp>,
-        remote_candidates: Vec<SocketAddr>,
-        audio_rtp_sender: RtpSender,
+        far_candidates: Vec<SocketAddr>,
+        audio_out: OutboundStream,
         bwe: Bwe,
     ) -> Io {
-        let remote_ufrag = String::from_utf8_lossy(&offer.remote_ufrag).into_owned();
-        let remote_pwd = String::from_utf8_lossy(&offer.remote_pwd).into_owned();
-        let rtp_history: Vec<RtpHistEntry> = (0..HISTORY_SLOTS)
-            .map(|_| RtpHistEntry::default())
-            .collect();
+        let far_user = String::from_utf8_lossy(&offer.far_user).into_owned();
+        let far_secret = String::from_utf8_lossy(&offer.far_secret).into_owned();
+        let history: Vec<HistorySlot> =
+            (0..HISTORY_SLOTS).map(|_| HistorySlot::default()).collect();
         Io {
             offer,
-            remote_ufrag,
-            remote_pwd,
-            stun_txs: [StunTx::default(); STUN_TX_RING],
-            stun_tx_count: 0,
-            stun_tx_next: 0,
-            remote_candidates,
-            remote_addr: None,
-            remote_nominated: false,
-            pending_remote_addr: None,
-            last_consent_ms: 0,
+            far_user,
+            far_secret,
+            checks: [PendingCheck::default(); CHECK_SLOTS],
+            check_count: 0,
+            check_cursor: 0,
+            far_candidates,
+            peer: None,
+            peer_nominated: false,
+            standby_peer: None,
+            consent_millis: 0,
             dtls,
             sctp,
-            audio_rtp_sender,
-            fir_state: RtcpFirState::default(),
-            rtx_seq: 1,
-            twcc_seq: 1,
-            has_protected_slot: false,
-            protected_slot_idx: 0,
-            protected_slot_twcc_seq: 0,
-            protected_slot_has_twcc: false,
-            pacer_tokens_bytes: 0.0,
-            pacer_last_us: 0,
-            pacer_next_wait_us: 0,
-            io_rtt_ms: 0.0,
-            tx_mid_frame: false,
-            tx_mid_frame_ts: 0,
-            socket_stall_since_ms: 0,
+            audio_out,
+            fir_tracker: FirTracker::default(),
+            repair_seqno: 1,
+            transport_seqno: 1,
+            sealed: None,
+            pacer: Pacer::default(),
+            path_rtt_millis: 0.0,
+            in_frame: false,
+            frame_ticks: 0,
+            stalled_since_millis: 0,
             bwe,
-            rtp_history: rtp_history.into_boxed_slice(),
+            history: history.into_boxed_slice(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pacer;
+
+    #[test]
+    fn first_refill_fills_the_bucket() {
+        let mut p = Pacer::default();
+        p.refill(1_000, 8_000_000.0, 5_000.0);
+        assert_eq!(p.tokens, 5_000.0);
+        assert_eq!(p.refilled_micros, 1_000);
+    }
+
+    #[test]
+    fn refill_earns_at_the_pace_and_caps_at_depth() {
+        let mut p = Pacer {
+            tokens: -1_000.0,
+            refilled_micros: 1_000,
+            wait_micros: 0,
+        };
+        // 8 Mbps = 1 byte per microsecond: 1 ms earns 1000 bytes.
+        p.refill(2_000, 8_000_000.0, 50_000.0);
+        assert_eq!(p.tokens, 0.0);
+        assert_eq!(p.refilled_micros, 2_000);
+        // A long gap only counts 50 ms, and the bucket never exceeds its depth.
+        p.refill(10_000_000, 8_000_000.0, 20_000.0);
+        assert_eq!(p.tokens, 20_000.0);
+        p.tokens = -60_000.0;
+        p.refill(20_000_000, 8_000_000.0, 100_000.0);
+        assert_eq!(p.tokens, -10_000.0);
     }
 }

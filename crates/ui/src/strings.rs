@@ -2,7 +2,7 @@
 //! `{app}` stands for the app name and is replaced with `polter_brand::APP_NAME` when the tables are built.
 
 /// Keys of every language block, in order.
-pub(crate) const RAW_KEYS: &str = "\
+pub(crate) const KEY_LIST: &str = "\
 menu.local\n\
 menu.connected\n\
 menu.looking\n\
@@ -72,28 +72,31 @@ time.hourAgo\n\
 time.dayAgo";
 
 /// English-only technical/backend strings (lookups fall back to English automatically).
-pub(crate) const ENGLISH_ONLY_STRINGS: &[(&str, &str)] = &[
-    ("direct.noInterface", "No active IPv4 interface"),
-    ("devices.errorTitle", "Could not load devices"),
-    ("update.checkFailedTitle", "Update check failed"),
-    ("alert.openFailed", "Could not open {name}"),
+pub(crate) const ENGLISH_EXTRAS: &[(&str, &str)] = &[
+    (
+        "direct.noInterface",
+        "No network interface has an IPv4 address",
+    ),
+    ("devices.errorTitle", "Your devices couldn’t be listed"),
+    ("update.checkFailedTitle", "Couldn’t check for updates"),
+    ("alert.openFailed", "{name} didn’t open"),
     (
         "alert.checkTailscale",
-        "Check that both devices are connected to Tailscale.",
+        "Make sure both devices are online in Tailscale.",
     ),
     (
         "ai.directFailed",
-        "Direct network couldn’t start on this port.",
+        "This port can’t be used for the direct network.",
     ),
     (
         "ai.tailscaleFailed",
-        "Tailscale connection hit an unexpected issue.",
+        "Something went wrong while connecting to Tailscale.",
     ),
-    ("ai.updateFailed", "Couldn’t complete the update."),
+    ("ai.updateFailed", "The update didn’t finish."),
 ];
 
-/// Language code and its newline-delimited value block, in the order of `RAW_KEYS`.
-pub(crate) const RAW_TABLES: &[(&str, &str)] = &[
+/// Language code and its newline-delimited value block, in the order of `KEY_LIST`.
+pub(crate) const LANGUAGE_TABLES: &[(&str, &str)] = &[
     (
         "en",
         "\

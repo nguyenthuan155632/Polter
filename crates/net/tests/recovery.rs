@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use polter_net::{Cancelled, RecoveryTiming, TailnetRecoveryController};
+use polter_net::{Cancelled, RecoveryTiming, TailnetMender};
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -14,11 +14,11 @@ fn ms(n: u64) -> Duration {
 
 fn timing(wake: u64, debounce: u64, fast: u64, count: usize, slow: u64) -> RecoveryTiming {
     RecoveryTiming {
-        wake_delay: ms(wake),
-        network_debounce_delay: ms(debounce),
-        fast_retry_interval: ms(fast),
-        fast_retry_count: count,
-        slow_retry_interval: ms(slow),
+        after_wake_pause: ms(wake),
+        link_settle_pause: ms(debounce),
+        quick_gap: ms(fast),
+        quick_tries: count,
+        patient_gap: ms(slow),
     }
 }
 
@@ -55,7 +55,7 @@ fn retries_fast_then_slow_and_stops_when_connected() {
     let (done_tx, done_rx) = mpsc::channel();
     let done_tx = Mutex::new(done_tx);
     let (a, s, g) = (attempts.clone(), sleeps.clone(), gate.clone());
-    let controller = TailnetRecoveryController::with_sleep(
+    let controller = TailnetMender::with_sleep(
         timing(2, 1, 5, 3, 30),
         move || {
             let n = a.fetch_add(1, Ordering::SeqCst) + 1;
@@ -72,14 +72,14 @@ fn retries_fast_then_slow_and_stops_when_connected() {
         },
     );
 
-    controller.update_connection_state(false, None);
+    controller.note_link_state(false, None);
     // A duplicate disconnected notification while the loop runs must not start a second loop.
-    controller.update_connection_state(false, None);
-    assert!(controller.is_recovering());
+    controller.note_link_state(false, None);
+    assert!(controller.is_retrying());
     gate.open();
 
     done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    wait_until(|| !controller.is_recovering());
+    wait_until(|| !controller.is_retrying());
     assert_eq!(attempts.load(Ordering::SeqCst), 5);
     assert_eq!(
         *sleeps.lock().unwrap(),
@@ -94,7 +94,7 @@ fn wake_delays_then_retries_until_connected() {
     let (done_tx, done_rx) = mpsc::channel();
     let done_tx = Mutex::new(done_tx);
     let (a, s) = (attempts.clone(), sleeps.clone());
-    let controller = TailnetRecoveryController::with_sleep(
+    let controller = TailnetMender::with_sleep(
         timing(2, 1, 5, 2, 30),
         move || {
             let n = a.fetch_add(1, Ordering::SeqCst) + 1;
@@ -110,9 +110,9 @@ fn wake_delays_then_retries_until_connected() {
         },
     );
 
-    controller.handle_wake();
+    controller.on_system_wake();
     done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    wait_until(|| !controller.is_recovering());
+    wait_until(|| !controller.is_retrying());
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert_eq!(*sleeps.lock().unwrap(), [ms(2), ms(5)]);
 }
@@ -124,7 +124,7 @@ fn network_satisfied_respects_connection_state() {
     let (done_tx, done_rx) = mpsc::channel();
     let done_tx = Mutex::new(done_tx);
     let (a, s) = (attempts.clone(), sleeps.clone());
-    let controller = TailnetRecoveryController::with_sleep(
+    let controller = TailnetMender::with_sleep(
         timing(2, 1, 5, 2, 30),
         move || {
             a.fetch_add(1, Ordering::SeqCst);
@@ -137,13 +137,13 @@ fn network_satisfied_respects_connection_state() {
         },
     );
 
-    controller.handle_network_satisfied(true);
-    assert!(!controller.is_recovering());
+    controller.on_network_back(true);
+    assert!(!controller.is_retrying());
     assert_eq!(attempts.load(Ordering::SeqCst), 0);
 
-    controller.handle_network_satisfied(false);
+    controller.on_network_back(false);
     done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    wait_until(|| !controller.is_recovering());
+    wait_until(|| !controller.is_retrying());
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
     assert_eq!(*sleeps.lock().unwrap(), [ms(1)]);
 }
@@ -156,7 +156,7 @@ fn stop_cancels_and_prevents_rearm() {
     let entered_tx = Mutex::new(entered_tx);
     let cancelled_tx = Mutex::new(cancelled_tx);
     let a = attempts.clone();
-    let controller = TailnetRecoveryController::with_sleep(
+    let controller = TailnetMender::with_sleep(
         timing(2, 1, 60_000, 2, 60_000),
         move || {
             a.fetch_add(1, Ordering::SeqCst);
@@ -172,18 +172,18 @@ fn stop_cancels_and_prevents_rearm() {
         },
     );
 
-    controller.update_connection_state(false, None);
+    controller.note_link_state(false, None);
     entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert!(controller.is_recovering());
+    assert!(controller.is_retrying());
 
     controller.stop();
     cancelled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert!(!controller.is_recovering());
+    assert!(!controller.is_retrying());
 
-    controller.handle_wake();
-    controller.update_connection_state(false, None);
-    controller.handle_network_satisfied(false);
-    assert!(!controller.is_recovering());
+    controller.on_system_wake();
+    controller.note_link_state(false, None);
+    controller.on_network_back(false);
+    assert!(!controller.is_retrying());
     assert_eq!(attempts.load(Ordering::SeqCst), 0);
 }
 
@@ -196,7 +196,7 @@ fn pre_wake_sync_does_not_cancel_pending_wake_check() {
     let done_tx = Mutex::new(done_tx);
     let gate = Arc::new(Gate::default());
     let (a, g) = (attempts.clone(), gate.clone());
-    let controller = TailnetRecoveryController::with_sleep(
+    let controller = TailnetMender::with_sleep(
         timing(2000, 1, 1, 2, 5),
         move || {
             a.fetch_add(1, Ordering::SeqCst);
@@ -210,14 +210,14 @@ fn pre_wake_sync_does_not_cancel_pending_wake_check() {
         },
     );
 
-    let pre_wake_generation = controller.current_generation();
-    controller.handle_wake();
+    let pre_wake_generation = controller.live_epoch();
+    controller.on_system_wake();
     entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert!(controller.is_recovering());
+    assert!(controller.is_retrying());
 
     // An older sync started before the wake reports connected: the pending wake check stays.
-    controller.update_connection_state(true, Some(pre_wake_generation));
-    assert!(controller.is_recovering());
+    controller.note_link_state(true, Some(pre_wake_generation));
+    assert!(controller.is_retrying());
     assert_eq!(attempts.load(Ordering::SeqCst), 0);
 
     gate.open();
@@ -234,7 +234,7 @@ fn wake_runs_fresh_sync_after_pre_wake_sync_completes() {
     let second_tx = Mutex::new(second_tx);
     let release = Arc::new(Gate::default());
     let (a, r) = (attempts.clone(), release.clone());
-    let controller = Arc::new(TailnetRecoveryController::with_sleep(
+    let controller = Arc::new(TailnetMender::with_sleep(
         timing(1, 1, 1, 2, 5),
         move || {
             let n = a.fetch_add(1, Ordering::SeqCst) + 1;
@@ -250,11 +250,11 @@ fn wake_runs_fresh_sync_after_pre_wake_sync_completes() {
     ));
 
     let c = controller.clone();
-    let pre_wake = thread::spawn(move || c.perform_sync(false));
+    let pre_wake = thread::spawn(move || c.recover_now(false));
     first_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
     // Wake fires while the pre-wake sync is still in flight.
-    controller.handle_wake();
+    controller.on_system_wake();
     thread::sleep(ms(20));
 
     release.open();

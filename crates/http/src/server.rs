@@ -92,7 +92,7 @@ impl Shared {
         }
     }
 
-    fn finish_startup(&self, state: &mut State, result: Result<(), ServerError>) {
+    fn report_bound(&self, state: &mut State, result: Result<(), ServerError>) {
         if state.startup.is_none() {
             state.startup = Some(result);
             self.changed.notify_all();
@@ -161,11 +161,11 @@ impl Server {
     ) -> Result<(), ServerError> {
         let handler: Arc<Handler> = Arc::new(handler);
         let shared = &self.shared;
-        let listener = match TcpListener::bind((shared.host.as_str(), shared.port)) {
+        let listener = match bind_listener(shared.host.as_str(), shared.port) {
             Ok(listener) => listener,
             Err(e) => {
                 let error = ServerError::from(e);
-                shared.finish_startup(&mut shared.lock(), Err(error.clone()));
+                shared.report_bound(&mut shared.lock(), Err(error.clone()));
                 return Err(error);
             }
         };
@@ -175,7 +175,7 @@ impl Server {
             state.local_addr = local;
             state.listening_port = local.map(|a| a.port());
             state.accepting = true;
-            shared.finish_startup(&mut state, Ok(()));
+            shared.report_bound(&mut state, Ok(()));
         }
         loop {
             let stream = match listener.accept() {
@@ -300,6 +300,26 @@ impl Server {
             }
         }
         let mut state = shared.lock();
-        shared.finish_startup(&mut state, Err(ServerError::Cancelled));
+        shared.report_bound(&mut state, Err(ServerError::Cancelled));
     }
+}
+
+/// Binds the listening socket. On Windows `SO_EXCLUSIVEADDRUSE` keeps another program from
+/// binding the same port over it, which a plain bind there allows.
+#[cfg(not(target_os = "windows"))]
+fn bind_listener(host: &str, port: u16) -> io::Result<TcpListener> {
+    TcpListener::bind((host, port))
+}
+
+#[cfg(target_os = "windows")]
+fn bind_listener(host: &str, port: u16) -> io::Result<TcpListener> {
+    use std::net::ToSocketAddrs;
+    let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no address to bind");
+    for addr in (host, port).to_socket_addrs()? {
+        match polter_win_system::net::tcp_listen(addr, 128) {
+            Ok(listener) => return Ok(listener),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }

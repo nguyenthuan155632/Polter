@@ -8,3 +8,6 @@ description = "Purpose-built HTTP/1.1 server: strict request parsing, streaming 
 [dependencies]
 
 [workspace]
+
+[target.'cfg(target_os = "windows")'.dependencies]
+polter-win-system = { path = "../win-system" }

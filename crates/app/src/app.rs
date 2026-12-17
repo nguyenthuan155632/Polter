@@ -26,22 +26,22 @@ use objc2_foundation::{
     NSSize, NSString,
 };
 use polter_brand::APP_NAME;
-use polter_net::{peer_discovery, ts_access, TailnetRecoveryController};
-use polter_platform::PlatformDisplays;
+use polter_net::{desktops, tailnet, TailnetMender};
+use polter_platform::ScreenSet;
 use polter_transfer::{ClipboardSync, PlatformTransfer, UploadRequest};
 use polter_ui::model::Done;
-use polter_ui::ui_test_harness::{self, UiTestHost};
+use polter_ui::selftest::{self, SelftestHost};
 use polter_ui::{
-    AppLanguage, DesktopPeer, HubViewModel, MainScheduler, MainWindowController, NonModalAlert,
+    FloatingAlert, HomeModel, HomeWindowController, Machine, MainScheduler, UiLanguage,
 };
 
-use crate::backend::{ui_peer, AppBackend, BackendHooks};
+use crate::backend::{to_machine, AppBackend, BackendHooks};
 use crate::host::{AppEngineHooks, Host, HostSystem};
 use crate::main_thread::{DispatchMain, FileDisplayStore, MainExecutor, MainServices};
 use crate::server::{HostServer, ServerConfig};
 use crate::web::WebAssets;
 
-const PEER_ITEM_TAG: isize = 100;
+const MACHINE_ITEM_TAG: isize = 100;
 const RECENT_KEY: &str = "RecentDesktopNames";
 
 #[link(name = "Network", kind = "framework")]
@@ -82,50 +82,50 @@ fn post_to_app(f: impl FnOnce(&Rc<AppState>) + Send + 'static) {
     DispatchQueue::main().exec_async(move || with_app(f));
 }
 
-struct PathMonitor(NonNull<c_void>);
+struct NetPathWatcher(NonNull<c_void>);
 
 /// Main-thread state of the app.
 pub struct AppState {
     mtm: MainThreadMarker,
     me: Weak<AppState>,
     args: Vec<String>,
-    ui_test_mode: bool,
+    selftest_mode: bool,
     host: Arc<Host>,
     server: HostServer,
-    recovery: Arc<TailnetRecoveryController>,
-    log_tailnet_errors: Arc<AtomicBool>,
-    delegate: OnceCell<Retained<AppDelegate>>,
-    status_item: RefCell<Option<Retained<NSStatusItem>>>,
-    startup_error: RefCell<Option<String>>,
-    peers: RefCell<Vec<DesktopPeer>>,
-    discovery_message: RefCell<String>,
+    recovery: Arc<TailnetMender>,
+    report_tailnet_faults: Arc<AtomicBool>,
+    delegate: OnceCell<Retained<MenuBarDelegate>>,
+    menu_bar_item: RefCell<Option<Retained<NSStatusItem>>>,
+    boot_failure: RefCell<Option<String>>,
+    machines: RefCell<Vec<Machine>>,
+    scan_notice: RefCell<String>,
     discovery_generation: Cell<u64>,
-    main_window: RefCell<Option<Rc<MainWindowController>>>,
-    hub_model: RefCell<Weak<HubViewModel>>,
-    opening_peer_ids: RefCell<Vec<String>>,
-    wake_observer: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
-    path_monitor: RefCell<Option<PathMonitor>>,
+    home_window: RefCell<Option<Rc<HomeWindowController>>>,
+    home_model: RefCell<Weak<HomeModel>>,
+    launching_ids: RefCell<Vec<String>>,
+    wake_token: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
+    path_watcher: RefCell<Option<NetPathWatcher>>,
     path_queue: RefCell<Option<DispatchRetained<DispatchQueue>>>,
 }
 
-/// Instance variables of [`AppDelegate`].
+/// Instance variables of [`MenuBarDelegate`].
 pub struct AppIvars {
     state: Weak<AppState>,
 }
 
 define_class!(
-    // SAFETY: NSObject has no subclassing requirements; AppDelegate does not implement Drop.
+    // SAFETY: NSObject has no subclassing requirements; MenuBarDelegate does not implement Drop.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = AppIvars]
     /// Application and status-menu delegate.
-    pub struct AppDelegate;
+    pub struct MenuBarDelegate;
 
     // SAFETY: NSObjectProtocol has no extra requirements.
-    unsafe impl NSObjectProtocol for AppDelegate {}
+    unsafe impl NSObjectProtocol for MenuBarDelegate {}
 
     // SAFETY: the methods below match the protocol's signatures.
-    unsafe impl NSApplicationDelegate for AppDelegate {
+    unsafe impl NSApplicationDelegate for MenuBarDelegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
             if let Some(state) = self.ivars().state.upgrade() {
@@ -143,14 +143,14 @@ define_class!(
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn should_handle_reopen(&self, _sender: &NSApplication, _flag: bool) -> bool {
             if let Some(state) = self.ivars().state.upgrade() {
-                state.show_main_window(true);
+                state.present_home(true);
             }
             false
         }
     }
 
     // SAFETY: the methods below match the protocol's signatures.
-    unsafe impl NSMenuDelegate for AppDelegate {
+    unsafe impl NSMenuDelegate for MenuBarDelegate {
         #[unsafe(method(menuNeedsUpdate:))]
         fn menu_needs_update(&self, menu: &NSMenu) {
             if let Some(state) = self.ivars().state.upgrade() {
@@ -173,9 +173,9 @@ define_class!(
         }
     }
 
-    impl AppDelegate {
+    impl MenuBarDelegate {
         #[unsafe(method(openDesktop:))]
-        fn open_desktop(&self, sender: &NSMenuItem) {
+        fn open_machine_item(&self, sender: &NSMenuItem) {
             let Some(state) = self.ivars().state.upgrade() else { return };
             let Some(id) = sender
                 .representedObject()
@@ -184,28 +184,28 @@ define_class!(
                 return;
             };
             let title = sender.title().to_string();
-            state.open_peer(id, title);
+            state.open_machine(id, title);
         }
 
         #[unsafe(method(openMainWindow:))]
-        fn open_main_window(&self, _sender: Option<&AnyObject>) {
+        fn show_home(&self, _sender: Option<&AnyObject>) {
             if let Some(state) = self.ivars().state.upgrade() {
-                state.show_main_window(true);
+                state.present_home(true);
             }
         }
 
         #[unsafe(method(connectAgain:))]
-        fn connect_again(&self, _sender: Option<&AnyObject>) {
+        fn retry_tailnet(&self, _sender: Option<&AnyObject>) {
             if let Some(state) = self.ivars().state.upgrade() {
-                state.connect_tailnet();
+                state.join_tailnet();
             }
         }
     }
 );
 
-impl AppDelegate {
-    fn new(mtm: MainThreadMarker, state: Weak<AppState>) -> Retained<AppDelegate> {
-        let this = AppDelegate::alloc(mtm).set_ivars(AppIvars { state });
+impl MenuBarDelegate {
+    fn new(mtm: MainThreadMarker, state: Weak<AppState>) -> Retained<MenuBarDelegate> {
+        let this = MenuBarDelegate::alloc(mtm).set_ivars(AppIvars { state });
         // SAFETY: `init` of NSObject.
         unsafe { msg_send![super(this), init] }
     }
@@ -229,7 +229,7 @@ fn menu_item(
     }
 }
 
-fn read_recent() -> HashMap<String, String> {
+fn recent_names() -> HashMap<String, String> {
     crate::system::default_string_map(RECENT_KEY)
 }
 
@@ -249,12 +249,12 @@ fn is_login_launch(args: &[String]) -> bool {
 
 impl AppState {
     fn new(mtm: MainThreadMarker, args: Vec<String>) -> Rc<AppState> {
-        let ui_test_mode = ui_test_harness::is_enabled(&args);
+        let selftest_mode = selftest::is_enabled(&args);
         let settings_path = polter_net::settings::default_path();
         let transfer = PlatformTransfer::new();
         let clipboard = ClipboardSync::new(transfer.clone());
         let downloads = clipboard.downloads();
-        let displays = PlatformDisplays::new(mtm, FileDisplayStore::new());
+        let displays = ScreenSet::new(mtm, FileDisplayStore::new());
         DispatchMain::install(
             mtm,
             MainServices {
@@ -274,75 +274,73 @@ impl AppState {
         let handler_host = host.clone();
         let upload_transfer = transfer;
         let server = HostServer::new(ServerConfig {
-            port: if ui_test_mode {
+            port: if selftest_mode {
                 0
             } else {
-                ts_access::LOCAL_PORT
+                tailnet::LOOPBACK_PORT
             },
             web: Arc::new(WebAssets::embedded()),
             handler: Arc::new(move |request| handler_host.handle(request)),
-            create_upload: Arc::new(move |spec| {
+            open_upload: Arc::new(move |spec| {
                 let mut request = UploadRequest::new(&spec.filename, &spec.destination);
-                request.relative_path = spec.relative_path.as_deref();
-                request.transfer_id = spec.transfer_id.as_deref();
-                request.is_directory = spec.is_directory;
-                request.destination_path = spec.destination_path.as_deref();
-                request.acquire_folder_lease = true;
-                upload_transfer.create_upload_file_with_lease(&request)
+                request.relative_path = spec.subpath.as_deref();
+                request.transfer_id = spec.batch.as_deref();
+                request.is_directory = spec.folder;
+                request.destination_path = spec.target_dir.as_deref();
+                request.lease_folder = true;
+                upload_transfer.open_leased_upload(&request)
             }),
-            download_lookup: Arc::new(move |token| {
+            find_download: Arc::new(move |token| {
                 downloads.get(token).map(|entry| (entry.path, entry.name))
             }),
             apple_touch_icon: None,
             pacer: polter_http::TransferPacer::shared(),
         });
         let applier_server = server.clone();
-        host.set_on_direct_config_changed(Some(Arc::new(move |config| {
-            applier_server
-                .configure_direct(config)
-                .map_err(|e| e.to_string())
+        host.set_gate_applier(Some(Arc::new(move |config| {
+            applier_server.apply_gate(config).map_err(|e| e.to_string())
         })));
 
-        let log_tailnet_errors = Arc::new(AtomicBool::new(false));
+        let report_tailnet_faults = Arc::new(AtomicBool::new(false));
         let sync_host = host.clone();
         let sync_server = server.clone();
-        let sync_log = log_tailnet_errors.clone();
-        let recovery = Arc::new(TailnetRecoveryController::new(
+        let sync_log = report_tailnet_faults.clone();
+        let recovery = Arc::new(TailnetMender::new(
             polter_net::RecoveryTiming::default(),
-            move || execute_tailnet_sync(&sync_host, &sync_server, sync_log.load(Ordering::SeqCst)),
+            move || resync_tailnet(&sync_host, &sync_server, sync_log.load(Ordering::SeqCst)),
         ));
 
         Rc::new_cyclic(|me| AppState {
             mtm,
             me: me.clone(),
             args,
-            ui_test_mode,
+            selftest_mode,
             host,
             server,
             recovery,
-            log_tailnet_errors,
+            report_tailnet_faults,
             delegate: OnceCell::new(),
-            status_item: RefCell::new(None),
-            startup_error: RefCell::new(None),
-            peers: RefCell::new(Vec::new()),
-            discovery_message: RefCell::new(AppLanguage::shared().t("menu.looking")),
+            menu_bar_item: RefCell::new(None),
+            boot_failure: RefCell::new(None),
+            machines: RefCell::new(Vec::new()),
+            scan_notice: RefCell::new(UiLanguage::shared().t("menu.looking")),
             discovery_generation: Cell::new(0),
-            main_window: RefCell::new(None),
-            hub_model: RefCell::new(Weak::new()),
-            opening_peer_ids: RefCell::new(Vec::new()),
-            wake_observer: RefCell::new(None),
-            path_monitor: RefCell::new(None),
+            home_window: RefCell::new(None),
+            home_model: RefCell::new(Weak::new()),
+            launching_ids: RefCell::new(Vec::new()),
+            wake_token: RefCell::new(None),
+            path_watcher: RefCell::new(None),
             path_queue: RefCell::new(None),
         })
     }
 
-    fn delegate(&self) -> Option<&Retained<AppDelegate>> {
+    fn delegate(&self) -> Option<&Retained<MenuBarDelegate>> {
         self.delegate.get()
     }
 
     fn did_finish_launching(&self) {
         let mtm = self.mtm;
-        let login_launch = is_login_launch(&self.args);
+        let started_by_login = is_login_launch(&self.args);
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
         if let Some(button) = item.button(mtm) {
             button.setImage(Some(&status_bar_icon()));
@@ -353,14 +351,14 @@ impl AppState {
             menu.setDelegate(Some(ProtocolObject::from_ref(&**delegate)));
         }
         item.setMenu(Some(&menu));
-        *self.status_item.borrow_mut() = Some(item);
+        *self.menu_bar_item.borrow_mut() = Some(item);
 
-        if !self.ui_test_mode && !crate::system::default_bool("ConfiguredLoginItem") {
+        if !self.selftest_mode && !crate::system::default_bool("ConfiguredLoginItem") {
             let status = crate::system::login_item_status();
             let result = if status != crate::system::LOGIN_ITEM_ENABLED
                 && status != crate::system::LOGIN_ITEM_REQUIRES_APPROVAL
             {
-                crate::system::set_launch_at_login(true)
+                crate::system::set_starts_at_login(true)
             } else {
                 Ok(())
             };
@@ -377,49 +375,49 @@ impl AppState {
                 if let Err(e) = server.run() {
                     let message = e.to_string();
                     eprintln!("{APP_NAME} HTTP: {message}");
-                    post_to_app(move |app| *app.startup_error.borrow_mut() = Some(message));
+                    post_to_app(move |app| *app.boot_failure.borrow_mut() = Some(message));
                 }
             })
             .ok();
-        if !login_launch {
-            self.show_main_window(false);
+        if !started_by_login {
+            self.present_home(false);
         }
 
         let server = self.server.clone();
         let host = self.host.clone();
-        let ui_test_mode = self.ui_test_mode;
+        let selftest_mode = self.selftest_mode;
         std::thread::spawn(move || {
-            if let Err(e) = server.wait_until_listening() {
+            if let Err(e) = server.wait_until_ready() {
                 let message = e.to_string();
-                if ui_test_mode {
-                    eprintln!("[ui-test] server failed");
+                if selftest_mode {
+                    eprintln!("[selftest] server failed to start");
                     std::process::exit(1);
                 }
-                post_to_app(move |app| *app.startup_error.borrow_mut() = Some(message));
+                post_to_app(move |app| *app.boot_failure.borrow_mut() = Some(message));
                 return;
             }
-            if ui_test_mode {
+            if selftest_mode {
                 post_to_app(|app| {
                     let args = app.args.clone();
-                    ui_test_harness::run(app.mtm, &**app, &args);
+                    selftest::run(app.mtm, &**app, &args);
                 });
                 return;
             }
-            if host.direct_config().enabled {
-                match host.update_direct(Some(true), None, false) {
-                    Ok(_) => post_to_app(|app| app.refresh_local()),
+            if host.gate_settings().enabled {
+                match host.change_gate(Some(true), None, false) {
+                    Ok(_) => post_to_app(|app| app.reload_host()),
                     Err(e) => eprintln!("{APP_NAME} Direct Network: {e}"),
                 }
             }
             post_to_app(|app| {
                 let restored =
-                    DispatchMain::with(app.mtm, |s| s.displays.borrow_mut().restore_virtual());
+                    DispatchMain::with(app.mtm, |s| s.displays.borrow_mut().revive_virtual());
                 if let Some(Err(e)) = restored {
-                    app.host.set_display_error(Some(e.message().to_string()));
+                    app.host.set_screen_problem(Some(e.message().to_string()));
                 }
-                app.refresh_local();
-                app.start_tailnet_observers();
-                app.connect_tailnet();
+                app.reload_host();
+                app.watch_tailnet();
+                app.join_tailnet();
             });
         });
     }
@@ -428,21 +426,21 @@ impl AppState {
         self.recovery.stop();
         self.discovery_generation
             .set(self.discovery_generation.get() + 1);
-        if let Some(monitor) = self.path_monitor.borrow_mut().take() {
+        if let Some(monitor) = self.path_watcher.borrow_mut().take() {
             // SAFETY: the monitor was created by `nw_path_monitor_create` and is still alive.
             unsafe { nw_path_monitor_cancel(monitor.0.as_ptr()) };
         }
-        if let Some(observer) = self.wake_observer.borrow_mut().take() {
+        if let Some(observer) = self.wake_token.borrow_mut().take() {
             let center = NSWorkspace::sharedWorkspace().notificationCenter();
             // SAFETY: the token came from `addObserverForName:object:queue:usingBlock:`.
             unsafe { center.removeObserver(observer.as_ref()) };
         }
     }
 
-    fn start_tailnet_observers(&self) {
-        if self.wake_observer.borrow().is_none() {
+    fn watch_tailnet(&self) {
+        if self.wake_token.borrow().is_none() {
             let recovery = self.recovery.clone();
-            let block = RcBlock::new(move |_n: NonNull<NSNotification>| recovery.handle_wake());
+            let block = RcBlock::new(move |_n: NonNull<NSNotification>| recovery.on_system_wake());
             let center = NSWorkspace::sharedWorkspace().notificationCenter();
             // SAFETY: the block only touches thread-safe state; NSWorkspaceDidWakeNotification
             // is an immutable constant.
@@ -454,22 +452,22 @@ impl AppState {
                     &block,
                 )
             };
-            *self.wake_observer.borrow_mut() = Some(token);
+            *self.wake_token.borrow_mut() = Some(token);
         }
-        if self.path_monitor.borrow().is_none() {
+        if self.path_watcher.borrow().is_none() {
             let queue = DispatchQueue::new(
                 &format!("{}.path-monitor", polter_brand::BUNDLE_ID),
                 DispatchQueueAttr::SERIAL,
             );
-            let last_status = Arc::new(AtomicI32::new(-1));
+            let prior_path_status = Arc::new(AtomicI32::new(-1));
             let recovery = self.recovery.clone();
             let host = self.host.clone();
             let handler = RcBlock::new(move |path: *mut c_void| {
                 // SAFETY: the handler receives a live nw_path_t.
                 let status = unsafe { nw_path_get_status(path) };
-                let had_initial = last_status.swap(status, Ordering::SeqCst) != -1;
+                let had_initial = prior_path_status.swap(status, Ordering::SeqCst) != -1;
                 if had_initial && status == NW_PATH_SATISFIED {
-                    recovery.handle_network_satisfied(host.access().is_some());
+                    recovery.on_network_back(host.access().is_some());
                 }
             });
             // SAFETY: creates a monitor (+1, kept for the app's lifetime); the queue outlives
@@ -483,48 +481,48 @@ impl AppState {
                     nw_path_monitor_set_update_handler(monitor.as_ptr(), &handler);
                     nw_path_monitor_start(monitor.as_ptr());
                 }
-                *self.path_monitor.borrow_mut() = Some(PathMonitor(monitor));
+                *self.path_watcher.borrow_mut() = Some(NetPathWatcher(monitor));
                 *self.path_queue.borrow_mut() = Some(queue);
             }
         }
     }
 
-    fn refresh_local(&self) {
-        if let Some(model) = self.hub_model.borrow().upgrade() {
-            model.refresh_local();
+    fn reload_host(&self) {
+        if let Some(model) = self.home_model.borrow().upgrade() {
+            model.reload_host();
         }
     }
 
     /// Syncs Tailscale (logging errors from now on), then refreshes the hub's peers.
-    fn connect_tailnet(&self) {
-        if self.ui_test_mode {
+    fn join_tailnet(&self) {
+        if self.selftest_mode {
             return;
         }
-        self.log_tailnet_errors.store(true, Ordering::SeqCst);
+        self.report_tailnet_faults.store(true, Ordering::SeqCst);
         let recovery = self.recovery.clone();
         std::thread::spawn(move || {
-            recovery.perform_sync(false);
+            recovery.recover_now(false);
             post_to_app(|app| {
-                if let Some(model) = app.hub_model.borrow().upgrade() {
-                    model.refresh_peers(true, false);
+                if let Some(model) = app.home_model.borrow().upgrade() {
+                    model.rescan_machines(true, false);
                 }
             });
         });
     }
 
-    fn make_peer_items(&self) -> Vec<Retained<NSMenuItem>> {
+    fn machine_menu_items(&self) -> Vec<Retained<NSMenuItem>> {
         let mtm = self.mtm;
-        let peers = self.peers.borrow();
-        if peers.is_empty() {
-            let item = menu_item(mtm, &self.discovery_message.borrow(), None, "");
-            item.setTag(PEER_ITEM_TAG);
+        let machines = self.machines.borrow();
+        if machines.is_empty() {
+            let item = menu_item(mtm, &self.scan_notice.borrow(), None, "");
+            item.setTag(MACHINE_ITEM_TAG);
             return vec![item];
         }
-        let lang = AppLanguage::shared();
-        peers
+        let lang = UiLanguage::shared();
+        machines
             .iter()
             .map(|peer| {
-                let title = if self.host.media().is_controlled(&peer.id) {
+                let title = if self.host.media().is_driven_by(&peer.id) {
                     lang.t_args("menu.controlling", &[("name", &peer.name)])
                 } else if peer.available {
                     peer.name.clone()
@@ -540,17 +538,17 @@ impl AppState {
                     item.setTarget(target);
                     item.setRepresentedObject(Some(&id));
                 }
-                item.setTag(PEER_ITEM_TAG);
+                item.setTag(MACHINE_ITEM_TAG);
                 item
             })
             .collect()
     }
 
-    fn update_peer_items_in_place(&self, menu: &NSMenu) {
-        let desired = self.make_peer_items();
+    fn refresh_machine_items(&self, menu: &NSMenu) {
+        let desired = self.machine_menu_items();
         let items = menu.itemArray();
         let existing: Vec<isize> = (0..items.count())
-            .filter(|&i| items.objectAtIndex(i).tag() == PEER_ITEM_TAG)
+            .filter(|&i| items.objectAtIndex(i).tag() == MACHINE_ITEM_TAG)
             .map(|i| i as isize)
             .collect();
         let Some(&first) = existing.first() else {
@@ -585,21 +583,21 @@ impl AppState {
 
     fn rebuild_menu(&self, menu: &NSMenu) {
         let mtm = self.mtm;
-        let lang = AppLanguage::shared();
+        let lang = UiLanguage::shared();
         menu.removeAllItems();
-        let title = self.startup_error.borrow().clone().unwrap_or_else(|| {
+        let title = self.boot_failure.borrow().clone().unwrap_or_else(|| {
             if self.host.access().is_none() {
                 lang.t("menu.local")
             } else {
                 lang.t_args(
                     "menu.connected",
-                    &[("count", &self.host.media().session_count().to_string())],
+                    &[("count", &self.host.media().live_sessions().to_string())],
                 )
             }
         });
         menu.addItem(&menu_item(mtm, &title, None, ""));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        for item in self.make_peer_items() {
+        for item in self.machine_menu_items() {
             menu.addItem(&item);
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -608,7 +606,7 @@ impl AppState {
         // SAFETY: the delegate outlives the menu.
         unsafe { open.setTarget(target) };
         menu.addItem(&open);
-        if self.host.network_error().is_some() {
+        if self.host.tailnet_problem().is_some() {
             let connect = menu_item(
                 mtm,
                 &lang.t("menu.connectTailscale"),
@@ -631,13 +629,13 @@ impl AppState {
     fn menu_will_open(&self, menu: &NSMenu) {
         let generation = self.discovery_generation.get() + 1;
         self.discovery_generation.set(generation);
-        let recent = read_recent();
+        let recent = recent_names();
         let path = self.host.system().settings_path.clone();
         let menu = objc2::Message::retain(menu);
         let menu = dispatch2::MainThreadBound::new(menu, self.mtm);
         std::thread::spawn(move || {
-            let result = peer_discovery::discover(&recent, None, &path, None)
-                .map(|found| found.iter().map(ui_peer).collect::<Vec<_>>())
+            let result = desktops::discover(&recent, None, &path, None)
+                .map(|found| found.iter().map(to_machine).collect::<Vec<_>>())
                 .map_err(|e| e.message().to_string());
             post_to_app(move |app| {
                 if app.discovery_generation.get() != generation {
@@ -645,36 +643,35 @@ impl AppState {
                 }
                 match result {
                     Ok(found) => {
-                        *app.peers.borrow_mut() = found;
-                        *app.discovery_message.borrow_mut() =
-                            AppLanguage::shared().t("menu.noPeers");
+                        *app.machines.borrow_mut() = found;
+                        *app.scan_notice.borrow_mut() = UiLanguage::shared().t("menu.noPeers");
                     }
                     Err(e) => {
-                        app.peers.borrow_mut().clear();
-                        *app.discovery_message.borrow_mut() = e;
+                        app.machines.borrow_mut().clear();
+                        *app.scan_notice.borrow_mut() = e;
                     }
                 }
-                app.update_peer_items_in_place(menu.get(app.mtm));
+                app.refresh_machine_items(menu.get(app.mtm));
             });
         });
     }
 
     fn set_opening(&self, ids: Vec<String>) {
-        *self.opening_peer_ids.borrow_mut() = ids.clone();
-        if let Some(model) = self.hub_model.borrow().upgrade() {
-            model.set_connecting_peer_ids(ids);
+        *self.launching_ids.borrow_mut() = ids.clone();
+        if let Some(model) = self.home_model.borrow().upgrade() {
+            model.set_opening_ids(ids);
         }
     }
 
-    fn open_peer(&self, id: String, fallback_title: String) {
-        if self.opening_peer_ids.borrow().contains(&id) {
+    fn open_machine(&self, id: String, fallback_title: String) {
+        if self.launching_ids.borrow().contains(&id) {
             return;
         }
-        let mut ids = self.opening_peer_ids.borrow().clone();
+        let mut ids = self.launching_ids.borrow().clone();
         ids.push(id.clone());
         self.set_opening(ids);
-        let peer_name = self
-            .peers
+        let machine_name = self
+            .machines
             .borrow()
             .iter()
             .find(|p| p.id == id)
@@ -684,7 +681,7 @@ impl AppState {
             let finish = |id: String| {
                 post_to_app(move |app| {
                     let ids: Vec<String> = app
-                        .opening_peer_ids
+                        .launching_ids
                         .borrow()
                         .iter()
                         .filter(|x| **x != id)
@@ -693,7 +690,7 @@ impl AppState {
                     app.set_opening(ids);
                 });
             };
-            let url = ts_access::peers()
+            let url = tailnet::peers()
                 .map_err(|e| e.message().to_string())
                 .and_then(|nodes| {
                     nodes
@@ -710,15 +707,15 @@ impl AppState {
                     return;
                 }
             };
-            let (opened, focused_existing) = crate::viewer::open_viewer_url(&url, &peer_name);
+            let (opened, focused_existing) = crate::viewer::launch_viewer(&url, &machine_name);
             if opened {
-                let (id2, name2) = (id.clone(), peer_name.clone());
+                let (id2, name2) = (id.clone(), machine_name.clone());
                 post_to_app(move |app| {
-                    let mut recent = read_recent();
+                    let mut recent = recent_names();
                     recent.insert(id2.clone(), name2);
                     crate::system::set_default_string_map(RECENT_KEY, &recent);
-                    if let Some(model) = app.hub_model.borrow().upgrade() {
-                        model.set_peer_viewing(&id2, true);
+                    if let Some(model) = app.home_model.borrow().upgrade() {
+                        model.mark_viewing(&id2, true);
                     }
                 });
                 let cooldown = if focused_existing {
@@ -727,11 +724,11 @@ impl AppState {
                     Duration::from_secs(3)
                 };
                 std::thread::sleep(cooldown);
-                if let Some(actual) = peer_discovery::probe_viewing(&url) {
+                if let Some(actual) = desktops::is_being_viewed(&url) {
                     let id3 = id.clone();
                     post_to_app(move |app| {
-                        if let Some(model) = app.hub_model.borrow().upgrade() {
-                            model.set_peer_viewing(&id3, actual);
+                        if let Some(model) = app.home_model.borrow().upgrade() {
+                            model.mark_viewing(&id3, actual);
                         }
                     });
                 }
@@ -740,38 +737,38 @@ impl AppState {
         });
     }
 
-    fn present_open_failed(&self, title: &str, raw_error: &str) {
-        let lang = AppLanguage::shared();
+    fn present_open_failed(&self, title: &str, failure_text: &str) {
+        let lang = UiLanguage::shared();
         let status = format!(
             "peer={title}, tailscaleConnected={}, networkError={}",
             self.host.access().is_some(),
             self.host
-                .network_error()
+                .tailnet_problem()
                 .unwrap_or_else(|| "none".to_string())
         );
-        NonModalAlert::present_error(
+        FloatingAlert::show_failure(
             self.mtm,
             "open-peer-failed",
             &lang.t_args("alert.openFailed", &[("name", title)]),
             &lang.t("alert.checkTailscale"),
             &format!("Open remote desktop ({title})"),
-            raw_error,
+            failure_text,
             &status,
-            Rc::new(copy_troubleshooting_prompt),
+            Rc::new(put_brief_on_clipboard),
         );
     }
 
-    fn show_main_window(&self, refresh_peers: bool) {
-        if self.main_window.borrow().is_none() {
+    fn present_home(&self, rescan_machines: bool) {
+        if self.home_window.borrow().is_none() {
             let backend = AppBackend::new(self.host.clone(), self.backend_hooks(), Some(self.mtm));
-            let model = HubViewModel::new(Rc::new(backend), Rc::new(MainScheduler::new(self.mtm)));
-            model.set_connecting_peer_ids(self.opening_peer_ids.borrow().clone());
-            *self.hub_model.borrow_mut() = Rc::downgrade(&model);
-            *self.main_window.borrow_mut() = Some(MainWindowController::new(self.mtm, model));
+            let model = HomeModel::new(Rc::new(backend), Rc::new(MainScheduler::new(self.mtm)));
+            model.set_opening_ids(self.launching_ids.borrow().clone());
+            *self.home_model.borrow_mut() = Rc::downgrade(&model);
+            *self.home_window.borrow_mut() = Some(HomeWindowController::new(self.mtm, model));
         }
-        let window = self.main_window.borrow().clone();
+        let window = self.home_window.borrow().clone();
         if let Some(window) = window {
-            window.show(refresh_peers);
+            window.show(rescan_machines);
         }
     }
 
@@ -785,14 +782,14 @@ impl AppState {
                     done(());
                     return;
                 };
-                if app.ui_test_mode {
+                if app.selftest_mode {
                     done(());
                     return;
                 }
                 let done = dispatch2::MainThreadBound::new(done, app.mtm);
                 let recovery = app.recovery.clone();
                 std::thread::spawn(move || {
-                    recovery.perform_sync(false);
+                    recovery.recover_now(false);
                     DispatchQueue::main().exec_async(move || {
                         if let Some(mtm) = MainThreadMarker::new() {
                             (done.into_inner(mtm))(());
@@ -800,80 +797,80 @@ impl AppState {
                     });
                 });
             }),
-            open_peer: Box::new(move |peer: &DesktopPeer| {
+            open_machine: Box::new(move |peer: &Machine| {
                 if let Some(app) = open_me.upgrade() {
-                    app.open_peer(peer.id.clone(), peer.name.clone());
+                    app.open_machine(peer.id.clone(), peer.name.clone());
                 }
             }),
-            peers_updated: Box::new(move |found: &[DesktopPeer]| {
+            machines_changed: Box::new(move |found: &[Machine]| {
                 if let Some(app) = me.upgrade() {
-                    *app.peers.borrow_mut() = found.to_vec();
-                    *app.discovery_message.borrow_mut() = AppLanguage::shared().t("menu.noPeers");
+                    *app.machines.borrow_mut() = found.to_vec();
+                    *app.scan_notice.borrow_mut() = UiLanguage::shared().t("menu.noPeers");
                 }
             }),
-            read_recent: Box::new(read_recent),
+            recent_names: Box::new(recent_names),
         }
     }
 }
 
-impl UiTestHost for AppState {
-    fn main_window(&self) -> Option<Rc<MainWindowController>> {
-        self.main_window.borrow().clone()
+impl SelftestHost for AppState {
+    fn home_window(&self) -> Option<Rc<HomeWindowController>> {
+        self.home_window.borrow().clone()
     }
 
-    fn show_main_window(&self, refresh_peers: bool) {
-        AppState::show_main_window(self, refresh_peers);
+    fn present_home(&self, rescan_machines: bool) {
+        AppState::present_home(self, rescan_machines);
     }
 
     fn rebuild_status_menu(&self) -> Option<usize> {
-        let item = self.status_item.borrow().clone()?;
+        let item = self.menu_bar_item.borrow().clone()?;
         let menu = item.menu(self.mtm)?;
         self.rebuild_menu(&menu);
         usize::try_from(menu.numberOfItems()).ok()
     }
 
     fn handle_reopen(&self) {
-        AppState::show_main_window(self, true);
+        AppState::present_home(self, true);
     }
 }
 
-fn copy_troubleshooting_prompt(context: &str, error: &str, status: &str) {
-    let prompt = crate::troubleshoot::build_prompt(
+fn put_brief_on_clipboard(context: &str, error: &str, status: &str) {
+    let prompt = crate::troubleshoot::compose_brief(
         context,
         error,
         status,
-        &AppLanguage::shared().resolved_code(),
-        &crate::troubleshoot::platform_description(),
-        &crate::troubleshoot::app_version(),
+        &UiLanguage::shared().active_code(),
+        &crate::troubleshoot::os_summary(),
+        &crate::troubleshoot::host_version(),
     );
     crate::system::copy_to_general_pasteboard(&prompt);
 }
 
 /// One Tailscale sync: connect (with a grace retry when already connected), then publish the
 /// result to the server and host. Returns whether the tailnet is reachable.
-fn execute_tailnet_sync(host: &Host, server: &HostServer, log_errors: bool) -> bool {
-    let was_connected = host.access().is_some();
-    match ts_access::connect_with_grace(
-        was_connected,
-        ts_access::RECONNECT_GRACE_DELAY,
-        ts_access::connect,
+fn resync_tailnet(host: &Host, server: &HostServer, log_errors: bool) -> bool {
+    let had_link = host.access().is_some();
+    match tailnet::connect_retrying(
+        had_link,
+        tailnet::RETRY_PAUSE,
+        tailnet::connect,
         std::thread::sleep,
     ) {
         Ok(access) => {
-            server.set_remote_url(Some(&access.url));
+            server.set_tailnet_link(Some(&access.url));
             host.set_access(Some(access));
-            host.set_network_error(None);
+            host.set_tailnet_problem(None);
         }
         Err(e) => {
-            server.set_remote_url(None);
+            server.set_tailnet_link(None);
             host.set_access(None);
-            host.set_network_error(Some(e.message().to_string()));
+            host.set_tailnet_problem(Some(e.message().to_string()));
             if log_errors {
                 eprintln!("{APP_NAME} Tailscale: {}", e.message());
             }
         }
     }
-    post_to_app(|app| app.refresh_local());
+    post_to_app(|app| app.reload_host());
     host.access().is_some()
 }
 
@@ -982,7 +979,7 @@ pub fn run(args: Vec<String>) {
         std::process::exit(1);
     };
     let state = AppState::new(mtm, args);
-    let delegate = AppDelegate::new(mtm, Rc::downgrade(&state));
+    let delegate = MenuBarDelegate::new(mtm, Rc::downgrade(&state));
     let _ = state.delegate.set(delegate.clone());
     APP.with(|cell| {
         let _ = cell.set(state.clone());

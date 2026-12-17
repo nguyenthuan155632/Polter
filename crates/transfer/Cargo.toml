@@ -3,12 +3,16 @@ name = "polter-transfer"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "File transfer, clipboard sync, transfer pacing and native drag-and-drop for the macOS host"
+description = "File transfer, clipboard sync, transfer pacing and native drag-and-drop for the host"
 
 [dependencies]
 polter-brand = { path = "../brand" }
 polter-http = { path = "../http" }
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 block2 = { version = "0.6", default-features = false, features = ["std"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
@@ -69,5 +73,17 @@ objc2-uniform-type-identifiers = { version = "0.3", default-features = false, fe
     "UTType",
     "UTCoreTypes",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+polter-desktop = { path = "../desktop" }
+polter-portal = { path = "../portal" }
+x11rb = { version = "0.13", default-features = false, features = ["xfixes"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+polter-desktop = { path = "../desktop" }
+polter-win-system = { path = "../win-system" }
 
 [workspace]

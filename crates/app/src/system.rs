@@ -41,12 +41,12 @@ pub fn computer_name() -> Option<String> {
 }
 
 /// Name reported to viewers and peers: the computer name, else "Mac".
-pub fn device_name() -> String {
+pub fn mac_name() -> String {
     computer_name().unwrap_or_else(|| "Mac".to_string())
 }
 
 /// "laptop" when the Mac has a battery, else "desktop".
-pub fn local_device_type() -> &'static str {
+pub fn this_mac_kind() -> &'static str {
     static TYPE: OnceLock<&'static str> = OnceLock::new();
     TYPE.get_or_init(|| {
         // SAFETY: the name is a NUL-terminated C string; the matching dictionary is consumed by
@@ -75,7 +75,7 @@ pub fn bundle_version() -> Option<String> {
 }
 
 /// Version shown to viewers and the CLI: the bundle version, else "dev".
-pub fn app_version() -> String {
+pub fn host_version() -> String {
     bundle_version().unwrap_or_else(|| "dev".to_string())
 }
 
@@ -176,7 +176,7 @@ pub fn login_item_status() -> isize {
 }
 
 /// Whether the login item is enabled.
-pub fn launch_at_login() -> bool {
+pub fn starts_at_login() -> bool {
     login_item_status() == LOGIN_ITEM_ENABLED
 }
 
@@ -190,7 +190,7 @@ fn error_text(error: *mut AnyObject) -> String {
 }
 
 /// Registers or unregisters the login item.
-pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+pub fn set_starts_at_login(enabled: bool) -> Result<(), String> {
     objc2::rc::autoreleasepool(|_| {
         let service =
             main_app_service().ok_or_else(|| "Login items are unavailable.".to_string())?;
@@ -220,7 +220,7 @@ pub fn other_running_copies() -> Vec<Retained<NSRunningApplication>> {
 }
 
 /// Opens a URL with its default app.
-pub fn open_url(url: &str) -> bool {
+pub fn open_link(url: &str) -> bool {
     match NSURL::URLWithString(&NSString::from_str(url)) {
         Some(url) => NSWorkspace::sharedWorkspace().openURL(&url),
         None => false,

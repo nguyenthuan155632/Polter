@@ -17,6 +17,8 @@ polter-dtls = { path = "../dtls" }
 polter-sctp = { path = "../sctp" }
 polter-srtp = { path = "../srtp" }
 polter-stun = { path = "../stun" }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDictionary", "CFString"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
 

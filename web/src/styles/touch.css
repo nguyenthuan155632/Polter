@@ -1,0 +1,340 @@
+/*
+ * Part 7 of 7: shared toggle state, the compact layout for touch screens and narrow windows,
+ * the key strip above the on-screen keyboard, the synthetic touch pointer and reduced motion.
+ */
+
+[aria-pressed='true'] {
+  color: var(--violet-text);
+  background: var(--violet-wash);
+}
+
+body:not(.touch-layout) .touch-only {
+  display: none !important;
+}
+
+/* Compact layout ---------------------------------------------------------------------------- */
+@media (any-pointer: coarse), (max-width: 720px) {
+  #control-bar {
+    gap: 2px;
+    padding: 4px;
+  }
+
+  #control-bar .dock-sep {
+    margin: 0 3px;
+  }
+
+  /* Finger-sized targets. */
+  #control-bar button,
+  #control-bar :is(#sound-button, #mouse-button, #keyboard-button, #fullscreen-button, #pin-button, #update-button) {
+    width: auto;
+    min-width: 44px;
+    height: 44px;
+  }
+
+  #control-bar :is(#display-button, #stream-button) {
+    padding: 0 12px;
+  }
+
+  #control-bar #display-button .dock-caption,
+  #control-bar #stream-button .icon {
+    display: none;
+  }
+
+  #control-bar .dock-logo {
+    width: 44px;
+    height: 44px;
+  }
+
+  /* The handle becomes a bare grip bar, like a sheet handle. */
+  #reveal-handle {
+    --grip-shadow: 0 1px 4px rgb(var(--c-shade) / 0.4), 0 0 0 0.5px rgb(var(--c-shade) / 0.24);
+    top: max(8px, env(safe-area-inset-top));
+    display: grid;
+    place-items: center;
+    width: 84px;
+    height: 26px;
+    border: 0;
+    background: transparent;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    box-shadow: none;
+  }
+
+  #reveal-handle::after {
+    content: '';
+    position: static;
+    width: 46px;
+    height: 5px;
+    border-radius: var(--pill);
+    background: rgb(var(--c-paper) / 0.86);
+    box-shadow: var(--grip-shadow);
+    transform: none;
+    transition: background-color 0.45s ease;
+  }
+
+  #reveal-handle:is([data-net='warn'], [data-net='err']) {
+    border-color: transparent;
+    background: transparent;
+  }
+
+  #reveal-handle[data-net='warn']::after {
+    background: rgb(var(--c-amber) / 0.86);
+  }
+
+  #reveal-handle[data-net='err']::after {
+    background: rgb(var(--c-rose) / 0.9);
+  }
+
+  #reveal-handle[data-relay='true'] {
+    --relay-fill: rgb(var(--c-paper) / 0.86);
+    width: 84px;
+    height: 26px;
+    border: 0;
+    border-radius: 0;
+    background: radial-gradient(circle 2.6px at center, var(--relay-fill) 92%, transparent 100%) no-repeat;
+    filter: drop-shadow(0 1px 2px rgb(var(--c-shade) / 0.4));
+  }
+
+  #reveal-handle[data-relay='true']::before,
+  #reveal-handle[data-relay='true']::after {
+    content: '';
+    position: absolute;
+    top: 50%;
+    width: 17px;
+    height: 4.5px;
+    border-radius: var(--pill);
+    background: var(--relay-fill);
+    box-shadow: var(--grip-shadow);
+    transform: translateY(-50%);
+  }
+
+  #reveal-handle[data-relay='true']::before {
+    left: 16px;
+  }
+
+  #reveal-handle[data-relay='true']::after {
+    right: 16px;
+  }
+
+  #reveal-handle[data-relay='true'][data-net='warn'] {
+    --relay-fill: rgb(var(--c-amber) / 0.86);
+  }
+
+  #reveal-handle[data-relay='true'][data-net='err'] {
+    --relay-fill: rgb(var(--c-rose) / 0.9);
+  }
+
+  dialog {
+    top: calc(max(16px, env(safe-area-inset-top)) + 62px);
+    width: min(384px, calc(100% - 20px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+    max-height: calc(100dvh - max(16px, env(safe-area-inset-top)) - 62px - max(12px, env(safe-area-inset-bottom)));
+    padding: 16px;
+  }
+
+  dialog button,
+  dialog select {
+    min-height: 44px;
+  }
+
+  .choice-group button {
+    padding: 5px 16px;
+  }
+
+  .screen-tool {
+    width: 44px;
+    height: 44px;
+  }
+}
+
+@media (max-width: 560px) {
+  #control-bar .dock-logo,
+  #control-bar .dock-logo + .dock-sep {
+    display: none;
+  }
+}
+
+/* Key strip --------------------------------------------------------------------------------- */
+#key-strip {
+  --side-gap-left: max(8px, env(safe-area-inset-left));
+  --side-gap-right: max(8px, env(safe-area-inset-right));
+  position: fixed;
+  z-index: 6;
+  right: 0;
+  bottom: var(--kb-offset, 0px);
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px calc(8px + var(--side-gap-right)) 16px calc(8px + var(--side-gap-left));
+  isolation: isolate;
+}
+
+/* The glass card behind both rows. */
+#key-strip::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: 0 var(--side-gap-right) 8px var(--side-gap-left);
+  border-radius: 18px;
+  background: var(--frosted);
+  -webkit-backdrop-filter: var(--frost-bar);
+  backdrop-filter: var(--frost-bar);
+  box-shadow: var(--lift), var(--top-light);
+}
+
+.strip-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.strip-away {
+  flex: none !important;
+  width: 48px;
+}
+
+#key-strip button {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 44px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--pill);
+  white-space: nowrap;
+  color: var(--text);
+  background: rgb(var(--c-lilac) / 0.1);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+#key-strip button:active {
+  background: rgb(var(--c-lilac) / 0.2);
+}
+
+/* A latched modifier. */
+#key-strip button[aria-pressed='true'] {
+  color: var(--on-violet);
+  background: var(--violet);
+}
+
+#key-strip .strip-away {
+  color: var(--text-dim);
+  background: transparent;
+  box-shadow: inset 0 0 0 1px rgb(var(--c-lilac) / 0.16);
+  font-size: 16px;
+}
+
+/* The four arrows share one segmented pill. */
+#key-strip .strip-arrows {
+  display: flex;
+  flex: 4 1 0;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: var(--pill);
+  background: rgb(var(--c-night) / 0.5);
+  box-shadow: inset 0 0 0 1px var(--edge);
+}
+
+#key-strip .strip-arrows button {
+  border: 0;
+  border-radius: 0;
+  color: var(--violet-text);
+  background: transparent;
+  font-size: 11px;
+}
+
+#key-strip .strip-arrows button + button {
+  box-shadow: -1px 0 0 rgb(var(--c-lilac) / 0.1);
+}
+
+#key-strip .strip-arrows button:active {
+  background: rgb(var(--c-lilac) / 0.16);
+}
+
+@media (max-height: 480px) {
+  #key-strip {
+    gap: 5px;
+    padding-top: 6px;
+    padding-bottom: 12px;
+  }
+
+  #key-strip::before {
+    bottom: 6px;
+  }
+
+  #key-strip button {
+    height: 36px;
+  }
+}
+
+/* Touch layout ------------------------------------------------------------------------------ */
+body.touch-layout #fullscreen-button {
+  display: none;
+}
+
+body.touch-layout #control-bar .touch-only:not([hidden]) {
+  display: inline-flex;
+}
+
+/* The stats badge moves under the dock, out of the thumbs' way. */
+body.touch-layout #stats-badge {
+  top: calc(max(16px, env(safe-area-inset-top)) + 64px);
+  bottom: auto;
+  left: max(12px, env(safe-area-inset-left));
+  max-width: calc(100% - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
+}
+
+/* Notices sit centred above the mouse pad while it shows. */
+body.touch-layout #app-shell:has(#mouse-pad:not([hidden])) #notice-stack {
+  right: auto;
+  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 90px);
+  left: 50%;
+  align-items: center;
+  transform: translateX(-50%);
+}
+
+#app-shell:has(#connect-overlay:not([hidden])) #touch-pointer {
+  display: none;
+}
+
+/* Touch pointer ----------------------------------------------------------------------------- */
+#touch-pointer {
+  position: absolute;
+  z-index: 8;
+  top: 0;
+  left: 0;
+  width: 24px;
+  height: 24px;
+  pointer-events: none;
+  filter: drop-shadow(0 1.5px 2.5px rgb(var(--c-shade) / 0.45));
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+/* --cx/--cy: the hotspot of the drawn arrow, which presses in around it. */
+#touch-pointer svg {
+  --hot-x: var(--cx, 3.8px);
+  --hot-y: var(--cy, 2.3px);
+  display: block;
+  scale: 1;
+  transform: translate(calc(-1 * var(--hot-x)), calc(-1 * var(--hot-y)));
+  transform-origin: var(--hot-x) var(--hot-y);
+  transition: scale 0.08s ease-out;
+}
+
+#touch-pointer.pressed svg {
+  scale: 0.86;
+}
+
+/* Reduced motion ---------------------------------------------------------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+  }
+}

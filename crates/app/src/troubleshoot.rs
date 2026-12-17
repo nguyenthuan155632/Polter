@@ -1,7 +1,7 @@
 //! Troubleshooting prompts copied for an AI assistant.
 
 /// Public troubleshooting guide; none is published, so prompts and CLI output omit it.
-pub const SKILL_URL: Option<&str> = None;
+pub const GUIDE_URL: Option<&str> = None;
 
 /// Replaces the value of every `token=...` parameter (case-insensitive, word start) with
 /// `<redacted>`; the value ends at whitespace or one of ``&'"`,;)]``.
@@ -44,36 +44,39 @@ fn is_word_char(text: &str, i: usize) -> bool {
         .is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// `macOS <version> (<arch>)`.
-pub fn platform_description() -> String {
+/// `macOS <version> (<arch>)`, or on Linux the distribution and architecture.
+pub fn os_summary() -> String {
     let arch = if cfg!(target_arch = "aarch64") {
         "arm64"
     } else {
         "x86_64"
     };
-    format!("macOS {} ({arch})", crate::system::os_version_string())
+    #[cfg(target_os = "macos")]
+    return format!("macOS {} ({arch})", crate::system::os_version_string());
+    #[cfg(not(target_os = "macos"))]
+    return format!("{} ({arch})", crate::system::os_version_string());
 }
 
 /// Version in prompts: the bundle version, else "1.0.0".
-pub fn app_version() -> String {
+pub fn host_version() -> String {
     crate::system::bundle_version().unwrap_or_else(|| "1.0.0".to_string())
 }
 
 /// The prompt, in Chinese for `zh-Hans` / `zh-Hant`, else English; tokens are redacted.
-pub fn build_prompt(
+pub fn compose_brief(
     context: &str,
     error: &str,
     status: &str,
-    lang_code: &str,
+    language_tag: &str,
     platform: &str,
     version: &str,
 ) -> String {
-    let is_zh = lang_code == "zh-Hans" || lang_code == "zh-Hant";
+    let in_chinese = language_tag == "zh-Hans" || language_tag == "zh-Hant";
     let context = redact(context);
     let error = redact(error);
     let status = redact(status);
-    if is_zh {
-        let head = match SKILL_URL {
+    if in_chinese {
+        let head = match GUIDE_URL {
             Some(url) => format!("参考 {url} 排查以下问题："),
             None => "排查以下问题：".to_string(),
         };
@@ -81,7 +84,7 @@ pub fn build_prompt(
             "{head}\n平台: {platform}\n版本: {version}\n场景: {context}\n错误: {error}\n状态: {status}"
         );
     }
-    let head = match SKILL_URL {
+    let head = match GUIDE_URL {
         Some(url) => format!("Troubleshoot this issue using {url}:"),
         None => "Troubleshoot this issue:".to_string(),
     };
@@ -92,8 +95,9 @@ pub fn build_prompt(
 
 /// True for prerequisite errors with a clear user action (install or log in to Tailscale,
 /// enable HTTPS in the admin console).
-pub fn is_simple_tailscale_prerequisite(error: &str) -> bool {
-    polter_ui::model::is_simple_tailscale_prerequisite(error)
+#[cfg(target_os = "macos")]
+pub fn is_tailnet_setup_step(error: &str) -> bool {
+    polter_ui::model::is_tailnet_setup_step(error)
 }
 
 #[cfg(test)]
@@ -103,34 +107,34 @@ mod tests {
     // Port of testAITroubleshootPromptFormatAndRedaction (no published guide URL).
     #[test]
     fn prompt_format_and_redaction() {
-        let zh = build_prompt(
+        let zh = compose_brief(
             "Direct Network",
-            "bind failed for http://192.168.1.2:7444/?token=secret123&foo=bar",
-            "token=anotherSecret port=7444",
+            "bind failed for http://10.1.4.9:7444/?token=hunter2&lang=de",
+            "token=s3cond port=7444",
             "zh-Hans",
-            "macOS 15.4.0 (arm64)",
-            "1.2.3",
+            "macOS 14.6.1 (arm64)",
+            "2.0.4",
         );
         assert!(zh.starts_with("排查以下问题："));
-        assert!(zh.contains("平台: macOS 15.4.0 (arm64)"));
-        assert!(zh.contains("版本: 1.2.3"));
-        assert!(zh.contains("token=<redacted>&foo=bar"));
+        assert!(zh.contains("平台: macOS 14.6.1 (arm64)"));
+        assert!(zh.contains("版本: 2.0.4"));
+        assert!(zh.contains("token=<redacted>&lang=de"));
         assert!(zh.contains("token=<redacted> port=7444"));
-        assert!(!zh.contains("secret123"));
-        assert!(!zh.contains("anotherSecret"));
+        assert!(!zh.contains("hunter2"));
+        assert!(!zh.contains("s3cond"));
 
-        let en = build_prompt(
-            "Tailscale host setup",
-            "exit code 127",
+        let en = compose_brief(
+            "Setting up Tailscale on this Mac",
+            "exit status 3",
             "offline",
             "en",
-            "macOS 15.4.0 (arm64)",
-            "1.2.3",
+            "macOS 14.6.1 (arm64)",
+            "2.0.4",
         );
         assert!(en.starts_with("Troubleshoot this issue:"));
-        assert!(en.contains("Platform: macOS 15.4.0 (arm64)"));
-        assert!(en.contains("Version: 1.2.3"));
-        assert!(en.contains("Error: exit code 127"));
+        assert!(en.contains("Platform: macOS 14.6.1 (arm64)"));
+        assert!(en.contains("Version: 2.0.4"));
+        assert!(en.contains("Error: exit status 3"));
     }
 
     #[test]
@@ -142,15 +146,12 @@ mod tests {
         assert_eq!(redact("x.token=é1,y"), "x.token=<redacted>,y");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn prerequisite_errors() {
-        assert!(is_simple_tailscale_prerequisite(
-            "Connect Tailscale to continue."
-        ));
-        assert!(is_simple_tailscale_prerequisite("Connect to Tailscale."));
-        assert!(is_simple_tailscale_prerequisite(
-            polter_net::RECONNECTING_MESSAGE
-        ));
-        assert!(!is_simple_tailscale_prerequisite("other"));
+        assert!(is_tailnet_setup_step("Set up Tailscale to continue."));
+        assert!(is_tailnet_setup_step("Tailscale is not connected."));
+        assert!(is_tailnet_setup_step(polter_net::RECONNECTING_MESSAGE));
+        assert!(!is_tailnet_setup_step("other"));
     }
 }

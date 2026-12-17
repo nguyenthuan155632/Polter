@@ -4,6 +4,7 @@ mod common;
 
 use std::fs;
 use std::net::TcpListener;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -410,7 +411,7 @@ fn ambiguous_and_invalid_framing_closes_before_pipelined_sentinel() {
             response.raw_head.lines().next(),
             Some("HTTP/1.1 400 bad request")
         );
-        assert_eq!(response.body, b"{\"error\":\"Invalid HTTP request.\"}");
+        assert_eq!(response.body, b"{\"error\":\"Malformed HTTP request.\"}");
         assert!(client.response(false).is_err(), "{fields}");
         assert!(!fx.uploads().join("sentinel.bin").exists());
     }
@@ -489,6 +490,8 @@ fn oversized_header_closes_and_fresh_connection_works() {
     assert_eq!(fx.get("/api/status").status, 200);
 }
 
+// Counts open handles through /dev/fd, which only Unix has.
+#[cfg(unix)]
 #[test]
 fn stalled_download_allows_other_connections_and_releases_file() {
     let fx = Fixture::start("stalled");
@@ -576,20 +579,17 @@ fn stop_unblocks_congested_paced_transfer() {
     pacer.session_started();
     pacer.note_congestion();
     offset.fetch_add(
-        TransferPacer::DECREASE_COOLDOWN_NS,
+        TransferPacer::CUT_HOLD_NS,
         std::sync::atomic::Ordering::SeqCst,
     );
     pacer.note_congestion();
     offset.fetch_add(
-        TransferPacer::DECREASE_COOLDOWN_NS,
+        TransferPacer::CUT_HOLD_NS,
         std::sync::atomic::Ordering::SeqCst,
     );
     pacer.note_congestion();
-    assert_eq!(
-        pacer.current_cap_bytes_per_sec(),
-        TransferPacer::MIN_YIELD_CAP_BYTES_PER_SEC
-    );
-    let seeded_delay = pacer.reserve_delay_ns(3 * 1024 * 1024);
+    assert_eq!(pacer.ceiling(), TransferPacer::LOWEST_CEILING_BPS);
+    let seeded_delay = pacer.wait_for(3 * 1024 * 1024);
     assert!(seeded_delay > 4_000_000_000);
 
     let mut fx = Fixture::with_pacer("stop-paced", pacer);
@@ -624,7 +624,7 @@ fn error_response_bytes_are_exact() {
     let text = String::from_utf8(raw).unwrap();
     assert_eq!(
         text,
-        "HTTP/1.1 400 bad request\r\ncontent-length: 33\r\nconnection: close\r\ncontent-type: application/json\r\ncache-control: no-store\r\nx-frame-options: DENY\r\nx-content-type-options: nosniff\r\n\r\n{\"error\":\"Invalid HTTP request.\"}"
+        "HTTP/1.1 400 bad request\r\ncontent-length: 35\r\nconnection: close\r\ncontent-type: application/json\r\ncache-control: no-store\r\nx-frame-options: DENY\r\nx-content-type-options: nosniff\r\n\r\n{\"error\":\"Malformed HTTP request.\"}"
     );
 }
 

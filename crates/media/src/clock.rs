@@ -10,7 +10,7 @@ extern "C" {
 const CLOCK_UPTIME_RAW: u32 = 8;
 
 /// Current host time from the CoreMedia host clock.
-pub fn host_time() -> CMTime {
+pub fn host_clock_now() -> CMTime {
     // SAFETY: The host time clock is a process-wide singleton and reading it has no
     // preconditions.
     unsafe { CMClock::host_time_clock().time() }
@@ -20,16 +20,16 @@ pub fn host_time() -> CMTime {
 pub fn monotonic_host_ns() -> i64 {
     // SAFETY: Converting a valid CMTime value has no preconditions.
     unsafe {
-        host_time()
+        host_clock_now()
             .convert_scale(1_000_000_000, CMTimeRoundingMethod::Default)
             .value
     }
 }
 
 /// Host time in milliseconds as a floating-point value.
-pub fn now_ms() -> f64 {
+pub fn host_ms() -> f64 {
     // SAFETY: Reading the seconds of a valid CMTime has no preconditions.
-    unsafe { host_time().seconds() * 1000.0 }
+    unsafe { host_clock_now().seconds() * 1000.0 }
 }
 
 /// Nanoseconds since boot excluding sleep, as `DispatchTime.now().uptimeNanoseconds`.
@@ -65,6 +65,6 @@ mod tests {
         assert!(a > 0 && u > 0);
         // Both clocks count mach absolute time, so they agree to within a second.
         assert!((a - u as i64).abs() < 1_000_000_000);
-        assert!(now_ms() > 0.0);
+        assert!(host_ms() > 0.0);
     }
 }

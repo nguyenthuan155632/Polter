@@ -1,0 +1,302 @@
+/*
+ * Part 2 of 7: the connection gate shown over the stage while connecting, asking for a token
+ * or offering a way out after a failure.
+ */
+
+#connect-overlay {
+  --gate-glow: radial-gradient(ellipse 62% 54% at 50% 42%, rgb(var(--c-violet) / 0.2) 0%, rgb(var(--c-violet) / 0.05) 46%, transparent 72%);
+  --gate-ring: var(--lift-high), var(--top-light);
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(24px, env(safe-area-inset-bottom))
+    max(24px, env(safe-area-inset-left));
+  overflow-y: auto;
+  background:
+    var(--gate-glow),
+    radial-gradient(ellipse 40% 34% at 76% 84%, rgb(var(--c-mint) / 0.07) 0%, transparent 70%),
+    rgb(var(--c-night) / 0.78);
+  -webkit-backdrop-filter: blur(10px) saturate(120%);
+  backdrop-filter: blur(10px) saturate(120%);
+  pointer-events: auto;
+  touch-action: none;
+  animation: appear 0.18s ease;
+}
+
+/* A failure tints the gate red, unless it only asks for a token again. */
+#connect-overlay.failed:not(:has(#token-form:not([hidden]))) {
+  --gate-glow: radial-gradient(ellipse 62% 54% at 50% 42%, rgb(var(--c-rose) / 0.13) 0%, rgb(var(--c-violet) / 0.05) 46%, transparent 72%);
+  --gate-ring:
+    0 30px 80px rgb(var(--c-abyss) / 0.62),
+    0 0 0 1px rgb(var(--c-rose) / 0.3),
+    0 0 72px rgb(var(--c-rose) / 0.1),
+    var(--top-light);
+}
+
+#connect-overlay.failed {
+  background: var(--gate-glow), rgb(var(--c-night) / 0.84);
+}
+
+.gate-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  width: min(392px, 100%);
+  padding: 32px 28px 28px;
+  border: 0;
+  border-radius: 18px;
+  color: var(--text);
+  text-align: center;
+  background: linear-gradient(180deg, rgb(var(--c-raised) / 0.94) 0%, rgb(var(--c-panel) / 0.94) 58%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+  box-shadow: var(--gate-ring);
+}
+
+.gate-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  margin-bottom: 4px;
+}
+
+.gate-brand img {
+  display: block;
+  width: 64px;
+  height: 64px;
+  margin-bottom: 12px;
+  border-radius: 18px;
+  box-shadow: 0 12px 28px rgb(var(--c-abyss) / 0.5), 0 0 0 1px rgb(var(--c-lilac) / 0.12), 0 0 34px rgb(var(--c-violet) / 0.28);
+}
+
+.gate-wordmark {
+  color: var(--text);
+  font: 700 26px/1.15 var(--face-round);
+  letter-spacing: 0.005em;
+}
+
+.gate-tagline {
+  color: var(--text-dim);
+  font-size: 13.5px;
+  line-height: 1.45;
+}
+
+.gate-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 16px 12px 12px;
+  border-radius: 14px;
+  text-align: left;
+  background: rgb(var(--c-night) / 0.46);
+  box-shadow: inset 0 0 0 1px var(--edge);
+}
+
+.gate-emblem {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  color: var(--violet);
+  background: var(--violet-wash);
+}
+
+.gate-alert {
+  display: none;
+  width: 20px;
+  height: 20px;
+}
+
+#connect-overlay.failed:not(:has(#token-form:not([hidden]))) .gate-emblem {
+  color: var(--rose);
+  background: rgb(var(--c-rose) / 0.16);
+}
+
+#connect-overlay.failed .gate-emblem .gate-alert {
+  display: block;
+}
+
+.gate-spinner {
+  width: 18px;
+  height: 18px;
+  border: 2.5px solid rgb(var(--c-violet) / 0.24);
+  border-top-color: var(--violet);
+  border-radius: 50%;
+  animation: rotate-full 0.8s linear infinite;
+}
+
+#connect-overlay.failed .gate-spinner {
+  display: none;
+}
+
+@keyframes rotate-full {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}
+
+#connect-title {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  font-size: 14.5px;
+  font-weight: 560;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.gate-note {
+  margin-top: -6px;
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* Token prompt ------------------------------------------------------------------------------ */
+.gate-token {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  width: 100%;
+}
+
+#token-input {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 18px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--pill);
+  outline: none;
+  color: var(--text);
+  background: rgb(var(--c-night) / 0.5);
+  font: inherit;
+  font-size: 14px;
+  text-align: center;
+  transition: border-color var(--quick), box-shadow var(--quick);
+}
+
+#token-input::placeholder {
+  color: var(--text-dim);
+}
+
+#token-input:focus {
+  border-color: var(--violet);
+  box-shadow: 0 0 0 4px var(--violet-wash);
+}
+
+.gate-error {
+  margin: 0;
+  color: var(--rose-text);
+  font-size: 12.5px;
+}
+
+/* Actions: the main one is filled, the others are quiet ------------------------------------- */
+.gate-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.gate-actions:not(:has(> :not([hidden]))) {
+  display: none;
+}
+
+#token-submit,
+#connect-overlay :is(#reconnect-button, #take-over-button) {
+  min-height: 44px;
+  padding: 10px 24px;
+  border: 0;
+  border-radius: var(--pill);
+  color: var(--on-violet);
+  background: var(--violet);
+  font-size: 14px;
+  font-weight: 650;
+  box-shadow: 0 8px 22px rgb(var(--c-violet) / 0.28);
+}
+
+#token-submit:hover:not(:disabled),
+#connect-overlay :is(#reconnect-button, #take-over-button):hover {
+  background: var(--violet-bright);
+}
+
+#connect-overlay :is(#add-virtual-button, #keep-direction-button, #copy-diagnostics-button, #h264-fallback-button) {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 10px 20px;
+  border: 0;
+  border-radius: var(--pill);
+  color: var(--text);
+  background: rgb(var(--c-lilac) / 0.08);
+  box-shadow: inset 0 0 0 1px rgb(var(--c-lilac) / 0.12);
+  font-size: 14px;
+  font-weight: 560;
+  text-decoration: none;
+  transition: background-color var(--quick), color var(--quick);
+}
+
+#connect-overlay :is(#add-virtual-button, #keep-direction-button, #copy-diagnostics-button, #h264-fallback-button):hover {
+  color: #fff;
+  background: rgb(var(--c-lilac) / 0.15);
+}
+
+#connect-overlay #copy-diagnostics-button.copied {
+  color: var(--mint-text);
+  background: rgb(var(--c-mint) / 0.16);
+  box-shadow: inset 0 0 0 1px rgb(var(--c-mint) / 0.4);
+}
+
+/* Short screens put the logo beside the name and drop the tagline. */
+@media (max-height: 480px) {
+  #connect-overlay {
+    place-items: start center;
+    padding-top: calc(max(16px, env(safe-area-inset-top)) + 60px);
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+  }
+
+  .gate-card {
+    gap: 10px;
+    padding: 14px 20px 16px;
+  }
+
+  .gate-brand {
+    flex-direction: row;
+    gap: 10px;
+    margin-bottom: 0;
+  }
+
+  .gate-brand img {
+    width: 32px;
+    height: 32px;
+    margin-bottom: 0;
+    border-radius: 9px;
+  }
+
+  .gate-wordmark {
+    font-size: 20px;
+  }
+
+  .gate-tagline {
+    display: none;
+  }
+
+  .gate-status {
+    padding: 8px 14px 8px 8px;
+  }
+}

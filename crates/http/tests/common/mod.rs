@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -85,7 +86,7 @@ fn upload(request: &mut Request<'_>, uploads: &Path, pacer: &TransferPacer) -> R
     let result: Result<(), Response> = (|| {
         while let Some(chunk) = request
             .next_body_chunk()
-            .map_err(|e| body_error(e, "Request body too large."))?
+            .map_err(|e| body_error(e, "The request body is over the size limit."))?
         {
             pacer
                 .pace(chunk.len(), Some(&cancel))
@@ -123,7 +124,9 @@ fn api(request: &mut Request<'_>, max_bytes: usize) -> Response {
                 fnv(&body)
             ),
         ),
-        Err(BodyError::PayloadTooLarge) => Response::error("Request body too large.", 413),
+        Err(BodyError::PayloadTooLarge) => {
+            Response::error("The request body is over the size limit.", 413)
+        }
         Err(_) => Response::error("bad body", 400),
     }
 }
@@ -139,7 +142,7 @@ pub fn fnv(data: &[u8]) -> u64 {
 
 fn static_file(request: &mut Request<'_>, web: &Path) -> Response {
     if request.method != "GET" && request.method != "HEAD" {
-        return Response::error("Method not supported.", 405);
+        return Response::error("That HTTP method is not allowed here.", 405);
     }
     let (file, mime) = if request.path == "/" {
         ("index.html".to_string(), "text/html; charset=utf-8")
@@ -159,7 +162,7 @@ fn static_file(request: &mut Request<'_>, web: &Path) -> Response {
     };
     match fs::read(web.join(file)) {
         Ok(body) => Response::with_type(200, mime, body, &[]),
-        Err(_) => Response::error("Web resource not found.", 404),
+        Err(_) => Response::error("No such page or file.", 404),
     }
 }
 
@@ -190,7 +193,7 @@ pub fn test_router(root: &Path, pacer: Arc<TransferPacer>) -> Router {
     })
     .route("GET", "/api/files/download", move |request| {
         if request.query.get("token").map(String::as_str) != Some("known") {
-            return Response::error("File is no longer available.", 404);
+            return Response::error("The file has been removed.", 404);
         }
         match FileBody::open(&download) {
             Ok(body) => Response::new(
@@ -202,7 +205,7 @@ pub fn test_router(root: &Path, pacer: Arc<TransferPacer>) -> Router {
                 Vec::new(),
                 Some(body),
             ),
-            Err(_) => Response::error("File is no longer available.", 404),
+            Err(_) => Response::error("The file has been removed.", 404),
         }
     })
     .route("GET", "/api/ping", |_request| {
@@ -239,7 +242,7 @@ pub fn test_router(root: &Path, pacer: Arc<TransferPacer>) -> Router {
                     None,
                 )
             }
-            Err(e) => body_error(e, "Request body too large."),
+            Err(e) => body_error(e, "The request body is over the size limit."),
         }
     })
 }
@@ -384,18 +387,26 @@ pub struct Client {
     buffer: Vec<u8>,
 }
 
+#[cfg(unix)]
 #[repr(C)]
 struct Linger {
     l_onoff: i32,
     l_linger: i32,
 }
 
+#[cfg(unix)]
 extern "C" {
     fn setsockopt(fd: i32, level: i32, name: i32, value: *const Linger, len: u32) -> i32;
 }
 
+#[cfg(target_os = "macos")]
 const SOL_SOCKET: i32 = 0xffff;
+#[cfg(target_os = "macos")]
 const SO_LINGER: i32 = 0x0080;
+#[cfg(target_os = "linux")]
+const SOL_SOCKET: i32 = 1;
+#[cfg(target_os = "linux")]
+const SO_LINGER: i32 = 13;
 
 impl Client {
     pub fn connect(port: u16) -> io::Result<Client> {
@@ -416,8 +427,11 @@ impl Client {
         self.stream.write_all(data.as_bytes())
     }
 
-    /// Closes the socket; `reset` aborts it with an RST.
+    /// Closes the socket; `reset` aborts it with an RST (on Unix; Windows closes normally).
     pub fn close(self, reset: bool) {
+        #[cfg(not(unix))]
+        let _ = reset;
+        #[cfg(unix)]
         if reset {
             let option = Linger {
                 l_onoff: 1,

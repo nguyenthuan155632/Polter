@@ -18,7 +18,7 @@ pub const BIN_KEY_UP: u8 = 0x06;
 
 /// A decoded binary input frame (tags 0x01 to 0x06, little-endian fields).
 #[derive(Clone, Debug, PartialEq)]
-pub enum BinaryInputFrame {
+pub enum PackedInput {
     /// Pointer moved to normalized `x`, `y` (0..=65535).
     MouseMove {
         /// Modifier bits (1 Shift, 2 Control, 4 Option, 8 Command, 16 Caps Lock).
@@ -50,9 +50,9 @@ pub enum BinaryInputFrame {
         /// Modifier bits.
         modifiers: u8,
         /// Deltas are pixels (else lines).
-        is_pixel: bool,
+        pixel_units: bool,
         /// `x` and `y` carry the pointer position.
-        has_coords: bool,
+        has_position: bool,
         /// Horizontal position.
         x: u16,
         /// Vertical position.
@@ -69,7 +69,7 @@ pub enum BinaryInputFrame {
         /// Modifier bits.
         modifiers: u8,
         /// The press is an auto-repeat.
-        is_repeat: bool,
+        auto_repeat: bool,
         /// DOM `KeyboardEvent.code`.
         code: String,
     },
@@ -86,9 +86,9 @@ fn u32_le(b: &[u8], at: usize) -> u32 {
         | (u32::from(b[at + 3]) << 24)
 }
 
-impl BinaryInputFrame {
+impl PackedInput {
     /// Decodes one binary frame; `None` for unknown tags, wrong lengths or invalid fields.
-    pub fn decode(data: &[u8]) -> Option<BinaryInputFrame> {
+    pub fn decode(data: &[u8]) -> Option<PackedInput> {
         let tag = *data.first()?;
         let count = data.len();
         match tag {
@@ -96,7 +96,7 @@ impl BinaryInputFrame {
                 if count != 10 {
                     return None;
                 }
-                Some(BinaryInputFrame::MouseMove {
+                Some(PackedInput::MouseMove {
                     modifiers: data[1],
                     x: u16_le(data, 2),
                     y: u16_le(data, 4),
@@ -107,7 +107,7 @@ impl BinaryInputFrame {
                 if count != 11 {
                     return None;
                 }
-                Some(BinaryInputFrame::MouseButton {
+                Some(PackedInput::MouseButton {
                     down: tag == BIN_MOUSE_DOWN,
                     modifiers: data[1],
                     button: data[2],
@@ -126,10 +126,10 @@ impl BinaryInputFrame {
                 if !dx.is_finite() || !dy.is_finite() {
                     return None;
                 }
-                Some(BinaryInputFrame::Wheel {
+                Some(PackedInput::Wheel {
                     modifiers: data[1],
-                    is_pixel: flags & 1 != 0,
-                    has_coords: flags & 2 != 0,
+                    pixel_units: flags & 1 != 0,
+                    has_position: flags & 2 != 0,
                     x: u16_le(data, 3),
                     y: u16_le(data, 5),
                     dx,
@@ -140,15 +140,15 @@ impl BinaryInputFrame {
                 if count < 4 {
                     return None;
                 }
-                let code_len = usize::from(data[3]);
-                if code_len == 0 || count != 4 + code_len {
+                let code_size = usize::from(data[3]);
+                if code_size == 0 || count != 4 + code_size {
                     return None;
                 }
                 let code = std::str::from_utf8(&data[4..]).ok()?.to_owned();
-                Some(BinaryInputFrame::Key {
+                Some(PackedInput::Key {
                     down: tag == BIN_KEY_DOWN,
                     modifiers: data[1],
-                    is_repeat: data[2] != 0,
+                    auto_repeat: data[2] != 0,
                     code,
                 })
             }
@@ -201,7 +201,7 @@ pub enum JsonInputMessage {
         /// DOM `button`, when it is an integer.
         button: Option<i64>,
         /// `clickCount`, when it is an integer.
-        click_count: Option<i64>,
+        click_run: Option<i64>,
         /// Modifier bits, 0 when absent.
         modifiers: i64,
     },
@@ -238,7 +238,7 @@ pub enum JsonInputMessage {
         /// Modifier bits, 0 when absent.
         modifiers: i64,
         /// `repeat` is `true`.
-        is_repeat: bool,
+        auto_repeat: bool,
     },
     /// `{"type":"text"}`: text typed as Unicode keyboard events.
     Text {
@@ -251,7 +251,7 @@ pub enum JsonInputMessage {
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
     /// A binary frame.
-    Binary(BinaryInputFrame),
+    Binary(PackedInput),
     /// A JSON message.
     Json(JsonInputMessage),
 }
@@ -260,7 +260,7 @@ pub enum InputEvent {
 pub fn decode_input(data: &[u8]) -> Option<InputEvent> {
     let first = *data.first()?;
     if first != b'{' {
-        return BinaryInputFrame::decode(data).map(InputEvent::Binary);
+        return PackedInput::decode(data).map(InputEvent::Binary);
     }
     decode_json_input(data).map(InputEvent::Json)
 }
@@ -308,7 +308,7 @@ fn json_message_from_value(message: &Value) -> Option<JsonInputMessage> {
                 buttons: int(message, "buttons").unwrap_or(0),
                 seq,
                 button: int(message, "button"),
-                click_count: int(message, "clickCount"),
+                click_run: int(message, "clickCount"),
                 modifiers: int(message, "modifiers").unwrap_or(0),
             })
         }
@@ -350,7 +350,7 @@ fn json_message_from_value(message: &Value) -> Option<JsonInputMessage> {
                 code: code.to_owned(),
                 down,
                 modifiers: int(message, "modifiers").unwrap_or(0),
-                is_repeat: message.get("repeat").and_then(Value::as_bool) == Some(true),
+                auto_repeat: message.get("repeat").and_then(Value::as_bool) == Some(true),
             })
         }
         "text" => Some(JsonInputMessage::Text {
@@ -358,6 +358,11 @@ fn json_message_from_value(message: &Value) -> Option<JsonInputMessage> {
         }),
         _ => None,
     }
+}
+
+/// Signed distance between two wrapping sequence numbers.
+pub fn seq_delta(seq: u32, last: u32) -> i32 {
+    seq.wrapping_sub(last) as i32
 }
 
 /// What a data-channel message is for.
@@ -372,16 +377,16 @@ pub enum DataChannelMessage {
 }
 
 /// Text the viewer sends once it shows a picture.
-pub const PICTURE_READY: &[u8] = b"video-ready";
+pub const MSG_PICTURE_SHOWN: &[u8] = b"video-ready";
 /// Text the viewer sends to ask for a keyframe.
-pub const REQUEST_KEYFRAME: &[u8] = b"request-keyframe";
+pub const MSG_WANT_INTRA: &[u8] = b"request-keyframe";
 
 /// Routes one data-channel message the way the media engine does.
 pub fn classify_data_channel_message(data: &[u8]) -> DataChannelMessage {
     match data.first() {
         Some(&first) if (BIN_MOUSE_MOVE..=BIN_KEY_UP).contains(&first) => DataChannelMessage::Input,
-        _ if data == PICTURE_READY => DataChannelMessage::PictureReady,
-        _ if data == REQUEST_KEYFRAME => DataChannelMessage::RequestKeyframe,
+        _ if data == MSG_PICTURE_SHOWN => DataChannelMessage::PictureReady,
+        _ if data == MSG_WANT_INTRA => DataChannelMessage::RequestKeyframe,
         _ => DataChannelMessage::Input,
     }
 }

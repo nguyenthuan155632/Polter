@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 /// An HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HttpRequest {
+pub struct LoopbackRequest {
     /// Method, e.g. `GET` or `POST`.
     pub method: String,
     /// Absolute URL.
@@ -24,10 +24,10 @@ pub struct HttpRequest {
     pub timeout: Duration,
 }
 
-impl HttpRequest {
+impl LoopbackRequest {
     /// GET request to `url` with `timeout`.
     pub fn get(url: impl Into<String>, timeout: Duration) -> Self {
-        HttpRequest {
+        LoopbackRequest {
             method: "GET".to_owned(),
             url: url.into(),
             headers: Vec::new(),
@@ -39,7 +39,7 @@ impl HttpRequest {
 
 /// An HTTP response.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HttpResponse {
+pub struct LoopbackReply {
     /// Status code.
     pub status: u16,
     /// Body bytes.
@@ -51,7 +51,7 @@ pub struct HttpResponse {
 /// Blocking HTTP transport.
 pub trait HttpClient: Send + Sync {
     /// Performs `request`; transport failures return a description.
-    fn send(&self, request: &HttpRequest) -> Result<HttpResponse, String>;
+    fn send(&self, request: &LoopbackRequest) -> Result<LoopbackReply, String>;
 }
 
 /// [`HttpClient`] that runs `/usr/bin/curl`.
@@ -72,7 +72,7 @@ impl Default for CurlClient {
 const STATUS_MARKER: &str = "\n\u{1}http-status:";
 
 impl HttpClient for CurlClient {
-    fn send(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
+    fn send(&self, request: &LoopbackRequest) -> Result<LoopbackReply, String> {
         let mut cmd = Command::new(&self.program);
         let secs = request.timeout.as_secs_f64().max(0.001);
         cmd.arg("--silent")
@@ -135,7 +135,7 @@ impl HttpClient for CurlClient {
         if status == 0 {
             return Err("Could not connect to the server.".to_owned());
         }
-        Ok(HttpResponse {
+        Ok(LoopbackReply {
             status,
             body: out[..pos].to_vec(),
             elapsed,
@@ -164,7 +164,7 @@ pub fn http_client() -> Arc<dyn HttpClient> {
 }
 
 /// Sends with the current transport, filling `elapsed` with wall time if the transport did not.
-pub(crate) fn send(request: &HttpRequest) -> Result<HttpResponse, String> {
+pub(crate) fn send(request: &LoopbackRequest) -> Result<LoopbackReply, String> {
     let started = Instant::now();
     let mut resp = http_client().send(request)?;
     if resp.elapsed.is_none() {

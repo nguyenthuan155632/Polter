@@ -5,10 +5,10 @@ mod common;
 use common::{
     build_twcc_header, build_twcc_rl_small, finalize_twcc, small_delta, wr_be16, wr_be32,
 };
-use polter_bwe::{Bwe, BweError, PKT_MASK};
+use polter_bwe::{Bwe, BweError, LOG_MASK};
 
 fn slot(seq: u16) -> usize {
-    (seq as u32 & PKT_MASK) as usize
+    (seq as u32 & LOG_MASK) as usize
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn twcc_malformed_and_truncated() {
 #[test]
 fn trendline_overuse_and_recovery() {
     let mut bwe = Bwe::new(300_000, 20_000_000);
-    let start_bps = bwe.target_bps;
+    let start_bps = bwe.allowed_bps;
     assert!(start_bps >= 3_000_000);
 
     let mut seq: u16 = 1;
@@ -82,7 +82,7 @@ fn trendline_overuse_and_recovery() {
         fb_cnt = fb_cnt.wrapping_add(1);
         assert!(bwe.on_twcc_feedback(&pkt[..plen], send_us).is_ok());
     }
-    let p1_bps = bwe.target_bps;
+    let p1_bps = bwe.allowed_bps;
     assert!(p1_bps > start_bps);
 
     // Phase 2: bottleneck drops to ~1.5 Mbps, queuing delay grows: overuse.
@@ -107,7 +107,7 @@ fn trendline_overuse_and_recovery() {
         fb_cnt = fb_cnt.wrapping_add(1);
         assert!(bwe.on_twcc_feedback(&pkt[..plen], send_us).is_ok());
     }
-    let p2_bps = bwe.target_bps;
+    let p2_bps = bwe.allowed_bps;
     assert!((p2_bps as f64) < (p1_bps as f64) * 0.7);
     assert!(p2_bps < 2_200_000);
 
@@ -133,14 +133,14 @@ fn trendline_overuse_and_recovery() {
         fb_cnt = fb_cnt.wrapping_add(1);
         assert!(bwe.on_twcc_feedback(&pkt[..plen], send_us).is_ok());
     }
-    let p3_bps = bwe.target_bps;
+    let p3_bps = bwe.allowed_bps;
     assert!((p3_bps as f64) > (p2_bps as f64) * 1.4);
 }
 
 #[test]
 fn twcc_status_vector_and_loss() {
     let mut bwe = Bwe::new(300_000, 10_000_000);
-    let init_bps = bwe.target_bps;
+    let init_bps = bwe.allowed_bps;
 
     // 28 packets, 14 lost (50%) via 1-bit status vector chunks (0xAAAA pattern).
     let seq: u16 = 100;
@@ -187,7 +187,7 @@ fn twcc_status_vector_and_loss() {
     wr_be16(&mut pkt[2..], ((pos / 4) - 1) as u16);
 
     assert!(bwe.on_twcc_feedback(&pkt[..pos], t + 100_000).is_ok());
-    assert!(bwe.target_bps < init_bps);
+    assert!(bwe.allowed_bps < init_bps);
 }
 
 #[test]
@@ -218,19 +218,19 @@ fn twcc_2bit_vector_signed_deltas_sym3_and_late_arrival() {
 
     assert!(bwe.on_twcc_feedback(&pkt[..pos], t + 100_000).is_ok());
 
-    assert_eq!(bwe.sent_ring[slot(50)].reported, 2);
-    assert_eq!(bwe.sent_ring[slot(51)].reported, 2);
-    assert_eq!(bwe.sent_ring[slot(52)].reported, 2);
-    assert_eq!(bwe.sent_ring[slot(53)].reported, 2);
-    assert_eq!(bwe.sent_ring[slot(54)].reported, 1);
-    assert_eq!(bwe.sent_ring[slot(55)].reported, 2);
-    assert_eq!(bwe.sent_ring[slot(56)].reported, 2);
+    assert_eq!(bwe.log.slots[slot(50)].reported, 2);
+    assert_eq!(bwe.log.slots[slot(51)].reported, 2);
+    assert_eq!(bwe.log.slots[slot(52)].reported, 2);
+    assert_eq!(bwe.log.slots[slot(53)].reported, 2);
+    assert_eq!(bwe.log.slots[slot(54)].reported, 1);
+    assert_eq!(bwe.log.slots[slot(55)].reported, 2);
+    assert_eq!(bwe.log.slots[slot(56)].reported, 2);
 
     // sym 3 is not counted as lost: 6 received, 1 lost.
-    assert_eq!(bwe.loss_win_recv, 6);
-    assert_eq!(bwe.loss_win_lost, 1);
-    assert_eq!(bwe.ack_count, 1);
-    assert_eq!(bwe.ack_ring[0].bytes, 6 * 1200);
+    assert_eq!(bwe.loss.arrived, 6);
+    assert_eq!(bwe.loss.missing, 1);
+    assert_eq!(bwe.delivered.filled, 1);
+    assert_eq!(bwe.delivered.samples[0].bytes, 6 * 1200);
 
     // Feedback 2: late arrival of seq 54.
     let mut pkt2 = [0u8; 64];
@@ -238,10 +238,10 @@ fn twcc_2bit_vector_signed_deltas_sym3_and_late_arrival() {
     let pos2 = build_twcc_rl_small(&mut pkt2, 54, 1, 101, 2, &d1);
     assert!(bwe.on_twcc_feedback(&pkt2[..pos2], t + 164_000).is_ok());
 
-    assert_eq!(bwe.sent_ring[slot(54)].reported, 2);
-    assert_eq!(bwe.loss_win_recv, 7);
-    assert_eq!(bwe.ack_count, 2);
-    assert_eq!(bwe.ack_ring[1].bytes, 1200);
+    assert_eq!(bwe.log.slots[slot(54)].reported, 2);
+    assert_eq!(bwe.loss.arrived, 7);
+    assert_eq!(bwe.delivered.filled, 2);
+    assert_eq!(bwe.delivered.samples[1].bytes, 1200);
 }
 
 #[test]
@@ -260,20 +260,20 @@ fn twcc_wraparound_and_atomic_rejection() {
     let mut pkt1 = [0u8; 128];
     let len1 = build_twcc_rl_small(&mut pkt1, 0xFFF8, 8, 0xFF_FFFE, 1, &deltas);
     assert!(bwe.on_twcc_feedback(&pkt1[..len1], t + 50000).is_ok());
-    assert!(bwe.has_ref_time);
-    assert_eq!(bwe.last_ref_time_24, 0xFF_FFFE);
-    assert_eq!(bwe.ref_time_base_us, 0);
+    assert!(bwe.clock.started);
+    assert_eq!(bwe.clock.last_raw, 0xFF_FFFE);
+    assert_eq!(bwe.clock.base_micros, 0);
 
     let mut pkt2 = [0u8; 128];
     let len2 = build_twcc_rl_small(&mut pkt2, 0x0000, 8, 0x00_0002, 2, &deltas[8..]);
     assert!(bwe.on_twcc_feedback(&pkt2[..len2], t + 306_000).is_ok());
-    assert_eq!(bwe.last_ref_time_24, 0x00_0002);
+    assert_eq!(bwe.clock.last_raw, 0x00_0002);
     // (0x000002 - 0xFFFFFE) & 0xFFFFFF = +4 units * 64000 us.
-    assert_eq!(bwe.ref_time_base_us, 256_000);
+    assert_eq!(bwe.clock.base_micros, 256_000);
 
     for i in 0..16u16 {
         let seq = 0xFFF8u16.wrapping_add(i);
-        assert_eq!(bwe.sent_ring[slot(seq)].reported, 2);
+        assert_eq!(bwe.log.slots[slot(seq)].reported, 2);
     }
 
     // Snapshot the whole state; malformed packets must not mutate it.
@@ -352,7 +352,7 @@ fn acked_bitrate_250ms_intervals() {
         assert!(bwe.on_twcc_feedback(&pkt[..plen], send_us).is_ok());
     }
 
-    assert!(bwe.acked_bps >= 1_700_000.0 && bwe.acked_bps <= 2_300_000.0);
+    assert!(bwe.delivered_bps >= 1_700_000.0 && bwe.delivered_bps <= 2_300_000.0);
 }
 
 fn single_packet_round(
@@ -400,7 +400,7 @@ fn idle_alr_jitter_and_had_overuse_decay() {
         fb_cnt = fb_cnt.wrapping_add(1);
         assert!(bwe.on_twcc_feedback(&pkt[..plen], send_us).is_ok());
     }
-    let peak_bps = bwe.target_bps;
+    let peak_bps = bwe.allowed_bps;
     assert!(peak_bps >= 10_000_000);
 
     // Phase 2: ~100 kbps keepalive with +20 ms/burst scheduling delay ramp.
@@ -415,14 +415,14 @@ fn idle_alr_jitter_and_had_overuse_decay() {
         fb_cnt = fb_cnt.wrapping_add(1);
         assert!(bwe.on_twcc_feedback(&pkt[..plen], send_us).is_ok());
     }
-    assert!(bwe.acked_bps < 500_000.0);
-    assert!(bwe.target_bps >= peak_bps);
-    assert!(!bwe.had_overuse);
+    assert!(bwe.delivered_bps < 500_000.0);
+    assert!(bwe.allowed_bps >= peak_bps);
+    assert!(!bwe.cut_recently);
 
     // Phase 3: a simulated overuse, then 9 s of clean operation: had_overuse decays.
-    bwe.had_overuse = true;
-    bwe.last_decrease_us = send_us;
-    bwe.last_loss_rate = 0.0;
+    bwe.cut_recently = true;
+    bwe.cut_micros = send_us;
+    bwe.loss.ratio = 0.0;
     send_us += 9_000_000;
     recv_us += 9_000_000;
     {
@@ -431,13 +431,13 @@ fn idle_alr_jitter_and_had_overuse_decay() {
         let plen = build_twcc_rl_small(&mut pkt, base, 1, ref_64ms, fb_cnt, &deltas);
         assert!(bwe.on_twcc_feedback(&pkt[..plen], send_us).is_ok());
     }
-    assert!(!bwe.had_overuse);
+    assert!(!bwe.cut_recently);
 }
 
 #[test]
 fn severe_congestion_high_send_low_ack() {
     let mut bwe = Bwe::new(300_000, 20_000_000);
-    assert_eq!(bwe.target_bps, 4_000_000);
+    assert_eq!(bwe.allowed_bps, 4_000_000);
 
     // Sender pushes 4.8 Mbps; bottleneck delivers 300 kbps with no loss.
     let mut send_seq: u16 = 1;
@@ -470,16 +470,16 @@ fn severe_congestion_high_send_low_ack() {
         assert!(bwe.on_twcc_feedback(&pkt[..plen], send_us).is_ok());
     }
 
-    assert!(bwe.sent_bps >= 4_000_000.0);
-    assert!(bwe.acked_bps > 0.0 && bwe.acked_bps <= 400_000.0);
-    assert!(bwe.target_bps <= 500_000);
-    assert!(bwe.had_overuse);
+    assert!(bwe.outgoing_bps >= 4_000_000.0);
+    assert!(bwe.delivered_bps > 0.0 && bwe.delivered_bps <= 400_000.0);
+    assert!(bwe.allowed_bps <= 500_000);
+    assert!(bwe.cut_recently);
 }
 
 #[test]
 fn reordered_twcc_after_ring_wraparound() {
     let mut bwe = Bwe::new(300_000, 25_000_000);
-    let start_bps = bwe.target_bps;
+    let start_bps = bwe.allowed_bps;
 
     // Seqs 0..4999 so 0..903 are overwritten in the 4096-slot ring.
     let mut t: i64 = 1_000_000;
@@ -506,16 +506,16 @@ fn reordered_twcc_after_ring_wraparound() {
     assert!(bwe
         .on_twcc_feedback(&fb_lost[..lost_len], t + 40000)
         .is_ok());
-    assert!(bwe.last_loss_rate > 0.4);
-    assert!(bwe.target_bps < start_bps);
-    let backed_off_bps = bwe.target_bps;
+    assert!(bwe.loss.ratio > 0.4);
+    assert!(bwe.allowed_bps < start_bps);
+    let backed_off_bps = bwe.allowed_bps;
 
     // Replaying the loss report after the cooldown must not double-count.
     assert!(bwe
         .on_twcc_feedback(&fb_lost[..lost_len], t + 600_000)
         .is_ok());
-    assert_eq!(bwe.loss_win_lost, 0);
-    assert_eq!(bwe.target_bps, backed_off_bps);
+    assert_eq!(bwe.loss.missing, 0);
+    assert_eq!(bwe.allowed_bps, backed_off_bps);
 }
 
 #[test]
@@ -539,7 +539,7 @@ fn owd_slow_queue_ramp_vs_route_shift() {
             send_us += 50000;
             recv_us += 52000;
         }
-        assert!(bwe.qdelay_ms >= 180.0);
+        assert!(bwe.queue.delay_millis >= 180.0);
     }
 
     // Part B: a permanent +80 ms route shift held flat must reset the OWD baseline.
@@ -565,7 +565,7 @@ fn owd_slow_queue_ramp_vs_route_shift() {
 
             send_us += 50000;
         }
-        assert!(bwe.qdelay_ms <= 5.0);
+        assert!(bwe.queue.delay_millis <= 5.0);
     }
 }
 
@@ -599,7 +599,7 @@ fn ramp_bwe_to_25mbps(
         *fb_cnt = fb_cnt.wrapping_add(1);
         assert!(bwe.on_twcc_feedback(&pkt[..plen], *send_us).is_ok());
     }
-    assert_eq!(bwe.target_bps, 25_000_000);
+    assert_eq!(bwe.allowed_bps, 25_000_000);
 }
 
 #[test]
@@ -617,7 +617,7 @@ fn semi_idle_occluded_space_app_nap() {
     let spike_rounds = [20, 60, 100, 140, 180, 220];
     let spike_ms = [200, 280, 350, 250, 320, 350];
     let mut max_seen_qdelay_ms = 0.0f64;
-    let mut min_seen_target_bps = bwe.target_bps;
+    let mut min_seen_target_bps = bwe.allowed_bps;
 
     let mut round = 0;
     while round < 250 {
@@ -658,11 +658,11 @@ fn semi_idle_occluded_space_app_nap() {
                 assert!(bwe
                     .on_twcc_feedback(&pkt[..plen], send_us + slot_i as i64 * 2000)
                     .is_ok());
-                if bwe.qdelay_ms > max_seen_qdelay_ms {
-                    max_seen_qdelay_ms = bwe.qdelay_ms;
+                if bwe.queue.delay_millis > max_seen_qdelay_ms {
+                    max_seen_qdelay_ms = bwe.queue.delay_millis;
                 }
-                if bwe.target_bps < min_seen_target_bps {
-                    min_seen_target_bps = bwe.target_bps;
+                if bwe.allowed_bps < min_seen_target_bps {
+                    min_seen_target_bps = bwe.allowed_bps;
                 }
             }
             round += nap_slots - 1;
@@ -690,19 +690,19 @@ fn semi_idle_occluded_space_app_nap() {
         let plen = build_twcc_rl_small(&mut pkt, base, 6, ref_64ms, fb_cnt, &deltas);
         fb_cnt = fb_cnt.wrapping_add(1);
         assert!(bwe.on_twcc_feedback(&pkt[..plen], send_us).is_ok());
-        if bwe.qdelay_ms > max_seen_qdelay_ms {
-            max_seen_qdelay_ms = bwe.qdelay_ms;
+        if bwe.queue.delay_millis > max_seen_qdelay_ms {
+            max_seen_qdelay_ms = bwe.queue.delay_millis;
         }
-        if bwe.target_bps < min_seen_target_bps {
-            min_seen_target_bps = bwe.target_bps;
+        if bwe.allowed_bps < min_seen_target_bps {
+            min_seen_target_bps = bwe.allowed_bps;
         }
         round += 1;
     }
 
-    assert!(bwe.sent_bps >= 800_000.0 && bwe.sent_bps <= 1_800_000.0);
+    assert!(bwe.outgoing_bps >= 800_000.0 && bwe.outgoing_bps <= 1_800_000.0);
     assert!(max_seen_qdelay_ms >= 200.0);
     assert!(min_seen_target_bps >= 15_000_000);
-    assert!(bwe.target_bps >= 15_000_000);
+    assert!(bwe.allowed_bps >= 15_000_000);
 }
 
 #[test]
@@ -751,8 +751,8 @@ fn semi_idle_slow_204_to_200_bottleneck() {
         assert!(bwe.on_twcc_feedback(&pkt[..plen], recv_us[9]).is_ok());
     }
 
-    assert!(bwe.had_overuse);
-    assert!(bwe.target_bps <= 4_000_000);
+    assert!(bwe.cut_recently);
+    assert!(bwe.allowed_bps <= 4_000_000);
 }
 
 #[test]
@@ -762,16 +762,16 @@ fn initial_rtt_bwe_start() {
     assert_eq!(bwe.on_initial_rtt(0.0), None);
     assert_eq!(bwe.on_initial_rtt(20.0), None);
     assert_eq!(bwe.on_initial_rtt(45.0), None);
-    assert_eq!(bwe.target_bps, 4_000_000);
+    assert_eq!(bwe.allowed_bps, 4_000_000);
 
     // Home Wi-Fi (15 <= rtt < 20 ms): 10 Mbps.
     assert_eq!(bwe.on_initial_rtt(15.0), Some(10_000_000));
-    assert_eq!(bwe.target_bps, 10_000_000);
+    assert_eq!(bwe.allowed_bps, 10_000_000);
 
     // LAN (< 15 ms): 12 Mbps, idempotent on a second call.
     bwe.init(300_000, 25_000_000);
     assert_eq!(bwe.on_initial_rtt(2.5), Some(12_000_000));
-    assert_eq!(bwe.target_bps, 12_000_000);
+    assert_eq!(bwe.allowed_bps, 12_000_000);
     assert_eq!(bwe.on_initial_rtt(1.0), None);
 
     // Respects a max_bps cap below 12 Mbps.
@@ -780,9 +780,9 @@ fn initial_rtt_bwe_start() {
 
     // Ignored once TWCC feedback has started.
     bwe.init(300_000, 25_000_000);
-    bwe.num_deltas = 1;
+    bwe.detector.samples_seen = 1;
     assert_eq!(bwe.on_initial_rtt(1.0), None);
-    assert_eq!(bwe.target_bps, 4_000_000);
+    assert_eq!(bwe.allowed_bps, 4_000_000);
 }
 
 #[derive(Default)]
@@ -873,10 +873,10 @@ fn run_two_phase_link_sim(
         } else {
             phase1_demand_bps
         };
-        let send_bps = if demand < bwe.target_bps as f64 {
+        let send_bps = if demand < bwe.allowed_bps as f64 {
             demand
         } else {
-            bwe.target_bps as f64
+            bwe.allowed_bps as f64
         };
         byte_credit += send_bps * ((frame_us as f64) / 1e6) / 8.0;
         let mut frame_bytes = byte_credit as u32;
@@ -936,10 +936,10 @@ fn run_two_phase_link_sim(
         }
 
         if f == p1_frames - 1 {
-            out.phase1_end_target_bps = bwe.target_bps;
+            out.phase1_end_target_bps = bwe.allowed_bps;
         }
-        if in_p2 && bwe.target_bps > out.phase2_peak_target_bps {
-            out.phase2_peak_target_bps = bwe.target_bps;
+        if in_p2 && bwe.allowed_bps > out.phase2_peak_target_bps {
+            out.phase2_peak_target_bps = bwe.allowed_bps;
         }
 
         // Emit TWCC feedback every 50 ms for packets arrived by now_us.
@@ -1052,7 +1052,7 @@ fn run_two_phase_link_sim(
         }
     }
 
-    out.phase2_end_target_bps = bwe.target_bps;
+    out.phase2_end_target_bps = bwe.allowed_bps;
     out
 }
 
@@ -1062,23 +1062,23 @@ fn wan_app_limited_burst_and_lan_ramp() {
     rtt_bwe.on_rtt(0.0, 1_000_000);
     rtt_bwe.on_rtt(-5.0, 1_000_000);
     rtt_bwe.on_rtt(f64::NAN, 1_000_000);
-    assert!(rtt_bwe.rtt_ms == 0.0 && rtt_bwe.min_rtt_ms == 0.0);
+    assert!(rtt_bwe.path.latest_millis == 0.0 && rtt_bwe.path.lowest_millis == 0.0);
     rtt_bwe.on_rtt(5.0, 1_000_000);
-    assert!(rtt_bwe.rtt_ms == 5.0 && rtt_bwe.min_rtt_ms == 5.0);
+    assert!(rtt_bwe.path.latest_millis == 5.0 && rtt_bwe.path.lowest_millis == 5.0);
     rtt_bwe.on_rtt(210.0, 3_000_000);
-    assert!(rtt_bwe.rtt_ms == 210.0 && rtt_bwe.min_rtt_ms == 5.0);
+    assert!(rtt_bwe.path.latest_millis == 210.0 && rtt_bwe.path.lowest_millis == 5.0);
     rtt_bwe.on_rtt(120.0, 6_000_000);
-    assert!(rtt_bwe.min_rtt_ms == 5.0);
+    assert!(rtt_bwe.path.lowest_millis == 5.0);
     rtt_bwe.on_rtt(120.0, 11_000_000);
-    assert!(rtt_bwe.rtt_ms == 120.0 && rtt_bwe.min_rtt_ms == 120.0);
+    assert!(rtt_bwe.path.latest_millis == 120.0 && rtt_bwe.path.lowest_millis == 120.0);
     rtt_bwe.on_rtt(6.0, 12_000_000);
-    assert!(rtt_bwe.rtt_ms == 6.0 && rtt_bwe.min_rtt_ms == 6.0);
+    assert!(rtt_bwe.path.latest_millis == 6.0 && rtt_bwe.path.lowest_millis == 6.0);
 
     // LAN (5 ms) to WAN (120 ms) transition ages out the stale LAN min_rtt.
     {
         let mut tr = Bwe::new(300_000, 60_000_000);
         let _ = tr.on_initial_rtt(5.0);
-        assert!(tr.min_rtt_ms == 5.0);
+        assert!(tr.path.lowest_millis == 5.0);
         let mut t_us: i64 = 1_000_000;
         let mut seq: u16 = 1;
         for sec in 0..14 {
@@ -1100,8 +1100,8 @@ fn wan_app_limited_burst_and_lan_ramp() {
             }
             t_us += 1_000_000;
         }
-        assert!(tr.min_rtt_ms >= 100.0);
-        assert!(tr.target_bps <= 24_000_000);
+        assert!(tr.path.lowest_millis >= 100.0);
+        assert!(tr.allowed_bps <= 24_000_000);
     }
 
     // 107 ms WAN (22 Mbps bottleneck, 150 ms buffer): app-limited 12 Mbps, then 60 Mbps burst.

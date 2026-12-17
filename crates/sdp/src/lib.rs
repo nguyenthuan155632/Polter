@@ -10,8 +10,8 @@ mod answer;
 mod parse;
 mod text;
 
-pub use answer::sdp_generate_answer;
-pub use parse::{sdp_parse_offer, sdp_parse_offer_ex};
+pub use answer::write_answer;
+pub use parse::{parse_offer, parse_offer_preferring};
 
 /// Most remote ICE candidates kept from an offer.
 pub const MAX_CANDIDATES: usize = 16;
@@ -19,26 +19,26 @@ pub const MAX_CANDIDATES: usize = 16;
 pub const MAX_MSECTIONS: usize = 8;
 /// Largest SCTP message size; also the clamp for a peer's `a=max-message-size`.
 pub const SCTP_MAX_MSG_SIZE: u32 = 262_144;
-/// Smallest output capacity `sdp_generate_answer` accepts.
+/// Smallest output capacity `write_answer` accepts.
 pub const ANSWER_MIN_CAP: usize = 256;
 
-/// Byte capacity of `SdpOffer::remote_ufrag`.
+/// Byte capacity of `SdpOffer::far_user`.
 pub const UFRAG_CAP: usize = 257;
-/// Byte capacity of `SdpOffer::remote_pwd`.
+/// Byte capacity of `SdpOffer::far_secret`.
 pub const PWD_CAP: usize = 257;
-/// Byte capacity of `SdpOffer::remote_fingerprint`.
+/// Byte capacity of `SdpOffer::far_cert_digest`.
 pub const FINGERPRINT_CAP: usize = 128;
 /// Byte capacity of every mid field.
 pub const MID_CAP: usize = 32;
-/// Byte capacity of `SdpOffer::h264_profile_level_id`.
+/// Byte capacity of `SdpOffer::h264_profile_level`.
 pub const PROFILE_LEVEL_ID_CAP: usize = 16;
-/// Byte capacity of `SdpOffer::video_fmtp` and `audio_fmtp`.
+/// Byte capacity of `SdpOffer::video_format_params` and `audio_format_params`.
 pub const FMTP_CAP: usize = 128;
 /// Byte capacity of `SdpCandidate::ip`.
 pub const CANDIDATE_IP_CAP: usize = 64;
 /// Byte capacity of `SdpMsection::kind`.
 pub const KIND_CAP: usize = 16;
-/// Byte capacity of `SdpMsection::proto` and `first_fmt`.
+/// Byte capacity of `SdpMsection::proto` and `leading_format`.
 pub const PROTO_CAP: usize = 32;
 
 /// Failure of a parse or answer call; `code()` gives its numeric code.
@@ -77,7 +77,7 @@ impl std::error::Error for SdpError {}
 
 /// Negotiated video codec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum VideoCodec {
+pub enum CodecChoice {
     /// H.264 (value 0).
     #[default]
     H264 = 0,
@@ -128,13 +128,13 @@ pub struct SdpMsection {
     /// Transport protocol token, e.g. "UDP/TLS/RTP/SAVPF".
     pub proto: Vec<u8>,
     /// First format token, echoed in rejected m-lines.
-    pub first_fmt: Vec<u8>,
+    pub leading_format: Vec<u8>,
     /// `a=mid:` value, empty if absent.
     pub mid: Vec<u8>,
     /// Offered port, clamped to 65535 (0 if rejected or bundle-only).
     pub port: u16,
     /// True if `a=bundle-only` is present.
-    pub bundle_only: bool,
+    pub bundled_only: bool,
     /// Direction of the section (session default when absent).
     pub direction: SdpDirection,
 }
@@ -143,110 +143,110 @@ pub struct SdpMsection {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SdpOffer {
     /// Remote ICE username fragment (1..=256 bytes).
-    pub remote_ufrag: Vec<u8>,
+    pub far_user: Vec<u8>,
     /// Remote ICE password (1..=256 bytes).
-    pub remote_pwd: Vec<u8>,
+    pub far_secret: Vec<u8>,
     /// Remote SHA-256 fingerprint, upper-cased ("AA:BB:...").
-    pub remote_fingerprint: Vec<u8>,
+    pub far_cert_digest: Vec<u8>,
     /// Remote DTLS setup role.
-    pub remote_setup: SetupRole,
+    pub far_setup: SetupRole,
 
     /// True when an active video m-section was found.
-    pub has_video: bool,
+    pub offers_video: bool,
     /// Mid of the video m-section ("0" if absent).
-    pub video_mid: Vec<u8>,
+    pub video_media_id: Vec<u8>,
     /// Selected video codec.
-    pub video_codec: VideoCodec,
+    pub chosen_codec: CodecChoice,
     /// Selected video payload type.
-    pub video_pt: u8,
-    /// Equal to `video_pt` when the codec is H.264, else 0.
-    pub h264_pt: u8,
-    /// RTX payload type for `video_pt`, 0 if not offered.
-    pub rtx_pt: u8,
+    pub video_payload_type: u8,
+    /// Equal to `video_payload_type` when the codec is H.264, else 0.
+    pub h264_payload_type: u8,
+    /// RTX payload type for `video_payload_type`, 0 if not offered.
+    pub repair_payload_type: u8,
     /// Lower-cased H.264 profile-level-id ("42e01f" if not offered).
-    pub h264_profile_level_id: Vec<u8>,
+    pub h264_profile_level: Vec<u8>,
     /// H.264 packetization-mode of the selected payload type.
-    pub h264_packetization_mode: i32,
+    pub h264_packet_mode: i32,
     /// Raw fmtp parameters of the selected video payload type.
-    pub video_fmtp: Vec<u8>,
+    pub video_format_params: Vec<u8>,
 
     /// True if the video m-section has `a=rtcp-mux`.
-    pub rtcp_mux: bool,
+    pub muxed_rtcp: bool,
     /// Generic NACK feedback offered.
-    pub fb_nack: bool,
+    pub feedback_nack: bool,
     /// PLI feedback offered.
-    pub fb_nack_pli: bool,
+    pub feedback_nack_pli: bool,
     /// FIR feedback offered.
-    pub fb_ccm_fir: bool,
+    pub feedback_ccm_fir: bool,
     /// Transport-wide congestion control feedback offered.
-    pub fb_transport_cc: bool,
+    pub feedback_transport_cc: bool,
     /// Playout-delay header extension id (1..=14), 0 if absent.
-    pub playout_delay_ext_id: u8,
+    pub playout_ext: u8,
     /// Transport-wide CC header extension id (1..=14), 0 if absent.
-    pub twcc_ext_id: u8,
+    pub transport_cc_ext: u8,
 
     /// True when Opus audio can be sent (peer receives).
-    pub has_audio: bool,
+    pub offers_audio: bool,
     /// Mid of the audio m-section ("1" if absent).
-    pub audio_mid: Vec<u8>,
+    pub audio_media_id: Vec<u8>,
     /// Opus (opus/48000/2) payload type.
-    pub audio_pt: u8,
+    pub audio_payload_type: u8,
     /// True if stereo=1 or sprop-stereo=1 was offered.
-    pub audio_stereo: bool,
+    pub stereo_audio: bool,
     /// Raw fmtp parameters of the Opus payload type.
-    pub audio_fmtp: Vec<u8>,
+    pub audio_format_params: Vec<u8>,
 
     /// True when a WebRTC data-channel m-section was found.
-    pub has_application: bool,
+    pub offers_data_channel: bool,
     /// Mid of the application m-section ("2" if absent).
-    pub app_mid: Vec<u8>,
+    pub app_media_id: Vec<u8>,
     /// Remote SCTP port (default 5000).
-    pub sctp_port: u16,
+    pub association_port: u16,
     /// Remote maximum message size (default 65536).
-    pub max_message_size: u32,
+    pub message_size_limit: u32,
 
     /// Index of the video m-section in `msections`.
-    pub video_mline_idx: Option<usize>,
+    pub video_section_index: Option<usize>,
     /// Index of the audio m-section in `msections`.
-    pub audio_mline_idx: Option<usize>,
+    pub audio_section_index: Option<usize>,
     /// Index of the application m-section in `msections`.
-    pub app_mline_idx: Option<usize>,
+    pub app_section_index: Option<usize>,
 
     /// All m-sections, at most `MAX_MSECTIONS`.
     pub msections: Vec<SdpMsection>,
     /// Tags of the session-level `a=group:BUNDLE`, at most `MAX_MSECTIONS`.
-    pub bundle_mids: Vec<Vec<u8>>,
+    pub bundle_media_ids: Vec<Vec<u8>>,
     /// Remote UDP candidates, at most `MAX_CANDIDATES`.
     pub candidates: Vec<SdpCandidate>,
 }
 
-/// Inputs of `sdp_generate_answer`.
+/// Inputs of `write_answer`.
 #[derive(Debug, Clone, Copy)]
 pub struct SdpAnswerParams<'a> {
     /// Parsed offer to answer.
     pub offer: &'a SdpOffer,
     /// Local ICE username fragment.
-    pub local_ufrag: &'a str,
+    pub near_user: &'a str,
     /// Local ICE password.
-    pub local_pwd: &'a str,
+    pub near_secret: &'a str,
     /// Local SHA-256 certificate fingerprint ("AA:BB:...").
-    pub local_fingerprint: &'a str,
+    pub near_cert_digest: &'a str,
     /// True if the local side is the DTLS server (answers `a=setup:passive`).
-    pub local_is_dtls_server: bool,
+    pub near_is_dtls_server: bool,
     /// SSRC of the video stream.
-    pub video_ssrc: u32,
+    pub video_source_id: u32,
     /// SSRC of the RTX stream, 0 for none.
-    pub rtx_ssrc: u32,
+    pub repair_source_id: u32,
     /// SSRC of the audio stream, 0 for none.
-    pub audio_ssrc: u32,
+    pub audio_source_id: u32,
     /// Accept the audio m-section.
-    pub accept_audio: bool,
+    pub with_audio: bool,
     /// Accept the data-channel m-section.
-    pub accept_application: bool,
+    pub accept_data_channel: bool,
     /// Session version of the `o=` line (values below 2 become 2).
-    pub sdp_version: u32,
+    pub answer_version: u32,
     /// Local UDP port (0 writes 9 in m-lines).
-    pub local_port: u16,
+    pub near_port: u16,
     /// Local host addresses; the first is the connection address, empty entries are skipped.
-    pub host_ips: &'a [&'a str],
+    pub host_addresses: &'a [&'a str],
 }

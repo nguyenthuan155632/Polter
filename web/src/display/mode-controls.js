@@ -4,23 +4,80 @@ import { hostRequest } from '../core/http.js';
 import { t, translateTree } from '../i18n/translate.js';
 import { matchTargetFor } from './resolution.js';
 
-const sizeText = (width, height) => width + ' × ' + height;
-const modePath = (displayId) => '/api/displays/' + encodeURIComponent(displayId) + '/mode';
+const STATUS_ROUTE = '/api/status';
+const DISPLAYS_ROUTE = '/api/displays';
+const displayRoute = (displayId) => `${DISPLAYS_ROUTE}/${encodeURIComponent(displayId)}`;
 
-let modeChanges = 0;
+const formatSize = ({ width, height }) => `${width} × ${height}`;
+const sameSize = (a, b) => a.width === b.width && a.height === b.height;
+
+let changesStarted = 0;
 
 /** Increases on every mode change this viewer starts; lets status reads detect they are stale. */
 export function modeChangeCounter() {
-  return modeChanges;
+  return changesStarted;
 }
 
-function noteModeChange() {
-  modeChanges++;
+/**
+ * A copy of the controls template with what both hosts' controls share: a lifetime that ends
+ * on close(), a lock held while a mode change is in flight, and the "match my screen" caption.
+ */
+function openPanel() {
+  const template = document.getElementById('mode-controls-template');
+  const root = template.content.firstElementChild.cloneNode(true);
+  translateTree(root);
+  const lifetime = new AbortController();
+  const matchButton = root.querySelector('[data-match]');
+  let changing = false;
+
+  const panel = {
+    root,
+    matchButton,
+    restoreButton: root.querySelector('[data-restore]'),
+    note: root.querySelector('[data-message]'),
+    /** False once closed or removed from the page. */
+    get live() {
+      return root.isConnected && !lifetime.signal.aborted;
+    },
+    get changing() {
+      return changing;
+    },
+    /** Labels the match button with the viewer's size; it is disabled when already matched. */
+    captionMatch(size, matched) {
+      matchButton.disabled = matched;
+      matchButton.textContent = t(matched ? 'modes.matched' : 'modes.matchSize', { size: formatSize(size) });
+    },
+    /**
+     * Runs one mode change with the controls disabled. Does nothing while another is running.
+     * onFailure(error) runs only if the panel is still live.
+     */
+    async change(work, onFailure) {
+      if (changing || !panel.live) return;
+      changesStarted += 1;
+      changing = root.disabled = true;
+      try {
+        await work();
+      } catch (error) {
+        if (panel.live) onFailure(error);
+      } finally {
+        changing = root.disabled = false;
+      }
+    },
+    /** Redraws whenever the size of the viewer's screen may have changed. */
+    followViewerScreen(redraw) {
+      const { signal } = lifetime;
+      window.addEventListener('resize', redraw, { signal });
+      document.addEventListener('fullscreenchange', redraw, { signal });
+    },
+    onWindowFocus(listener) {
+      window.addEventListener('focus', listener, { signal: lifetime.signal });
+    },
+    close: () => lifetime.abort(),
+  };
+  return panel;
 }
 
-function cloneTemplate() {
-  return document.getElementById('mode-controls-template').content.firstElementChild.cloneNode(true);
-}
+const backingFactor = (hiDPI) => (hiDPI ? 2 : 1);
 
 /**
  * Mounts the macOS controls for display `id` into `container`. onChange(display, applied) runs
@@ -28,165 +85,176 @@ function cloneTemplate() {
  * true). Returns a function that detaches the window listeners.
  */
 export function mountMacModeControls(container, id, onChange, initialHost) {
-  const box = cloneTemplate();
-  translateTree(box);
-  container.append(box);
-  const scaleButtons = Array.from(box.querySelectorAll('[data-scale]'));
-  const scaleNote = box.querySelector('[data-scale-note]');
-  const matchButton = box.querySelector('[data-match]');
-  const restoreButton = box.querySelector('[data-restore]');
-  const virtualButton = box.querySelector('[data-virtual]');
-  const message = box.querySelector('[data-message]');
-  const path = modePath(id);
-  const lifetime = new AbortController();
-  const mounted = () => !lifetime.signal.aborted && box.isConnected;
-  let busy = false;
-  let display = initialHost?.displays?.find((item) => item.id === id);
-  let hasVirtual = Boolean(initialHost?.displays?.some((item) => item.isVirtual));
-  let chosenScale;
-  let offerVirtual = false;
-  const hostScale = () => (display && display.pixelWidth / display.width >= 1.5 ? '2' : '1');
-  const wantedScale = () => chosenScale ?? (window.devicePixelRatio >= 1.5 ? '2' : '1');
-  const target = (hiDPI = wantedScale() === '2') => matchTargetFor('macos', { hiDPI });
-  const modeAvailable = (w, h, hiDPI) =>
-    display.isVirtual ||
-    !Array.isArray(display.modes) ||
-    display.modes.some(([modeWidth, modeHeight, modeScale]) => modeWidth === w && modeHeight === h && modeScale === (hiDPI ? 2 : 1));
+  const panel = openPanel();
+  const { root, matchButton, restoreButton, note } = panel;
+  container.append(root);
+  const factorButtons = [...root.querySelectorAll('[data-scale]')];
+  const factorHint = root.querySelector('[data-scale-note]');
+  const virtualButton = root.querySelector('[data-virtual]');
+  const modeRoute = `${displayRoute(id)}/mode`;
 
-  function renderScaleButtons() {
-    const activeScale = display ? hostScale() : wantedScale();
-    const checkModes = Boolean(display && !display.isVirtual && Array.isArray(display.modes));
-    for (const button of scaleButtons) {
-      const isActive = button.dataset.scale === activeScale;
-      button.setAttribute('aria-pressed', String(isActive));
-      button.disabled =
-        !display ||
-        (checkModes && !isActive && !modeAvailable(display.width, display.height, button.dataset.scale === '2'));
+  const hostIsMac = (initialHost?.platform ?? 'macos') === 'macos';
+  let display;
+  let virtualExists = false;
+  let pickedFactor;
+  let virtualOffered = false;
+
+  function adopt(displays) {
+    display = displays?.find((entry) => entry.id === id);
+    virtualExists = Boolean(displays?.some((entry) => entry.isVirtual));
+  }
+
+  const viewerFactor = () => pickedFactor ?? backingFactor(window.devicePixelRatio >= 1.5);
+  const hostFactor = () => backingFactor(display.pixelWidth / display.width >= 1.5);
+  const viewerMode = () => matchTargetFor('macos', { hiDPI: viewerFactor() === 2 });
+
+  // A virtual display takes any mode; a physical one only those it lists (when it lists any).
+  function offersMode(width, height, factor) {
+    const { isVirtual, modes } = display;
+    if (isVirtual || !Array.isArray(modes)) return true;
+    return modes.some((mode) => mode[0] === width && mode[1] === height && mode[2] === factor);
+  }
+
+  function showsMode({ width, height, hiDPI }) {
+    const factor = backingFactor(hiDPI);
+    return sameSize(display, { width, height }) &&
+      display.pixelWidth === width * factor &&
+      display.pixelHeight === height * factor;
+  }
+
+  function say(text) {
+    note.textContent = text;
+    note.hidden = !text;
+  }
+
+  function drawFactorButtons() {
+    const current = display ? hostFactor() : viewerFactor();
+    for (const button of factorButtons) {
+      const factor = Number(button.dataset.scale);
+      const pressed = factor === current;
+      button.setAttribute('aria-pressed', String(pressed));
+      button.disabled = !display || !(pressed || offersMode(display.width, display.height, factor));
     }
   }
 
-  function render() {
-    const dpr = window.devicePixelRatio;
-    const { width, height, hiDPI } = target();
-    scaleNote.hidden = dpr === 1 || dpr === 2;
-    renderScaleButtons();
+  function draw() {
+    // The note explains macOS scaling; other hosts scale differently.
+    factorHint.hidden = [1, 2].includes(window.devicePixelRatio) || !hostIsMac;
+    drawFactorButtons();
     if (!display) return;
-    const noPhysicalModes = !display.isVirtual && Array.isArray(display.modes) && display.modes.length === 0;
-    box.hidden = noPhysicalModes;
-    if (noPhysicalModes) return;
-    const matched =
-      display.width === width &&
-      display.height === height &&
-      display.pixelWidth === width * (hiDPI ? 2 : 1) &&
-      display.pixelHeight === height * (hiDPI ? 2 : 1);
-    const canMatch = modeAvailable(width, height, hiDPI);
-    if (!display.isVirtual && !canMatch) {
-      matchButton.hidden = true;
+    const physical = !display.isVirtual;
+    // A physical display that reports an empty mode list cannot be changed at all.
+    root.hidden = physical && Array.isArray(display.modes) && !display.modes.length;
+    if (root.hidden) return;
+
+    const wanted = viewerMode();
+    matchButton.hidden = physical && !offersMode(wanted.width, wanted.height, backingFactor(wanted.hiDPI));
+    if (matchButton.hidden) {
       virtualButton.hidden = true;
     } else {
-      matchButton.hidden = false;
-      matchButton.disabled = matched;
-      matchButton.textContent = matched
-        ? t('mode.matchedSize', { size: sizeText(width, height) })
-        : t('mode.matchSize', { size: sizeText(width, height) });
-      matchButton.title = display.isVirtual
-        ? t('mode.matchVirtualTitle')
-        : t('mode.matchPhysicalTitle');
-      virtualButton.hidden = display.isVirtual || !offerVirtual;
+      panel.captionMatch(wanted, showsMode(wanted));
+      const monitorHint = hostIsMac ? 'modes.matchMonitorHint' : 'modes.matchMonitorHintPc';
+      matchButton.title = t(physical ? monitorHint : 'modes.matchVirtualHint');
+      virtualButton.hidden = !(physical && virtualOffered);
     }
     restoreButton.hidden = !display.canRestore;
   }
 
-  function report(text) {
-    message.textContent = text;
-    message.hidden = !text;
-  }
-
-  async function refresh() {
-    if (!mounted() || busy) return;
-    const startedAt = modeChangeCounter();
+  // Re-reads the host's displays, unless a mode change starts before the answer arrives.
+  async function reload() {
+    const current = () => panel.live && !panel.changing;
+    if (!current()) return;
+    const changesBefore = changesStarted;
     try {
-      const host = await hostRequest('/api/status');
-      if (!mounted() || busy || startedAt !== modeChangeCounter()) return;
-      display = host.displays.find((item) => item.id === id);
-      hasVirtual = host.displays.some((item) => item.isVirtual);
-      if (!display) throw new Error(t('conn.displayGone'));
+      const host = await hostRequest(STATUS_ROUTE);
+      if (!current() || changesBefore !== changesStarted) return;
+      adopt(host.displays);
+      if (!display) throw new Error(t('start.displayGone'));
       onChange(display, false);
-      render();
+      draw();
     } catch (error) {
-      if (!mounted()) return;
+      if (!panel.live) return;
       matchButton.disabled = true;
-      report(error.message);
+      say(error.message);
     }
   }
 
-  // action: 'match' | 'scale' | 'restore' | 'virtual'
-  async function apply(action, nextScale) {
-    if (!mounted() || busy) return;
-    noteModeChange();
-    busy = box.disabled = true;
-    offerVirtual = false;
+  function withdrawVirtualOffer() {
+    virtualOffered = false;
     virtualButton.hidden = true;
-    report('');
-    try {
-      if (action === 'virtual') {
-        const route = hasVirtual ? '/api/displays/virtual/mode' : '/api/displays';
-        const created = await hostRequest(route, 'POST', target());
-        if (!mounted()) return;
-        location.assign('/display/' + encodeURIComponent(created.id));
-        return;
-      }
-      const body =
-        action === 'restore'
-          ? { restore: true }
-          : action === 'scale'
-            ? { width: display.width, height: display.height, hiDPI: nextScale === '2' }
-            : target();
-      display = await hostRequest(path, 'POST', body);
-      noteModeChange();
-      if (mounted()) {
-        if (action === 'scale') chosenScale = nextScale;
-        if (action === 'restore') chosenScale = undefined;
-        render();
+    say('');
+  }
+
+  function sayAndDraw(error) {
+    say(error.message);
+    draw();
+  }
+
+  // Posts a mode for this display. `settled` runs once the host has switched; a 422 answer
+  // (the physical display has no such mode) offers a virtual display when `fallBack` is set.
+  function switchMode(body, { settled, fallBack = false } = {}) {
+    return panel.change(async () => {
+      withdrawVirtualOffer();
+      display = await hostRequest(modeRoute, 'POST', body);
+      changesStarted += 1;
+      if (panel.live) {
+        settled?.();
+        draw();
       }
       await onChange(display, true);
-    } catch (error) {
-      if (!mounted()) return;
-      // 422: the physical display has no such mode; offer a virtual display instead.
-      if (error.status === 422 && !display?.isVirtual && (action === 'match' || action === 'scale')) {
-        offerVirtual = true;
-        virtualButton.hidden = false;
-        report('');
-      } else {
-        report(error.message);
-        render();
+    }, (error) => {
+      if (!fallBack || error.status !== 422 || display?.isVirtual) {
+        sayAndDraw(error);
+        return;
       }
-    } finally {
-      busy = box.disabled = false;
-    }
+      virtualOffered = true;
+      virtualButton.hidden = false;
+      say('');
+    });
   }
 
-  matchButton.onclick = () => apply('match');
-  restoreButton.onclick = () => apply('restore');
-  virtualButton.onclick = () => apply('virtual');
-  for (const button of scaleButtons) {
-    button.onclick = () => {
-      const next = button.dataset.scale;
-      if (!display || hostScale() === next) return;
-      apply('scale', next);
-    };
+  // Moves the session to a virtual display of the viewer's size, creating one if needed.
+  function openVirtualDisplay() {
+    return panel.change(async () => {
+      withdrawVirtualOffer();
+      const route = virtualExists ? `${DISPLAYS_ROUTE}/virtual/mode` : DISPLAYS_ROUTE;
+      const created = await hostRequest(route, 'POST', viewerMode());
+      if (panel.live) location.assign(`/display/${encodeURIComponent(created.id)}`);
+    }, sayAndDraw);
   }
-  render();
-  refresh();
-  const { signal } = lifetime;
-  window.addEventListener('focus', refresh, { signal });
-  window.addEventListener('resize', render, { signal });
-  document.addEventListener('fullscreenchange', render, { signal });
-  return () => lifetime.abort();
+
+  function chooseFactor(factor) {
+    if (!display || hostFactor() === factor) return;
+    const { width, height } = display;
+    switchMode({ width, height, hiDPI: factor === 2 }, {
+      fallBack: true,
+      settled() {
+        pickedFactor = factor;
+      },
+    });
+  }
+
+  matchButton.onclick = () => switchMode(viewerMode(), { fallBack: true });
+  restoreButton.onclick = () => switchMode({ restore: true }, {
+    settled() {
+      pickedFactor = undefined;
+    },
+  });
+  virtualButton.onclick = openVirtualDisplay;
+  for (const button of factorButtons) {
+    button.onclick = () => chooseFactor(Number(button.dataset.scale));
+  }
+
+  adopt(initialHost?.displays);
+  draw();
+  reload();
+  panel.onWindowFocus(reload);
+  panel.followViewerScreen(draw);
+  return panel.close;
 }
 
 // Resolution lists of Windows displays, kept for the life of the page.
-const windowsModeCache = new Map();
+const resolutionLists = new Map();
 
 /**
  * Mounts the Windows controls: a resolution menu, "match my screen" and restore. Mode
@@ -194,107 +262,89 @@ const windowsModeCache = new Map();
  * window listeners.
  */
 export function mountWindowsModeControls(container, display, onChange, sessionId) {
-  const box = cloneTemplate();
-  translateTree(box);
-  const field = box.querySelector('.field');
-  const select = document.createElement('select');
-  select.setAttribute('aria-label', t('mode.hostResolution'));
-  const label = document.createElement('span');
-  label.textContent = t('mode.hostResolution');
-  field.replaceChildren(label, select);
-  const matchButton = box.querySelector('[data-match]');
-  const restoreButton = box.querySelector('[data-restore]');
-  const message = box.querySelector('[data-message]');
-  const base = '/api/displays/' + encodeURIComponent(display.id);
-  const target = () => {
+  const panel = openPanel();
+  const { root, matchButton, restoreButton, note } = panel;
+  const route = displayRoute(display.id);
+  const caption = document.createElement('span');
+  const menu = document.createElement('select');
+  caption.textContent = t('modes.hostResolution');
+  menu.setAttribute('aria-label', caption.textContent);
+  root.querySelector('.field').replaceChildren(caption, menu);
+
+  let fetchedList = resolutionLists.get(display.id) ?? null;
+  const resolutions = () => (Array.isArray(display.modes) ? display.modes : fetchedList);
+  const displaySize = () => ({ width: display.pixelWidth, height: display.pixelHeight });
+  const viewerSize = () => {
     const { width, height } = matchTargetFor('windows');
-    return [width, height];
+    return { width, height };
   };
-  const lifetime = new AbortController();
-  const mounted = () => !lifetime.signal.aborted && box.isConnected;
-  let busy = false;
-  let knownModes = Array.isArray(display.modes)
-    ? display.modes
-    : (windowsModeCache.get(display.id) ?? null);
 
-  function render() {
-    const [w, h] = target();
-    const matched = w === display.pixelWidth && h === display.pixelHeight;
-    const modes = Array.isArray(display.modes) ? display.modes : knownModes;
-    matchButton.hidden = !matched && (!Array.isArray(modes) || !modes.some((mode) => mode.width === w && mode.height === h));
-    matchButton.textContent = matched
-      ? t('mode.matchedSize', { size: sizeText(w, h) })
-      : t('mode.matchSize', { size: sizeText(w, h) });
-    matchButton.disabled = matched;
+  function draw() {
+    const wanted = viewerSize();
+    const current = displaySize();
+    const matched = sameSize(wanted, current);
+    matchButton.hidden = !matched && !resolutions()?.some((mode) => sameSize(mode, wanted));
+    panel.captionMatch(wanted, matched);
     restoreButton.hidden = !display.canRestore;
-    select.value = sizeText(display.pixelWidth, display.pixelHeight);
+    menu.value = formatSize(current);
   }
 
-  async function apply(body) {
-    if (!mounted() || busy) return;
-    noteModeChange();
-    busy = box.disabled = true;
-    message.hidden = true;
-    try {
-      display = await hostRequest(base + '/mode', 'POST', { ...body, sessionID: sessionId() });
-      noteModeChange();
-      if (mounted()) render();
+  // Lists the display's resolutions, always including the one it is showing now.
+  function fillMenu(list) {
+    const current = displaySize();
+    const sizes = Array.isArray(list) ? [...list] : [];
+    if (!sizes.some((mode) => sameSize(mode, current))) sizes.unshift(current);
+    menu.replaceChildren(...sizes.map(({ width, height }) => {
+      const option = new Option(formatSize({ width, height }));
+      Object.assign(option.dataset, { width, height });
+      return option;
+    }));
+  }
+
+  function showError(error) {
+    note.textContent = error.message;
+    note.hidden = false;
+  }
+
+  function switchMode(body) {
+    return panel.change(async () => {
+      note.hidden = true;
+      display = await hostRequest(`${route}/mode`, 'POST', { ...body, sessionID: sessionId() });
+      changesStarted += 1;
+      if (panel.live) draw();
       await onChange(display, true);
+    }, (error) => {
+      draw();
+      showError(error);
+    });
+  }
+
+  async function loadResolutions() {
+    try {
+      const list = await hostRequest(`${route}/modes`);
+      if (!panel.live) return;
+      if (Array.isArray(list)) {
+        fetchedList = list;
+        resolutionLists.set(display.id, list);
+        fillMenu(list);
+      }
+      draw();
     } catch (error) {
-      if (!mounted()) return;
-      render();
-      message.textContent = error.message;
-      message.hidden = false;
-    } finally {
-      busy = box.disabled = false;
+      if (panel.live) showError(error);
     }
   }
 
-  matchButton.onclick = () => {
-    const [width, height] = target();
-    apply({ width, height });
-  };
-  restoreButton.onclick = () => apply({ restore: true });
-  select.onchange = () => {
-    const option = select.selectedOptions[0];
-    if (!option) return;
-    apply({ width: Number(option.dataset.width), height: Number(option.dataset.height) });
+  matchButton.onclick = () => switchMode(viewerSize());
+  restoreButton.onclick = () => switchMode({ restore: true });
+  menu.onchange = () => {
+    const [picked] = menu.selectedOptions;
+    if (picked) switchMode({ width: Number(picked.dataset.width), height: Number(picked.dataset.height) });
   };
 
-  const optionFor = (width, height) => {
-    const option = new Option(sizeText(width, height));
-    Object.assign(option.dataset, { width, height });
-    return option;
-  };
-  const fillOptions = (modes) => {
-    const list = Array.isArray(modes) ? modes.slice() : [];
-    if (!list.some((mode) => mode.width === display.pixelWidth && mode.height === display.pixelHeight)) {
-      list.unshift({ width: display.pixelWidth, height: display.pixelHeight });
-    }
-    const options = list.map(({ width, height }) => optionFor(width, height));
-    if (options.length) select.replaceChildren(...options);
-  };
-  if (Array.isArray(knownModes) && knownModes.length) {
-    fillOptions(knownModes);
-  } else {
-    select.append(optionFor(display.pixelWidth, display.pixelHeight));
-  }
-  container.append(box);
-  render();
-  hostRequest(base + '/modes').then((modes) => {
-    if (!mounted()) return;
-    if (Array.isArray(modes)) {
-      knownModes = modes;
-      windowsModeCache.set(display.id, modes);
-      fillOptions(modes);
-    }
-    render();
-  }).catch((error) => {
-    if (!mounted()) return;
-    message.textContent = error.message;
-    message.hidden = false;
-  });
-  window.addEventListener('resize', render, { signal: lifetime.signal });
-  document.addEventListener('fullscreenchange', render, { signal: lifetime.signal });
-  return () => lifetime.abort();
+  fillMenu(resolutions());
+  container.append(root);
+  draw();
+  loadResolutions();
+  panel.followViewerScreen(draw);
+  return panel.close;
 }

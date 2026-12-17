@@ -18,12 +18,12 @@ pub use parse::{
 };
 pub use value::{Decimal, FieldError, Number, Object, Value};
 pub use write::{
-    format_g17, to_string, to_string_with, to_vec, to_vec_with, write_string, WriteError,
+    format_g17, push_quoted, to_string, to_string_with, to_vec, to_vec_with, WriteError,
     WriteOptions,
 };
 
 /// Message for a body that is not a JSON object (reported with HTTP status 400).
-pub const INVALID_OBJECT_MESSAGE: &str = "Invalid JSON object.";
+pub const INVALID_OBJECT_MESSAGE: &str = "Expected a JSON object.";
 
 /// Builds an [`Object`] from `key => value` pairs in order.
 #[macro_export]

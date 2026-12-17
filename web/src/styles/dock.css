@@ -1,0 +1,419 @@
+/*
+ * Part 3 of 7: the floating control dock, the handle that brings it back, and the stats badge.
+ */
+
+/* Dock -------------------------------------------------------------------------------------- */
+#control-bar {
+  position: absolute;
+  z-index: 2;
+  top: max(16px, env(safe-area-inset-top));
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(100% - 16px - env(safe-area-inset-left) - env(safe-area-inset-right));
+  padding: 6px;
+  border: 0;
+  border-radius: var(--pill);
+  white-space: nowrap;
+  color: var(--text);
+  background: var(--frosted);
+  -webkit-backdrop-filter: var(--frost-bar);
+  backdrop-filter: var(--frost-bar);
+  box-shadow: var(--lift), var(--top-light);
+  transform: translateX(-50%) translateY(0) scaleX(1) scaleY(1);
+  transform-origin: center top;
+  transition: opacity 0.18s ease, transform 0.32s var(--glide);
+}
+
+#control-bar > * {
+  transition: opacity 0.16s ease 0.09s, background-color var(--quick), color var(--quick);
+}
+
+/* Folded away: the dock shrinks into the handle's spot. */
+#control-bar.collapsed {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-50%) translateY(-6px) scaleX(0.16) scaleY(0.18);
+  transition: opacity 0.18s ease 0.1s, transform 0.28s cubic-bezier(0.32, 0, 0.2, 1);
+}
+
+#control-bar.collapsed > * {
+  opacity: 0;
+  transition: opacity 0.09s ease;
+}
+
+#control-bar .dock-logo {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  color: var(--violet);
+  background: radial-gradient(circle at 50% 30%, rgb(var(--c-violet) / 0.3), rgb(var(--c-violet) / 0.1));
+}
+
+#control-bar .dock-logo svg {
+  display: block;
+  width: 18px;
+  height: 18px;
+}
+
+#control-bar button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 36px;
+  height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--pill);
+  color: rgb(var(--c-paper) / 0.86);
+  background: transparent;
+  font-size: 13px;
+  font-weight: 560;
+}
+
+#control-bar [hidden] {
+  display: none;
+}
+
+#control-bar button .icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+#control-bar :is(#display-button, #stream-button) {
+  padding: 0 14px 0 12px;
+  background: rgb(var(--c-lilac) / 0.07);
+}
+
+#control-bar #display-button .dock-caption {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Round icon buttons keep their caption for screen readers only. */
+#control-bar :is(#sound-button, #mouse-button, #keyboard-button, #fullscreen-button) {
+  width: 36px;
+  padding: 0;
+}
+
+#control-bar :is(#sound-button, #mouse-button, #keyboard-button, #fullscreen-button) .dock-caption {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  white-space: nowrap;
+  clip-path: inset(50%);
+}
+
+#control-bar button:is(:hover, :focus-visible) {
+  color: #fff;
+  background: rgb(var(--c-lilac) / 0.14);
+}
+
+#control-bar button[aria-expanded='true'] {
+  color: var(--violet-text);
+  background: var(--violet-wash);
+  box-shadow: inset 0 0 0 1px rgb(var(--c-violet) / 0.34);
+}
+
+#control-bar .dock-alert {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--amber);
+  box-shadow: 0 0 0 3px rgb(var(--c-amber) / 0.2);
+}
+
+#control-bar #stream-button .dock-caption {
+  font-family: var(--face-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+#control-bar .dock-sep {
+  flex: none;
+  width: 1px;
+  height: 18px;
+  margin: 0 4px;
+  background: rgb(var(--c-lilac) / 0.16);
+}
+
+/* Each two-state button carries both glyphs and shows one. */
+#sound-button .glyph-sound-on,
+#sound-button[aria-pressed='true'] .glyph-sound-off,
+#fullscreen-button .glyph-fs-exit,
+#fullscreen-button[data-fullscreen='true'] .glyph-fs-enter {
+  display: none;
+}
+
+#sound-button[aria-pressed='true'] .glyph-sound-on,
+#fullscreen-button[data-fullscreen='true'] .glyph-fs-exit {
+  display: block;
+}
+
+#control-bar :is(#pin-button, #update-button) {
+  position: relative;
+  width: 36px;
+  padding: 0;
+}
+
+/* Host update button: mint while an update waits, violet with a ring while it installs. */
+#control-bar #update-button {
+  --upgrade-hue: var(--c-mint);
+  color: var(--mint-text);
+  background: rgb(var(--upgrade-hue) / 0.16);
+  box-shadow: inset 0 0 0 1px rgb(var(--upgrade-hue) / 0.42), 0 0 14px rgb(var(--upgrade-hue) / 0.18);
+}
+
+#control-bar #update-button:hover {
+  color: #d5fbf4;
+  background: rgb(var(--c-mint) / 0.26);
+}
+
+#control-bar #update-button:is([data-state='downloading'], [data-state='verifying'], [data-state='installing']) {
+  --upgrade-hue: var(--c-violet);
+  color: var(--violet-text);
+  background: var(--violet-wash);
+  box-shadow: inset 0 0 0 1px rgb(var(--upgrade-hue) / 0.42), 0 0 14px rgb(var(--upgrade-hue) / 0.2);
+}
+
+#control-bar #update-button .glyph-upgrade-ring {
+  display: none;
+  transform: rotate(-90deg);
+}
+
+#control-bar #update-button .ring-arc {
+  stroke-dasharray: 100;
+  stroke-dashoffset: calc(100 - var(--update-progress, 0));
+  transition: stroke-dashoffset 0.22s ease;
+}
+
+#control-bar #update-button:is([data-state='downloading'], [data-state='verifying'], [data-state='installing']) .glyph-upgrade-idle {
+  display: none;
+}
+
+#control-bar #update-button:is([data-state='downloading'], [data-state='verifying'], [data-state='installing']) .glyph-upgrade-ring {
+  display: block;
+}
+
+#control-bar #update-button:is([data-state='verifying'], [data-state='installing']) .glyph-upgrade-ring {
+  animation: rotate-full 1s linear infinite;
+}
+
+#control-bar #update-button[data-state='error'] {
+  color: var(--rose-text);
+  background: rgb(var(--c-rose) / 0.18);
+  box-shadow: inset 0 0 0 1px rgb(var(--c-rose) / 0.44), 0 0 14px rgb(var(--c-rose) / 0.16);
+}
+
+/* Toggle states ----------------------------------------------------------------------------- */
+#control-bar #pin-button .glyph-pin {
+  transform: rotate(40deg);
+  transition: transform 0.18s ease;
+}
+
+#control-bar #pin-button[aria-pressed='true'] .glyph-pin {
+  transform: rotate(0deg);
+}
+
+#control-bar :is(#pin-button, #mouse-button, #keyboard-button)[aria-pressed='true'] {
+  color: var(--violet-text);
+  background: var(--violet-wash);
+}
+
+#control-bar #sound-button[aria-pressed='false'] {
+  color: var(--rose-text);
+  background: rgb(var(--c-rose) / 0.16);
+}
+
+/* Reveal handle ----------------------------------------------------------------------------- */
+#reveal-handle {
+  --reveal-fill: rgb(var(--c-lilac) / 0.88);
+  position: absolute;
+  z-index: 2;
+  top: max(5px, env(safe-area-inset-top));
+  left: 50%;
+  width: 56px;
+  height: 12px;
+  padding: 0;
+  border: 1px solid rgb(var(--c-lilac) / 0.26);
+  border-radius: var(--pill);
+  background-color: rgb(var(--c-panel) / 0.56);
+  -webkit-backdrop-filter: var(--frost-10);
+  backdrop-filter: var(--frost-10);
+  box-shadow:
+    0 1px 4px rgb(var(--c-shade) / 0.36),
+    0 0 0 1px rgb(var(--c-shade) / 0.22),
+    inset 0 1px 0 rgb(var(--c-lilac) / 0.14);
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
+  transform: translateX(-50%) translateY(6px) scaleX(2.4) scaleY(1.8);
+  transform-origin: center top;
+  transition:
+    opacity 0.16s ease,
+    transform 0.24s var(--glide),
+    background-color 0.2s ease,
+    border-color 0.2s ease,
+    box-shadow 0.2s ease;
+}
+
+/* The grip line; with a relayed link it splits around a dot. */
+#reveal-handle::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 32px;
+  height: 3px;
+  border-radius: var(--pill);
+  background: var(--reveal-fill);
+  transform: translate(-50%, -50%);
+  transition: background-color 0.25s ease;
+}
+
+#reveal-handle[data-net='warn'] {
+  --reveal-fill: rgb(var(--c-amber) / 0.92);
+  border-color: rgb(var(--c-amber) / 0.42);
+}
+
+#reveal-handle[data-net='err'] {
+  --reveal-fill: rgb(var(--c-rose) / 0.94);
+  border-color: rgb(var(--c-rose) / 0.46);
+}
+
+#reveal-handle[data-relay='true'] {
+  width: 60px;
+  background-image: radial-gradient(circle 1.9px at center, var(--reveal-fill) 92%, transparent 100%);
+  background-repeat: no-repeat;
+}
+
+#reveal-handle[data-relay='true']::before,
+#reveal-handle[data-relay='true']::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 3px;
+  border-radius: var(--pill);
+  background: var(--reveal-fill);
+  transform: translateY(-50%);
+  transition: background-color 0.25s ease;
+}
+
+#reveal-handle[data-relay='true']::before {
+  left: 9px;
+}
+
+#reveal-handle[data-relay='true']::after {
+  right: 9px;
+  left: auto;
+}
+
+#reveal-handle.visible {
+  opacity: 0.82;
+  pointer-events: auto;
+  transform: translateX(-50%) translateY(0) scaleX(1) scaleY(1);
+  transition:
+    opacity 0.16s ease 0.1s,
+    transform 0.28s var(--glide),
+    background-color 0.2s ease,
+    border-color 0.2s ease,
+    box-shadow 0.2s ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  #reveal-handle.visible:is(:hover, :focus-visible) {
+    --reveal-fill: #fff;
+    border-color: rgb(var(--c-lilac) / 0.58);
+    background-color: rgb(var(--c-panel) / 0.88);
+    box-shadow:
+      0 3px 12px rgb(var(--c-shade) / 0.46),
+      0 0 0 1px rgb(var(--c-shade) / 0.44),
+      inset 0 1px 0 rgb(var(--c-lilac) / 0.24);
+    opacity: 1;
+    transform: translateX(-50%) translateY(1px) scale(1.12);
+  }
+
+  #reveal-handle.visible[data-net='warn']:is(:hover, :focus-visible) {
+    --reveal-fill: #ffd591;
+    border-color: rgb(255 213 145 / 0.72);
+  }
+
+  #reveal-handle.visible[data-net='err']:is(:hover, :focus-visible) {
+    --reveal-fill: var(--rose-text);
+    border-color: rgb(255 163 171 / 0.76);
+  }
+}
+
+#reveal-handle.visible:active {
+  transform: translateX(-50%) translateY(1px) scale(1.04);
+}
+
+/* Stats badge ------------------------------------------------------------------------------- */
+#stats-badge {
+  position: absolute;
+  z-index: 2;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  left: max(16px, env(safe-area-inset-left));
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100% - 32px);
+  padding: 9px 14px 9px 12px;
+  border: 0;
+  border-radius: 12px;
+  color: var(--text);
+  background: rgb(var(--c-panel) / 0.6);
+  -webkit-backdrop-filter: blur(12px) saturate(150%);
+  backdrop-filter: blur(12px) saturate(150%);
+  box-shadow: 0 10px 28px rgb(var(--c-abyss) / 0.4), 0 0 0 1px var(--edge), 0 0 24px rgb(var(--c-violet) / 0.1);
+  font: 500 11.5px/1.35 var(--face-mono);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+}
+
+#stats-badge.pointer-near {
+  opacity: 0;
+}
+
+/* The lamp: grey until graded, then mint, amber or rose with a matching glow. */
+.badge-lamp {
+  --lamp: var(--text-dim);
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--lamp);
+}
+
+.badge-lamp:is(.ok, .warn, .err) {
+  box-shadow: 0 0 0 3px rgb(var(--lamp-rgb) / 0.18), 0 0 10px rgb(var(--lamp-rgb) / var(--lamp-glow));
+}
+
+.badge-lamp.ok {
+  --lamp: var(--mint);
+  --lamp-rgb: var(--c-mint);
+  --lamp-glow: 0.6;
+}
+
+.badge-lamp.warn {
+  --lamp: var(--amber);
+  --lamp-rgb: var(--c-amber);
+  --lamp-glow: 0.55;
+}
+
+.badge-lamp.err {
+  --lamp: var(--rose);
+  --lamp-rgb: var(--c-rose);
+  --lamp-glow: 0.55;
+}

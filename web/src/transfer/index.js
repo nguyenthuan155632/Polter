@@ -1,53 +1,56 @@
 // File and clipboard transfer between this browser and the host: the toast, the upload
 // queue, file drops and clipboard sync.
-import { createClipboardBridge } from './clipboard-sync.js';
+import { ClipboardBridge } from './clipboard-sync.js';
 import { attachDropZone } from './drop-zone.js';
 import { createUploadQueue } from './queue.js';
-import { createToast } from './toast.js';
+import { NoticeToast } from './toast.js';
+
+/** Stage events that count as the user acting on the remote desktop. */
+const STAGE_INPUT_EVENTS = ['pointerdown', 'keydown', 'wheel'];
 
 /**
  * Installs transfer handling. getSession() returns the live session (null when none),
  * getDisplay() the shown display and getHostName() the host's name for messages.
  */
 export function createTransferHub({ stage, viewport, getSession, getDisplay, getHostName }) {
-  // Counts stage input; an automatic paste after a drop is skipped if the user acted meanwhile.
-  let stageInteractions = 0;
-  const noteStageInteraction = () => {
-    stageInteractions++;
-  };
-  stage?.addEventListener?.('pointerdown', noteStageInteraction, { capture: true, passive: true });
-  stage?.addEventListener?.('keydown', noteStageInteraction, { capture: true, passive: true });
-  stage?.addEventListener?.('wheel', noteStageInteraction, { capture: true, passive: true });
+  // A running count of stage input. A drop remembers the count, and the automatic paste
+  // that follows the upload is skipped when the user has acted on the stage since.
+  let stageInputs = 0;
+  for (const type of STAGE_INPUT_EVENTS) {
+    stage?.addEventListener?.(type, () => void stageInputs++, { capture: true, passive: true });
+  }
+  const inputMark = () => stageInputs;
 
-  const toast = createToast();
-  const clipboard = createClipboardBridge({
+  const toast = new NoticeToast();
+  const clipboard = new ClipboardBridge({
     getSession,
     getHostName,
-    showToast: toast.show,
-    hideToast: toast.hide,
+    showToast: toast.present,
+    hideToast: toast.dismiss,
   });
-  const enqueue = createUploadQueue(toast.show, (files, autoPaste) =>
-    clipboard.commitDroppedFiles(files, autoPaste, stageInteractions));
+  const enqueue = createUploadQueue(toast.present, (paths, pasteInto) =>
+    clipboard.putDroppedFiles(paths, pasteInto, inputMark()));
 
   attachDropZone({
     stage,
     viewport,
     getSession,
     getDisplay,
-    showToast: toast.show,
+    showToast: toast.present,
     enqueue,
-    interactionCount: () => stageInteractions,
-    sessionKey: clipboard.currentSessionKey,
+    inputMark,
+    sessionKey: clipboard.sessionKey,
   });
 
   return {
     /** Shows a toast; the second argument is a hide delay in ms or the toast options. */
-    showToast: (text, options) =>
-      toast.show(text, typeof options === 'number' ? { autoHideMs: options } : (options || {})),
-    hideToast: toast.hide,
-    hasActionToast: toast.hasAction,
-    syncBeforePaste: clipboard.syncBeforePaste,
-    noteRemoteCopy: clipboard.noteRemoteCopy,
-    handleRemoteMessage: clipboard.handleRemoteMessage,
+    showToast(text, options) {
+      toast.present(text, typeof options === 'number' ? { autoHideMs: options } : options || {});
+    },
+    hideToast: toast.dismiss,
+    hasActionToast: () => toast.offersAction,
+    syncBeforePaste: clipboard.beforePaste,
+    noteRemoteCopy: clipboard.noteHostCopy,
+    handleRemoteMessage: clipboard.onHostMessage,
   };
 }

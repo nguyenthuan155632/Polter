@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
 
-use polter_net::{direct_network, wake_on_lan, CurlClient, HttpClient, HttpRequest};
+use polter_net::{direct, wol, CurlClient, HttpClient, LoopbackRequest};
 
 #[test]
 fn curl_client_round_trip() {
@@ -31,7 +31,7 @@ fn curl_client_round_trip() {
         s.write_all(body).unwrap();
         String::from_utf8_lossy(&buf).into_owned()
     });
-    let req = HttpRequest {
+    let req = LoopbackRequest {
         method: "POST".to_owned(),
         url: format!("http://127.0.0.1:{port}/api/wake"),
         headers: vec![("Origin".to_owned(), "https://x".to_owned())],
@@ -47,16 +47,16 @@ fn curl_client_round_trip() {
     assert!(seen.contains("Origin: https://x\r\n"));
     assert!(seen.ends_with("{\"mac\":\"AA\"}"));
 
-    let down = HttpRequest::get(format!("http://127.0.0.1:{port}/"), Duration::from_secs(2));
+    let down = LoopbackRequest::get(format!("http://127.0.0.1:{port}/"), Duration::from_secs(2));
     assert!(CurlClient::default().send(&down).is_err());
 }
 
 #[test]
 fn live_interfaces_are_listed_without_failing() {
-    for i in direct_network::interfaces() {
-        assert!(!direct_network::is_excluded_ipv4(&i.address));
+    for i in direct::interfaces() {
+        assert!(!direct::ipv4_is_unroutable(&i.address));
     }
-    for l in wake_on_lan::active_lan_interfaces() {
-        assert!(wake_on_lan::normalize_mac(&l.mac).is_some());
+    for l in wol::lan_segments() {
+        assert!(wol::canonical_mac(&l.mac).is_some());
     }
 }

@@ -27,7 +27,7 @@ fn hex(b: &[u8]) -> String {
 fn append_mi_sha1(buf: &mut [u8], pos: &mut usize, pwd: &str) {
     let p = *pos;
     wr16(&mut buf[2..], (p - 20 + 24) as u16);
-    let mi = hmac_sha1(pwd.as_bytes(), &buf[..p]).unwrap();
+    let mi = mac_sha1(pwd.as_bytes(), &buf[..p]).unwrap();
     wr16(&mut buf[p..], 0x0008);
     wr16(&mut buf[p + 2..], 20);
     buf[p + 4..p + 24].copy_from_slice(&mi);
@@ -37,7 +37,7 @@ fn append_mi_sha1(buf: &mut [u8], pos: &mut usize, pwd: &str) {
 fn append_mi_sha256(buf: &mut [u8], pos: &mut usize, pwd: &str) {
     let p = *pos;
     wr16(&mut buf[2..], (p - 20 + 36) as u16);
-    let mi = hmac_sha256(pwd.as_bytes(), &buf[..p]).unwrap();
+    let mi = mac_sha256(pwd.as_bytes(), &buf[..p]).unwrap();
     wr16(&mut buf[p..], 0x001C);
     wr16(&mut buf[p + 2..], 32);
     buf[p + 4..p + 36].copy_from_slice(&mi);
@@ -155,17 +155,17 @@ fn from6() -> SocketAddr {
     SocketAddr::V6(SocketAddrV6::new(ip, 54321, 0, 0))
 }
 
-fn expected_tx() -> [StunTx; 1] {
-    [StunTx {
-        id: EXPECTED_TX_ID,
-        dest: Some(from()),
-        sent_us: 0,
+fn expected_tx() -> [PendingCheck; 1] {
+    [PendingCheck {
+        txn: EXPECTED_TX_ID,
+        target: Some(from()),
+        sent_micros: 0,
     }]
 }
 
 fn valid_req() -> ([u8; 256], usize) {
     let mut req = [0u8; 256];
-    let n = stun_build_binding_request(
+    let n = write_binding_request(
         LOCAL_UFRAG,
         PEER_UFRAG,
         LOCAL_PWD,
@@ -177,9 +177,9 @@ fn valid_req() -> ([u8; 256], usize) {
     (req, n)
 }
 
-/// Calls `stun_handle_packet` as the local side, with the test credentials.
-fn handle_local(pkt: &[u8], from: &SocketAddr, resp: &mut [u8]) -> Result<StunOutcome, StunError> {
-    stun_handle_packet(
+/// Calls `process_message` as the local side, with the test credentials.
+fn handle_local(pkt: &[u8], from: &SocketAddr, resp: &mut [u8]) -> Result<Inbound, StunError> {
+    process_message(
         pkt,
         Some(from),
         LOCAL_UFRAG,
@@ -194,14 +194,38 @@ fn handle_local(pkt: &[u8], from: &SocketAddr, resp: &mut [u8]) -> Result<StunOu
 // 1. RFC 7983 + RFC 5761 demux
 #[test]
 fn demux() {
-    assert_eq!(demux_packet(&[0x00, 0x01, 0x00, 0x00]), PktKind::Stun);
-    assert_eq!(demux_packet(&[0x16, 0xFE, 0xFD, 0x00]), PktKind::Dtls);
-    assert_eq!(demux_packet(&[0x80, 0x60, 0x00, 0x01]), PktKind::Rtp);
-    assert_eq!(demux_packet(&[0x80, 0x48, 0x00, 0x01]), PktKind::Rtp);
-    assert_eq!(demux_packet(&[0x80, 0xC8, 0x00, 0x06]), PktKind::Rtcp);
-    assert_eq!(demux_packet(&[0x80, 0xC0, 0x00, 0x01]), PktKind::Rtcp);
-    assert_eq!(demux_packet(&[0x80, 0xDF, 0x00, 0x01]), PktKind::Rtcp);
-    assert_eq!(demux_packet(&[0x80, 0xE8, 0x00, 0x01]), PktKind::Rtp);
+    assert_eq!(
+        DatagramKind::of(&[0x00, 0x01, 0x00, 0x00]),
+        DatagramKind::Stun
+    );
+    assert_eq!(
+        DatagramKind::of(&[0x16, 0xFE, 0xFD, 0x00]),
+        DatagramKind::Dtls
+    );
+    assert_eq!(
+        DatagramKind::of(&[0x80, 0x60, 0x00, 0x01]),
+        DatagramKind::Rtp
+    );
+    assert_eq!(
+        DatagramKind::of(&[0x80, 0x48, 0x00, 0x01]),
+        DatagramKind::Rtp
+    );
+    assert_eq!(
+        DatagramKind::of(&[0x80, 0xC8, 0x00, 0x06]),
+        DatagramKind::Rtcp
+    );
+    assert_eq!(
+        DatagramKind::of(&[0x80, 0xC0, 0x00, 0x01]),
+        DatagramKind::Rtcp
+    );
+    assert_eq!(
+        DatagramKind::of(&[0x80, 0xDF, 0x00, 0x01]),
+        DatagramKind::Rtcp
+    );
+    assert_eq!(
+        DatagramKind::of(&[0x80, 0xE8, 0x00, 0x01]),
+        DatagramKind::Rtp
+    );
 }
 
 // 2. Valid Binding Request from peer -> local
@@ -209,14 +233,14 @@ fn demux() {
 fn valid_binding_request() {
     let (req, req_len) = valid_req();
     assert!(req_len > 20);
-    assert_eq!(demux_packet(&req[..req_len]), PktKind::Stun);
+    assert_eq!(DatagramKind::of(&req[..req_len]), DatagramKind::Stun);
 
     let mut resp = [0u8; 128];
     let out = handle_local(&req[..req_len], &from(), &mut resp).unwrap();
-    assert_eq!(out.resp_len, 64);
-    assert!(out.is_binding_request && !out.is_binding_response);
-    assert_eq!(out.matched_tx_idx, None);
-    assert_eq!(out.error_code, 0);
+    assert_eq!(out.reply_len(), 64);
+    assert!(out.is_request() && !out.is_success());
+    assert_eq!(out.answered_check(), None);
+    assert_eq!(out.failure_code(), 0);
     assert_eq!(&resp[..2], &[0x01, 0x01]);
     assert_eq!(&resp[8..20], &TX_ID);
 
@@ -286,7 +310,7 @@ fn mi_bad_length_rejected() {
 #[test]
 fn wrong_username_rejected() {
     let mut req = [0u8; 256];
-    let n = stun_build_binding_request(
+    let n = write_binding_request(
         LOCAL_UFRAG,
         "wrongufr",
         LOCAL_PWD,
@@ -315,8 +339,8 @@ fn use_candidate_after_mi_ignored() {
     wr16(&mut p[2..], (without_fp - 20 + 4) as u16);
     let mut resp = [0u8; 128];
     let out = handle_local(&p[..without_fp + 4], &from(), &mut resp).unwrap();
-    assert_eq!(out.resp_len, 64);
-    assert!(out.is_binding_request && !out.use_candidate);
+    assert_eq!(out.reply_len(), 64);
+    assert!(out.is_request() && !out.nominated());
 }
 
 // 9. Tampered FINGERPRINT
@@ -349,12 +373,12 @@ fn binding_response_auth() {
     let txs = expected_tx();
     let mut resp = [0u8; 128];
     let mut b = [0u8; 160];
-    let n = build_binding_response(&txs[0].id, REMOTE_PWD, true, false, true, &mut b);
+    let n = build_binding_response(&txs[0].txn, REMOTE_PWD, true, false, true, &mut b);
     let out = handle_local(&b[..n], &from(), &mut resp).unwrap();
-    assert!(out.is_binding_response && !out.is_binding_request);
-    assert_eq!(out.matched_tx_idx, Some(0));
-    assert_eq!(out.error_code, 0);
-    assert_eq!(out.resp_len, 0);
+    assert!(out.is_success() && !out.is_request());
+    assert_eq!(out.answered_check(), Some(0));
+    assert_eq!(out.failure_code(), 0);
+    assert_eq!(out.reply_len(), 0);
 
     assert_eq!(
         handle_local(&b[..n], &wrong_from(), &mut resp),
@@ -367,11 +391,11 @@ fn binding_response_auth() {
         Err(StunError::Unauthenticated)
     );
 
-    let n = build_binding_response(&txs[0].id, REMOTE_PWD, false, false, true, &mut b);
+    let n = build_binding_response(&txs[0].txn, REMOTE_PWD, false, false, true, &mut b);
     assert!(handle_local(&b[..n], &from(), &mut resp).is_err());
 
     let n = build_binding_response(
-        &txs[0].id,
+        &txs[0].txn,
         "wrongpassword12345678901",
         true,
         false,
@@ -396,9 +420,9 @@ fn dual_mi_request() {
     append_fingerprint(&mut r, &mut pos);
     let mut resp = [0u8; 128];
     let out = handle_local(&r[..pos], &from(), &mut resp).unwrap();
-    assert_eq!(out.resp_len, 76);
-    assert!(out.is_binding_request && !out.use_candidate);
-    assert_eq!(out.error_code, 0);
+    assert_eq!(out.reply_len(), 76);
+    assert!(out.is_request() && !out.nominated());
+    assert_eq!(out.failure_code(), 0);
 
     let mut bad = r;
     bad[without_fp + 4] ^= 0x80;
@@ -423,16 +447,16 @@ fn sha256_only_request() {
     let n = build_sha256_only_request(LOCAL_UFRAG, PEER_UFRAG, LOCAL_PWD, &TX_ID, &mut r);
     let mut resp = [0u8; 128];
     let out = handle_local(&r[..n], &from(), &mut resp).unwrap();
-    assert_eq!(out.resp_len, 76);
-    assert!(out.is_binding_request && !out.use_candidate);
+    assert_eq!(out.reply_len(), 76);
+    assert!(out.is_request() && !out.nominated());
 
-    let peer_tx = [StunTx {
-        id: TX_ID,
-        dest: Some(from()),
-        sent_us: 0,
+    let peer_tx = [PendingCheck {
+        txn: TX_ID,
+        target: Some(from()),
+        sent_micros: 0,
     }];
-    let peer = stun_handle_packet(
-        &resp[..out.resp_len],
+    let peer = process_message(
+        &resp[..out.reply_len()],
         Some(&from()),
         PEER_UFRAG,
         REMOTE_PWD,
@@ -442,9 +466,9 @@ fn sha256_only_request() {
         &mut [],
     )
     .unwrap();
-    assert!(peer.is_binding_response);
-    assert_eq!(peer.matched_tx_idx, Some(0));
-    assert_eq!(peer.error_code, 0);
+    assert!(peer.is_success());
+    assert_eq!(peer.answered_check(), Some(0));
+    assert_eq!(peer.failure_code(), 0);
 
     r[n - 12] ^= 0x01;
     let mut fp_pos = n - 8;
@@ -460,11 +484,11 @@ fn sha256_only_request() {
 fn response_mi_sha256() {
     let txs = expected_tx();
     let mut b = [0u8; 160];
-    let n = build_binding_response(&txs[0].id, REMOTE_PWD, true, true, true, &mut b);
+    let n = build_binding_response(&txs[0].txn, REMOTE_PWD, true, true, true, &mut b);
     let mut resp = [0u8; 128];
     let out = handle_local(&b[..n], &from(), &mut resp).unwrap();
-    assert!(out.is_binding_response);
-    assert_eq!(out.matched_tx_idx, Some(0));
+    assert!(out.is_success());
+    assert_eq!(out.answered_check(), Some(0));
 
     b[n - 12] ^= 0x40;
     let mut fp_pos = n - 8;
@@ -481,19 +505,19 @@ fn error_response_403() {
     let txs = expected_tx();
     let mut e = [0u8; 160];
     let mut resp = [0u8; 128];
-    let n = build_binding_error_response(&txs[0].id, REMOTE_PWD, 403, true, true, &mut e);
+    let n = build_binding_error_response(&txs[0].txn, REMOTE_PWD, 403, true, true, &mut e);
     let out = handle_local(&e[..n], &from(), &mut resp).unwrap();
-    assert!(!out.is_binding_request && !out.is_binding_response);
-    assert_eq!(out.matched_tx_idx, Some(0));
-    assert_eq!(out.error_code, 403);
+    assert!(!out.is_request() && !out.is_success());
+    assert_eq!(out.answered_check(), Some(0));
+    assert_eq!(out.failure_code(), 403);
 
     assert!(handle_local(&e[..n], &wrong_from(), &mut resp).is_err());
 
-    let n = build_binding_error_response(&txs[0].id, REMOTE_PWD, 403, false, true, &mut e);
+    let n = build_binding_error_response(&txs[0].txn, REMOTE_PWD, 403, false, true, &mut e);
     assert!(handle_local(&e[..n], &from(), &mut resp).is_err());
 
     let n = build_binding_error_response(
-        &txs[0].id,
+        &txs[0].txn,
         "wrongpassword12345678901",
         403,
         true,
@@ -511,11 +535,11 @@ fn long_credentials() {
     let lp = "P".repeat(256);
     let rp = "Q".repeat(256);
     let mut long_req = [0u8; 640];
-    let n = stun_build_binding_request(&lu, &ru, &lp, 0x1122_3344_5566_7788, &TX_ID, &mut long_req)
-        .unwrap();
+    let n =
+        write_binding_request(&lu, &ru, &lp, 0x1122_3344_5566_7788, &TX_ID, &mut long_req).unwrap();
     assert!(n > 512);
     let mut resp = [0u8; 128];
-    let out = stun_handle_packet(
+    let out = process_message(
         &long_req[..n],
         Some(&from()),
         &lu,
@@ -526,8 +550,8 @@ fn long_credentials() {
         &mut resp,
     )
     .unwrap();
-    assert_eq!(out.resp_len, 64);
-    assert!(out.is_binding_request);
+    assert_eq!(out.reply_len(), 64);
+    assert!(out.is_request());
 }
 
 // 15. Native IPv6 XOR-MAPPED-ADDRESS
@@ -536,9 +560,9 @@ fn ipv6_xor_mapped_address() {
     let (req, req_len) = valid_req();
     let mut resp6 = [0u8; 128];
     let out = handle_local(&req[..req_len], &from6(), &mut resp6).unwrap();
-    assert_eq!(out.resp_len, 76);
-    assert!(out.is_binding_request && !out.is_binding_response);
-    assert_eq!(out.error_code, 0);
+    assert_eq!(out.reply_len(), 76);
+    assert!(out.is_request() && !out.is_success());
+    assert_eq!(out.failure_code(), 0);
     assert_eq!(&resp6[20..26], &[0x00, 0x20, 0x00, 20, 0x00, 0x02]);
     assert_eq!(rd16(&resp6[26..]) ^ 0x2112, 54321);
     let mut mask = [0u8; 16];
@@ -551,14 +575,14 @@ fn ipv6_xor_mapped_address() {
     assert_eq!(decoded, f6.ip().octets());
     assert_eq!(rd32(&resp6[72..]), crc32(&resp6[..68]) ^ 0x5354_554E);
 
-    let n = stun_build_binding_response(&TX_ID, &from6(), LOCAL_PWD, true, &mut resp6).unwrap();
+    let n = write_binding_success(&TX_ID, &from6(), LOCAL_PWD, true, &mut resp6).unwrap();
     assert_eq!(n, 88);
-    let peer_tx6 = [StunTx {
-        id: TX_ID,
-        dest: Some(from6()),
-        sent_us: 0,
+    let peer_tx6 = [PendingCheck {
+        txn: TX_ID,
+        target: Some(from6()),
+        sent_micros: 0,
     }];
-    let peer = stun_handle_packet(
+    let peer = process_message(
         &resp6[..n],
         Some(&from6()),
         PEER_UFRAG,
@@ -569,26 +593,26 @@ fn ipv6_xor_mapped_address() {
         &mut [],
     )
     .unwrap();
-    assert!(peer.is_binding_response);
-    assert_eq!(peer.matched_tx_idx, Some(0));
-    assert_eq!(peer.error_code, 0);
+    assert!(peer.is_success());
+    assert_eq!(peer.answered_check(), Some(0));
+    assert_eq!(peer.failure_code(), 0);
 }
 
-// 16. IPv4-mapped IPv6 normalizes to family 0x01; sockaddr_eq treats both forms as equal
+// 16. IPv4-mapped IPv6 normalizes to family 0x01; same_endpoint treats both forms as equal
 #[test]
 fn v4_mapped() {
     let mapped_ip: Ipv6Addr = "::ffff:100.64.1.2".parse().unwrap();
     let from_v4mapped = SocketAddr::V6(SocketAddrV6::new(mapped_ip, 41234, 0, 0));
     let mut r = [0u8; 128];
-    let n = stun_build_binding_response(&TX_ID, &from_v4mapped, LOCAL_PWD, false, &mut r).unwrap();
+    let n = write_binding_success(&TX_ID, &from_v4mapped, LOCAL_PWD, false, &mut r).unwrap();
     assert_eq!(n, 64);
     assert_eq!(&r[20..26], &[0x00, 0x20, 0x00, 8, 0x00, 0x01]);
     assert_eq!(rd16(&r[26..]) ^ 0x2112, 41234);
     assert_eq!(rd32(&r[28..]) ^ 0x2112_A442, 0x6440_0102);
 
     let from_v4_plain = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(100, 64, 1, 2), 41234));
-    assert!(sockaddr_eq(&from_v4_plain, &from_v4mapped));
-    assert!(!sockaddr_eq(&from_v4_plain, &from6()));
+    assert!(same_endpoint(&from_v4_plain, &from_v4mapped));
+    assert!(!same_endpoint(&from_v4_plain, &from6()));
 }
 
 // Byte-exact vectors: the full encoded messages for fixed inputs.
@@ -601,7 +625,7 @@ fn golden_bytes() {
     );
 
     let mut b = [0u8; 700];
-    let n = stun_build_binding_request("abc", "de", "", u64::MAX, &TX_ID, &mut b).unwrap();
+    let n = write_binding_request("abc", "de", "", u64::MAX, &TX_ID, &mut b).unwrap();
     assert_eq!(
         hex(&b[..n]),
         "000100402112a4420102030405060708090a0b0c000600066162633a64650000002400046e0001ff80290008ffffffffffffffff0008001439d3c63cbd0b07ff02a3b10dc62fe9e212b022e6802800049a7a3cfb"
@@ -614,7 +638,7 @@ fn golden_bytes() {
         (from6(), true, "010100442112a4420102030405060708090a0b0c002000140002f523dc68b51ea0e20304050607081b3e5d74001c0020e414191b8ab13de39c5220bc945ba9c1503672870e420f0e8beda1ee5b785d2d80280004ba70bb93"),
     ];
     for (addr, sha256, want) in cases {
-        let n = stun_build_binding_response(&TX_ID, &addr, LOCAL_PWD, sha256, &mut b).unwrap();
+        let n = write_binding_success(&TX_ID, &addr, LOCAL_PWD, sha256, &mut b).unwrap();
         assert_eq!(hex(&b[..n]), want);
     }
 
@@ -625,19 +649,19 @@ fn golden_bytes() {
 
 #[test]
 fn demux_edges() {
-    assert_eq!(demux_packet(&[]), PktKind::Unknown);
-    assert_eq!(demux_packet(&[0x00]), PktKind::Unknown);
-    assert_eq!(demux_packet(&[3, 0]), PktKind::Stun);
-    assert_eq!(demux_packet(&[4, 0]), PktKind::Unknown);
-    assert_eq!(demux_packet(&[19, 0]), PktKind::Unknown);
-    assert_eq!(demux_packet(&[20, 0]), PktKind::Dtls);
-    assert_eq!(demux_packet(&[63, 0]), PktKind::Dtls);
-    assert_eq!(demux_packet(&[64, 0]), PktKind::Unknown);
-    assert_eq!(demux_packet(&[127, 0xC8]), PktKind::Unknown);
-    assert_eq!(demux_packet(&[191, 0xBF]), PktKind::Rtp);
-    assert_eq!(demux_packet(&[191, 0xE0]), PktKind::Rtp);
-    assert_eq!(demux_packet(&[192, 0xC8]), PktKind::Unknown);
-    assert_eq!(PktKind::Rtcp as u8, 4);
+    assert_eq!(DatagramKind::of(&[]), DatagramKind::Unknown);
+    assert_eq!(DatagramKind::of(&[0x00]), DatagramKind::Unknown);
+    assert_eq!(DatagramKind::of(&[3, 0]), DatagramKind::Stun);
+    assert_eq!(DatagramKind::of(&[4, 0]), DatagramKind::Unknown);
+    assert_eq!(DatagramKind::of(&[19, 0]), DatagramKind::Unknown);
+    assert_eq!(DatagramKind::of(&[20, 0]), DatagramKind::Dtls);
+    assert_eq!(DatagramKind::of(&[63, 0]), DatagramKind::Dtls);
+    assert_eq!(DatagramKind::of(&[64, 0]), DatagramKind::Unknown);
+    assert_eq!(DatagramKind::of(&[127, 0xC8]), DatagramKind::Unknown);
+    assert_eq!(DatagramKind::of(&[191, 0xBF]), DatagramKind::Rtp);
+    assert_eq!(DatagramKind::of(&[191, 0xE0]), DatagramKind::Rtp);
+    assert_eq!(DatagramKind::of(&[192, 0xC8]), DatagramKind::Unknown);
+    assert_eq!(DatagramKind::Rtcp as u8, 4);
 }
 
 #[test]
@@ -657,7 +681,7 @@ fn bad_cookie_and_other_types() {
     let mut ind = req;
     wr16(&mut ind[0..], 0x0011);
     let out = handle_local(&ind[..n], &from(), &mut resp).unwrap();
-    assert_eq!(out, StunOutcome::default());
+    assert_eq!(out, Inbound::Ignored);
     req[4] ^= 1;
     assert_eq!(
         handle_local(&req[..n], &from(), &mut resp),
@@ -668,7 +692,7 @@ fn bad_cookie_and_other_types() {
 #[test]
 fn request_without_from_or_buffer_builds_nothing() {
     let (req, n) = valid_req();
-    let out = stun_handle_packet(
+    let out = process_message(
         &req[..n],
         None,
         LOCAL_UFRAG,
@@ -679,15 +703,15 @@ fn request_without_from_or_buffer_builds_nothing() {
         &mut [0u8; 128],
     )
     .unwrap();
-    assert!(out.is_binding_request);
-    assert_eq!(out.resp_len, 0);
+    assert!(out.is_request());
+    assert_eq!(out.reply_len(), 0);
     let out = handle_local(&req[..n], &from(), &mut []).unwrap();
-    assert!(out.is_binding_request);
-    assert_eq!(out.resp_len, 0);
+    assert!(out.is_request());
+    assert_eq!(out.reply_len(), 0);
     // Response buffer too small: request still accepted, no response.
     let out = handle_local(&req[..n], &from(), &mut [0u8; 63]).unwrap();
-    assert!(out.is_binding_request);
-    assert_eq!(out.resp_len, 0);
+    assert!(out.is_request());
+    assert_eq!(out.reply_len(), 0);
 }
 
 #[test]
@@ -699,7 +723,7 @@ fn request_missing_credentials() {
         (LOCAL_UFRAG, "", PEER_UFRAG),
         (LOCAL_UFRAG, LOCAL_PWD, ""),
     ] {
-        let r = stun_handle_packet(
+        let r = process_message(
             &req[..n],
             Some(&from()),
             lu,
@@ -717,10 +741,10 @@ fn request_missing_credentials() {
 fn response_preconditions() {
     let txs = expected_tx();
     let mut b = [0u8; 160];
-    let n = build_binding_response(&txs[0].id, REMOTE_PWD, true, false, true, &mut b);
+    let n = build_binding_response(&txs[0].txn, REMOTE_PWD, true, false, true, &mut b);
     let mut resp = [0u8; 128];
-    let call = |from: Option<&SocketAddr>, pwd: &str, txs: &[StunTx], resp: &mut [u8]| {
-        stun_handle_packet(
+    let call = |from: Option<&SocketAddr>, pwd: &str, txs: &[PendingCheck], resp: &mut [u8]| {
+        process_message(
             &b[..n],
             from,
             LOCAL_UFRAG,
@@ -744,19 +768,19 @@ fn response_preconditions() {
         Err(StunError::Unauthenticated)
     );
     // Zero transaction IDs and entries without a destination never match.
-    let zero = [StunTx {
-        id: [0; 12],
-        dest: Some(from()),
-        sent_us: 0,
+    let zero = [PendingCheck {
+        txn: [0; 12],
+        target: Some(from()),
+        sent_micros: 0,
     }];
     assert_eq!(
         call(Some(&from()), REMOTE_PWD, &zero, &mut resp),
         Err(StunError::Unauthenticated)
     );
-    let no_dest = [StunTx {
-        id: EXPECTED_TX_ID,
-        dest: None,
-        sent_us: 0,
+    let no_dest = [PendingCheck {
+        txn: EXPECTED_TX_ID,
+        target: None,
+        sent_micros: 0,
     }];
     assert_eq!(
         call(Some(&from()), REMOTE_PWD, &no_dest, &mut resp),
@@ -765,7 +789,7 @@ fn response_preconditions() {
     // The first matching entry wins.
     let two = [no_dest[0], txs[0], txs[0]];
     let out = call(Some(&from()), REMOTE_PWD, &two, &mut resp).unwrap();
-    assert_eq!(out.matched_tx_idx, Some(1));
+    assert_eq!(out.answered_check(), Some(1));
 }
 
 #[test]
@@ -774,29 +798,29 @@ fn error_response_code_rules() {
     let mut e = [0u8; 160];
     let mut resp = [0u8; 128];
     // No ERROR-CODE at all: authenticated but rejected.
-    let n = build_binding_error_response(&txs[0].id, REMOTE_PWD, 0, true, true, &mut e);
+    let n = build_binding_error_response(&txs[0].txn, REMOTE_PWD, 0, true, true, &mut e);
     assert_eq!(
         handle_local(&e[..n], &from(), &mut resp),
         Err(StunError::Invalid)
     );
     // Class out of 3..=6.
-    let n = build_binding_error_response(&txs[0].id, REMOTE_PWD, 200, true, true, &mut e);
+    let n = build_binding_error_response(&txs[0].txn, REMOTE_PWD, 200, true, true, &mut e);
     assert_eq!(
         handle_local(&e[..n], &from(), &mut resp),
         Err(StunError::Invalid)
     );
-    let n = build_binding_error_response(&txs[0].id, REMOTE_PWD, 699, true, true, &mut e);
+    let n = build_binding_error_response(&txs[0].txn, REMOTE_PWD, 699, true, true, &mut e);
     assert_eq!(
         handle_local(&e[..n], &from(), &mut resp)
             .unwrap()
-            .error_code,
+            .failure_code(),
         699
     );
-    let n = build_binding_error_response(&txs[0].id, REMOTE_PWD, 300, true, true, &mut e);
+    let n = build_binding_error_response(&txs[0].txn, REMOTE_PWD, 300, true, true, &mut e);
     assert_eq!(
         handle_local(&e[..n], &from(), &mut resp)
             .unwrap()
-            .error_code,
+            .failure_code(),
         300
     );
 }
@@ -845,22 +869,22 @@ fn trailing_bytes_ignored() {
     let mut p = [0u8; 256];
     p[..n].copy_from_slice(&req[..n]);
     let out = handle_local(&p[..n + 3], &from(), &mut [0u8; 128]).unwrap();
-    assert_eq!(out.resp_len, 64);
+    assert_eq!(out.reply_len(), 64);
 }
 
 #[test]
 fn build_limits() {
     let mut b = [0u8; 2000];
     let u519 = "a".repeat(518);
-    assert!(stun_build_binding_request(&u519, "", "x", 0, &TX_ID, &mut b).is_ok());
+    assert!(write_binding_request(&u519, "", "x", 0, &TX_ID, &mut b).is_ok());
     let u520 = "a".repeat(519);
     assert_eq!(
-        stun_build_binding_request(&u520, "", "x", 0, &TX_ID, &mut b),
+        write_binding_request(&u520, "", "x", 0, &TX_ID, &mut b),
         Err(StunError::Invalid)
     );
     let (_, need) = valid_req();
     assert_eq!(
-        stun_build_binding_request(
+        write_binding_request(
             LOCAL_UFRAG,
             PEER_UFRAG,
             LOCAL_PWD,
@@ -871,16 +895,16 @@ fn build_limits() {
         Err(StunError::Invalid)
     );
     assert_eq!(
-        stun_build_binding_response(&TX_ID, &from(), "", false, &mut b),
+        write_binding_success(&TX_ID, &from(), "", false, &mut b),
         Err(StunError::Invalid)
     );
     assert_eq!(
-        stun_build_binding_response(&TX_ID, &from(), LOCAL_PWD, false, &mut b[..63]),
+        write_binding_success(&TX_ID, &from(), LOCAL_PWD, false, &mut b[..63]),
         Err(StunError::Invalid)
     );
     // Strings are read up to their first NUL.
     assert_eq!(
-        stun_build_binding_response(&TX_ID, &from(), "\0abc", false, &mut b),
+        write_binding_success(&TX_ID, &from(), "\0abc", false, &mut b),
         Err(StunError::Invalid)
     );
 }
@@ -903,7 +927,7 @@ fn integrity_scratch_limit() {
     p[pos + 4..pos + 4 + uname.len()].copy_from_slice(uname.as_bytes());
     pos += 4 + ((uname.len() + 3) & !3);
     append_mi_sha1(&mut p, &mut pos, LOCAL_PWD);
-    let r = stun_handle_packet(
+    let r = process_message(
         &p[..pos],
         Some(&from()),
         &lu,
@@ -922,12 +946,12 @@ fn sockaddr_eq_rules() {
     let s1 = SocketAddr::V6(SocketAddrV6::new(a6, 1, 0, 1));
     let s2 = SocketAddr::V6(SocketAddrV6::new(a6, 1, 0, 2));
     let s3 = SocketAddr::V6(SocketAddrV6::new(a6, 1, 7, 1));
-    assert!(!sockaddr_eq(&s1, &s2));
+    assert!(!same_endpoint(&s1, &s2));
     // flowinfo is not compared.
-    assert!(sockaddr_eq(&s1, &s3));
-    assert!(!sockaddr_eq(&from(), &wrong_from()));
+    assert!(same_endpoint(&s1, &s3));
+    assert!(!same_endpoint(&from(), &wrong_from()));
     // Mapped forms compare by IPv4 only, ignoring scope.
     let m: Ipv6Addr = "::ffff:127.0.0.1".parse().unwrap();
     let m1 = SocketAddr::V6(SocketAddrV6::new(m, 51234, 0, 3));
-    assert!(sockaddr_eq(&m1, &from()));
+    assert!(same_endpoint(&m1, &from()));
 }

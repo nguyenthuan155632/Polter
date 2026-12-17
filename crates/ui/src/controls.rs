@@ -22,11 +22,11 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{kCACornerCurveContinuous, CAGradientLayer, CATransaction};
 
-use crate::components::{hub_theme, PinExt, Weight};
+use crate::components::{skin, Anchoring, Weight};
 use crate::layout;
 use crate::palette;
 
-/// Background style of a [`ThemedView`].
+/// Background style of a [`PaintedView`].
 #[derive(Clone, Debug)]
 pub enum Style {
     /// No background.
@@ -38,14 +38,14 @@ pub enum Style {
         /// Base color.
         color: Retained<NSColor>,
         /// Alpha in light mode.
-        light_alpha: f64,
+        day_alpha: f64,
         /// Alpha in dark mode.
-        dark_alpha: f64,
+        night_alpha: f64,
     },
     /// Card background and border, with an optional shadow color.
     Card {
         /// Card has a shadow.
-        has_shadow: bool,
+        casts_shadow: bool,
     },
     /// Amber-tinted warning banner.
     WarningBanner,
@@ -58,8 +58,8 @@ impl Style {
     pub fn fill(color: Retained<NSColor>, alpha: f64) -> Style {
         Style::Fill {
             color,
-            light_alpha: alpha,
-            dark_alpha: alpha,
+            day_alpha: alpha,
+            night_alpha: alpha,
         }
     }
 }
@@ -82,26 +82,26 @@ pub(crate) fn with_drawing_appearance(view: &NSView, f: impl Fn()) {
     appearance.performAsCurrentDrawingAppearance(&block);
 }
 
-type AppearanceHandler = Rc<dyn Fn(&ThemedView, bool)>;
+type AppearanceHandler = Rc<dyn Fn(&PaintedView, bool)>;
 
-/// Instance variables of [`ThemedView`].
+/// Instance variables of [`PaintedView`].
 pub struct ThemedViewIvars {
     flipped: bool,
     pill: bool,
     style: RefCell<Style>,
-    on_appearance: RefCell<Option<AppearanceHandler>>,
-    on_refresh_shortcut: RefCell<Option<Rc<dyn Fn()>>>,
+    restyle_hook: RefCell<Option<AppearanceHandler>>,
+    reload_shortcut: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 define_class!(
-    // SAFETY: NSView has no subclassing requirements; ThemedView does not implement Drop.
+    // SAFETY: NSView has no subclassing requirements; PaintedView does not implement Drop.
     #[unsafe(super(NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = ThemedViewIvars]
     /// Appearance-reactive view used for cards, dividers, dots, pills, flipped containers and the root view.
-    pub struct ThemedView;
+    pub struct PaintedView;
 
-    impl ThemedView {
+    impl PaintedView {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             self.ivars().flipped
@@ -120,7 +120,7 @@ define_class!(
 
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
-            let handler = self.ivars().on_refresh_shortcut.borrow().clone();
+            let handler = self.ivars().reload_shortcut.borrow().clone();
             let flags = event.modifierFlags().0 & objc2_app_kit::NSEventModifierFlags::DeviceIndependentFlagsMask.0;
             let chars = event.charactersIgnoringModifiers().map(|s| s.to_string().to_lowercase());
             let is_refresh = flags == objc2_app_kit::NSEventModifierFlags::Command.0 && chars.as_deref() == Some("r");
@@ -141,40 +141,40 @@ define_class!(
         fn view_did_change_effective_appearance(&self) {
             // SAFETY: no arguments, no return value.
             let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
-            self.refresh_appearance();
+            self.apply_skin();
         }
     }
 
-    unsafe impl NSObjectProtocol for ThemedView {}
+    unsafe impl NSObjectProtocol for PaintedView {}
 );
 
-impl ThemedView {
+impl PaintedView {
     /// Creates a themed view.
     pub fn new(
         mtm: MainThreadMarker,
         frame: NSRect,
         flipped: bool,
         pill: bool,
-        translates_mask: bool,
+        uses_autoresizing: bool,
         style: Style,
-    ) -> Retained<ThemedView> {
+    ) -> Retained<PaintedView> {
         let this = Self::alloc(mtm).set_ivars(ThemedViewIvars {
             flipped,
             pill,
             style: RefCell::new(style),
-            on_appearance: RefCell::new(None),
-            on_refresh_shortcut: RefCell::new(None),
+            restyle_hook: RefCell::new(None),
+            reload_shortcut: RefCell::new(None),
         });
         // SAFETY: `initWithFrame:` is NSView's designated initializer.
-        let view: Retained<ThemedView> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        let view: Retained<PaintedView> = unsafe { msg_send![super(this), initWithFrame: frame] };
         view.setWantsLayer(true);
-        view.setTranslatesAutoresizingMaskIntoConstraints(translates_mask);
-        view.refresh_appearance();
+        view.setTranslatesAutoresizingMaskIntoConstraints(uses_autoresizing);
+        view.apply_skin();
         view
     }
 
     /// Themed view with a style, using Auto Layout.
-    pub fn with_style(mtm: MainThreadMarker, style: Style) -> Retained<ThemedView> {
+    pub fn with_style(mtm: MainThreadMarker, style: Style) -> Retained<PaintedView> {
         Self::new(mtm, NSRect::ZERO, false, false, false, style)
     }
 
@@ -186,28 +186,28 @@ impl ThemedView {
     /// Changes the style and redraws.
     pub fn set_style(&self, style: Style) {
         *self.ivars().style.borrow_mut() = style;
-        self.refresh_appearance();
+        self.apply_skin();
     }
 
     /// Sets the per-appearance hook and runs it.
-    pub fn set_on_appearance(&self, handler: Option<AppearanceHandler>) {
-        *self.ivars().on_appearance.borrow_mut() = handler;
-        self.refresh_appearance();
+    pub fn set_restyle_hook(&self, handler: Option<AppearanceHandler>) {
+        *self.ivars().restyle_hook.borrow_mut() = handler;
+        self.apply_skin();
     }
 
     /// Sets the Command-R handler.
-    pub fn set_on_refresh_shortcut(&self, handler: Option<Rc<dyn Fn()>>) {
-        *self.ivars().on_refresh_shortcut.borrow_mut() = handler;
+    pub fn set_reload_shortcut(&self, handler: Option<Rc<dyn Fn()>>) {
+        *self.ivars().reload_shortcut.borrow_mut() = handler;
     }
 
     /// Re-applies the style for the current appearance.
-    pub fn refresh_appearance(&self) {
+    pub fn apply_skin(&self) {
         let style = self.ivars().style.borrow().clone();
-        let hook = self.ivars().on_appearance.borrow().clone();
+        let hook = self.ivars().restyle_hook.borrow().clone();
         if matches!(style, Style::None) && hook.is_none() {
             return;
         }
-        let dark = hub_theme::is_dark(&self.effectiveAppearance());
+        let dark = skin::uses_dark(&self.effectiveAppearance());
         with_drawing_appearance(self, || {
             if let Some(layer) = self.layer() {
                 match &style {
@@ -220,10 +220,10 @@ impl ThemedView {
                     }
                     Style::Fill {
                         color,
-                        light_alpha,
-                        dark_alpha,
+                        day_alpha,
+                        night_alpha,
                     } => {
-                        let alpha = if dark { *dark_alpha } else { *light_alpha };
+                        let alpha = if dark { *night_alpha } else { *day_alpha };
                         let c = if alpha < 1.0 {
                             with_alpha(color, alpha)
                         } else {
@@ -231,10 +231,10 @@ impl ThemedView {
                         };
                         layer.setBackgroundColor(Some(&cg(&c)));
                     }
-                    Style::Card { has_shadow } => {
+                    Style::Card { casts_shadow } => {
                         layer.setBackgroundColor(Some(&cg(&palette::card())));
                         layer.setBorderColor(Some(&cg(&palette::hairline())));
-                        if *has_shadow {
+                        if *casts_shadow {
                             let shadow = if dark {
                                 with_alpha(&NSColor::blackColor(), 0.32)
                             } else {
@@ -261,7 +261,7 @@ impl ThemedView {
     }
 }
 
-/// What a [`CustomDrawView`] draws.
+/// What a [`CanvasView`] draws.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DrawContent {
     /// Three signal bars, `active` of them lit (amber when relayed, else mint).
@@ -269,13 +269,13 @@ pub enum DrawContent {
         /// Lit bars (0...3).
         active: usize,
         /// Connection goes through a relay.
-        is_relayed: bool,
+        via_derp: bool,
     },
     /// Circular progress ring, 0...1.
     ProgressRing(f64),
 }
 
-/// Instance variables of [`CustomDrawView`].
+/// Instance variables of [`CanvasView`].
 pub struct CustomDrawIvars {
     content: Cell<DrawContent>,
 }
@@ -286,17 +286,17 @@ define_class!(
     #[thread_kind = MainThreadOnly]
     #[ivars = CustomDrawIvars]
     /// Lightweight custom-drawn view for vector indicators.
-    pub struct CustomDrawView;
+    pub struct CanvasView;
 
-    impl CustomDrawView {
+    impl CanvasView {
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             match self.ivars().content.get() {
-                DrawContent::SignalBars { active, is_relayed } => {
-                    let active_color = if is_relayed { palette::amber() } else { palette::mint() };
+                DrawContent::SignalBars { active, via_derp } => {
+                    let lit_color = if via_derp { palette::amber() } else { palette::mint() };
                     let inactive = palette::hairline();
                     for (idx, rect) in layout::signal_bar_rects().iter().enumerate() {
-                        if idx < active { active_color.setFill() } else { inactive.setFill() }
+                        if idx < active { lit_color.setFill() } else { inactive.setFill() }
                         let r = NSRect::new(NSPoint::new(rect.0, rect.1), NSSize::new(rect.2, rect.3));
                         NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 1.0, 1.0).fill();
                     }
@@ -335,36 +335,36 @@ define_class!(
         }
     }
 
-    unsafe impl NSObjectProtocol for CustomDrawView {}
+    unsafe impl NSObjectProtocol for CanvasView {}
 );
 
-impl CustomDrawView {
+impl CanvasView {
     /// Creates a fixed-size draw view.
     pub fn new(
         mtm: MainThreadMarker,
         width: f64,
         height: f64,
         content: DrawContent,
-    ) -> Retained<CustomDrawView> {
+    ) -> Retained<CanvasView> {
         let this = Self::alloc(mtm).set_ivars(CustomDrawIvars {
             content: Cell::new(content),
         });
         // SAFETY: designated initializer of NSView.
-        let view: Retained<CustomDrawView> =
+        let view: Retained<CanvasView> =
             unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         view.setTranslatesAutoresizingMaskIntoConstraints(false);
-        view.pin_size(Some(width), Some(height));
+        view.fix_size(Some(width), Some(height));
         view
     }
 
     /// Changes what is drawn.
-    pub fn set_content(&self, content: DrawContent) {
+    pub fn redraw_with(&self, content: DrawContent) {
         self.ivars().content.set(content);
         self.setNeedsDisplay(true);
     }
 }
 
-/// Color tone of an [`IconBadge`].
+/// Color tone of an [`GlyphBadge`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     /// Accent color.
@@ -391,7 +391,7 @@ impl Tone {
     }
 
     /// Background alpha in light mode.
-    pub fn bg_light_alpha(self) -> f64 {
+    pub fn day_fill(self) -> f64 {
         match self {
             Tone::Accent => 0.12,
             Tone::Muted => 0.12,
@@ -401,7 +401,7 @@ impl Tone {
     }
 
     /// Background alpha in dark mode.
-    pub fn bg_dark_alpha(self) -> f64 {
+    pub fn night_fill(self) -> f64 {
         match self {
             Tone::Accent => 0.16,
             Tone::Muted => 0.12,
@@ -413,42 +413,42 @@ impl Tone {
 
 /// Themed rounded square with a centered SF Symbol.
 #[derive(Clone)]
-pub struct IconBadge {
+pub struct GlyphBadge {
     /// The badge view.
-    pub view: Retained<ThemedView>,
-    image_view: Retained<NSImageView>,
-    symbol_size: f64,
-    symbol_weight: Weight,
+    pub view: Retained<PaintedView>,
+    glyph_view: Retained<NSImageView>,
+    glyph_size: f64,
+    glyph_weight: Weight,
 }
 
-impl IconBadge {
+impl GlyphBadge {
     /// Creates a badge.
     pub fn new(
         mtm: MainThreadMarker,
         size: f64,
-        corner_radius: f64,
+        rounding_radius: f64,
         symbol: &str,
-        symbol_size: f64,
-        symbol_weight: Weight,
+        glyph_size: f64,
+        glyph_weight: Weight,
         tone: Tone,
-    ) -> IconBadge {
-        let view = ThemedView::with_style(mtm, Style::None);
+    ) -> GlyphBadge {
+        let view = PaintedView::with_style(mtm, Style::None);
         if let Some(layer) = view.layer() {
-            layer.setCornerRadius(corner_radius);
+            layer.setCornerRadius(rounding_radius);
             // SAFETY: reading an immutable QuartzCore constant.
             layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
         }
-        view.pin_size(Some(size), Some(size));
-        let image_view = NSImageView::new(mtm);
-        image_view.setTranslatesAutoresizingMaskIntoConstraints(false);
-        image_view.setImageScaling(NSImageScaling::ScaleProportionallyDown);
-        view.addSubview(&image_view);
-        image_view.pin_center(&view);
-        let badge = IconBadge {
+        view.fix_size(Some(size), Some(size));
+        let glyph_view = NSImageView::new(mtm);
+        glyph_view.setTranslatesAutoresizingMaskIntoConstraints(false);
+        glyph_view.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+        view.addSubview(&glyph_view);
+        glyph_view.center_in(&view);
+        let badge = GlyphBadge {
             view,
-            image_view,
-            symbol_size,
-            symbol_weight,
+            glyph_view,
+            glyph_size,
+            glyph_weight,
         };
         badge.configure(symbol, tone);
         badge
@@ -456,19 +456,18 @@ impl IconBadge {
 
     /// Changes symbol and tone.
     pub fn configure(&self, symbol: &str, tone: Tone) {
-        self.image_view.setImage(
-            hub_theme::symbol_image(symbol, self.symbol_size, self.symbol_weight).as_deref(),
-        );
-        self.image_view.setContentTintColor(Some(&tone.tint()));
+        self.glyph_view
+            .setImage(skin::glyph_image(symbol, self.glyph_size, self.glyph_weight).as_deref());
+        self.glyph_view.setContentTintColor(Some(&tone.tint()));
         self.view.set_style(Style::Fill {
             color: tone.tint(),
-            light_alpha: tone.bg_light_alpha(),
-            dark_alpha: tone.bg_dark_alpha(),
+            day_alpha: tone.day_fill(),
+            night_alpha: tone.night_fill(),
         });
     }
 }
 
-/// Visual variant of a [`ModernButton`].
+/// Visual variant of a [`ActionButton`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Variant {
     /// Accent gradient.
@@ -484,36 +483,36 @@ pub enum Variant {
 struct ModernParts {
     variant: Cell<Variant>,
     compact: bool,
-    is_loading: Cell<bool>,
+    shows_spinner: Cell<bool>,
     pressed: Cell<bool>,
     gradient: Retained<CAGradientLayer>,
-    content_stack: Retained<NSStackView>,
+    inner_stack: Retained<NSStackView>,
     leading_icon: Retained<NSImageView>,
-    title_label: Retained<NSTextField>,
+    title_text: Retained<NSTextField>,
     trailing_icon: Retained<NSImageView>,
     spinner: Retained<NSProgressIndicator>,
-    min_width: RefCell<Option<Retained<NSLayoutConstraint>>>,
+    width_floor: RefCell<Option<Retained<NSLayoutConstraint>>>,
 }
 
-type ControlAppearance = Rc<dyn Fn(&HubActionControl, bool, bool)>;
+type ControlAppearance = Rc<dyn Fn(&TapControl, bool, bool)>;
 
-/// Hover fill of a [`HubActionControl`]: color, alpha at rest, alpha while hovered.
-pub type HoverFill = (Retained<NSColor>, f64, f64);
+/// Hover fill of a [`TapControl`]: color, alpha at rest, alpha while hovered.
+pub type HoverWash = (Retained<NSColor>, f64, f64);
 
-/// Instance variables of [`HubActionControl`].
-pub struct HubActionControlIvars {
-    on_click: RefCell<Option<Rc<dyn Fn()>>>,
+/// Instance variables of [`TapControl`].
+pub struct TapControlIvars {
+    click_action: RefCell<Option<Rc<dyn Fn()>>>,
     role: RefCell<Option<Retained<NSString>>>,
     label: RefCell<Option<String>>,
     value: Cell<Option<i64>>,
-    focus_ring_corner_radius: Cell<f64>,
-    is_pill: Cell<bool>,
-    pointing_hand_cursor: Cell<bool>,
-    tracks_hover: Cell<bool>,
-    hover_fill: RefCell<Option<HoverFill>>,
-    hover_label: RefCell<Option<Weak<NSTextField>>>,
-    on_appearance: RefCell<Option<ControlAppearance>>,
-    is_hovering: Cell<bool>,
+    ring_rounding: Cell<f64>,
+    pill_shape: Cell<bool>,
+    hand_cursor: Cell<bool>,
+    hover_tracking: Cell<bool>,
+    hover_wash: RefCell<Option<HoverWash>>,
+    hover_text: RefCell<Option<Weak<NSTextField>>>,
+    restyle_hook: RefCell<Option<ControlAppearance>>,
+    pointer_inside: Cell<bool>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     modern: OnceCell<ModernParts>,
 }
@@ -522,11 +521,11 @@ define_class!(
     // SAFETY: NSControl has no subclassing requirements; no Drop.
     #[unsafe(super(NSControl, NSView, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = HubActionControlIvars]
+    #[ivars = TapControlIvars]
     /// Accessible, keyboard-focusable control used for every custom clickable control of the hub.
-    pub struct HubActionControl;
+    pub struct TapControl;
 
-    impl HubActionControl {
+    impl TapControl {
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             self.isEnabled()
@@ -546,12 +545,12 @@ define_class!(
         fn layout(&self) {
             // SAFETY: no arguments, no return value.
             let _: () = unsafe { msg_send![super(self), layout] };
-            if self.ivars().is_pill.get() {
+            if self.ivars().pill_shape.get() {
                 let radius = self.bounds().size.height / 2.0;
                 if let Some(layer) = self.layer() {
                     layer.setCornerRadius(radius);
                 }
-                self.ivars().focus_ring_corner_radius.set(radius);
+                self.ivars().ring_rounding.set(radius);
             }
             if let Some(parts) = self.ivars().modern.get() {
                 CATransaction::begin();
@@ -563,7 +562,7 @@ define_class!(
 
         #[unsafe(method(resetCursorRects))]
         fn reset_cursor_rects(&self) {
-            if self.ivars().pointing_hand_cursor.get() {
+            if self.ivars().hand_cursor.get() {
                 self.addCursorRect_cursor(self.bounds(), &NSCursor::pointingHandCursor());
             }
         }
@@ -572,7 +571,7 @@ define_class!(
         fn update_tracking_areas(&self) {
             // SAFETY: no arguments, no return value.
             let _: () = unsafe { msg_send![super(self), updateTrackingAreas] };
-            if !self.ivars().tracks_hover.get() {
+            if !self.ivars().hover_tracking.get() {
                 return;
             }
             if let Some(old) = self.ivars().tracking_area.borrow_mut().take() {
@@ -597,23 +596,23 @@ define_class!(
 
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, _event: &NSEvent) {
-            if !self.ivars().tracks_hover.get() {
+            if !self.ivars().hover_tracking.get() {
                 return;
             }
-            if !self.ivars().is_hovering.get() {
-                self.ivars().is_hovering.set(true);
-                self.refresh_appearance();
+            if !self.ivars().pointer_inside.get() {
+                self.ivars().pointer_inside.set(true);
+                self.apply_skin();
             }
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
-            if !self.ivars().tracks_hover.get() {
+            if !self.ivars().hover_tracking.get() {
                 return;
             }
-            if self.ivars().is_hovering.get() {
-                self.ivars().is_hovering.set(false);
-                self.refresh_appearance();
+            if self.ivars().pointer_inside.get() {
+                self.ivars().pointer_inside.set(false);
+                self.apply_skin();
             }
         }
 
@@ -623,7 +622,7 @@ define_class!(
                 return;
             }
             if self.ivars().modern.get().is_none() {
-                self.perform_primary_action();
+                self.fire_click();
                 return;
             }
             self.set_pressed(true);
@@ -631,11 +630,11 @@ define_class!(
             let mask = NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
             while let Some(next) = window.nextEventMatchingMask(mask) {
                 let p = self.convertPoint_fromView(next.locationInWindow(), None);
-                let inside = layout::rect_contains(self.bounds(), p);
+                let inside = layout::rect_holds(self.bounds(), p);
                 if next.r#type() == NSEventType::LeftMouseUp {
                     self.set_pressed(false);
                     if inside && self.isEnabled() {
-                        self.perform_primary_action();
+                        self.fire_click();
                     }
                     break;
                 } else {
@@ -648,12 +647,12 @@ define_class!(
         fn view_did_change_effective_appearance(&self) {
             // SAFETY: no arguments, no return value.
             let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
-            self.refresh_appearance();
+            self.apply_skin();
         }
 
         #[unsafe(method(drawFocusRingMask))]
         fn draw_focus_ring_mask(&self) {
-            let r = self.ivars().focus_ring_corner_radius.get();
+            let r = self.ivars().ring_rounding.get();
             let radius = if r > 0.0 { r } else { self.bounds().size.height / 2.0 };
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), radius, radius).fill();
         }
@@ -664,7 +663,7 @@ define_class!(
                 if let Some(chars) = event.charactersIgnoringModifiers() {
                     let chars = chars.to_string();
                     if chars == " " || chars == "\r" || chars == "\u{3}" {
-                        self.perform_primary_action();
+                        self.fire_click();
                         return;
                     }
                 }
@@ -678,7 +677,7 @@ define_class!(
             // SAFETY: forwards the flag to the superclass setter.
             let _: () = unsafe { msg_send![super(self), setEnabled: enabled] };
             if self.ivars().modern.get().is_some() {
-                self.update_visuals();
+                self.apply_look();
             }
         }
 
@@ -712,32 +711,29 @@ define_class!(
     }
 
     // SAFETY: the subclass keeps NSObject's protocol semantics.
-    unsafe impl NSObjectProtocol for HubActionControl {}
+    unsafe impl NSObjectProtocol for TapControl {}
 );
 
-impl HubActionControl {
-    fn alloc_control(
-        mtm: MainThreadMarker,
-        modern: Option<ModernParts>,
-    ) -> Retained<HubActionControl> {
+impl TapControl {
+    fn alloc_control(mtm: MainThreadMarker, modern: Option<ModernParts>) -> Retained<TapControl> {
         let cell = OnceCell::new();
         if let Some(parts) = modern {
             let _ = cell.set(parts);
         }
-        let this = Self::alloc(mtm).set_ivars(HubActionControlIvars {
-            on_click: RefCell::new(None),
+        let this = Self::alloc(mtm).set_ivars(TapControlIvars {
+            click_action: RefCell::new(None),
             // SAFETY: reading an immutable AppKit constant.
             role: RefCell::new(Some(unsafe { NSAccessibilityButtonRole }.copy())),
             label: RefCell::new(None),
             value: Cell::new(None),
-            focus_ring_corner_radius: Cell::new(8.0),
-            is_pill: Cell::new(false),
-            pointing_hand_cursor: Cell::new(false),
-            tracks_hover: Cell::new(false),
-            hover_fill: RefCell::new(None),
-            hover_label: RefCell::new(None),
-            on_appearance: RefCell::new(None),
-            is_hovering: Cell::new(false),
+            ring_rounding: Cell::new(8.0),
+            pill_shape: Cell::new(false),
+            hand_cursor: Cell::new(false),
+            hover_tracking: Cell::new(false),
+            hover_wash: RefCell::new(None),
+            hover_text: RefCell::new(None),
+            restyle_hook: RefCell::new(None),
+            pointer_inside: Cell::new(false),
             tracking_area: RefCell::new(None),
             modern: cell,
         });
@@ -746,18 +742,18 @@ impl HubActionControl {
     }
 
     /// Creates a plain action control.
-    pub fn new(mtm: MainThreadMarker) -> Retained<HubActionControl> {
+    pub fn new(mtm: MainThreadMarker) -> Retained<TapControl> {
         Self::alloc_control(mtm, None)
     }
 
     /// Sets the click handler.
-    pub fn set_on_click(&self, handler: Option<Rc<dyn Fn()>>) {
-        *self.ivars().on_click.borrow_mut() = handler;
+    pub fn set_click_action(&self, handler: Option<Rc<dyn Fn()>>) {
+        *self.ivars().click_action.borrow_mut() = handler;
     }
 
     /// Current click handler.
-    pub fn on_click(&self) -> Option<Rc<dyn Fn()>> {
-        self.ivars().on_click.borrow().clone()
+    pub fn click_action(&self) -> Option<Rc<dyn Fn()>> {
+        self.ivars().click_action.borrow().clone()
     }
 
     /// Sets the accessibility role.
@@ -786,18 +782,18 @@ impl HubActionControl {
     }
 
     /// Sets the focus ring corner radius.
-    pub fn set_focus_ring_corner_radius(&self, r: f64) {
-        self.ivars().focus_ring_corner_radius.set(r);
+    pub fn set_ring_rounding(&self, r: f64) {
+        self.ivars().ring_rounding.set(r);
     }
 
     /// Makes the control a pill whose radius follows its height.
-    pub fn set_pill(&self, pill: bool) {
-        self.ivars().is_pill.set(pill);
+    pub fn set_pill_shape(&self, pill: bool) {
+        self.ivars().pill_shape.set(pill);
     }
 
     /// Shows the pointing-hand cursor over the control.
-    pub fn set_pointing_hand_cursor(&self, on: bool) {
-        self.ivars().pointing_hand_cursor.set(on);
+    pub fn set_hand_cursor(&self, on: bool) {
+        self.ivars().hand_cursor.set(on);
         if let Some(w) = self.window() {
             w.invalidateCursorRectsForView(self);
         }
@@ -805,29 +801,29 @@ impl HubActionControl {
 
     /// Tracks mouse hover.
     pub fn set_tracks_hover(&self, on: bool) {
-        self.ivars().tracks_hover.set(on);
+        self.ivars().hover_tracking.set(on);
     }
 
     /// Background fill depending on hover.
-    pub fn set_hover_fill(&self, fill: Option<HoverFill>) {
-        *self.ivars().hover_fill.borrow_mut() = fill;
-        self.refresh_appearance();
+    pub fn set_hover_fill(&self, fill: Option<HoverWash>) {
+        *self.ivars().hover_wash.borrow_mut() = fill;
+        self.apply_skin();
     }
 
     /// Label whose color follows hover.
     pub fn set_hover_label(&self, label: Option<&NSTextField>) {
-        *self.ivars().hover_label.borrow_mut() = label.map(Weak::new);
+        *self.ivars().hover_text.borrow_mut() = label.map(Weak::new);
     }
 
     /// Sets the per-appearance hook and runs it.
-    pub fn set_on_appearance(&self, handler: Option<ControlAppearance>) {
-        *self.ivars().on_appearance.borrow_mut() = handler;
-        self.refresh_appearance();
+    pub fn set_restyle_hook(&self, handler: Option<ControlAppearance>) {
+        *self.ivars().restyle_hook.borrow_mut() = handler;
+        self.apply_skin();
     }
 
     /// Mouse is over the control.
-    pub fn is_hovering(&self) -> bool {
-        self.ivars().is_hovering.get()
+    pub fn pointer_inside(&self) -> bool {
+        self.ivars().pointer_inside.get()
     }
 
     /// The custom label, else the tooltip.
@@ -838,7 +834,7 @@ impl HubActionControl {
                     return Some(label);
                 }
             }
-            let title = parts.title_label.stringValue().to_string();
+            let title = parts.title_text.stringValue().to_string();
             if !title.is_empty() {
                 return Some(title);
             }
@@ -862,34 +858,34 @@ impl HubActionControl {
         if !self.isEnabled() {
             return false;
         }
-        self.perform_primary_action();
+        self.fire_click();
         true
     }
 
     /// Runs the click handler when enabled.
-    pub fn perform_primary_action(&self) {
+    pub fn fire_click(&self) {
         if !self.isEnabled() {
             return;
         }
-        let handler = self.ivars().on_click.borrow().clone();
+        let handler = self.ivars().click_action.borrow().clone();
         if let Some(handler) = handler {
             handler();
         }
     }
 
     /// Re-applies hover and appearance styling.
-    pub fn refresh_appearance(&self) {
+    pub fn apply_skin(&self) {
         if self.ivars().modern.get().is_some() {
-            if !self.is_hovering() {
+            if !self.pointer_inside() {
                 self.set_pressed(false);
             }
-            self.update_visuals();
+            self.apply_look();
             return;
         }
-        let hovering = self.is_hovering();
+        let hovering = self.pointer_inside();
         if let Some(label) = self
             .ivars()
-            .hover_label
+            .hover_text
             .borrow()
             .as_ref()
             .and_then(|w| w.load())
@@ -900,12 +896,12 @@ impl HubActionControl {
                 palette::secondary()
             }));
         }
-        let fill = self.ivars().hover_fill.borrow().clone();
-        let hook = self.ivars().on_appearance.borrow().clone();
+        let fill = self.ivars().hover_wash.borrow().clone();
+        let hook = self.ivars().restyle_hook.borrow().clone();
         if fill.is_none() && hook.is_none() {
             return;
         }
-        let dark = hub_theme::is_dark(&self.effectiveAppearance());
+        let dark = skin::uses_dark(&self.effectiveAppearance());
         with_drawing_appearance(self, || {
             if let Some((color, rest, hover)) = &fill {
                 let alpha = if hovering { *hover } else { *rest };
@@ -928,19 +924,19 @@ impl HubActionControl {
         if let Some(parts) = self.ivars().modern.get() {
             if parts.pressed.get() != pressed {
                 parts.pressed.set(pressed);
-                self.update_visuals();
+                self.apply_look();
             }
         }
     }
 
-    fn update_visuals(&self) {
+    fn apply_look(&self) {
         let Some(parts) = self.ivars().modern.get() else {
             return;
         };
-        let dark = hub_theme::is_dark(&self.effectiveAppearance());
+        let dark = skin::uses_dark(&self.effectiveAppearance());
         let variant = parts.variant.get();
         let tinted = variant == Variant::Primary || variant == Variant::Success;
-        let hovering = self.is_hovering();
+        let hovering = self.pointer_inside();
         let pressed = parts.pressed.get();
         let enabled = self.isEnabled();
         with_drawing_appearance(self, || {
@@ -955,7 +951,7 @@ impl HubActionControl {
             } else {
                 palette::secondary()
             };
-            parts.title_label.setTextColor(Some(&fg));
+            parts.title_text.setTextColor(Some(&fg));
             parts.leading_icon.setContentTintColor(Some(&fg));
             parts.trailing_icon.setContentTintColor(Some(&fg));
 
@@ -1018,23 +1014,23 @@ impl HubActionControl {
 
 /// Pill-shaped push button with gradient, icons and a loading spinner.
 #[derive(Clone)]
-pub struct ModernButton {
+pub struct ActionButton {
     /// The control.
-    pub control: Retained<HubActionControl>,
+    pub control: Retained<TapControl>,
 }
 
-impl ModernButton {
+impl ActionButton {
     /// Creates a button.
     pub fn new(
         mtm: MainThreadMarker,
         variant: Variant,
         compact: bool,
-        min_width: Option<f64>,
+        width_floor: Option<f64>,
         title: &str,
-        leading_symbol: Option<&str>,
-        trailing_symbol: Option<&str>,
-    ) -> ModernButton {
-        let title_label = hub_theme::make_label(
+        lead_glyph: Option<&str>,
+        tail_glyph: Option<&str>,
+    ) -> ActionButton {
+        let title_text = skin::text_label(
             mtm,
             title,
             if compact { 12.5 } else { 13.0 },
@@ -1043,25 +1039,25 @@ impl ModernButton {
             &palette::on_accent(),
             true,
         );
-        title_label.setFont(Some(&hub_theme::rounded_font(
+        title_text.setFont(Some(&skin::rounded_font(
             if compact { 12.5 } else { 13.0 },
             Weight::Semibold,
         )));
-        let content_stack = NSStackView::new(mtm);
+        let inner_stack = NSStackView::new(mtm);
         let parts = ModernParts {
             variant: Cell::new(variant),
             compact,
-            is_loading: Cell::new(false),
+            shows_spinner: Cell::new(false),
             pressed: Cell::new(false),
             gradient: CAGradientLayer::new(),
-            content_stack: content_stack.clone(),
+            inner_stack: inner_stack.clone(),
             leading_icon: NSImageView::new(mtm),
-            title_label: title_label.clone(),
+            title_text: title_text.clone(),
             trailing_icon: NSImageView::new(mtm),
             spinner: NSProgressIndicator::new(mtm),
-            min_width: RefCell::new(None),
+            width_floor: RefCell::new(None),
         };
-        let control = HubActionControl::alloc_control(mtm, Some(parts));
+        let control = TapControl::alloc_control(mtm, Some(parts));
         let parts = control.ivars().modern.get().map(|p| {
             (
                 p.gradient.clone(),
@@ -1071,15 +1067,15 @@ impl ModernButton {
             )
         });
         let Some((gradient, leading_icon, trailing_icon, spinner)) = parts else {
-            return ModernButton { control };
+            return ActionButton { control };
         };
-        control.ivars().tracks_hover.set(true);
+        control.ivars().hover_tracking.set(true);
         control.setWantsLayer(true);
         control.setTranslatesAutoresizingMaskIntoConstraints(false);
 
         let height = if compact { 28.0 } else { 34.0 };
         let radius = height / 2.0;
-        control.set_focus_ring_corner_radius(radius);
+        control.set_ring_rounding(radius);
         if let Some(layer) = control.layer() {
             layer.setCornerRadius(radius);
             layer.setBorderWidth(1.0);
@@ -1090,13 +1086,13 @@ impl ModernButton {
             layer.insertSublayer_atIndex(&gradient, 0);
         }
 
-        content_stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
-        content_stack.setAlignment(NSLayoutAttribute::CenterY);
-        content_stack.setSpacing(if trailing_symbol.is_some() { 4.0 } else { 6.0 });
-        content_stack
+        inner_stack.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
+        inner_stack.setAlignment(NSLayoutAttribute::CenterY);
+        inner_stack.setSpacing(if tail_glyph.is_some() { 4.0 } else { 6.0 });
+        inner_stack
             .setHuggingPriority_forOrientation(1000.0, NSLayoutConstraintOrientation::Horizontal);
-        content_stack.setTranslatesAutoresizingMaskIntoConstraints(false);
-        control.addSubview(&content_stack);
+        inner_stack.setTranslatesAutoresizingMaskIntoConstraints(false);
+        control.addSubview(&inner_stack);
 
         for iv in [&leading_icon, &trailing_icon] {
             iv.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -1106,9 +1102,9 @@ impl ModernButton {
                 NSLayoutConstraintOrientation::Horizontal,
             );
         }
-        content_stack.addArrangedSubview(&leading_icon);
-        content_stack.addArrangedSubview(&title_label);
-        content_stack.addArrangedSubview(&trailing_icon);
+        inner_stack.addArrangedSubview(&leading_icon);
+        inner_stack.addArrangedSubview(&title_text);
+        inner_stack.addArrangedSubview(&trailing_icon);
 
         spinner.setStyle(NSProgressIndicatorStyle::Spinning);
         spinner.setControlSize(NSControlSize::Mini);
@@ -1116,40 +1112,40 @@ impl ModernButton {
         spinner.setHidden(true);
         control.addSubview(&spinner);
 
-        title_label.setContentHuggingPriority_forOrientation(
+        title_text.setContentHuggingPriority_forOrientation(
             1000.0,
             NSLayoutConstraintOrientation::Horizontal,
         );
-        title_label.setContentCompressionResistancePriority_forOrientation(
+        title_text.setContentCompressionResistancePriority_forOrientation(
             1000.0,
             NSLayoutConstraintOrientation::Horizontal,
         );
 
-        let h_pad = layout::modern_h_pad(variant == Variant::Icon, compact);
-        let hug_leading = content_stack
+        let side_pad = layout::modern_h_pad(variant == Variant::Icon, compact);
+        let snug_leading = inner_stack
             .leadingAnchor()
-            .constraintEqualToAnchor_constant(&control.leadingAnchor(), h_pad);
-        hug_leading.setPriority(999.0);
-        let hug_trailing = content_stack
+            .constraintEqualToAnchor_constant(&control.leadingAnchor(), side_pad);
+        snug_leading.setPriority(999.0);
+        let snug_trailing = inner_stack
             .trailingAnchor()
-            .constraintEqualToAnchor_constant(&control.trailingAnchor(), -h_pad);
-        hug_trailing.setPriority(999.0);
+            .constraintEqualToAnchor_constant(&control.trailingAnchor(), -side_pad);
+        snug_trailing.setPriority(999.0);
         let mut constraints = vec![
             control.heightAnchor().constraintEqualToConstant(height),
-            content_stack
+            inner_stack
                 .centerXAnchor()
                 .constraintEqualToAnchor(&control.centerXAnchor()),
-            content_stack
+            inner_stack
                 .centerYAnchor()
                 .constraintEqualToAnchor(&control.centerYAnchor()),
-            content_stack
+            inner_stack
                 .leadingAnchor()
-                .constraintGreaterThanOrEqualToAnchor_constant(&control.leadingAnchor(), h_pad),
-            content_stack
+                .constraintGreaterThanOrEqualToAnchor_constant(&control.leadingAnchor(), side_pad),
+            inner_stack
                 .trailingAnchor()
-                .constraintLessThanOrEqualToAnchor_constant(&control.trailingAnchor(), -h_pad),
-            hug_leading,
-            hug_trailing,
+                .constraintLessThanOrEqualToAnchor_constant(&control.trailingAnchor(), -side_pad),
+            snug_leading,
+            snug_trailing,
             spinner
                 .centerXAnchor()
                 .constraintEqualToAnchor(&control.centerXAnchor()),
@@ -1157,7 +1153,7 @@ impl ModernButton {
                 .centerYAnchor()
                 .constraintEqualToAnchor(&control.centerYAnchor()),
         ];
-        let mw = min_width.or(if variant == Variant::Icon {
+        let mw = width_floor.or(if variant == Variant::Icon {
             Some(height)
         } else {
             None
@@ -1167,7 +1163,7 @@ impl ModernButton {
                 .widthAnchor()
                 .constraintGreaterThanOrEqualToConstant(mw);
             if let Some(parts) = control.ivars().modern.get() {
-                *parts.min_width.borrow_mut() = Some(c.clone());
+                *parts.width_floor.borrow_mut() = Some(c.clone());
             }
             constraints.push(c);
         }
@@ -1182,9 +1178,9 @@ impl ModernButton {
             NSLayoutConstraintOrientation::Horizontal,
         );
 
-        let button = ModernButton { control };
-        button.configure(title, leading_symbol, trailing_symbol);
-        button.control.update_visuals();
+        let button = ActionButton { control };
+        button.configure(title, lead_glyph, tail_glyph);
+        button.control.apply_look();
         button
     }
 
@@ -1193,8 +1189,8 @@ impl ModernButton {
     }
 
     /// Sets the click handler.
-    pub fn set_on_click(&self, handler: Option<Rc<dyn Fn()>>) {
-        self.control.set_on_click(handler);
+    pub fn set_click_action(&self, handler: Option<Rc<dyn Fn()>>) {
+        self.control.set_click_action(handler);
     }
 
     /// Current variant.
@@ -1209,7 +1205,7 @@ impl ModernButton {
         if let Some(p) = self.parts() {
             if p.variant.get() != variant {
                 p.variant.set(variant);
-                self.control.update_visuals();
+                self.control.apply_look();
             }
         }
     }
@@ -1217,11 +1213,11 @@ impl ModernButton {
     /// Loading state shows a spinner instead of the content.
     pub fn set_loading(&self, loading: bool) {
         let Some(p) = self.parts() else { return };
-        if p.is_loading.get() == loading {
+        if p.shows_spinner.get() == loading {
             return;
         }
-        p.is_loading.set(loading);
-        p.content_stack.setHidden(loading);
+        p.shows_spinner.set(loading);
+        p.inner_stack.setHidden(loading);
         p.spinner.setHidden(!loading);
         if loading {
             // SAFETY: no sender argument is required.
@@ -1230,12 +1226,12 @@ impl ModernButton {
             // SAFETY: no sender argument is required.
             unsafe { p.spinner.stopAnimation(None) };
         }
-        self.control.update_visuals();
+        self.control.apply_look();
     }
 
     /// Loading state.
-    pub fn is_loading(&self) -> bool {
-        self.parts().map(|p| p.is_loading.get()).unwrap_or(false)
+    pub fn shows_spinner(&self) -> bool {
+        self.parts().map(|p| p.shows_spinner.get()).unwrap_or(false)
     }
 
     /// Enables or disables the button.
@@ -1251,50 +1247,48 @@ impl ModernButton {
     /// Current title.
     pub fn title(&self) -> String {
         self.parts()
-            .map(|p| p.title_label.stringValue().to_string())
+            .map(|p| p.title_text.stringValue().to_string())
             .unwrap_or_default()
     }
 
     /// Makes the minimum width fit the widest of `titles` (with optional icons) and returns it.
-    pub fn set_stable_width(
+    pub fn reserve_width(
         &self,
         titles: &[String],
-        leading_symbols: &[&str],
-        trailing_symbols: &[&str],
-        min_width: f64,
+        lead_glyphs: &[&str],
+        tail_glyphs: &[&str],
+        width_floor: f64,
     ) -> f64 {
         let Some(p) = self.parts() else {
-            return min_width;
+            return width_floor;
         };
         let size = if p.compact { 12.5 } else { 13.0 };
         let font = p
-            .title_label
+            .title_text
             .font()
-            .unwrap_or_else(|| hub_theme::rounded_font(size, Weight::Semibold));
+            .unwrap_or_else(|| skin::rounded_font(size, Weight::Semibold));
         let max_text = titles
             .iter()
             .map(|t| text_width(t, &font).ceil())
             .fold(0.0, f64::max);
-        let max_leading = leading_symbols
+        let max_leading = lead_glyphs
             .iter()
-            .filter_map(|s| {
-                hub_theme::symbol_image(s, size, Weight::Semibold).map(|i| i.size().width)
-            })
+            .filter_map(|s| skin::glyph_image(s, size, Weight::Semibold).map(|i| i.size().width))
             .fold(0.0, f64::max);
-        let max_trailing = trailing_symbols
+        let max_trailing = tail_glyphs
             .iter()
-            .filter_map(|s| hub_theme::symbol_image(s, 10.0, Weight::Bold).map(|i| i.size().width))
+            .filter_map(|s| skin::glyph_image(s, 10.0, Weight::Bold).map(|i| i.size().width))
             .fold(0.0, f64::max);
-        let h_pad = layout::modern_h_pad(p.variant.get() == Variant::Icon, p.compact);
+        let side_pad = layout::modern_h_pad(p.variant.get() == Variant::Icon, p.compact);
         let target = layout::stable_width_target(
             max_text,
             max_leading,
             max_trailing,
-            p.content_stack.spacing(),
-            h_pad,
-            min_width,
+            p.inner_stack.spacing(),
+            side_pad,
+            width_floor,
         );
-        let existing = p.min_width.borrow().clone();
+        let existing = p.width_floor.borrow().clone();
         match existing {
             Some(c) => c.setConstant(target),
             None => {
@@ -1303,40 +1297,35 @@ impl ModernButton {
                     .widthAnchor()
                     .constraintGreaterThanOrEqualToConstant(target);
                 c.setActive(true);
-                *p.min_width.borrow_mut() = Some(c);
+                *p.width_floor.borrow_mut() = Some(c);
             }
         }
         target
     }
 
     /// Sets title and icons.
-    pub fn configure(
-        &self,
-        title: &str,
-        leading_symbol: Option<&str>,
-        trailing_symbol: Option<&str>,
-    ) {
+    pub fn configure(&self, title: &str, lead_glyph: Option<&str>, tail_glyph: Option<&str>) {
         let Some(p) = self.parts() else { return };
-        p.title_label.setStringValue(&NSString::from_str(title));
-        p.title_label.setHidden(title.is_empty());
+        p.title_text.setStringValue(&NSString::from_str(title));
+        p.title_text.setHidden(title.is_empty());
         let size = if p.compact { 12.5 } else { 13.0 };
-        match leading_symbol {
+        match lead_glyph {
             Some(sym) => {
                 p.leading_icon
-                    .setImage(hub_theme::symbol_image(sym, size, Weight::Semibold).as_deref());
+                    .setImage(skin::glyph_image(sym, size, Weight::Semibold).as_deref());
                 p.leading_icon.setHidden(false);
             }
             None => p.leading_icon.setHidden(true),
         }
-        match trailing_symbol {
+        match tail_glyph {
             Some(sym) => {
                 p.trailing_icon
-                    .setImage(hub_theme::symbol_image(sym, 10.0, Weight::Bold).as_deref());
+                    .setImage(skin::glyph_image(sym, 10.0, Weight::Bold).as_deref());
                 p.trailing_icon.setHidden(false);
             }
             None => p.trailing_icon.setHidden(true),
         }
-        self.control.update_visuals();
+        self.control.apply_look();
     }
 }
 

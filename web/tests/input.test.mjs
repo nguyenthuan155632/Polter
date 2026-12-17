@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInputSender } from '../src/input/channel-sender.js';
 import { createInputController } from '../src/input/controller.js';
-import { trackpadAcceleration } from '../src/input/touch-gestures.js';
+import { trackpadAcceleration } from '../src/input/touch-pointer.js';
 import { installTouchControls } from '../src/ui/touch-controls/index.js';
 
 function createStageHarness(extraOpts = {}) {
@@ -683,5 +683,29 @@ test('Non-Windows host passes Ctrl+Alt+End and Ctrl+Alt+Delete through as normal
       ['key', 'down', 'End'],
       ['key', 'down', 'Delete'],
     ]);
+  }
+});
+
+test('Command shortcuts from a Mac keyboard reach Linux and Windows hosts as Ctrl shortcuts', () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { platform: 'MacIntel', userAgent: 'Macintosh' },
+  });
+  try {
+    for (const [platform, modifier] of [
+      ['windows', 'ControlLeft'],
+      ['linux', 'ControlLeft'],
+      ['macos', 'MetaLeft'],
+    ]) {
+      const { sent, dispatchKey } = createStageHarness({ getHost: () => ({ platform }) });
+      dispatchKey('keydown', { code: 'MetaLeft', key: 'Meta', metaKey: true });
+      dispatchKey('keydown', { code: 'KeyC', key: 'c', metaKey: true });
+      const downs = sent.filter((e) => e.type === 'key' && e.action === 'down').map((e) => e.code);
+      assert.deepEqual(downs, [modifier, 'KeyC'], platform);
+    }
+  } finally {
+    if (saved) Object.defineProperty(globalThis, 'navigator', saved);
+    else delete globalThis.navigator;
   }
 });

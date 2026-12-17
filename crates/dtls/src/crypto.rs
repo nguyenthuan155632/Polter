@@ -3,11 +3,13 @@
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn arc4random_buf(buf: *mut core::ffi::c_void, nbytes: usize);
 }
 
 /// Fills `buf` with cryptographically secure random bytes from the system.
+#[cfg(target_os = "macos")]
 pub(crate) fn random_bytes(buf: &mut [u8]) {
     if buf.is_empty() {
         return;
@@ -15,6 +17,29 @@ pub(crate) fn random_bytes(buf: &mut [u8]) {
     // SAFETY: `buf` is a valid, writable region of exactly `buf.len()` bytes for the duration of
     // the call; arc4random_buf writes exactly that many bytes and cannot fail.
     unsafe { arc4random_buf(buf.as_mut_ptr().cast(), buf.len()) }
+}
+
+/// Fills `buf` with cryptographically secure random bytes from the system.
+///
+/// Keys and nonces from a failed source would be predictable, so when neither `getrandom` nor
+/// `/dev/urandom` delivers, the process stops instead of going on with weak secrets.
+#[cfg(target_os = "linux")]
+pub(crate) fn random_bytes(buf: &mut [u8]) {
+    if !crate::linux::fill_random(buf) {
+        eprintln!("DTLS: the system random source failed; stopping.");
+        std::process::abort();
+    }
+}
+
+/// Fills `buf` with cryptographically secure random bytes from the system.
+///
+/// As on Linux, a failed `BCryptGenRandom` stops the process instead of going on with weak secrets.
+#[cfg(target_os = "windows")]
+pub(crate) fn random_bytes(buf: &mut [u8]) {
+    if !polter_win_system::random::fill_random(buf) {
+        eprintln!("DTLS: the system random source failed; stopping.");
+        std::process::abort();
+    }
 }
 
 /// SHA-256 of `data`.
@@ -26,7 +51,7 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 /// HMAC-SHA-256 of the concatenation of `parts`.
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Option<[u8; 32]> {
+fn mac_sha256(key: &[u8], parts: &[&[u8]]) -> Option<[u8; 32]> {
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).ok()?;
     for p in parts {
         mac.update(p);
@@ -39,14 +64,14 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Option<[u8; 32]> {
 
 /// TLS 1.2 PRF with SHA-256 (RFC 5246 section 5): fills `out` from `secret`, `label` and `seed`.
 pub(crate) fn prf(secret: &[u8], label: &[u8], seed: &[u8], out: &mut [u8]) -> Option<()> {
-    let mut a = hmac_sha256(secret, &[label, seed])?;
+    let mut a = mac_sha256(secret, &[label, seed])?;
     let mut pos = 0usize;
     while pos < out.len() {
-        let block = hmac_sha256(secret, &[&a, label, seed])?;
+        let block = mac_sha256(secret, &[&a, label, seed])?;
         let n = (out.len() - pos).min(block.len());
         out[pos..pos + n].copy_from_slice(&block[..n]);
         pos += n;
-        a = hmac_sha256(secret, &[&a])?;
+        a = mac_sha256(secret, &[&a])?;
     }
     Some(())
 }

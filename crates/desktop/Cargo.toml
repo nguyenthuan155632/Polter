@@ -1,0 +1,17 @@
+[package]
+name = "polter-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Display server detection and output list shared by the host crates (Linux and Windows)"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", default-features = false, features = ["randr"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[workspace]
+
+[target.'cfg(target_os = "windows")'.dependencies]
+polter-win-media = { path = "../win-media" }

@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use polter_media::{
     AnswerRequest, Callback, CaptureLimits, DataCallback, EngineConfig, EngineHooks, InputSession,
-    LabelCallback, MediaCapture, MediaEngine, MediaError, MediaTransportAnswerResult,
-    MediaTransportBackend, MediaTransportBackendKind, MediaTransportOfferOptions,
-    MediaTransportSession, MediaTransportSessionSnapshot, PixelBuffer, StatsMap, VideoEncoder,
+    LabelCallback, MediaError, MediaTransportAnswerResult, MediaTransportBackend,
+    MediaTransportBackendKind, MediaTransportOfferOptions, MediaTransportSession,
+    MediaTransportSessionSnapshot, PixelBuffer, ScreenFeed, StatsMap, StreamHub, VideoEncoder,
     VideoFrame, VideoFrameSink, ViewerNode,
 };
 
@@ -170,14 +170,10 @@ struct Hooks {
 }
 
 impl EngineHooks for Hooks {
-    fn set_session_active(&self, active: bool) {
+    fn keep_awake(&self, active: bool) {
         self.active.lock().unwrap().push(active);
     }
-    fn check_control_direction(
-        &self,
-        _viewer: &ViewerNode,
-        _switch: bool,
-    ) -> Result<(), MediaError> {
+    fn ensure_not_viewed_by(&self, _viewer: &ViewerNode, _switch: bool) -> Result<(), MediaError> {
         if self.refuse_direction {
             Err(MediaError::Message(
                 "This Mac is controlling that viewer.".into(),
@@ -186,7 +182,7 @@ impl EngineHooks for Hooks {
             Ok(())
         }
     }
-    fn connection_path(&self, _viewer_id: &str) -> Option<String> {
+    fn route_to(&self, _viewer_id: &str) -> Option<String> {
         None
     }
     fn make_input_session(&self, _display_id: u32) -> Box<dyn InputSession> {
@@ -194,8 +190,8 @@ impl EngineHooks for Hooks {
     }
 }
 
-fn engine_with(transport: Arc<EncodeOnlyTransport>, hooks: Arc<Hooks>) -> MediaEngine {
-    MediaEngine::new(
+fn engine_with(transport: Arc<EncodeOnlyTransport>, hooks: Arc<Hooks>) -> StreamHub {
+    StreamHub::new(
         Arc::new(Backend { transport }),
         hooks,
         EngineConfig {
@@ -223,7 +219,7 @@ fn failed_negotiation_closes_the_session() {
         .err()
         .map(|e| e.to_string());
     assert_eq!(err.as_deref(), Some("negotiation failed"));
-    assert_eq!(engine.session_count(), 0);
+    assert_eq!(engine.live_sessions(), 0);
     assert!(transport.closed.load(Ordering::SeqCst));
     assert!(all_closed.load(Ordering::SeqCst));
     assert_eq!(*hooks.active.lock().unwrap(), vec![true, false]);
@@ -244,13 +240,13 @@ fn refused_control_direction_closes_the_session() {
     let mut request = AnswerRequest::new("offer".into(), 1, 30, vec!["100.64.0.1".into()]);
     request.viewer = Some(ViewerNode {
         id: "node".into(),
-        tailscale_ips: Some(vec!["100.64.0.2".into()]),
+        ips: Some(vec!["100.64.0.2".into()]),
         data: None,
     });
     assert!(engine.answer(request).is_err());
-    assert_eq!(engine.session_count(), 0);
-    assert!(!engine.has_viewer(Some("100.64.0.2")));
-    assert!(!engine.is_controlled("node"));
+    assert_eq!(engine.live_sessions(), 0);
+    assert!(!engine.is_watched_from(Some("100.64.0.2")));
+    assert!(!engine.is_driven_by("node"));
     assert!(transport.closed.load(Ordering::SeqCst));
     assert_eq!(
         engine.update_stream("missing", None, false, Some(30), None),
@@ -259,26 +255,42 @@ fn refused_control_direction_closes_the_session() {
     assert!(engine.stats("missing").is_none());
 }
 
+#[cfg(target_os = "macos")]
+fn main_display() -> u32 {
+    objc2_core_graphics::CGMainDisplayID()
+}
+
+#[cfg(target_os = "linux")]
+fn main_display() -> u32 {
+    let outputs = polter_desktop::outputs().expect("a supported desktop session");
+    outputs
+        .iter()
+        .find(|o| o.primary)
+        .or(outputs.first())
+        .expect("an output")
+        .id
+}
+
 #[test]
-#[ignore = "needs Screen Recording permission and a display"]
+#[ignore = "needs a display (and Screen Recording permission on macOS)"]
 fn capture_and_encode_for_one_second() {
     let sink = Arc::new(CountingSink::default());
     let transport = EncodeOnlyTransport::new(sink.clone(), false);
     let (profile, limits) = polter_media::resolve_h264_profile_and_limits("640032");
     transport.encoder.configure_codec(false, 30, profile);
     transport.encoder.arm_key_frame();
-    let capture = MediaCapture::new(transport.clone());
-    let display = objc2_core_graphics::CGMainDisplayID();
+    let capture = ScreenFeed::new(transport.clone());
+    let display = main_display();
     capture
         .prepare(display, 30, limits, Some((1280, 720)), false, None)
         .expect("prepare capture (Screen Recording permission?)");
     let stream = capture.stream().expect("prepared stream");
-    stream.start_capture().expect("start capture");
+    stream.begin_feed().expect("start capture");
     std::thread::sleep(Duration::from_secs(1));
     capture.request_keyframe();
     std::thread::sleep(Duration::from_millis(200));
-    let _ = stream.stop_capture();
-    capture.remove_output(&stream);
+    let _ = stream.end_feed();
+    capture.drop_output(&stream);
     transport.close();
     let frames = sink.frames.load(Ordering::SeqCst);
     let keyframes = sink.keyframes.load(Ordering::SeqCst);

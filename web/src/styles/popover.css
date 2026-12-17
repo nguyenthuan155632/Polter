@@ -1,0 +1,569 @@
+/*
+ * Part 6 of 7: the popover under the dock and what the dock's buttons put in it: the display
+ * list, choice rows, resolution controls, stream diagnostics, Wake-on-LAN and the host update.
+ */
+
+dialog {
+  --well: rgb(var(--c-night) / 0.46);
+  --well-edge: inset 0 0 0 1px var(--edge);
+  position: fixed;
+  z-index: 3;
+  top: calc(max(16px, env(safe-area-inset-top)) + 60px);
+  left: 50%;
+  width: min(384px, calc(100% - 24px));
+  max-height: calc(100dvh - max(16px, env(safe-area-inset-top)) - 76px);
+  margin: 0;
+  padding: 18px 20px 20px;
+  overflow-y: auto;
+  border: 0;
+  border-radius: 16px;
+  color: var(--text);
+  color-scheme: dark;
+  background: rgb(var(--c-panel) / 0.92);
+  -webkit-backdrop-filter: blur(22px) saturate(150%);
+  backdrop-filter: blur(22px) saturate(150%);
+  box-shadow: var(--lift), var(--top-light);
+  scrollbar-width: thin;
+  scrollbar-color: var(--rule-strong) transparent;
+  transform: translateX(-50%);
+}
+
+dialog:focus-visible {
+  outline: none;
+}
+
+dialog[open] {
+  animation: pop-open 0.18s var(--glide);
+}
+
+@keyframes pop-open {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(-6px) scale(0.98);
+  }
+}
+
+dialog button,
+dialog select {
+  border-color: transparent;
+  color: var(--text);
+  background-color: rgb(var(--c-lilac) / 0.08);
+  font-size: 13px;
+}
+
+dialog button:hover:not(:disabled),
+dialog select:hover {
+  border-color: rgb(var(--c-lilac) / 0.16);
+  background-color: rgb(var(--c-lilac) / 0.14);
+}
+
+/* Small capitals over a group of rows. */
+.pop-heading,
+.wake-heading,
+.live-readings dt {
+  color: var(--text-dim);
+  font-family: var(--face-round);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.pop-heading {
+  margin: 14px 0 8px;
+}
+
+.pop-heading.first {
+  margin-top: 0;
+}
+
+.pop-rule {
+  height: 1px;
+  margin: 12px 0;
+  background: var(--rule);
+}
+
+/* Display list ------------------------------------------------------------------------------ */
+.screen-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px 3px 3px;
+  border-radius: 14px;
+  transition: background-color 0.14s ease;
+}
+
+.screen-row + .screen-row {
+  margin-top: 2px;
+}
+
+.screen-row:not(.active):hover {
+  background: rgb(var(--c-lilac) / 0.06);
+}
+
+.screen-row.active {
+  background: var(--violet-wash);
+  box-shadow: inset 0 0 0 1px rgb(var(--c-violet) / 0.26);
+}
+
+.screen-row.active .screen-pick {
+  opacity: 1;
+  cursor: default;
+}
+
+.screen-pick {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 0 !important;
+  border-radius: 11px;
+  background: transparent !important;
+  text-align: left;
+}
+
+.screen-tick {
+  flex: none;
+  width: 14px;
+  color: var(--violet);
+  font-size: 13px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.screen-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.screen-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.screen-size {
+  color: var(--text-dim);
+  font-family: var(--face-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.screen-tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+/* Round "open in a tab" and "remove" buttons beside each display. */
+.screen-tool {
+  --tool-ink: var(--text-dim);
+  --tool-bg: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  min-height: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 50%;
+  color: var(--tool-ink) !important;
+  background: var(--tool-bg) !important;
+  font-size: 14px;
+  line-height: 1;
+  text-decoration: none !important;
+  cursor: pointer;
+}
+
+.screen-tool:hover {
+  --tool-ink: var(--text);
+  --tool-bg: rgb(var(--c-lilac) / 0.14);
+}
+
+.screen-tool.danger:hover {
+  --tool-ink: var(--rose);
+  --tool-bg: rgb(var(--c-rose) / 0.18);
+}
+
+.screen-add {
+  width: 100%;
+  margin-top: 8px;
+  padding: 9px 14px;
+  border: 1px dashed rgb(var(--c-lilac) / 0.2) !important;
+  border-radius: 14px;
+  color: var(--text-dim) !important;
+  background: transparent !important;
+  font-size: 13px;
+  font-weight: 540;
+  text-align: left;
+}
+
+.screen-add:hover:not(:disabled) {
+  border-color: rgb(var(--c-violet) / 0.5) !important;
+  color: var(--text) !important;
+  background: rgb(var(--c-lilac) / 0.06) !important;
+}
+
+/* Choice rows ------------------------------------------------------------------------------- */
+.choice-group {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--pill);
+  background: rgb(var(--c-night) / 0.5);
+  box-shadow: var(--well-edge);
+}
+
+.choice-group button {
+  padding: 5px 13px;
+  border: 0;
+  border-radius: var(--pill);
+  color: var(--text-dim);
+  background: transparent;
+  font-size: 13px;
+}
+
+.choice-group button:hover:not(:disabled) {
+  color: var(--text);
+  background: rgb(var(--c-lilac) / 0.08);
+}
+
+.choice-group button[aria-pressed='true'],
+.choice-group button[aria-pressed='true']:hover:not(:disabled) {
+  color: var(--on-violet);
+  background: var(--violet);
+}
+
+.field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  font-size: 14px;
+}
+
+#popover-body .sub {
+  margin: 8px 0 4px;
+}
+
+#popover-body select {
+  max-width: 64%;
+}
+
+#popover-body a {
+  color: var(--violet-text);
+  text-decoration: none;
+}
+
+#popover-body a:hover {
+  text-decoration: underline;
+}
+
+#popover-body details {
+  margin: 14px 0 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--rule);
+}
+
+#popover-body details summary {
+  color: var(--text-dim);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+/* Resolution controls ----------------------------------------------------------------------- */
+.mode-controls {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.mode-buttons {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.mode-buttons:not(:has(> :not([hidden]))) {
+  display: none;
+}
+
+.mode-match {
+  flex: 1;
+  padding: 8px 14px;
+  border: 0;
+  border-radius: var(--pill);
+  font-size: 13px;
+  font-weight: 620;
+}
+
+dialog .mode-match:not(:disabled) {
+  color: var(--on-violet);
+  background-color: var(--violet);
+}
+
+dialog .mode-match:hover:not(:disabled) {
+  color: var(--on-violet);
+  background-color: var(--violet-bright);
+}
+
+.mode-match:disabled {
+  color: var(--text-dim);
+  opacity: 0.6;
+}
+
+.pop-wide-button {
+  width: 100%;
+  margin-top: 10px;
+  padding: 8px 14px;
+  border-radius: var(--pill);
+  font-size: 13px;
+  font-weight: 560;
+  text-align: center;
+}
+
+/* Diagnostics ------------------------------------------------------------------------------- */
+.live-readings {
+  margin: 10px 0 8px;
+  padding: 4px 14px 12px;
+  border-radius: 14px;
+  background: var(--well);
+  box-shadow: var(--well-edge);
+  font-size: 12.5px;
+}
+
+.live-readings dt {
+  margin-top: 10px;
+  font-size: 11px;
+}
+
+.live-readings dd {
+  margin: 3px 0 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  font-family: var(--face-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.live-readings dd.relay-row {
+  margin-top: 8px;
+}
+
+/* Small pill buttons: copy the relay prompt, wake a peer. */
+.relay-copy,
+.wake-go {
+  padding: 5px 12px;
+  border-radius: var(--pill);
+  font-size: 12px;
+  font-weight: 560;
+  cursor: pointer;
+}
+
+.relay-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: inherit;
+}
+
+dialog .relay-copy:hover,
+dialog .wake-go:hover:not(:disabled) {
+  border-color: rgb(var(--c-violet) / 0.5);
+  color: var(--violet-text);
+}
+
+/* Wake-on-LAN ------------------------------------------------------------------------------- */
+.wake-block {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--rule);
+}
+
+.wake-heading {
+  margin: 0 0 8px;
+}
+
+.wake-peers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wake-peer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 8px 8px 14px;
+  border-radius: 14px;
+  background: var(--well);
+  box-shadow: var(--well-edge);
+}
+
+.wake-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.wake-label {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.wake-seen {
+  color: var(--text-dim);
+  font-family: var(--face-mono);
+  font-size: 11px;
+}
+
+.wake-go {
+  flex: none;
+  padding-inline: 14px;
+}
+
+.wake-go:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* Host update ------------------------------------------------------------------------------- */
+.upgrade-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  min-width: 240px;
+}
+
+.upgrade-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.upgrade-title {
+  color: var(--text);
+  font-family: var(--face-round);
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.upgrade-tag {
+  padding: 2px 8px;
+  border: 1px solid rgb(var(--c-violet) / 0.25);
+  border-radius: var(--pill);
+  color: var(--violet-text);
+  background: var(--violet-wash);
+  font-size: 11.5px;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+
+.upgrade-notes {
+  max-height: 96px;
+  margin: 0;
+  overflow-y: auto;
+  white-space: pre-line;
+  color: rgb(var(--c-paper) / 0.72);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.upgrade-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.upgrade-track {
+  width: 100%;
+  height: 4px;
+  overflow: hidden;
+  border-radius: var(--pill);
+  background: rgb(var(--c-lilac) / 0.12);
+}
+
+.upgrade-bar {
+  width: 0%;
+  height: 100%;
+  border-radius: var(--pill);
+  background: var(--violet);
+  transition: width 0.22s ease;
+}
+
+/* While the size of the work is unknown, a short bar sweeps across the track. */
+.upgrade-bar.indeterminate {
+  width: 40%;
+  animation: sweep 1.1s ease-in-out infinite;
+}
+
+@keyframes sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+.upgrade-state,
+.upgrade-error {
+  margin: 0;
+  font-size: 12px;
+}
+
+.upgrade-state {
+  color: rgb(var(--c-paper) / 0.72);
+  font-variant-numeric: tabular-nums;
+}
+
+.upgrade-error {
+  color: var(--rose-text);
+  line-height: 1.45;
+}
+
+.upgrade-go {
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 16px;
+  border: 0;
+  border-radius: var(--pill);
+  color: var(--on-violet);
+  background: var(--violet);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease, opacity 0.16s ease;
+}
+
+.upgrade-go:hover:not(:disabled) {
+  border-color: var(--violet);
+  background: var(--violet-bright);
+}
+
+.upgrade-go:disabled {
+  opacity: 0.55;
+  cursor: default;
+}

@@ -6,11 +6,11 @@ use std::sync::Arc;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
-use crate::crc32c::sctp_packet_crc32c;
+use crate::crc32c::packet_checksum;
 use crate::*;
 
-pub(crate) const SCTP_TX_MASK: u32 = SCTP_TX_WINDOW - 1;
-pub(crate) const SCTP_RX_OOO_MASK: u32 = SCTP_RX_OOO_SLOTS - 1;
+pub(crate) const SEND_QUEUE_MASK: u32 = SEND_QUEUE_SLOTS - 1;
+pub(crate) const REORDER_MASK: u32 = REORDER_SLOTS - 1;
 pub(crate) const RX_OOO_DATA_CAP: usize = 1200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,15 +25,15 @@ pub(crate) enum SctpState {
 pub(crate) struct TxChunk {
     pub(crate) tsn: u32,
     pub(crate) ppid: u32,
-    pub(crate) stream_id: u16,
-    pub(crate) stream_seq: u16,
+    pub(crate) stream_no: u16,
+    pub(crate) stream_seqno: u16,
     pub(crate) len: u16,
     pub(crate) flags: u8,
     pub(crate) sent: bool,
     pub(crate) sacked: u8,
-    pub(crate) miss_indications: u8,
-    pub(crate) send_ms: u64,
-    pub(crate) data: [u8; SCTP_MAX_CHUNK_PAYLOAD],
+    pub(crate) miss_reports: u8,
+    pub(crate) send_millis: u64,
+    pub(crate) data: [u8; CHUNK_PAYLOAD_LIMIT],
 }
 
 impl Default for TxChunk {
@@ -41,40 +41,40 @@ impl Default for TxChunk {
         TxChunk {
             tsn: 0,
             ppid: 0,
-            stream_id: 0,
-            stream_seq: 0,
+            stream_no: 0,
+            stream_seqno: 0,
             len: 0,
             flags: 0,
             sent: false,
             sacked: 0,
-            miss_indications: 0,
-            send_ms: 0,
-            data: [0u8; SCTP_MAX_CHUNK_PAYLOAD],
+            miss_reports: 0,
+            send_millis: 0,
+            data: [0u8; CHUNK_PAYLOAD_LIMIT],
         }
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct RxOoo {
+pub(crate) struct ReorderSlot {
     pub(crate) valid: bool,
     pub(crate) delivered: bool,
     pub(crate) flags: u8,
-    pub(crate) stream_id: u16,
-    pub(crate) stream_seq: u16,
+    pub(crate) stream_no: u16,
+    pub(crate) stream_seqno: u16,
     pub(crate) len: u16,
     pub(crate) tsn: u32,
     pub(crate) ppid: u32,
     pub(crate) data: [u8; RX_OOO_DATA_CAP],
 }
 
-impl Default for RxOoo {
+impl Default for ReorderSlot {
     fn default() -> Self {
-        RxOoo {
+        ReorderSlot {
             valid: false,
             delivered: false,
             flags: 0,
-            stream_id: 0,
-            stream_seq: 0,
+            stream_no: 0,
+            stream_seqno: 0,
             len: 0,
             tsn: 0,
             ppid: 0,
@@ -88,50 +88,50 @@ pub struct Sctp {
     pub(crate) cfg: SctpConfig,
     pub(crate) state: SctpState,
 
-    pub(crate) local_vtag: u32,
-    pub(crate) peer_vtag: u32,
-    pub(crate) local_init_tsn: u32,
-    pub(crate) next_tsn: u32,
-    pub(crate) peer_cum_tsn: u32,
-    pub(crate) has_peer_tsn: bool,
+    pub(crate) near_tag: u32,
+    pub(crate) far_tag: u32,
+    pub(crate) near_init_tsn: u32,
+    pub(crate) upcoming_tsn: u32,
+    pub(crate) far_cumulative_tsn: u32,
+    pub(crate) has_far_tsn: bool,
 
-    pub(crate) peer_a_rwnd: u32,
+    pub(crate) far_advertised_window: u32,
     pub(crate) cwnd: u32,
     pub(crate) ssthresh: u32,
-    pub(crate) flight_bytes: u32,
+    pub(crate) bytes_in_flight: u32,
 
-    pub(crate) cookie_secret: [u8; 32],
-    pub(crate) peer_cookie: [u8; 512],
-    pub(crate) peer_cookie_len: usize,
+    pub(crate) cookie_key: [u8; 32],
+    pub(crate) far_cookie: [u8; 512],
+    pub(crate) far_cookie_len: usize,
 
-    pub(crate) t1_expire_ms: u64,
-    pub(crate) t1_active: bool,
-    pub(crate) t3_expire_ms: u64,
-    pub(crate) t3_active: bool,
-    pub(crate) rto_ms: u64,
-    pub(crate) sack_expire_ms: u64,
-    pub(crate) sack_pending: bool,
-    pub(crate) rx_unacked_pkts: u32,
-    pub(crate) dup_tsns: [u32; 8],
-    pub(crate) dup_tsn_count: usize,
+    pub(crate) t1_expire_millis: u64,
+    pub(crate) t1_armed: bool,
+    pub(crate) t3_expire_millis: u64,
+    pub(crate) t3_armed: bool,
+    pub(crate) rto_millis: u64,
+    pub(crate) sack_expire_millis: u64,
+    pub(crate) sack_due: bool,
+    pub(crate) inbound_unacked_packets: u32,
+    pub(crate) duplicates: [u32; 8],
+    pub(crate) duplicates_len: usize,
 
-    pub(crate) out_ssn: [u16; SCTP_MAX_STREAMS as usize],
-    pub(crate) in_ssn: [u16; SCTP_MAX_STREAMS as usize],
+    pub(crate) out_stream_seqno: [u16; STREAM_LIMIT as usize],
+    pub(crate) in_stream_seqno: [u16; STREAM_LIMIT as usize],
 
     pub(crate) shared: Arc<SctpShared>,
 
-    pub(crate) tx_chunks: Vec<TxChunk>,
-    pub(crate) tx_tail: u32,
-    pub(crate) tx_next_send: u32,
-    pub(crate) tx_head: u32,
+    pub(crate) outbound_chunks: Vec<TxChunk>,
+    pub(crate) outbound_tail: u32,
+    pub(crate) outbound_next_send: u32,
+    pub(crate) outbound_head: u32,
 
-    pub(crate) rx_ooo: Vec<RxOoo>,
-    pub(crate) rx_msg_in_progress: bool,
-    pub(crate) rx_msg_stream_id: u16,
-    pub(crate) rx_msg_stream_seq: u16,
-    pub(crate) rx_msg_ppid: u32,
-    pub(crate) rx_msg_len: usize,
-    pub(crate) rx_msg_buf: Vec<u8>,
+    pub(crate) reorder: Vec<ReorderSlot>,
+    pub(crate) inbound_msg_in_progress: bool,
+    pub(crate) inbound_msg_stream_id: u16,
+    pub(crate) inbound_msg_stream_seqno: u16,
+    pub(crate) inbound_msg_ppid: u32,
+    pub(crate) inbound_msg_len: usize,
+    pub(crate) inbound_msg_buffer: Vec<u8>,
 }
 
 /// First 16 bytes of HMAC-SHA256(secret, body); false if the MAC cannot be computed.
@@ -181,61 +181,57 @@ impl Sctp {
     /// Creates an association with explicit initial values (a zero tag becomes 0x54524301).
     pub fn create_with_values(
         cfg: &SctpConfig,
-        local_vtag: u32,
-        local_init_tsn: u32,
-        cookie_secret: [u8; 32],
+        near_tag: u32,
+        near_init_tsn: u32,
+        cookie_key: [u8; 32],
     ) -> Sctp {
         let mut cfg = *cfg;
-        if cfg.local_port == 0 {
-            cfg.local_port = 5000;
+        if cfg.near_port == 0 {
+            cfg.near_port = 5000;
         }
-        if cfg.remote_port == 0 {
-            cfg.remote_port = 5000;
+        if cfg.far_port == 0 {
+            cfg.far_port = 5000;
         }
         Sctp {
             cfg,
             state: SctpState::Closed,
-            local_vtag: if local_vtag == 0 {
-                0x5452_4301
-            } else {
-                local_vtag
-            },
-            peer_vtag: 0,
-            local_init_tsn,
-            next_tsn: local_init_tsn,
-            peer_cum_tsn: 0,
-            has_peer_tsn: false,
-            peer_a_rwnd: SCTP_DEFAULT_RWND,
+            near_tag: if near_tag == 0 { 0x5452_4301 } else { near_tag },
+            far_tag: 0,
+            near_init_tsn,
+            upcoming_tsn: near_init_tsn,
+            far_cumulative_tsn: 0,
+            has_far_tsn: false,
+            far_advertised_window: DEFAULT_RECEIVE_WINDOW,
             cwnd: 65536,
-            ssthresh: SCTP_DEFAULT_RWND,
-            flight_bytes: 0,
-            cookie_secret,
-            peer_cookie: [0u8; 512],
-            peer_cookie_len: 0,
-            t1_expire_ms: 0,
-            t1_active: false,
-            t3_expire_ms: 0,
-            t3_active: false,
-            rto_ms: 200,
-            sack_expire_ms: 0,
-            sack_pending: false,
-            rx_unacked_pkts: 0,
-            dup_tsns: [0u32; 8],
-            dup_tsn_count: 0,
-            out_ssn: [0u16; SCTP_MAX_STREAMS as usize],
-            in_ssn: [0u16; SCTP_MAX_STREAMS as usize],
+            ssthresh: DEFAULT_RECEIVE_WINDOW,
+            bytes_in_flight: 0,
+            cookie_key,
+            far_cookie: [0u8; 512],
+            far_cookie_len: 0,
+            t1_expire_millis: 0,
+            t1_armed: false,
+            t3_expire_millis: 0,
+            t3_armed: false,
+            rto_millis: 200,
+            sack_expire_millis: 0,
+            sack_due: false,
+            inbound_unacked_packets: 0,
+            duplicates: [0u32; 8],
+            duplicates_len: 0,
+            out_stream_seqno: [0u16; STREAM_LIMIT as usize],
+            in_stream_seqno: [0u16; STREAM_LIMIT as usize],
             shared: Arc::new(SctpShared::new()),
-            tx_chunks: vec![TxChunk::default(); SCTP_TX_WINDOW as usize],
-            tx_tail: 0,
-            tx_next_send: 0,
-            tx_head: 0,
-            rx_ooo: vec![RxOoo::default(); SCTP_RX_OOO_SLOTS as usize],
-            rx_msg_in_progress: false,
-            rx_msg_stream_id: 0,
-            rx_msg_stream_seq: 0,
-            rx_msg_ppid: 0,
-            rx_msg_len: 0,
-            rx_msg_buf: vec![0u8; SCTP_MAX_MSG_SIZE],
+            outbound_chunks: vec![TxChunk::default(); SEND_QUEUE_SLOTS as usize],
+            outbound_tail: 0,
+            outbound_next_send: 0,
+            outbound_head: 0,
+            reorder: vec![ReorderSlot::default(); REORDER_SLOTS as usize],
+            inbound_msg_in_progress: false,
+            inbound_msg_stream_id: 0,
+            inbound_msg_stream_seqno: 0,
+            inbound_msg_ppid: 0,
+            inbound_msg_len: 0,
+            inbound_msg_buffer: vec![0u8; SCTP_MAX_MSG_SIZE],
         }
     }
 
@@ -256,119 +252,119 @@ impl Sctp {
             return -1;
         }
         let mut pkt = [0u8; 1400];
-        wr_be16(&mut pkt[0..], self.cfg.local_port);
-        wr_be16(&mut pkt[2..], self.cfg.remote_port);
-        wr_be32(&mut pkt[4..], vtag);
+        put_be16(&mut pkt[0..], self.cfg.near_port);
+        put_be16(&mut pkt[2..], self.cfg.far_port);
+        put_be32(&mut pkt[4..], vtag);
         wr_le32(&mut pkt[8..], 0);
         pkt[12..12 + chunks.len()].copy_from_slice(chunks);
-        let total_len = 12 + chunks.len();
-        let crc = sctp_packet_crc32c(&pkt[..total_len]);
+        let whole_len = 12 + chunks.len();
+        let crc = packet_checksum(&pkt[..whole_len]);
         wr_le32(&mut pkt[8..], crc);
-        cb.send(&pkt[..total_len])
+        cb.send(&pkt[..whole_len])
     }
 
-    fn send_init(&mut self, now_ms: u64, cb: &mut dyn SctpCallbacks) {
+    fn send_init(&mut self, now_millis: u64, cb: &mut dyn SctpCallbacks) {
         let mut chunk = [0u8; 24];
-        chunk[0] = SCTP_CHUNK_INIT;
+        chunk[0] = chunk::INIT;
         chunk[1] = 0;
-        wr_be16(&mut chunk[2..], 24);
-        wr_be32(&mut chunk[4..], self.local_vtag);
-        wr_be32(&mut chunk[8..], SCTP_DEFAULT_RWND);
-        wr_be16(&mut chunk[12..], SCTP_MAX_STREAMS);
-        wr_be16(&mut chunk[14..], SCTP_MAX_STREAMS);
-        wr_be32(&mut chunk[16..], self.local_init_tsn);
+        put_be16(&mut chunk[2..], 24);
+        put_be32(&mut chunk[4..], self.near_tag);
+        put_be32(&mut chunk[8..], DEFAULT_RECEIVE_WINDOW);
+        put_be16(&mut chunk[12..], STREAM_LIMIT);
+        put_be16(&mut chunk[14..], STREAM_LIMIT);
+        put_be32(&mut chunk[16..], self.near_init_tsn);
         // RFC 3758 3.3.1: Forward-TSN-Supported parameter (type 0xC000, length 4).
-        wr_be16(&mut chunk[20..], SCTP_PARAM_FORWARD_TSN_SUPPORTED);
-        wr_be16(&mut chunk[22..], 4);
+        put_be16(&mut chunk[20..], param::FORWARD_TSN_SUPPORTED);
+        put_be16(&mut chunk[22..], 4);
 
         let _ = self.send_raw_packet(cb, 0, &chunk);
-        self.t1_active = true;
-        self.t1_expire_ms = now_ms.wrapping_add(self.rto_ms);
+        self.t1_armed = true;
+        self.t1_expire_millis = now_millis.wrapping_add(self.rto_millis);
     }
 
     fn send_init_ack(
         &mut self,
-        peer_vtag: u32,
-        peer_init_tsn: u32,
-        peer_rwnd: u32,
-        now_ms: u64,
+        far_tag: u32,
+        far_init_tsn: u32,
+        far_window: u32,
+        now_millis: u64,
         cb: &mut dyn SctpCallbacks,
     ) {
-        let mut cookie = [0u8; SCTP_COOKIE_SIZE];
-        wr_be32(&mut cookie[0..], SCTP_COOKIE_MAGIC);
-        wr_be32(&mut cookie[4..], self.local_vtag);
-        wr_be32(&mut cookie[8..], peer_vtag);
-        wr_be32(&mut cookie[12..], self.local_init_tsn);
-        wr_be32(&mut cookie[16..], peer_init_tsn);
-        wr_be32(&mut cookie[20..], peer_rwnd);
-        wr_be32(&mut cookie[24..], (now_ms >> 32) as u32);
-        wr_be32(&mut cookie[28..], (now_ms & 0xFFFF_FFFF) as u32);
+        let mut cookie = [0u8; COOKIE_BYTES];
+        put_be32(&mut cookie[0..], COOKIE_MARK);
+        put_be32(&mut cookie[4..], self.near_tag);
+        put_be32(&mut cookie[8..], far_tag);
+        put_be32(&mut cookie[12..], self.near_init_tsn);
+        put_be32(&mut cookie[16..], far_init_tsn);
+        put_be32(&mut cookie[20..], far_window);
+        put_be32(&mut cookie[24..], (now_millis >> 32) as u32);
+        put_be32(&mut cookie[28..], (now_millis & 0xFFFF_FFFF) as u32);
         let mut mac = [0u8; 16];
-        if !compute_cookie_mac(&self.cookie_secret, &cookie, &mut mac) {
+        if !compute_cookie_mac(&self.cookie_key, &cookie, &mut mac) {
             return; // fail closed: drop INIT if the MAC fails
         }
         cookie[32..48].copy_from_slice(&mac);
 
-        const LEN: usize = 20 + 4 + SCTP_COOKIE_SIZE + 4;
+        const LEN: usize = 20 + 4 + COOKIE_BYTES + 4;
         let mut chunk = [0u8; LEN];
-        chunk[0] = SCTP_CHUNK_INIT_ACK;
+        chunk[0] = chunk::INIT_ACK;
         chunk[1] = 0;
-        wr_be16(&mut chunk[2..], LEN as u16);
-        wr_be32(&mut chunk[4..], self.local_vtag);
-        wr_be32(&mut chunk[8..], SCTP_DEFAULT_RWND);
-        wr_be16(&mut chunk[12..], SCTP_MAX_STREAMS);
-        wr_be16(&mut chunk[14..], SCTP_MAX_STREAMS);
-        wr_be32(&mut chunk[16..], self.local_init_tsn);
+        put_be16(&mut chunk[2..], LEN as u16);
+        put_be32(&mut chunk[4..], self.near_tag);
+        put_be32(&mut chunk[8..], DEFAULT_RECEIVE_WINDOW);
+        put_be16(&mut chunk[12..], STREAM_LIMIT);
+        put_be16(&mut chunk[14..], STREAM_LIMIT);
+        put_be32(&mut chunk[16..], self.near_init_tsn);
         // State Cookie parameter (TLV).
-        wr_be16(&mut chunk[20..], SCTP_PARAM_STATE_COOKIE);
-        wr_be16(&mut chunk[22..], (4 + SCTP_COOKIE_SIZE) as u16);
-        chunk[24..24 + SCTP_COOKIE_SIZE].copy_from_slice(&cookie);
+        put_be16(&mut chunk[20..], param::STATE_COOKIE);
+        put_be16(&mut chunk[22..], (4 + COOKIE_BYTES) as u16);
+        chunk[24..24 + COOKIE_BYTES].copy_from_slice(&cookie);
         // RFC 3758 3.3.1: Forward-TSN-Supported parameter (type 0xC000, length 4).
-        wr_be16(
-            &mut chunk[24 + SCTP_COOKIE_SIZE..],
-            SCTP_PARAM_FORWARD_TSN_SUPPORTED,
+        put_be16(
+            &mut chunk[24 + COOKIE_BYTES..],
+            param::FORWARD_TSN_SUPPORTED,
         );
-        wr_be16(&mut chunk[26 + SCTP_COOKIE_SIZE..], 4);
+        put_be16(&mut chunk[26 + COOKIE_BYTES..], 4);
 
-        let _ = self.send_raw_packet(cb, peer_vtag, &chunk);
+        let _ = self.send_raw_packet(cb, far_tag, &chunk);
     }
 
-    fn send_cookie_echo(&mut self, now_ms: u64, cb: &mut dyn SctpCallbacks) {
-        if self.peer_cookie_len == 0 || self.peer_cookie_len > self.peer_cookie.len() {
+    fn send_cookie_echo(&mut self, now_millis: u64, cb: &mut dyn SctpCallbacks) {
+        if self.far_cookie_len == 0 || self.far_cookie_len > self.far_cookie.len() {
             return;
         }
         let mut chunk = [0u8; 4 + 512 + 4];
-        let clen = 4 + self.peer_cookie_len;
+        let clen = 4 + self.far_cookie_len;
         let padded = (clen + 3) & !3;
-        chunk[0] = SCTP_CHUNK_COOKIE_ECHO;
+        chunk[0] = chunk::COOKIE_ECHO;
         chunk[1] = 0;
-        wr_be16(&mut chunk[2..], clen as u16);
-        chunk[4..clen].copy_from_slice(&self.peer_cookie[..self.peer_cookie_len]);
+        put_be16(&mut chunk[2..], clen as u16);
+        chunk[4..clen].copy_from_slice(&self.far_cookie[..self.far_cookie_len]);
 
-        let _ = self.send_raw_packet(cb, self.peer_vtag, &chunk[..padded]);
-        self.t1_active = true;
-        self.t1_expire_ms = now_ms.wrapping_add(self.rto_ms);
+        let _ = self.send_raw_packet(cb, self.far_tag, &chunk[..padded]);
+        self.t1_armed = true;
+        self.t1_expire_millis = now_millis.wrapping_add(self.rto_millis);
     }
 
     fn send_cookie_ack(&mut self, cb: &mut dyn SctpCallbacks) {
         let mut chunk = [0u8; 4];
-        chunk[0] = SCTP_CHUNK_COOKIE_ACK;
+        chunk[0] = chunk::COOKIE_ACK;
         chunk[1] = 0;
-        wr_be16(&mut chunk[2..], 4);
-        let _ = self.send_raw_packet(cb, self.peer_vtag, &chunk);
+        put_be16(&mut chunk[2..], 4);
+        let _ = self.send_raw_packet(cb, self.far_tag, &chunk);
     }
 
     fn set_closed(&mut self) {
         self.state = SctpState::Closed;
         self.shared.established.store(false, Ordering::Release);
-        self.shared.dc_open.store(false, Ordering::Release);
+        self.shared.channel_ready.store(false, Ordering::Release);
     }
 
     /// Starts the handshake: a client in the closed state sends INIT.
-    pub fn start(&mut self, now_ms: u64, cb: &mut dyn SctpCallbacks) {
-        if self.cfg.is_client && self.state == SctpState::Closed {
+    pub fn start(&mut self, now_millis: u64, cb: &mut dyn SctpCallbacks) {
+        if self.cfg.is_initiator && self.state == SctpState::Closed {
             self.state = SctpState::CookieWait;
-            self.send_init(now_ms, cb);
+            self.send_init(now_millis, cb);
         }
     }
 
@@ -376,7 +372,7 @@ impl Sctp {
     pub fn feed_packet(
         &mut self,
         pkt: &[u8],
-        now_ms: u64,
+        now_millis: u64,
         cb: &mut dyn SctpCallbacks,
     ) -> Result<(), SctpError> {
         let len = pkt.len();
@@ -384,10 +380,10 @@ impl Sctp {
             return Err(SctpError::InvalidArgument);
         }
 
-        let rx_vtag = rd_be32(&pkt[4..]);
-        let rx_crc = rd_le32(&pkt[8..]);
-        let calc_crc = sctp_packet_crc32c(pkt);
-        if rx_crc != calc_crc {
+        let inbound_tag = be32(&pkt[4..]);
+        let inbound_crc = rd_le32(&pkt[8..]);
+        let computed_crc = packet_checksum(pkt);
+        if inbound_crc != computed_crc {
             return Err(SctpError::BadChecksum);
         }
 
@@ -395,173 +391,175 @@ impl Sctp {
         while off + 4 <= len {
             let ctype = pkt[off];
             let cflags = pkt[off + 1];
-            let clen = rd_be16(&pkt[off + 2..]) as usize;
+            let clen = be16(&pkt[off + 2..]) as usize;
             if clen < 4 || off + clen > len {
                 return Err(SctpError::MalformedChunk);
             }
             let body = &pkt[off + 4..off + clen];
-            let body_len = body.len();
+            let chunk_body_len = body.len();
 
             match ctype {
-                SCTP_CHUNK_INIT => {
-                    if rx_vtag != 0 || body_len < 16 {
+                chunk::INIT => {
+                    if inbound_tag != 0 || chunk_body_len < 16 {
                         return Err(SctpError::Rejected);
                     }
-                    let peer_vtag = rd_be32(&body[0..]);
-                    let peer_rwnd = rd_be32(&body[4..]);
-                    let peer_init_tsn = rd_be32(&body[12..]);
-                    if peer_vtag == 0 {
+                    let far_tag = be32(&body[0..]);
+                    let far_window = be32(&body[4..]);
+                    let far_init_tsn = be32(&body[12..]);
+                    if far_tag == 0 {
                         return Err(SctpError::Rejected);
                     }
-                    self.send_init_ack(peer_vtag, peer_init_tsn, peer_rwnd, now_ms, cb);
+                    self.send_init_ack(far_tag, far_init_tsn, far_window, now_millis, cb);
                 }
-                SCTP_CHUNK_INIT_ACK => {
-                    if rx_vtag != self.local_vtag || body_len < 16 {
+                chunk::INIT_ACK => {
+                    if inbound_tag != self.near_tag || chunk_body_len < 16 {
                         return Err(SctpError::Rejected);
                     }
                     if self.state == SctpState::CookieWait {
-                        let peer_vtag = rd_be32(&body[0..]);
-                        let peer_rwnd = rd_be32(&body[4..]);
-                        let peer_init_tsn = rd_be32(&body[12..]);
-                        if peer_vtag == 0 {
+                        let far_tag = be32(&body[0..]);
+                        let far_window = be32(&body[4..]);
+                        let far_init_tsn = be32(&body[12..]);
+                        if far_tag == 0 {
                             return Err(SctpError::Rejected);
                         }
                         // Find the State Cookie TLV (0x0007).
                         let mut poff = 16usize;
                         let mut cookie: Option<&[u8]> = None;
-                        while poff + 4 <= body_len {
-                            let ptype = rd_be16(&body[poff..]);
-                            let plen = rd_be16(&body[poff + 2..]) as usize;
-                            if plen < 4 || poff + plen > body_len {
+                        while poff + 4 <= chunk_body_len {
+                            let ptype = be16(&body[poff..]);
+                            let plen = be16(&body[poff + 2..]) as usize;
+                            if plen < 4 || poff + plen > chunk_body_len {
                                 break;
                             }
-                            if ptype == SCTP_PARAM_STATE_COOKIE {
+                            if ptype == param::STATE_COOKIE {
                                 cookie = Some(&body[poff + 4..poff + plen]);
                                 break;
                             }
                             let step = (plen + 3) & !3;
-                            if step > body_len - poff {
+                            if step > chunk_body_len - poff {
                                 break;
                             }
                             poff += step;
                         }
                         if let Some(c) = cookie {
-                            if !c.is_empty() && c.len() <= self.peer_cookie.len() {
-                                self.peer_vtag = peer_vtag;
-                                self.peer_a_rwnd = if peer_rwnd > 0 {
-                                    peer_rwnd
+                            if !c.is_empty() && c.len() <= self.far_cookie.len() {
+                                self.far_tag = far_tag;
+                                self.far_advertised_window = if far_window > 0 {
+                                    far_window
                                 } else {
-                                    SCTP_DEFAULT_RWND
+                                    DEFAULT_RECEIVE_WINDOW
                                 };
-                                self.peer_cum_tsn = peer_init_tsn.wrapping_sub(1);
-                                self.has_peer_tsn = true;
-                                self.peer_cookie[..c.len()].copy_from_slice(c);
-                                self.peer_cookie_len = c.len();
+                                self.far_cumulative_tsn = far_init_tsn.wrapping_sub(1);
+                                self.has_far_tsn = true;
+                                self.far_cookie[..c.len()].copy_from_slice(c);
+                                self.far_cookie_len = c.len();
                                 self.state = SctpState::CookieEchoed;
-                                self.send_cookie_echo(now_ms, cb);
+                                self.send_cookie_echo(now_millis, cb);
                             }
                         }
                     }
                 }
-                SCTP_CHUNK_COOKIE_ECHO => {
-                    if rx_vtag != self.local_vtag || body_len != SCTP_COOKIE_SIZE {
+                chunk::COOKIE_ECHO => {
+                    if inbound_tag != self.near_tag || chunk_body_len != COOKIE_BYTES {
                         return Err(SctpError::Rejected);
                     }
-                    if rd_be32(&body[0..]) != SCTP_COOKIE_MAGIC
-                        || rd_be32(&body[4..]) != self.local_vtag
-                    {
+                    if be32(&body[0..]) != COOKIE_MARK || be32(&body[4..]) != self.near_tag {
                         return Err(SctpError::Rejected);
                     }
-                    let mut expected_mac = [0u8; 16];
-                    if !compute_cookie_mac(&self.cookie_secret, body, &mut expected_mac) {
+                    let mut computed_mac = [0u8; 16];
+                    if !compute_cookie_mac(&self.cookie_key, body, &mut computed_mac) {
                         return Err(SctpError::Rejected); // fail closed
                     }
                     let mut diff = 0u8;
                     for i in 0..16 {
-                        diff |= expected_mac[i] ^ body[32 + i];
+                        diff |= computed_mac[i] ^ body[32 + i];
                     }
                     if diff != 0 {
                         return Err(SctpError::Rejected);
                     }
-                    let cookie_ts =
-                        ((rd_be32(&body[24..]) as u64) << 32) | rd_be32(&body[28..]) as u64;
-                    if now_ms < cookie_ts || (now_ms - cookie_ts) > 60_000 {
+                    let cookie_stamp =
+                        ((be32(&body[24..]) as u64) << 32) | be32(&body[28..]) as u64;
+                    if now_millis < cookie_stamp || (now_millis - cookie_stamp) > 60_000 {
                         return Err(SctpError::Rejected);
                     }
                     if self.state != SctpState::Established {
-                        self.peer_vtag = rd_be32(&body[8..]);
-                        self.peer_cum_tsn = rd_be32(&body[16..]).wrapping_sub(1);
-                        self.has_peer_tsn = true;
-                        let rwnd = rd_be32(&body[20..]);
-                        self.peer_a_rwnd = if rwnd > 0 { rwnd } else { SCTP_DEFAULT_RWND };
+                        self.far_tag = be32(&body[8..]);
+                        self.far_cumulative_tsn = be32(&body[16..]).wrapping_sub(1);
+                        self.has_far_tsn = true;
+                        let rwnd = be32(&body[20..]);
+                        self.far_advertised_window = if rwnd > 0 {
+                            rwnd
+                        } else {
+                            DEFAULT_RECEIVE_WINDOW
+                        };
                         self.state = SctpState::Established;
-                        self.t1_active = false;
+                        self.t1_armed = false;
                         self.shared.established.store(true, Ordering::Release);
                     }
                     self.send_cookie_ack(cb);
-                    self.drain_user_queue(now_ms, cb);
+                    self.drain_user_queue(now_millis, cb);
                 }
-                SCTP_CHUNK_COOKIE_ACK => {
-                    if rx_vtag != self.local_vtag {
+                chunk::COOKIE_ACK => {
+                    if inbound_tag != self.near_tag {
                         return Err(SctpError::Rejected);
                     }
                     if self.state == SctpState::CookieEchoed {
                         self.state = SctpState::Established;
-                        self.t1_active = false;
+                        self.t1_armed = false;
                         self.shared.established.store(true, Ordering::Release);
-                        self.drain_user_queue(now_ms, cb);
+                        self.drain_user_queue(now_millis, cb);
                     }
                 }
-                SCTP_CHUNK_DATA => {
-                    if rx_vtag != self.local_vtag {
+                chunk::DATA => {
+                    if inbound_tag != self.near_tag {
                         return Err(SctpError::Rejected);
                     }
-                    self.handle_data(cflags, body, now_ms, cb);
+                    self.handle_data(cflags, body, now_millis, cb);
                 }
-                SCTP_CHUNK_SACK => {
-                    if rx_vtag != self.local_vtag {
+                chunk::SACK => {
+                    if inbound_tag != self.near_tag {
                         return Err(SctpError::Rejected);
                     }
-                    self.handle_sack(body, now_ms, cb);
+                    self.handle_sack(body, now_millis, cb);
                 }
-                SCTP_CHUNK_FORWARD_TSN => {
-                    if rx_vtag != self.local_vtag {
+                chunk::FORWARD_TSN => {
+                    if inbound_tag != self.near_tag {
                         return Err(SctpError::Rejected);
                     }
-                    self.handle_forward_tsn(body, now_ms, cb);
+                    self.handle_forward_tsn(body, now_millis, cb);
                 }
-                SCTP_CHUNK_HEARTBEAT => {
-                    if rx_vtag != self.local_vtag {
+                chunk::HEARTBEAT => {
+                    if inbound_tag != self.near_tag {
                         return Err(SctpError::Rejected);
                     }
                     // Cap the HEARTBEAT ACK packet at 1120 bytes (under the 1200-byte DTLS
                     // payload limit); larger PMTU probes are dropped silently (RFC 4821).
-                    let hlen = 4 + body_len;
+                    let hlen = 4 + chunk_body_len;
                     let padded = (hlen + 3) & !3;
                     if 12 + padded <= 1120 {
                         let mut hb = [0u8; 1120];
-                        hb[0] = SCTP_CHUNK_HEARTBEAT_ACK;
+                        hb[0] = chunk::HEARTBEAT_ACK;
                         hb[1] = 0;
-                        wr_be16(&mut hb[2..], hlen as u16);
+                        put_be16(&mut hb[2..], hlen as u16);
                         hb[4..hlen].copy_from_slice(body);
-                        let _ = self.send_raw_packet(cb, self.peer_vtag, &hb[..padded]);
+                        let _ = self.send_raw_packet(cb, self.far_tag, &hb[..padded]);
                     }
                 }
-                SCTP_CHUNK_SHUTDOWN => {
-                    if rx_vtag == self.local_vtag {
-                        let ack = [SCTP_CHUNK_SHUTDOWN_ACK, 0, 0, 4];
-                        let _ = self.send_raw_packet(cb, self.peer_vtag, &ack);
+                chunk::SHUTDOWN => {
+                    if inbound_tag == self.near_tag {
+                        let ack = [chunk::SHUTDOWN_ACK, 0, 0, 4];
+                        let _ = self.send_raw_packet(cb, self.far_tag, &ack);
                         self.set_closed();
                     }
                 }
-                SCTP_CHUNK_SHUTDOWN_ACK => {
-                    if rx_vtag == self.local_vtag {
-                        let comp = [SCTP_CHUNK_SHUTDOWN_COMPLETE, 0, 0, 4];
-                        let _ = self.send_raw_packet(cb, self.peer_vtag, &comp);
+                chunk::SHUTDOWN_ACK => {
+                    if inbound_tag == self.near_tag {
+                        let comp = [chunk::SHUTDOWN_COMPLETE, 0, 0, 4];
+                        let _ = self.send_raw_packet(cb, self.far_tag, &comp);
                         self.set_closed();
                     }
                 }
-                SCTP_CHUNK_ABORT => {
+                chunk::ABORT => {
                     self.set_closed();
                     return Ok(());
                 }
@@ -579,63 +577,66 @@ impl Sctp {
     }
 
     /// Runs timers (T1 handshake, delayed SACK, T3-rtx) and sends queued data.
-    pub fn tick(&mut self, now_ms: u64, cb: &mut dyn SctpCallbacks) {
+    pub fn tick(&mut self, now_millis: u64, cb: &mut dyn SctpCallbacks) {
         // Handshake T1-init / T1-cookie retransmit.
-        if self.t1_active && now_ms >= self.t1_expire_ms {
-            if self.rto_ms < 1000 {
-                self.rto_ms *= 2;
-                if self.rto_ms > 1000 {
-                    self.rto_ms = 1000;
+        if self.t1_armed && now_millis >= self.t1_expire_millis {
+            if self.rto_millis < 1000 {
+                self.rto_millis *= 2;
+                if self.rto_millis > 1000 {
+                    self.rto_millis = 1000;
                 }
             }
             match self.state {
-                SctpState::CookieWait => self.send_init(now_ms, cb),
-                SctpState::CookieEchoed => self.send_cookie_echo(now_ms, cb),
-                _ => self.t1_active = false,
+                SctpState::CookieWait => self.send_init(now_millis, cb),
+                SctpState::CookieEchoed => self.send_cookie_echo(now_millis, cb),
+                _ => self.t1_armed = false,
             }
         }
 
         // Delayed SACK timer (20 ms).
-        if self.sack_pending && now_ms >= self.sack_expire_ms {
+        if self.sack_due && now_millis >= self.sack_expire_millis {
             self.send_sack(cb);
         }
 
         // T3-rtx retransmission timer.
-        if self.state == SctpState::Established && self.t3_active && now_ms >= self.t3_expire_ms {
-            if self.tx_tail == self.tx_next_send {
-                self.t3_active = false;
+        if self.state == SctpState::Established
+            && self.t3_armed
+            && now_millis >= self.t3_expire_millis
+        {
+            if self.outbound_tail == self.outbound_next_send {
+                self.t3_armed = false;
             } else {
                 self.ssthresh = self.cwnd / 2;
-                if self.ssthresh < 4 * SCTP_MAX_CHUNK_PAYLOAD as u32 {
-                    self.ssthresh = 4 * SCTP_MAX_CHUNK_PAYLOAD as u32;
+                if self.ssthresh < 4 * CHUNK_PAYLOAD_LIMIT as u32 {
+                    self.ssthresh = 4 * CHUNK_PAYLOAD_LIMIT as u32;
                 }
-                self.cwnd = 4 * SCTP_MAX_CHUNK_PAYLOAD as u32;
+                self.cwnd = 4 * CHUNK_PAYLOAD_LIMIT as u32;
 
-                let mut rtx_budget = 16;
-                let mut idx = self.tx_tail;
-                while idx != self.tx_next_send && rtx_budget > 0 {
-                    let i = (idx & SCTP_TX_MASK) as usize;
-                    if self.tx_chunks[i].sacked == 0 {
-                        let _ = self.send_data_chunk(cb, &self.tx_chunks[i]);
-                        let c = &mut self.tx_chunks[i];
-                        c.send_ms = now_ms;
-                        c.miss_indications = 0;
-                        rtx_budget -= 1;
+                let mut repair_budget = 16;
+                let mut idx = self.outbound_tail;
+                while idx != self.outbound_next_send && repair_budget > 0 {
+                    let i = (idx & SEND_QUEUE_MASK) as usize;
+                    if self.outbound_chunks[i].sacked == 0 {
+                        let _ = self.send_data_chunk(cb, &self.outbound_chunks[i]);
+                        let c = &mut self.outbound_chunks[i];
+                        c.send_millis = now_millis;
+                        c.miss_reports = 0;
+                        repair_budget -= 1;
                     }
                     idx = idx.wrapping_add(1);
                 }
-                if self.rto_ms < 1000 {
-                    self.rto_ms *= 2;
-                    if self.rto_ms > 1000 {
-                        self.rto_ms = 1000;
+                if self.rto_millis < 1000 {
+                    self.rto_millis *= 2;
+                    if self.rto_millis > 1000 {
+                        self.rto_millis = 1000;
                     }
                 }
-                self.t3_expire_ms = now_ms.wrapping_add(self.rto_ms);
+                self.t3_expire_millis = now_millis.wrapping_add(self.rto_millis);
             }
         }
 
-        self.drain_user_queue(now_ms, cb);
-        self.flush_tx(now_ms, cb);
+        self.drain_user_queue(now_millis, cb);
+        self.flush_tx(now_millis, cb);
     }
 
     /// Thread-safe enqueue of a UTF-8 string message on the open channel; drained by tick.
@@ -643,19 +644,19 @@ impl Sctp {
         self.shared.enqueue_text(utf8)
     }
 
-    /// Sends a message right away on `stream_id` with `ppid` (used for DCEP and tests).
-    pub fn send_message(
+    /// Sends a message right away on `stream_no` with `ppid` (used for DCEP and tests).
+    pub fn submit_message(
         &mut self,
-        stream_id: u16,
+        stream_no: u16,
         ppid: u32,
         data: &[u8],
-        now_ms: u64,
+        now_millis: u64,
         cb: &mut dyn SctpCallbacks,
     ) -> Result<(), SctpError> {
         if self.state != SctpState::Established {
             return Err(SctpError::NotEstablished);
         }
-        self.enqueue_chunks(stream_id, ppid, data, now_ms, cb)
+        self.enqueue_chunks(stream_no, ppid, data, now_millis, cb)
     }
 
     /// True once the four-way handshake completed and until SHUTDOWN/ABORT.
@@ -671,6 +672,6 @@ impl Sctp {
 
 impl Drop for Sctp {
     fn drop(&mut self) {
-        zeroize(&mut self.cookie_secret);
+        zeroize(&mut self.cookie_key);
     }
 }

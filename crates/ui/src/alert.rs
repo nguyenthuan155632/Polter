@@ -9,24 +9,20 @@ use objc2_app_kit::{NSAlert, NSAlertStyle, NSApplication, NSButton, NSFloatingWi
 use objc2_foundation::{MainThreadMarker, NSNotificationCenter, NSString};
 
 use crate::controls::ActionTarget;
-use crate::language::AppLanguage;
+use crate::language::UiLanguage;
 
 /// First button (`NSAlertFirstButtonReturn`).
-pub const ALERT_FIRST_BUTTON_RETURN: isize = 1000;
+pub const FIRST_BUTTON: isize = 1000;
 /// Second button.
-pub const ALERT_SECOND_BUTTON_RETURN: isize = 1001;
+pub const SECOND_BUTTON: isize = 1001;
 /// Third button.
-pub const ALERT_THIRD_BUTTON_RETURN: isize = 1002;
+pub const THIRD_BUTTON: isize = 1002;
 /// Window closed without a button (`NSModalResponseCancel`).
 pub const MODAL_RESPONSE_CANCEL: isize = 0;
 
 /// Tag of the button at `index`.
 pub fn button_tag(index: usize) -> isize {
-    let responses = [
-        ALERT_FIRST_BUTTON_RETURN,
-        ALERT_SECOND_BUTTON_RETURN,
-        ALERT_THIRD_BUTTON_RETURN,
-    ];
+    let responses = [FIRST_BUTTON, SECOND_BUTTON, THIRD_BUTTON];
     if index < responses.len() {
         responses[index]
     } else {
@@ -35,75 +31,72 @@ pub fn button_tag(index: usize) -> isize {
 }
 
 /// Copies a troubleshooting prompt from (context, raw error, status).
-pub type CopyPrompt = Rc<dyn Fn(&str, &str, &str)>;
+pub type PromptCopier = Rc<dyn Fn(&str, &str, &str)>;
 
 /// Button handler: return `true` to keep the alert open.
-pub type OnButton = Rc<dyn Fn(isize, &NSButton) -> bool>;
+pub type ButtonHook = Rc<dyn Fn(isize, &NSButton) -> bool>;
 /// Called once with the final response.
-pub type OnResponse = Rc<dyn Fn(isize)>;
+pub type ResponseHook = Rc<dyn Fn(isize)>;
 
 /// A presented alert.
-pub struct NonModalAlert {
+pub struct FloatingAlert {
     alert: Retained<NSAlert>,
     tag: Option<String>,
-    on_button: Option<OnButton>,
-    on_response: OnResponse,
+    button_hook: Option<ButtonHook>,
+    response_hook: ResponseHook,
     completed: Cell<bool>,
     targets: RefCell<Vec<Retained<ActionTarget>>>,
 }
 
 thread_local! {
-    static ACTIVE: RefCell<Vec<Rc<NonModalAlert>>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE: RefCell<Vec<Rc<FloatingAlert>>> = const { RefCell::new(Vec::new()) };
 }
 
-impl NonModalAlert {
+impl FloatingAlert {
     /// Number of alerts currently shown.
-    pub fn active_count() -> usize {
+    pub fn open_alerts() -> usize {
         ACTIVE.with(|a| a.borrow().len())
     }
 
-    /// Error alert with "OK" and "Copy for AI"; the latter calls `copy_prompt(context, raw_error, status)`.
+    /// Error alert with "OK" and "Copy for AI"; the latter calls `prompt_copier(context, failure_text, status)`.
     #[allow(clippy::too_many_arguments)]
-    pub fn present_error(
+    pub fn show_failure(
         mtm: MainThreadMarker,
         tag: &str,
         title: &str,
         summary: &str,
         context: &str,
-        raw_error: &str,
+        failure_text: &str,
         status: &str,
-        copy_prompt: CopyPrompt,
+        prompt_copier: PromptCopier,
     ) {
         let alert = NSAlert::new(mtm);
         alert.setAlertStyle(NSAlertStyle::Warning);
         alert.setMessageText(&NSString::from_str(title));
         alert.setInformativeText(&NSString::from_str(summary));
         let ok =
-            alert.addButtonWithTitle(&NSString::from_str(&AppLanguage::shared().t("update.ok")));
+            alert.addButtonWithTitle(&NSString::from_str(&UiLanguage::shared().t("update.ok")));
         ok.setKeyEquivalent(&NSString::from_str("\r"));
-        alert.addButtonWithTitle(&NSString::from_str(&AppLanguage::shared().t("ai.copy")));
-        let (context, raw_error, status) = (
+        alert.addButtonWithTitle(&NSString::from_str(&UiLanguage::shared().t("ai.copy")));
+        let (context, failure_text, status) = (
             context.to_string(),
-            raw_error.to_string(),
+            failure_text.to_string(),
             status.to_string(),
         );
         let weak_alert = objc2::rc::Weak::from_retained(&alert);
-        let on_button: OnButton = Rc::new(move |response, button| {
-            if response != ALERT_SECOND_BUTTON_RETURN {
+        let button_hook: ButtonHook = Rc::new(move |response, button| {
+            if response != SECOND_BUTTON {
                 return false;
             }
-            copy_prompt(&context, &raw_error, &status);
+            prompt_copier(&context, &failure_text, &status);
             if let Some(alert) = weak_alert.load() {
-                alert
-                    .setInformativeText(&NSString::from_str(&AppLanguage::shared().t("ai.copied")));
+                alert.setInformativeText(&NSString::from_str(&UiLanguage::shared().t("ai.copied")));
             }
-            button.setTitle(&NSString::from_str(
-                &AppLanguage::shared().t("share.copied"),
-            ));
+            button.setTitle(&NSString::from_str(&UiLanguage::shared().t("share.copied")));
             button.setEnabled(false);
             true
         });
-        Self::present(mtm, alert, Some(tag), Some(on_button), Rc::new(|_| {}));
+        Self::present(mtm, alert, Some(tag), Some(button_hook), Rc::new(|_| {}));
     }
 
     /// Shows `alert` as a floating window; an alert with the same `tag` is brought forward instead.
@@ -111,8 +104,8 @@ impl NonModalAlert {
         mtm: MainThreadMarker,
         alert: Retained<NSAlert>,
         tag: Option<&str>,
-        on_button: Option<OnButton>,
-        on_response: OnResponse,
+        button_hook: Option<ButtonHook>,
+        response_hook: ResponseHook,
     ) {
         let app = NSApplication::sharedApplication(mtm);
         if let Some(tag) = tag {
@@ -129,11 +122,11 @@ impl NonModalAlert {
                 return;
             }
         }
-        let controller = Rc::new(NonModalAlert {
+        let controller = Rc::new(FloatingAlert {
             alert: alert.clone(),
             tag: tag.map(str::to_string),
-            on_button,
-            on_response,
+            button_hook,
+            response_hook,
             completed: Cell::new(false),
             targets: RefCell::new(Vec::new()),
         });
@@ -144,7 +137,7 @@ impl NonModalAlert {
             let target = ActionTarget::new(mtm, move |sender| {
                 let Some(this) = weak.upgrade() else { return };
                 if let Some(button) = sender.and_then(|s| s.downcast_ref::<NSButton>()) {
-                    this.button_clicked(button);
+                    this.alert_button_hit(button);
                 }
             });
             target.attach(&button);
@@ -177,10 +170,10 @@ impl NonModalAlert {
         window.makeKeyAndOrderFront(None);
     }
 
-    fn button_clicked(&self, sender: &NSButton) {
+    fn alert_button_hit(&self, sender: &NSButton) {
         let response = sender.tag();
-        if let Some(on_button) = &self.on_button {
-            if on_button(response, sender) {
+        if let Some(button_hook) = &self.button_hook {
+            if button_hook(response, sender) {
                 // SAFETY: no arguments, no return value.
                 let _: () = unsafe { objc2::msg_send![&*self.alert.window(), layoutIfNeeded] };
                 return;
@@ -202,13 +195,13 @@ impl NonModalAlert {
         if close_window {
             self.alert.window().orderOut(None);
         }
-        let me: *const NonModalAlert = self;
+        let me: *const FloatingAlert = self;
         let removed = ACTIVE.with(|a| {
             let mut a = a.borrow_mut();
             let idx = a.iter().position(|c| std::ptr::eq(Rc::as_ptr(c), me));
             idx.map(|i| a.remove(i))
         });
-        (self.on_response)(response);
+        (self.response_hook)(response);
         // Keep the alert (and its button targets) alive until the current event finishes.
         let slot = RefCell::new(removed);
         let _ = crate::window_controller::schedule_timer(0.0, false, move || {

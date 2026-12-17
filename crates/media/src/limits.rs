@@ -2,20 +2,20 @@
 
 /// Per-picture and per-second size budget of a codec level.
 ///
-/// H.264 counts 16x16 macroblocks (`block_size` 16); HEVC counts luma samples (`block_size` 1).
+/// H.264 counts 16x16 macroblocks (`block_edge` 16); HEVC counts luma samples (`block_edge` 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureLimits {
     /// Edge of one counted block in pixels.
-    pub block_size: i64,
+    pub block_edge: i64,
     /// Largest picture, in blocks.
-    pub max_blocks_per_frame: i64,
+    pub frame_budget: i64,
     /// Largest block rate, in blocks per second.
-    pub max_blocks_per_second: i64,
+    pub rate_budget: i64,
 }
 
 impl CaptureLimits {
     /// HEVC Main tier limits keyed by `level-id` (30 x level number).
-    pub const HEVC_LEVELS: [(i64, CaptureLimits); 10] = [
+    pub const HEVC_TIERS: [(i64, CaptureLimits); 10] = [
         (90, CaptureLimits::hevc(552_960, 16_588_800)),
         (93, CaptureLimits::hevc(983_040, 33_177_600)),
         (120, CaptureLimits::hevc(2_228_224, 66_846_720)),
@@ -30,17 +30,17 @@ impl CaptureLimits {
 
     const fn hevc(frame: i64, second: i64) -> CaptureLimits {
         CaptureLimits {
-            block_size: 1,
-            max_blocks_per_frame: frame,
-            max_blocks_per_second: second,
+            block_edge: 1,
+            frame_budget: frame,
+            rate_budget: second,
         }
     }
 
     /// Limits of one HEVC `level-id`, if it is a known level.
-    pub fn hevc_level(level_id: i64) -> Option<CaptureLimits> {
-        Self::HEVC_LEVELS
+    pub fn hevc_level(level_code: i64) -> Option<CaptureLimits> {
+        Self::HEVC_TIERS
             .iter()
-            .find(|(key, _)| *key == level_id)
+            .find(|(key, _)| *key == level_code)
             .map(|(_, limits)| *limits)
     }
 }
@@ -135,18 +135,18 @@ impl ProfileLevel {
 
 /// One H.264 High level: its VideoToolbox constant and its Table A-1 macroblock limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct H264HighLevel {
+pub struct AvcLevel {
     /// VideoToolbox profile/level constant.
     pub profile: ProfileLevel,
     /// Maximum macroblocks per picture.
-    pub max_blocks: i64,
+    pub block_budget: i64,
     /// Maximum macroblocks per second.
-    pub max_blocks_per_second: i64,
+    pub rate_budget: i64,
 }
 
-impl H264HighLevel {
+impl AvcLevel {
     /// Known High levels keyed by `profile-level-id`.
-    pub const FORMATS: [(&'static str, H264HighLevel); 9] = [
+    pub const FORMATS: [(&'static str, AvcLevel); 9] = [
         ("64001e", Self::high(H264Level::L3_0, 1620, 40500)),
         ("64001f", Self::high(H264Level::L3_1, 3600, 108_000)),
         ("640020", Self::high(H264Level::L3_2, 5120, 216_000)),
@@ -158,16 +158,16 @@ impl H264HighLevel {
         ("640034", Self::high(H264Level::L5_2, 36864, 2_073_600)),
     ];
 
-    const fn high(level: H264Level, frame: i64, second: i64) -> H264HighLevel {
-        H264HighLevel {
+    const fn high(level: H264Level, frame: i64, second: i64) -> AvcLevel {
+        AvcLevel {
             profile: ProfileLevel::H264(H264Profile::High, level),
-            max_blocks: frame,
-            max_blocks_per_second: second,
+            block_budget: frame,
+            rate_budget: second,
         }
     }
 
     /// Looks up a High level by its six-digit lowercase `profile-level-id`.
-    pub fn format(profile_level_id: &str) -> Option<H264HighLevel> {
+    pub fn format(profile_level_id: &str) -> Option<AvcLevel> {
         Self::FORMATS
             .iter()
             .find(|(key, _)| *key == profile_level_id)
@@ -177,15 +177,15 @@ impl H264HighLevel {
     /// The level's limits counted in 16x16 macroblocks.
     pub fn capture_limits(&self) -> CaptureLimits {
         CaptureLimits {
-            block_size: 16,
-            max_blocks_per_frame: self.max_blocks,
-            max_blocks_per_second: self.max_blocks_per_second,
+            block_edge: 16,
+            frame_budget: self.block_budget,
+            rate_budget: self.rate_budget,
         }
     }
 
-    fn format_or_level_5(level_hex: &str) -> H264HighLevel {
+    fn format_or_level_5(level_code_hex: &str) -> AvcLevel {
         let fallback = Self::FORMATS[6].1;
-        Self::format(&format!("6400{level_hex}")).unwrap_or(fallback)
+        Self::format(&format!("6400{level_code_hex}")).unwrap_or(fallback)
     }
 }
 
@@ -242,8 +242,8 @@ pub(crate) fn split_omitting_empty(s: &str, separator: char, max_splits: usize) 
 /// The higher of the SDP level (`max-recv-level-id`, else `level-id`) and a known verified
 /// level wins, rounded down to a known level; with neither, level 5.1 (153) is used.
 pub fn resolve_hevc_limits(fmtp: &str, verified_client_level: Option<i64>) -> CaptureLimits {
-    let mut level_id: Option<i64> = None;
-    let mut max_recv_level_id: Option<i64> = None;
+    let mut level_code: Option<i64> = None;
+    let mut recv_level_cap: Option<i64> = None;
     for part in split_omitting_empty(fmtp, ';', usize::MAX) {
         let kv = split_omitting_empty(trim_inline_whitespace(part), '=', 1);
         if kv.len() != 2 {
@@ -253,25 +253,25 @@ pub fn resolve_hevc_limits(fmtp: &str, verified_client_level: Option<i64>) -> Ca
             continue;
         };
         match trim_inline_whitespace(kv[0]).to_lowercase().as_str() {
-            "max-recv-level-id" => max_recv_level_id = Some(val),
-            "level-id" => level_id = Some(val),
+            "max-recv-level-id" => recv_level_cap = Some(val),
+            "level-id" => level_code = Some(val),
             _ => {}
         }
     }
-    let sdp_level = max_recv_level_id.or(level_id);
+    let level_in_sdp = recv_level_cap.or(level_code);
     let verified =
         verified_client_level.filter(|level| CaptureLimits::hevc_level(*level).is_some());
-    let effective = [sdp_level, verified].into_iter().flatten().max();
+    let effective = [level_in_sdp, verified].into_iter().flatten().max();
     if let Some(effective_level) = effective {
-        let keys = CaptureLimits::HEVC_LEVELS.iter().map(|(key, _)| *key);
+        let keys = CaptureLimits::HEVC_TIERS.iter().map(|(key, _)| *key);
         let lowest = keys.clone().min().unwrap_or(90);
         let key = keys
             .filter(|key| *key <= effective_level)
             .max()
             .unwrap_or(lowest);
-        return CaptureLimits::hevc_level(key).unwrap_or(CaptureLimits::HEVC_LEVELS[0].1);
+        return CaptureLimits::hevc_level(key).unwrap_or(CaptureLimits::HEVC_TIERS[0].1);
     }
-    CaptureLimits::HEVC_LEVELS[5].1
+    CaptureLimits::HEVC_TIERS[5].1
 }
 
 /// Maps an H.264 `profile-level-id` to the VideoToolbox profile/level and the High-level limits.
@@ -279,19 +279,19 @@ pub fn resolve_h264_profile_and_limits(profile_id: &str) -> (ProfileLevel, Captu
     let lower = profile_id.to_lowercase();
     let chars: Vec<char> = lower.chars().collect();
     let six = chars.len() == 6;
-    let level_hex: String = if six {
+    let level_code_hex: String = if six {
         chars[4..].iter().collect()
     } else {
         "32".to_string()
     };
-    let limits = H264HighLevel::format_or_level_5(&level_hex).capture_limits();
+    let limits = AvcLevel::format_or_level_5(&level_code_hex).capture_limits();
 
-    let profile_idc: String = if six {
+    let profile_code: String = if six {
         chars[..2].iter().collect()
     } else {
         "64".to_string()
     };
-    let level = match level_hex.as_str() {
+    let level = match level_code_hex.as_str() {
         "1e" => H264Level::L3_0,
         "1f" => H264Level::L3_1,
         "20" => H264Level::L3_2,
@@ -303,43 +303,45 @@ pub fn resolve_h264_profile_and_limits(profile_id: &str) -> (ProfileLevel, Captu
         "34" => H264Level::L5_2,
         _ => H264Level::Auto,
     };
-    let vt_profile = match profile_idc.as_str() {
+    let toolbox_profile = match profile_code.as_str() {
         "42" => ProfileLevel::H264(H264Profile::Baseline, level),
         "4d" => ProfileLevel::H264(H264Profile::Main, level),
-        "64" => H264HighLevel::format_or_level_5(&level_hex).profile,
+        "64" => AvcLevel::format_or_level_5(&level_code_hex).profile,
         _ => ProfileLevel::H264(H264Profile::Baseline, H264Level::Auto),
     };
-    (vt_profile, limits)
+    (toolbox_profile, limits)
 }
 
-/// Largest even capture size within the codec budget at `fps` and within `max_size`,
+/// Largest even capture size within the codec budget at `fps` and within `size_limit`,
 /// keeping the source aspect ratio exact when the even pixel grid allows it.
-pub fn fitted_pixel_size(
+pub fn fit_pixels(
     width: i64,
     height: i64,
     fps: i64,
     limits: CaptureLimits,
-    max_size: Option<(i64, i64)>,
+    size_limit: Option<(i64, i64)>,
 ) -> (i64, i64) {
     let width = (width / 2 * 2).max(2);
     let height = (height / 2 * 2).max(2);
-    let max_w = match max_size {
+    let widest = match size_limit {
         Some((w, _)) if w > 0 => w,
         _ => i64::MAX,
     };
-    let max_h = match max_size {
+    let tallest = match size_limit {
         Some((_, h)) if h > 0 => h,
         _ => i64::MAX,
     };
     // A zero frame rate cannot divide the per-second limit; use the per-frame limit.
     let per_second = limits
-        .max_blocks_per_second
+        .rate_budget
         .checked_div(fps)
-        .unwrap_or(limits.max_blocks_per_frame);
-    let budget = limits.max_blocks_per_frame.min(per_second);
-    let block = limits.block_size;
+        .unwrap_or(limits.frame_budget);
+    let budget = limits.frame_budget.min(per_second);
+    let block = limits.block_edge;
     let fits = |w: i64, h: i64| -> bool {
-        w <= max_w && h <= max_h && ((w + block - 1) / block) * ((h + block - 1) / block) <= budget
+        w <= widest
+            && h <= tallest
+            && ((w + block - 1) / block) * ((h + block - 1) / block) <= budget
     };
     if fits(width, height) {
         return (width, height);
@@ -367,11 +369,11 @@ pub fn fitted_pixel_size(
         a = b;
         b = r;
     }
-    let unit_width = width / a * 2;
-    let unit_height = height / a * 2;
-    let units = (w / unit_width).min(h / unit_height);
+    let cell_wide = width / a * 2;
+    let cell_high = height / a * 2;
+    let units = (w / cell_wide).min(h / cell_high);
     if units > 0 {
-        return (unit_width * units, unit_height * units);
+        return (cell_wide * units, cell_high * units);
     }
     (w, h)
 }
@@ -433,20 +435,20 @@ mod tests {
             p,
             ProfileLevel::H264(H264Profile::Baseline, H264Level::L3_1)
         );
-        assert_eq!(l.max_blocks_per_frame, 3600);
-        assert_eq!(l.block_size, 16);
+        assert_eq!(l.frame_budget, 3600);
+        assert_eq!(l.block_edge, 16);
         let (p, l) = resolve_h264_profile_and_limits("4D0034");
         assert_eq!(p, ProfileLevel::H264(H264Profile::Main, H264Level::L5_2));
-        assert_eq!(l.max_blocks_per_second, 2_073_600);
+        assert_eq!(l.rate_budget, 2_073_600);
         let (p, l) = resolve_h264_profile_and_limits("640c1f");
         assert_eq!(p.name(), "H264_High_3_1");
-        assert_eq!(l.max_blocks_per_frame, 3600);
+        assert_eq!(l.frame_budget, 3600);
         let (p, l) = resolve_h264_profile_and_limits("");
         assert_eq!(p.name(), "H264_High_5_0");
-        assert_eq!(l.max_blocks_per_frame, 22080);
+        assert_eq!(l.frame_budget, 22080);
         let (p, l) = resolve_h264_profile_and_limits("42e0ff");
         assert_eq!(p.name(), "H264_Baseline_AutoLevel");
-        assert_eq!(l.max_blocks_per_frame, 22080);
+        assert_eq!(l.frame_budget, 22080);
         let (p, _) = resolve_h264_profile_and_limits("580028");
         assert_eq!(p.name(), "H264_Baseline_AutoLevel");
         let (p, _) = resolve_h264_profile_and_limits("6400ff");
@@ -455,12 +457,12 @@ mod tests {
 
     #[test]
     fn fitted_size_h264_level_31() {
-        let limits = H264HighLevel::format("64001f").unwrap().capture_limits();
+        let limits = AvcLevel::format("64001f").unwrap().capture_limits();
         // 3600 macroblocks per frame, 108000 / 30 = 3600 per frame at 30 fps.
-        assert_eq!(fitted_pixel_size(1280, 720, 30, limits, None), (1280, 720));
-        let (w, h) = fitted_pixel_size(1920, 1080, 30, limits, None);
+        assert_eq!(fit_pixels(1280, 720, 30, limits, None), (1280, 720));
+        let (w, h) = fit_pixels(1920, 1080, 30, limits, None);
         assert_eq!((w, h), (1280, 720));
-        assert_eq!(fitted_pixel_size(1, 1, 30, limits, None), (2, 2));
+        assert_eq!(fit_pixels(1, 1, 30, limits, None), (2, 2));
     }
 
     #[test]

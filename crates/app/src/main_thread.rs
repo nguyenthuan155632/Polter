@@ -1,16 +1,20 @@
 //! Services that live on the main thread (pasteboard sync, displays) and the hop that runs
-//! work there from the HTTP threads.
+//! work there from the HTTP threads. On Linux, which has no main-thread rule, a
+//! [`ThreadMain`] thread plays that part.
 
-use std::cell::{OnceCell, RefCell};
+#[cfg(target_os = "macos")]
+use std::cell::OnceCell;
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
 use polter_json::{Object, Value};
 use polter_platform::{
-    DisplayRow, DisplaySettings, DisplaySettingsStore, PlatformDisplayMode, PlatformDisplays,
-    PlatformError, VirtualSpec,
+    DisplayRow, DisplaySettings, DisplaySettingsStore, ScreenMode, ScreenSet, SystemError,
+    VirtualSize,
 };
 use polter_transfer::ClipboardSync;
 
@@ -23,58 +27,58 @@ pub trait Displays {
     /// Row of one display.
     fn row(&self, id: u32) -> Option<DisplayRow>;
     /// Creates or resizes the virtual display.
-    fn set_virtual(&mut self, width: i64, height: i64, hi_dpi: bool) -> Result<(), PlatformError>;
+    fn ensure_virtual(&mut self, width: i64, height: i64, retina: bool) -> Result<(), SystemError>;
     /// Matches a display to the viewer's size.
     fn match_mode(
         &mut self,
         id: u32,
         width: i64,
         height: i64,
-        hi_dpi: bool,
-    ) -> Result<(), PlatformError>;
+        retina: bool,
+    ) -> Result<(), SystemError>;
     /// Restores a display's original mode.
-    fn restore_mode(&mut self, id: u32) -> Result<(), PlatformError>;
+    fn revert_mode(&mut self, id: u32) -> Result<(), SystemError>;
     /// Removes the virtual display.
-    fn remove_virtual(&mut self) -> Result<(), PlatformError>;
+    fn drop_virtual(&mut self) -> Result<(), SystemError>;
     /// Recreates the saved virtual display.
-    fn restore_virtual(&mut self) -> Result<(), PlatformError>;
+    fn revive_virtual(&mut self) -> Result<(), SystemError>;
     /// Restores physical displays after the last session.
-    fn restore_physical_modes(&mut self);
+    fn revert_physical(&mut self);
 }
 
-impl<S: DisplaySettingsStore> Displays for PlatformDisplays<S> {
+impl<S: DisplaySettingsStore> Displays for ScreenSet<S> {
     fn list(&self) -> Vec<DisplayRow> {
-        PlatformDisplays::list(self)
+        ScreenSet::list(self)
     }
     fn resolve(&self, id: &str) -> Option<u32> {
-        PlatformDisplays::resolve(self, id)
+        ScreenSet::resolve(self, id)
     }
     fn row(&self, id: u32) -> Option<DisplayRow> {
-        PlatformDisplays::row(self, id, None)
+        ScreenSet::row(self, id, None)
     }
-    fn set_virtual(&mut self, width: i64, height: i64, hi_dpi: bool) -> Result<(), PlatformError> {
-        PlatformDisplays::set_virtual(self, width, height, hi_dpi)
+    fn ensure_virtual(&mut self, width: i64, height: i64, retina: bool) -> Result<(), SystemError> {
+        ScreenSet::ensure_virtual(self, width, height, retina)
     }
     fn match_mode(
         &mut self,
         id: u32,
         width: i64,
         height: i64,
-        hi_dpi: bool,
-    ) -> Result<(), PlatformError> {
-        PlatformDisplays::match_mode(self, id, width, height, hi_dpi)
+        retina: bool,
+    ) -> Result<(), SystemError> {
+        ScreenSet::match_mode(self, id, width, height, retina)
     }
-    fn restore_mode(&mut self, id: u32) -> Result<(), PlatformError> {
-        PlatformDisplays::restore_mode(self, id, false)
+    fn revert_mode(&mut self, id: u32) -> Result<(), SystemError> {
+        ScreenSet::undo_mode(self, id, false)
     }
-    fn remove_virtual(&mut self) -> Result<(), PlatformError> {
-        PlatformDisplays::remove_virtual(self)
+    fn drop_virtual(&mut self) -> Result<(), SystemError> {
+        ScreenSet::drop_virtual(self)
     }
-    fn restore_virtual(&mut self) -> Result<(), PlatformError> {
-        PlatformDisplays::restore_virtual(self)
+    fn revive_virtual(&mut self) -> Result<(), SystemError> {
+        ScreenSet::revive_virtual(self)
     }
-    fn restore_physical_modes(&mut self) {
-        PlatformDisplays::restore_physical_modes(self)
+    fn revert_physical(&mut self) {
+        ScreenSet::revert_physical(self)
     }
 }
 
@@ -85,12 +89,12 @@ pub fn display_row_json(row: &DisplayRow) -> Object {
         "name" => row.name.as_str(),
         "width" => row.width,
         "height" => row.height,
-        "pixelWidth" => row.pixel_width,
-        "pixelHeight" => row.pixel_height,
-        "refreshRate" => row.refresh_rate,
+        "pixelWidth" => row.native_width,
+        "pixelHeight" => row.native_height,
+        "refreshRate" => row.hz,
         "primary" => row.primary,
-        "isVirtual" => row.is_virtual,
-        "canRestore" => row.can_restore,
+        "isVirtual" => row.synthetic,
+        "canRestore" => row.restorable,
     };
     if let Some(modes) = &row.modes {
         let list: Vec<Value> = modes
@@ -133,8 +137,8 @@ impl Default for FileDisplayStore {
     }
 }
 
-fn mode_from(dict: &Object) -> Option<PlatformDisplayMode> {
-    PlatformDisplayMode::from_dictionary(
+fn mode_from(dict: &Object) -> Option<ScreenMode> {
+    ScreenMode::from_dictionary(
         dict.int("id")?,
         dict.int("width")?,
         dict.int("height")?,
@@ -144,21 +148,18 @@ fn mode_from(dict: &Object) -> Option<PlatformDisplayMode> {
     )
 }
 
-fn mode_json(m: &PlatformDisplayMode) -> Object {
+fn mode_json(m: &ScreenMode) -> Object {
     polter_json::object! {
         "id" => i64::from(m.id),
         "width" => m.width,
         "height" => m.height,
-        "pixelWidth" => m.pixel_width,
-        "pixelHeight" => m.pixel_height,
-        "refreshRate" => m.refresh_rate,
+        "pixelWidth" => m.native_width,
+        "pixelHeight" => m.native_height,
+        "refreshRate" => m.hz,
     }
 }
 
-fn modes_from(
-    dict: &Object,
-    key: &str,
-) -> Option<std::collections::BTreeMap<String, PlatformDisplayMode>> {
+fn modes_from(dict: &Object, key: &str) -> Option<std::collections::BTreeMap<String, ScreenMode>> {
     let raw = dict.object(key)?;
     Some(
         raw.iter()
@@ -170,25 +171,25 @@ fn modes_from(
 /// Decodes the display part of a settings object.
 pub fn display_settings_from(dict: &Object) -> DisplaySettings {
     DisplaySettings {
-        virtual_display: dict.object("virtualDisplay").and_then(|v| {
-            Some(VirtualSpec {
+        virtual_size: dict.object("virtualDisplay").and_then(|v| {
+            Some(VirtualSize {
                 width: v.int("width")?,
                 height: v.int("height")?,
-                hi_dpi: v.bool("hiDPI")?,
+                retina: v.bool("hiDPI")?,
             })
         }),
-        original_modes: modes_from(dict, "originalModes"),
-        applied_modes: modes_from(dict, "appliedModes"),
+        modes_before: modes_from(dict, "originalModes"),
+        modes_set: modes_from(dict, "appliedModes"),
     }
 }
 
 /// Writes the display part into a settings object; `None` fields remove their keys.
 pub fn apply_display_settings(root: &mut Object, s: &DisplaySettings) {
-    match &s.virtual_display {
+    match &s.virtual_size {
         Some(v) => {
             root.insert(
                 "virtualDisplay",
-                polter_json::object! { "width" => v.width, "height" => v.height, "hiDPI" => v.hi_dpi },
+                polter_json::object! { "width" => v.width, "height" => v.height, "hiDPI" => v.retina },
             );
         }
         None => {
@@ -196,8 +197,8 @@ pub fn apply_display_settings(root: &mut Object, s: &DisplaySettings) {
         }
     }
     for (key, modes) in [
-        ("originalModes", &s.original_modes),
-        ("appliedModes", &s.applied_modes),
+        ("originalModes", &s.modes_before),
+        ("appliedModes", &s.modes_set),
     ] {
         match modes {
             Some(m) => {
@@ -212,20 +213,20 @@ pub fn apply_display_settings(root: &mut Object, s: &DisplaySettings) {
 }
 
 impl DisplaySettingsStore for FileDisplayStore {
-    fn load(&mut self) -> Result<Option<DisplaySettings>, PlatformError> {
+    fn load(&mut self) -> Result<Option<DisplaySettings>, SystemError> {
         let path = self.path();
         if !path.exists() {
             return Ok(None);
         }
-        let data = std::fs::read(&path).map_err(|e| PlatformError::internal(io_text(&e)))?;
-        let dict = polter_net::decode_object(&data)
-            .map_err(|e| PlatformError::new(e.message, e.status))?;
+        let data = std::fs::read(&path).map_err(|e| SystemError::internal(io_text(&e)))?;
+        let dict =
+            polter_net::decode_object(&data).map_err(|e| SystemError::new(e.message, e.status))?;
         Ok(Some(display_settings_from(&dict)))
     }
 
-    fn save(&mut self, settings: &DisplaySettings) -> Result<(), PlatformError> {
+    fn save(&mut self, settings: &DisplaySettings) -> Result<(), SystemError> {
         polter_net::settings::update(&self.path(), |root| apply_display_settings(root, settings))
-            .map_err(|e| PlatformError::internal(io_text(&e)))
+            .map_err(|e| SystemError::internal(io_text(&e)))
     }
 }
 
@@ -269,14 +270,17 @@ pub fn on_main<R: Send + 'static>(
     rx.recv().ok()
 }
 
+#[cfg(target_os = "macos")]
 thread_local! {
     static SERVICES: OnceCell<MainServices> = const { OnceCell::new() };
 }
 
 /// The app's executor: the main dispatch queue and the services installed with
 /// [`DispatchMain::install`].
+#[cfg(target_os = "macos")]
 pub struct DispatchMain;
 
+#[cfg(target_os = "macos")]
 impl DispatchMain {
     /// Installs the services on the main thread; later calls are ignored.
     pub fn install(_mtm: MainThreadMarker, services: MainServices) {
@@ -291,6 +295,7 @@ impl DispatchMain {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl MainExecutor for DispatchMain {
     fn exec(&self, job: MainJob) {
         dispatch2::run_on_main(move |mtm| {
@@ -361,16 +366,16 @@ mod tests {
         let mut originals = std::collections::BTreeMap::new();
         originals.insert(
             "abc".to_string(),
-            PlatformDisplayMode::from_dictionary(5, 1440, 900, 2880, 1800, 60.0).unwrap(),
+            ScreenMode::from_dictionary(5, 1440, 900, 2880, 1800, 60.0).unwrap(),
         );
         let s = DisplaySettings {
-            virtual_display: Some(VirtualSpec {
+            virtual_size: Some(VirtualSize {
                 width: 1920,
                 height: 1080,
-                hi_dpi: true,
+                retina: true,
             }),
-            original_modes: Some(originals),
-            applied_modes: None,
+            modes_before: Some(originals),
+            modes_set: None,
         };
         apply_display_settings(&mut root, &s);
         assert_eq!(root.str("directNetwork"), Some("x"));
@@ -395,10 +400,13 @@ mod tests {
         assert_eq!(store.load(), Ok(None));
         std::fs::write(&path, b"[1]").unwrap();
         let err = store.load().unwrap_err();
-        assert_eq!((err.message(), err.status()), ("Invalid JSON object.", 400));
+        assert_eq!(
+            (err.message(), err.status()),
+            ("Expected a JSON object.", 400)
+        );
         std::fs::write(&path, b"{\"keep\":1}").unwrap();
         store.save(&DisplaySettings::default()).unwrap();
-        let back = polter_net::settings::read_dictionary(&path);
+        let back = polter_net::settings::read_object(&path);
         assert_eq!(back.int("keep"), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
     }

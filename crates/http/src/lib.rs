@@ -20,6 +20,6 @@ pub use connection::{
     MAX_CHUNK_LINE_BYTES, MAX_HEADER_BYTES, MAX_TRAILER_BYTES, RECEIVE_BYTES,
 };
 pub use pacer::TransferPacer;
-pub use response::{format_header, push_json_string, reason_phrase, FileBody, Response};
+pub use response::{push_json_string, reason_phrase, render_field, FileBody, Response};
 pub use router::Router;
 pub use server::{Server, ServerError, DEFAULT_TIMEOUT};
