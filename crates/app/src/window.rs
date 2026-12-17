@@ -328,19 +328,33 @@ pub struct WindowReport {
     pub height: f64,
     /// The window took the viewer's size.
     pub resized: bool,
+    /// The largest size a window can take on its display (no menu bar or Dock), in points;
+    /// known when a fit was asked for.
+    pub usable: Option<(f64, f64)>,
 }
 
 impl WindowReport {
-    /// `{"id","app","title","width","height","resized"}`.
+    /// `{"id","app","title","width","height","resized"}`, and `"usable":{"width","height"}`
+    /// when known: a larger fit is shrunk to it, keeping its shape.
     pub fn to_json(&self) -> Object {
-        polter_json::object! {
+        let mut json = polter_json::object! {
             "id" => self.window.id.to_string(),
             "app" => self.window.app.as_str(),
             "title" => self.window.title.as_str(),
             "width" => self.width.round() as i64,
             "height" => self.height.round() as i64,
             "resized" => self.resized,
+        };
+        if let Some((width, height)) = self.usable {
+            json.insert(
+                "usable",
+                polter_json::object! {
+                    "width" => width.floor() as i64,
+                    "height" => height.floor() as i64,
+                },
+            );
         }
+        json
     }
 }
 
@@ -534,11 +548,14 @@ impl WindowShares {
     }
 
     fn fit(&self, window: WindowInfo, fit: Option<(f64, f64)>) -> WindowReport {
+        let visible = fit.and_then(|_| self.system.visible_area(window.display));
+        let usable = visible.map(|area| (area.width, area.height));
         let unchanged = |window: WindowInfo| WindowReport {
             width: window.frame.width,
             height: window.frame.height,
             window,
             resized: false,
+            usable,
         };
         let Some(fit) = fit else {
             return unchanged(window);
@@ -546,7 +563,7 @@ impl WindowShares {
         if !self.system.can_arrange() || self.system.is_full_screen(&window) {
             return unchanged(window);
         }
-        let Some(visible) = self.system.visible_area(window.display) else {
+        let Some(visible) = visible else {
             return unchanged(window);
         };
         let target = fit_frame(fit, visible, window.frame);
@@ -575,6 +592,7 @@ impl WindowShares {
                 ..window
             },
             resized,
+            usable,
         }
     }
 
@@ -1518,6 +1536,68 @@ mod tests {
             Rect::new(-500.0, 900.0, 300.0, 300.0),
         );
         assert_eq!(off, Rect::new(0.0, 555.0, 844.0, 390.0));
+    }
+
+    #[test]
+    fn a_fit_larger_than_the_screen_shrinks_by_one_factor() {
+        // A phone stage x 1.5 on a 1800 x 1169 point display, menu bar and Dock taken off.
+        let visible = Rect::new(0.0, 25.0, 1800.0, 1080.0);
+        let fitted = fit_frame(
+            (630.0, 1318.0),
+            visible,
+            Rect::new(900.0, 300.0, 1200.0, 800.0),
+        );
+        assert_eq!(fitted.height, 1080.0, "as tall as the screen allows");
+        assert_eq!(fitted.width, (630.0 * 1080.0 / 1318.0_f64).floor());
+        let asked = 630.0 / 1318.0;
+        assert!((fitted.width / fitted.height - asked).abs() * fitted.height < 1.0);
+        // Moved only as far as needed to stay inside the area.
+        assert_eq!((fitted.x, fitted.y), (900.0, 25.0));
+        let right = fit_frame(
+            (630.0, 1318.0),
+            visible,
+            Rect::new(1700.0, 500.0, 400.0, 300.0),
+        );
+        assert_eq!(right.x + right.width, 1800.0);
+        // Wider than the screen too: the smaller factor wins for both sides.
+        let wide = fit_frame((4000.0, 1000.0), visible, Rect::default());
+        assert_eq!((wide.width, wide.height), (1800.0, 450.0));
+    }
+
+    #[test]
+    fn a_large_fit_reports_the_usable_size_and_restores_the_original() {
+        let system = Arc::new(FakeWindows::with(terminal()));
+        let shares = WindowShares::new(system.clone(), Duration::from_millis(30));
+        let report = shares.share(7, Some((630.0, 1318.0))).unwrap();
+        assert_eq!(report.usable, Some((1512.0, 920.0)));
+        let json = report.to_json();
+        let usable = json.object("usable").unwrap();
+        assert_eq!(
+            (usable.int("width"), usable.int("height")),
+            (Some(1512), Some(920))
+        );
+        assert_eq!(report.height, 920.0);
+        assert!(report.resized);
+        // No fit asked: nothing said about the screen.
+        assert_eq!(shares.refit(7, None).unwrap().to_json().get("usable"), None);
+        shares.release(7);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(system.frame(7), terminal().frame);
+    }
+
+    #[test]
+    fn a_window_with_a_minimum_size_reports_what_it_took() {
+        let mut fake = FakeWindows::with(terminal());
+        fake.smallest = (700.0, 100.0);
+        let system = Arc::new(fake);
+        let shares = WindowShares::new(system.clone(), Duration::from_millis(30));
+        let report = shares.share(7, Some((630.0, 1318.0))).unwrap();
+        // 630 x 1318 shrinks to 439 x 920; the window will not be narrower than 700.
+        assert_eq!((report.width, report.height), (700.0, 920.0));
+        assert!(report.resized, "it changed size, if not to the shape asked");
+        shares.release(7);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(system.frame(7), terminal().frame);
     }
 
     #[test]
