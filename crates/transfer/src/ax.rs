@@ -509,5 +509,9 @@ pub const K_AX_POSITION: &str = "AXPosition";
 pub const K_AX_SIZE: &str = "AXSize";
 /// The action that brings a window to the front of its app.
 pub const K_AX_RAISE: &str = "AXRaise";
+/// Whether the app is the one in front; settable.
+pub const K_AX_FRONTMOST: &str = "AXFrontmost";
+/// Whether the window is its app's main window; settable.
+pub const K_AX_MAIN: &str = "AXMain";
 /// The action that presses a button or menu item.
 pub const K_AX_PRESS: &str = "AXPress";

@@ -1064,14 +1064,22 @@ mod mac {
             else {
                 return false;
             };
+            let mut raised = false;
             if let Some(element) = ax_window(window) {
                 if element.bool_attribute(ax::K_AX_MINIMIZED) == Some(true) {
                     element.set_bool(ax::K_AX_MINIMIZED, false);
                 }
-                element.perform(ax::K_AX_RAISE);
+                raised = element.perform(ax::K_AX_RAISE);
+                element.set_bool(ax::K_AX_MAIN, true);
             }
+            // The system may refuse an activation asked by an app that is not in front itself;
+            // Accessibility may still put the app in front.
+            let front = AxElement::application(window.pid, AX_LIMIT_SECS)
+                .is_some_and(|app| app.set_bool(ax::K_AX_FRONTMOST, true));
             #[allow(deprecated)]
-            app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps)
+            let activated =
+                app.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+            activated || (raised && front)
         }
     }
 }
