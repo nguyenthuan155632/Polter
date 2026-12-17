@@ -31,7 +31,9 @@ allows it.
   fitted to the screen, so text stays readable. See [Sharing one window](#sharing-one-window).
 - **Sound.** System audio in stereo Opus.
 - **Built for touch.** An on-screen mouse pad, a modifier key strip, shortcut keys and IME
-  typing make a desktop usable from a phone.
+  typing make a desktop usable from a phone. Flick two fingers sideways to change tab.
+- **Photos from the phone.** Take or pick a photo and its path on the Mac is typed where the
+  cursor is, ready for a terminal command.
 - **Private by default.** Reachable only over your [Tailscale](https://tailscale.com) network
   with HTTPS, or over your LAN or VPN behind an access token. There is no account to create and
   no cloud service operated by this project.
@@ -66,20 +68,41 @@ under **Windows** to see and control only that window.
 
 - **Fits the phone.** The window takes the shape of the phone's screen, again after you turn the
   phone, and gets its old size back a few seconds after you stop sharing it.
-- **Stays above the keyboard.** When the on-screen keyboard opens, the window shrinks to the room
-  above it, so a terminal's prompt stays in view.
+- **Stays above the keyboard.** When the on-screen keyboard opens, the picture slides up so the
+  bottom of the window, such as a terminal's prompt, stays in view. The window on the Mac keeps
+  its size, so nothing jumps. Drag with three fingers to see the part that slid away.
 - **Sharp or Large text.** Sharp sends a picture close to the phone's own pixels, with smaller
   text that you can enlarge in the app (Cmd + in a terminal). Large text makes it bigger but
   softer. The choice is in the same panel.
 - **Follows tabs.** In apps with native macOS tabs, such as Ghostty, the picture moves to the tab
   you switch to.
 - **Input goes to that window.** It is brought to the front before a click or key is sent.
+- **Remembers the window.** The next time you open the viewer on the same device, it goes
+  straight back to the window you shared last.
+
+### On a phone
+
+| Switch windows | Type and send photos |
+| :---: | :---: |
+| <img src="docs/screenshots/window-switcher.png" alt="A list of the Mac's windows, each with a small picture, above the mouse pad" width="240" /> | <img src="docs/screenshots/window-typing.png" alt="A terminal window above the key strip, which has a camera button" width="240" /> |
+
+<p align="center"><sub>The viewer with sample content.</sub></p>
+
+- **Window switcher.** The button to the left of the mouse pad lists the Mac's windows, each
+  with a small picture of what it shows. Tap one to share it, or **Whole display** to go back.
+  The pictures need macOS 14 or later; older systems show the list without them.
+- **Flick to change tab.** A quick sideways flick with two fingers sends Ctrl+Tab or
+  Ctrl+Shift+Tab, which moves to the next or previous tab in most apps.
+- **Send a photo.** The camera button on the key strip takes a photo or picks one from the
+  phone. It is saved in the Mac's Downloads folder and its path is typed at the cursor, without
+  pressing Return, so you can hand a picture to a command-line tool.
 
 To go back, pick a display in the same panel. If the window is closed, Polter shows the whole
 display again.
 
 Good to know:
 - Window sharing needs a Mac as the host.
+- The switcher lists windows that are open on the current desktop, not minimised ones.
 - Fitting needs the Accessibility permission, and does not work on a window in full screen.
 - It limits what you see, not what you can do: shortcuts such as Cmd+Tab still reach the Mac.
 
