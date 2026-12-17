@@ -30,6 +30,25 @@ export function pipelineLine(stats, end, earlier) {
   return dotted(stats[f.impl], stats[f.hw] === true && 'HW', size, rate, perFrame);
 }
 
+/**
+ * The receiver's jitter buffer and key frames, from a video inbound-rtp report and the one
+ * read before it: 'jb 3/20 ms · kf 4', the mean wait per frame since then over the wait it
+ * aimed at, and the key frames decoded so far (key frames while the screen is still point at
+ * stream timeouts). Parts the browser does not report are left out.
+ */
+export function bufferLine(video, earlier) {
+  const emitted = video.jitterBufferEmittedCount - (earlier?.jitterBufferEmittedCount ?? 0);
+  const perFrame = (field) => ((video[field] - (earlier?.[field] ?? 0)) * 1000) / emitted;
+  const wait = perFrame('jitterBufferDelay');
+  const target = perFrame('jitterBufferTargetDelay');
+  return dotted(
+    emitted > 0 && Number.isFinite(wait) && (Number.isFinite(target)
+      ? `jb ${wait.toFixed(0)}/${target.toFixed(0)} ms`
+      : `jb ${wait.toFixed(0)} ms`),
+    Number.isFinite(video.keyFramesDecoded) && `kf ${video.keyFramesDecoded}`,
+  );
+}
+
 export class MediaReadings {
   /** Earlier records and the latest network figures, all tied to `#session`. */
   #session;
@@ -141,6 +160,7 @@ export class MediaReadings {
       codec,
       pipelineLine(video, 'decoder', earlier),
       Number.isFinite(video.framesDropped) && `dropped ${video.framesDropped}`,
+      bufferLine(video, earlier),
     );
     const rtt = pair?.currentRoundTripTime;
     this.#rtt = Number.isFinite(rtt) ? `${Math.round(rtt * 1000)} ms RTT` : '';

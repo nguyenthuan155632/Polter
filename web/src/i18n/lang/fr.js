@@ -12,6 +12,7 @@ export default {
     slow: 'Connexion faible',
     slowViaRelay: 'Connexion faible · voir le relais dans Flux',
     nowH264: 'Passage en H.264 pour une lecture plus stable.',
+    hevcStopped: 'H.265 s’est arrêté sur cet appareil. H.264 est utilisé désormais.',
   },
   notice: {
     dismiss: 'Fermer',
@@ -135,6 +136,7 @@ export default {
     relayCopy: 'Copier une invite de dépannage pour l’IA',
     relayCopied: 'Copié',
     relayPrompt: 'Polter sur {host} passe par le relais {path}{detail}. Trouve pourquoi et aide-moi à passer à une connexion directe de pair à pair.',
+    lowered: '{fps} i/s : cet appareil ne pouvait pas décoder plus fluidement.',
   },
   wake: {
     heading: 'Appareils en veille sur ce réseau',

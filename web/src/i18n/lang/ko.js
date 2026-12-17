@@ -12,6 +12,7 @@ export default {
     slow: '연결 상태가 약합니다',
     slowViaRelay: '연결 상태가 약합니다 · 스트림에서 릴레이를 확인하세요',
     nowH264: '재생을 안정시키기 위해 H.264로 바꿨습니다.',
+    hevcStopped: '이 기기에서 H.265가 멈췄습니다. 이제 H.264를 사용합니다.',
   },
   notice: {
     dismiss: '닫기',
@@ -135,6 +136,7 @@ export default {
     relayCopy: 'AI용 해결 프롬프트 복사',
     relayCopied: '복사됨',
     relayPrompt: '{host}의 Polter가 {path}{detail}을(를) 거쳐 릴레이되고 있습니다. 원인을 찾아 직접 P2P 연결로 바꾸도록 도와주세요.',
+    lowered: '{fps} fps: 이 기기는 더 부드럽게 디코딩할 수 없었습니다.',
   },
   wake: {
     heading: '이 네트워크의 잠자는 기기',

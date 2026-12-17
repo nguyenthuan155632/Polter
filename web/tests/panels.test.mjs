@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 globalThis.document ??= { createElement: () => ({}) };
-const { pipelineLine } = await import('../src/ui/panels/media-readings.js');
+const { bufferLine, pipelineLine } = await import('../src/ui/panels/media-readings.js');
 const { sinceText } = await import('../src/ui/panels/wake-list.js');
 const { displayReshaped, listFingerprint, sizeLine } = await import('../src/ui/panels/display-rows.js');
 const { t } = await import('../src/i18n/translate.js');
@@ -44,4 +44,14 @@ test('display rows notice changes of size, scale and kind', () => {
   assert.equal(listFingerprint(host), listFingerprint({ ...host, virtualDisplays: true }));
   assert.notEqual(listFingerprint(host), listFingerprint({ ...host, virtualDisplays: false }));
   assert.notEqual(listFingerprint(host), listFingerprint({ displays: [{ ...display, name: 'Other' }] }));
+});
+
+test('bufferLine shows the jitter buffer wait over its target and the key frames', () => {
+  const earlier = { jitterBufferEmittedCount: 100, jitterBufferDelay: 1, jitterBufferTargetDelay: 2, keyFramesDecoded: 3 };
+  const now = { jitterBufferEmittedCount: 160, jitterBufferDelay: 1.18, jitterBufferTargetDelay: 3.2, keyFramesDecoded: 4 };
+  assert.equal(bufferLine(now, earlier), 'jb 3/20 ms · kf 4');
+  assert.equal(bufferLine({ ...now, jitterBufferTargetDelay: undefined }, earlier), 'jb 3 ms · kf 4');
+  assert.equal(bufferLine({ ...now, jitterBufferEmittedCount: 100 }, earlier), 'kf 4', 'no frames since: no wait');
+  assert.equal(bufferLine({ jitterBufferEmittedCount: 50, jitterBufferDelay: 0.5, jitterBufferTargetDelay: 1 }, null), 'jb 10/20 ms');
+  assert.equal(bufferLine({}, null), '');
 });

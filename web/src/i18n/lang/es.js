@@ -12,6 +12,7 @@ export default {
     slow: 'Conexión débil',
     slowViaRelay: 'Conexión débil · revisa el relé en Transmisión',
     nowH264: 'Ahora se usa H.264 para una reproducción más estable.',
+    hevcStopped: 'H.265 se detuvo en este dispositivo. Ahora se usa H.264.',
   },
   notice: {
     dismiss: 'Cerrar',
@@ -135,6 +136,7 @@ export default {
     relayCopy: 'Copiar un prompt de arreglo para IA',
     relayCopied: 'Copiado',
     relayPrompt: 'Polter en {host} pasa por el relé {path}{detail}. Averigua por qué y ayúdame a cambiar a una conexión directa entre pares.',
+    lowered: '{fps} fps: este dispositivo no podía decodificar con más fluidez.',
   },
   wake: {
     heading: 'Dispositivos dormidos en esta red',

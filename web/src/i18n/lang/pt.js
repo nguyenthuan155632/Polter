@@ -12,6 +12,7 @@ export default {
     slow: 'Conexão fraca',
     slowViaRelay: 'Conexão fraca · confira o relay em Transmissão',
     nowH264: 'Agora usando H.264 para uma reprodução mais estável.',
+    hevcStopped: 'O H.265 parou neste dispositivo. Agora usando H.264.',
   },
   notice: {
     dismiss: 'Fechar',
@@ -135,6 +136,7 @@ export default {
     relayCopy: 'Copiar um prompt de correção para IA',
     relayCopied: 'Copiado',
     relayPrompt: 'O Polter em {host} está passando pelo relay {path}{detail}. Descubra o motivo e me ajude a mudar para uma conexão direta ponto a ponto.',
+    lowered: '{fps} fps: este dispositivo não conseguiu decodificar com mais fluidez.',
   },
   wake: {
     heading: 'Dispositivos em repouso nesta rede',

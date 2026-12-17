@@ -5,6 +5,13 @@
 // the field in place. The field's text is therefore kept, a copy of what the host already
 // received is held beside it, and each change is sent as a difference: Backspaces for the
 // part that was replaced, then the new ending.
+//
+// A word being composed goes out letter by letter when it is written in a script the host
+// may show as it is typed (Latin with diacritics: Vietnamese and other accented languages).
+// Keyboards that turn Latin keys into another script (Japanese romaji, Chinese pinyin) or
+// build syllables (Korean) keep their word until it is committed, as their intermediate text
+// is not what the user means to type. The field is never emptied in mid-composition: the
+// input method would put its word back and it would be typed twice.
 import { isClipboardChord } from './keycodes.js';
 
 /** Zero-width space kept at the start of the field so Backspace still fires when it is "empty". */
@@ -24,6 +31,50 @@ const EDIT_KEYS = {
   insertParagraph: 'Enter',
 };
 const COMPOSITION_INPUT_TYPES = new Set(['insertFromComposition', 'insertCompositionText']);
+
+/** Kana, Hangul, CJK ideographs, bopomofo and their half-width forms: composed out of sight. */
+const HEAVY_SCRIPT = /[\u1100-\u11ff\u2e80-\u2fdf\u3040-\u30ff\u3100-\u318f\u31a0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\ua960-\ua97f\uac00-\ud7ff\uf900-\ufaff\uff65-\uffdc]/;
+/** Latin letters with diacritics (ü left out, pinyin keyboards write it) and combining marks. */
+const ACCENTED_LATIN = /[\u00c0-\u00db\u00dd-\u00fb\u00fd-\u024f\u1e00-\u1eff\u0300-\u036f]/;
+
+const graphemes =
+  typeof Intl?.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+
+/**
+ * Text split into the characters a user sees (a letter with its marks, an emoji sequence),
+ * or into code points where the browser cannot tell clusters apart. Differences are taken at
+ * these boundaries so that a character is never sent or erased in halves.
+ */
+export const userCharacters = (text) =>
+  graphemes ? Array.from(graphemes.segment(text), ({ segment }) => segment) : Array.from(text);
+
+/**
+ * What to send to turn the host's `before` into `after`: the number of characters to erase
+ * from the end and the text to type then. Both are compared in NFC, the form the host gets,
+ * so that a keyboard writing a letter and its accent apart does not count as a change.
+ */
+export function textDifference(before, after) {
+  const was = userCharacters(before.normalize('NFC'));
+  const now = userCharacters(after.normalize('NFC'));
+  let kept = 0;
+  while (kept < was.length && kept < now.length && was[kept] === now[kept]) kept += 1;
+  return { erase: was.length - kept, type: now.slice(kept).join('') };
+}
+
+/**
+ * Whether the composing word goes out as it is typed. `remembered` is the last decision: a
+ * word in a heavy script turns it off, a word with an accented Latin letter turns it on, and
+ * any other word (plain ASCII, which romaji and pinyin start as) keeps it.
+ */
+export function composesLive(word, remembered) {
+  if (HEAVY_SCRIPT.test(word)) return false;
+  if (ACCENTED_LATIN.test(word)) return true;
+  return remembered;
+}
+
+/** A Vietnamese user's words go out letter by letter from the first one. */
+const VIETNAMESE_VIEWER = () =>
+  Array.from(globalThis.navigator?.languages ?? []).some((tag) => /^vi(-|$)/i.test(String(tag)));
 
 const isLeadSurrogate = (unit) => unit >= 0xd800 && unit <= 0xdbff;
 const isTrailSurrogate = (unit) => unit >= 0xdc00 && unit <= 0xdfff;
@@ -52,8 +103,35 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
   /** Set by cancel(): the composition in progress must not be sent when it ends. */
   let abandoned = false;
   let commitTimer = 0;
+  /** True between compositionstart and compositionend. */
+  let composing = false;
+  /** Whether composed words are sent as they are typed (see composesLive). */
+  let live = VIETNAMESE_VIEWER();
+  /** A composed change waiting for the end of the task, so a burst of events sends one difference. */
+  let liveTimer = 0;
+
+  const fieldText = () => {
+    const content = textSink.value;
+    return content.startsWith(SENTINEL) ? content.slice(SENTINEL.length) : content;
+  };
+
+  function dropLiveSend() {
+    if (!liveTimer) return;
+    clearTimeout(liveTimer);
+    liveTimer = 0;
+  }
+
+  // The composing word goes out now, unless it is held: abandoned, a shortcut being typed
+  // with sticky modifiers, or a script composed out of sight.
+  function sendComposed() {
+    if (abandoned || keys.sticky.size) return;
+    const typed = fieldText();
+    live = composesLive(typed.slice(typed.search(/\S*$/)), live);
+    if (live) sendDifference(typed);
+  }
 
   function emptyField() {
+    dropLiveSend();
     mirrored = '';
     textSink.value = SENTINEL;
     if (typeof textSink.setSelectionRange === 'function') textSink.setSelectionRange(1, 1);
@@ -97,30 +175,43 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
 
   // Sends the host whatever separates the field's text from the mirrored copy.
   function sendDifference(typed) {
-    const before = Array.from(mirrored);
-    const after = Array.from(typed);
-    const firstChange = before.findIndex((character, index) => character !== after[index]);
-    const kept = firstChange < 0 ? before.length : firstChange;
-    for (let stale = before.length - kept; stale > 0; stale -= 1) keys.tap('Backspace');
-    const ending = after.slice(kept).join('');
-    if (ending) typeText(ending);
-    mirrored = typed;
+    const { erase, type } = textDifference(mirrored, typed);
+    for (let stale = erase; stale > 0; stale -= 1) keys.tap('Backspace');
+    if (type) typeText(type);
+    mirrored = typed.normalize('NFC');
   }
 
   function syncField() {
+    dropLiveSend();
     const content = textSink.value;
     const hasSentinel = content.startsWith(SENTINEL);
     const typed = hasSentinel ? content.slice(SENTINEL.length) : content;
-    if (!mirrored && keys.sticky.size && /^[a-z\d]$/i.test(typed)) {
+    if (!composing && !mirrored && keys.sticky.size && /^[a-z\d]$/i.test(typed)) {
       typeShortcut(typed);
       emptyField();
       return;
     }
     sendDifference(typed);
+    if (composing) return;
     // An emptied field needs its sentinel back, or the next Backspace would not fire. A long
     // field is emptied when a word has just ended, since no input method will rewrite it now.
     const wordEnded = typed.length >= MIRROR_RESET_LENGTH && /\s$/.test(typed);
     if (!typed || !hasSentinel || wordEnded || typed.length >= MIRROR_HARD_LIMIT) emptyField();
+  }
+
+  // What is about to be sent goes out now, before a key that must follow it. The field is
+  // left as it is: the browser may still be writing a committed word into it, and the
+  // pending commit reads it again afterwards.
+  function flush() {
+    if (abandoned) {
+      dropLiveSend();
+      return;
+    }
+    if (liveTimer) {
+      dropLiveSend();
+      sendComposed();
+    }
+    if (commitTimer && !(keys.sticky.size && !mirrored)) sendDifference(fieldText());
   }
 
   const resume = () => {
@@ -129,13 +220,17 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
 
   const listeners = {
     focus: resume,
-    compositionstart: resume,
+    compositionstart() {
+      composing = true;
+      resume();
+    },
     blur: cancel,
 
     beforeinput(event) {
       if (event.isComposing) return;
       const key = EDIT_KEYS[event.inputType];
       if (!key) return;
+      flush();
       // With mirrored text in the field, Backspace edits the field and the input event sends
       // the difference. Only when there is nothing to edit is the key itself tapped.
       if (key === 'Backspace' && mirrored) return;
@@ -146,7 +241,13 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
     },
 
     input(event) {
-      if (event.isComposing) return;
+      if (event.isComposing) {
+        liveTimer ||= setTimeout(() => {
+          liveTimer = 0;
+          sendComposed();
+        }, 0);
+        return;
+      }
       if (abandoned) {
         if (COMPOSITION_INPUT_TYPES.has(event.inputType)) {
           emptyField();
@@ -159,6 +260,8 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
 
     // The field is read one task later, when the browser has written the committed text.
     compositionend() {
+      composing = false;
+      dropLiveSend();
       if (abandoned) {
         emptyField();
         return;
@@ -175,6 +278,8 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
 
   return {
     cancel,
+    /** Sends what is still waiting in the field; called before a key from elsewhere goes out. */
+    flush,
     open() {
       abandoned = false;
       emptyField();

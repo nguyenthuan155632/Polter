@@ -55,8 +55,24 @@ export function frameRateChoices(hostRefreshRate, viewerHz) {
   return OFFERED_FRAME_RATES.filter((fps) => fps <= ceiling);
 }
 
-/** Stream settings for the preferences: 30 fps at 3 Mbit/s in Data Saver, else the highest choice. */
-export function streamProfile(prefs, choices) {
+/**
+ * Highest frame rate Best starts with on touch devices. Phones offer 90 and 120 Hz screens,
+ * but their decoders, though they claim to keep up, drop frames on large pictures well
+ * before that.
+ */
+export const TOUCH_BEST_FPS = 60;
+
+/**
+ * Stream settings for the preferences: 30 fps at 3 Mbit/s in Data Saver, else the highest
+ * choice, at most TOUCH_BEST_FPS on touch devices and at most `ceiling` (a step down after
+ * the decoder fell behind).
+ */
+export function streamProfile(prefs, choices, { touchUi = false, ceiling = Infinity } = {}) {
   if (prefs?.dataSaver) return { fps: 30, maxBitrateMbps: 3 };
-  return { fps: choices.at(-1) || DEFAULT_HZ, maxBitrateMbps: null };
+  const limit = Math.min(touchUi ? TOUCH_BEST_FPS : Infinity, ceiling);
+  const allowed = (choices.length ? choices : [DEFAULT_HZ]).filter((fps) => fps <= limit);
+  return { fps: allowed.at(-1) ?? Math.min(DEFAULT_HZ, limit), maxBitrateMbps: null };
 }
+
+/** The next lower frame rate to try when the decoder falls behind at `fps`, or null. */
+export const lowerFrameRate = (fps) => (fps > 60 ? 60 : fps > 30 ? 30 : null);

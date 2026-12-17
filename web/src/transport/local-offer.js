@@ -158,10 +158,42 @@ export async function applyTunedOffer(pc, picture, fps, codec) {
   return outcome;
 }
 
-// Largest picture this viewer can show: 4K on touch devices, otherwise the screen in device
-// pixels rounded down to even numbers (left out when the screen size is unknown or tiny).
-function viewerLimit(touchUi) {
-  if (touchUi) return { maxWidth: 3840, maxHeight: 2160 };
+/**
+ * How far past its own pixels a touch screen is sent a picture: enough for a pinch to 1.5x
+ * to stay sharp on a shared display, where text is small. Beyond that the picture is
+ * enlarged; the decoder's load grows with the square of this factor.
+ */
+export const TOUCH_ZOOM_ROOM = 1.5;
+const even = (pixels) => Math.max(2, Math.floor(Math.round(pixels) / 2) * 2);
+
+/**
+ * Largest picture for a touch screen: its pixels (either orientation) times TOUCH_ZOOM_ROOM,
+ * laid along the display's long side, and never above 4K. The short side is at least the
+ * screen's long side in the host's points times the host's scale, so a window fitted to
+ * this screen fits in either orientation without being scaled (the host applies the limit
+ * per axis, for the whole session). Data Saver, and a screen of unknown size, keep the 4K
+ * limit used before.
+ */
+export function touchLimit(display, dataSaver = false) {
+  const fourK = { maxWidth: 3840, maxHeight: 2160 };
+  if (dataSaver) return fourK;
+  const wide = !display || (display.width || 0) >= (display.height || 0);
+  const scale = Math.max(1, globalThis.window?.devicePixelRatio || 1);
+  const sides = [globalThis.screen?.width, globalThis.screen?.height].map((side) => Number(side) || 0);
+  const longPoints = Math.max(...sides);
+  const shortPoints = Math.min(...sides);
+  if (!(shortPoints >= 200)) return fourK;
+  const hostScale = display?.width > 0 ? Math.max(1, (display.pixelWidth || display.width) / display.width) : 2;
+  const long = even(Math.min(3840, longPoints * scale * TOUCH_ZOOM_ROOM));
+  const short = even(Math.min(long, 2160, Math.max(shortPoints * scale * TOUCH_ZOOM_ROOM, longPoints * hostScale)));
+  return wide ? { maxWidth: long, maxHeight: short } : { maxWidth: short, maxHeight: long };
+}
+
+// Largest picture this viewer can show: see touchLimit() on touch devices, otherwise the
+// screen in device pixels rounded down to even numbers (left out when the screen size is
+// unknown or tiny).
+function viewerLimit(touchUi, display, dataSaver) {
+  if (touchUi) return touchLimit(display, dataSaver);
   const scale = window.devicePixelRatio || 1;
   const [width, height] = [screen?.width, screen?.height]
     .map((side) => Math.floor(Math.round((side || 0) * scale) / 2) * 2);
@@ -181,5 +213,5 @@ export function offerBody({ sdp, display, prefs, codec, avoidHevc, hevcLevel, sw
   else if (avoidHevc && prefs.codec === 'auto') body.preferredCodec = 'H264';
   if (hevcLevel) body.hevcLevel = hevcLevel;
   if (switchDirection) body.switchDirection = true;
-  return Object.assign(body, windowFields, viewerLimit(touchUi));
+  return Object.assign(body, windowFields, viewerLimit(touchUi, display, prefs.dataSaver));
 }

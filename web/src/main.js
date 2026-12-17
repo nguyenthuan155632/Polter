@@ -7,7 +7,7 @@ import { createView } from './app/view.js';
 import { byId } from './core/dom.js';
 import { hostRequest } from './core/http.js';
 import { createDesktopViewport } from './display/desktop-viewport.js';
-import { measureViewerRefreshRate } from './display/refresh-rate.js';
+import { lowerFrameRate, measureViewerRefreshRate } from './display/refresh-rate.js';
 import { createTouchViewport } from './display/touch-viewport.js';
 import { onLanguageChange, startLanguageTracking, t } from './i18n/translate.js';
 import { createInputController } from './input/controller.js';
@@ -67,6 +67,20 @@ parts.screenHzKnown = measureViewerRefreshRate().then((hz) => {
   return hz;
 });
 
+// The decoder of this touch device fell behind: one frame rate lower in the running session,
+// for the rest of the page's life (never back up, so it cannot swing). The saved Best choice
+// stays; desktop viewers and Data Saver are left alone.
+function stepDownFrameRate(link) {
+  const { prefs } = view;
+  if (!touchUi || !prefs || prefs.dataSaver || !link?.id) return;
+  const fps = lowerFrameRate(prefs.fps);
+  if (!fps) return;
+  view.fpsCeiling = fps;
+  prefs.fps = fps;
+  labels.badges();
+  hostRequest(`/api/sessions/${encodeURIComponent(link.id)}/stream`, 'POST', { fps }).catch(() => {});
+}
+
 parts.sound = createAudioToggle({ video, getPrefs: viewed('prefs'), save: view.save });
 const fullscreen = attachFullscreenButton({ refreshBadges: labels.badges });
 const bar = createToolbarVisibility({ toolbar, panel });
@@ -105,6 +119,7 @@ const transport = createSessionController({
   getWindowFields: view.windowFields,
   onWindowAnswer: picker.adoptWindowAnswer,
   onWindowGone: picker.windowGone,
+  onDecoderBehind: stepDownFrameRate,
   getInput: part('input'),
   getTransfer: part('transfer'),
   overlay,
@@ -186,6 +201,7 @@ const panels = installPopovers({
   getSession: liveSession,
   save: view.save,
   streamProfile: view.profile,
+  getFpsCeiling: () => view.fpsCeiling,
   normalizeCodecName,
   selectDisplay: picker.select,
   getWindow: viewed('window'),

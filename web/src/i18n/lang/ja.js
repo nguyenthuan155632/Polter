@@ -12,6 +12,7 @@ export default {
     slow: '回線が不安定です',
     slowViaRelay: '回線が不安定です · 「ストリーム」で中継を確認してください',
     nowH264: '再生を安定させるため H.264 に切り替えました。',
+    hevcStopped: 'このデバイスで H.265 が止まりました。H.264 を使用します。',
   },
   notice: {
     dismiss: '閉じる',
@@ -135,6 +136,7 @@ export default {
     relayCopy: 'AI 向けの修正プロンプトをコピー',
     relayCopied: 'コピーしました',
     relayPrompt: '{host} の Polter が {path}{detail} を経由して中継されています。原因を調べて、直接のピアツーピア接続に切り替えるのを手伝ってください。',
+    lowered: '{fps} fps：このデバイスではこれ以上なめらかにデコードできませんでした。',
   },
   wake: {
     heading: 'このネットワーク上のスリープ中のデバイス',

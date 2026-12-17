@@ -141,6 +141,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
         if (link.switching) link.switching = null;
       }
       link.switchedAt = performance.now();
+      link.decodeWatch?.settle();
       if (overtaken()) return true;
       adoptWindowAnswer(asked.windowId, answer.window);
       parts.transport.claimDisplay(view.display.id);
@@ -250,6 +251,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     return (message) => {
       const { state, width, height } = message;
       if (live.session !== link || !view.window) return;
+      if (state === 'moved' || state === 'resized') link.decodeWatch?.settle();
       if (state === 'moved') {
         const next = readWindow(message.window);
         if (next && (message.from === view.window.id || next.id === view.window.id)) follow(next, true);

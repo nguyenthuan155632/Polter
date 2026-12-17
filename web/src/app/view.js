@@ -37,6 +37,8 @@ export function createView(stage, { touchUi }) {
     prefs: null,
     /** Refresh rate of this screen; 60 until it has been measured. */
     screenHz: 60,
+    /** Highest frame rate after the decoder fell behind, for the rest of the page's life. */
+    fpsCeiling: Infinity,
 
     newTicket: () => ++ticket,
     latestTicket: () => ticket,
@@ -75,7 +77,8 @@ export function createView(stage, { touchUi }) {
 
     /** Stream profile (frame rate and bitrate cap) of `prefs` for the current display and screen. */
     profile(prefs = view.prefs) {
-      return streamProfile(prefs, frameRateChoices(view.display?.refreshRate, view.screenHz));
+      const choices = frameRateChoices(view.display?.refreshRate, view.screenHz);
+      return streamProfile(prefs, choices, { touchUi, ceiling: view.fpsCeiling });
     },
 
     /** Loads the current display's preferences; a stored codec the host no longer offers becomes 'auto'. */

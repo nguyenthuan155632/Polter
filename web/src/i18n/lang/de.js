@@ -12,6 +12,7 @@ export default {
     slow: 'Schwache Verbindung',
     slowViaRelay: 'Schwache Verbindung · Relay unter „Stream“ prüfen',
     nowH264: 'Für eine ruhigere Wiedergabe läuft jetzt H.264.',
+    hevcStopped: 'H.265 ist auf diesem Gerät stehen geblieben. Jetzt wird H.264 verwendet.',
   },
   notice: {
     dismiss: 'Schließen',
@@ -135,6 +136,7 @@ export default {
     relayCopy: 'KI-Prompt zur Behebung kopieren',
     relayCopied: 'Kopiert',
     relayPrompt: 'Polter auf {host} läuft über das Relay {path}{detail}. Finde den Grund heraus und hilf mir, auf eine direkte Peer-to-Peer-Verbindung umzustellen.',
+    lowered: '{fps} fps: Dieses Gerät konnte nicht flüssiger dekodieren.',
   },
   wake: {
     heading: 'Schlafende Geräte in diesem Netzwerk',

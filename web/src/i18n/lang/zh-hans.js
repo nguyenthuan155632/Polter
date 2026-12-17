@@ -12,6 +12,7 @@ export default {
     slow: '网络较差',
     slowViaRelay: '网络较差 · 请在“串流”中查看中继',
     nowH264: '已改用 H.264，播放更稳定。',
+    hevcStopped: 'H.265 在此设备上停止了。现在使用 H.264。',
   },
   notice: {
     dismiss: '关闭',
@@ -135,6 +136,7 @@ export default {
     relayCopy: '复制 AI 修复提示',
     relayCopied: '已复制',
     relayPrompt: '{host} 上的 Polter 正通过 {path}{detail} 中继。请找出原因，并帮我改为直接的点对点连接。',
+    lowered: '{fps} fps：此设备无法更流畅地解码。',
   },
   wake: {
     heading: '本网络中休眠的设备',

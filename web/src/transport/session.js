@@ -20,7 +20,8 @@ import { Link } from './link.js';
 import { applyTunedOffer, offerBody, orderReceiverCodecs, settleCodec, streamPicture } from './local-offer.js';
 import { Playback } from './playback.js';
 import { ReconnectLoop } from './reconnect-loop.js';
-import { countDecodedFrames, sampleRtcStats } from './rtc-stats.js';
+import { createStallRecovery, DecodeWatch } from './decode-watch.js';
+import { countDecodedFrames, readVideoInbound, sampleRtcStats } from './rtc-stats.js';
 import { live } from './session-store.js';
 import { StartupLedger, StartupWatch } from './startup-watch.js';
 import { createTabClaims } from './tab-claims.js';
@@ -40,7 +41,8 @@ const inForeground = () => document.visibilityState === 'visible';
  * onWindowChange(session) the one for the host's 'window' messages. getWindowFields() gives
  * the offer fields of the shared window; the host's answer about it goes to
  * onWindowAnswer(windowId, window), and onWindowGone(windowId) runs when the host no longer
- * has the window that was asked for.
+ * has the window that was asked for. onDecoderBehind(session) runs when this device's decoder
+ * falls behind for several seconds.
  */
 export function createSessionController({
   touchUi,
@@ -55,6 +57,7 @@ export function createSessionController({
   getWindowFields,
   onWindowAnswer,
   onWindowGone,
+  onDecoderBehind = () => {},
   getInput,
   getTransfer,
   overlay,
@@ -105,6 +108,7 @@ export function createSessionController({
   function retire(link, keepalive = false) {
     if (!link) return;
     link.playout.stop();
+    link.decodeWatch?.stop();
     link.watch?.disarm();
     link.sendInput.cancelPending?.();
     if (link.current) getInput().releaseAll({ cancelPaste: true });
@@ -157,6 +161,7 @@ export function createSessionController({
     if (!link.current) return;
     park(() => {
       link.watch.disarm();
+      link.decodeWatch.stop();
       startup.clearFailures();
       epoch += 1;
       live.session = null;
@@ -228,6 +233,22 @@ export function createSessionController({
     });
     // ui/host-update.js re-arms the watch under this name once an update has finished.
     link.armFirstFrameWatchdog = () => link.watch.arm();
+    link.decodeWatch = new DecodeWatch({
+      read: () => readVideoInbound(pc),
+      active: () =>
+        link.current &&
+        pc.connectionState === 'connected' &&
+        inForeground() &&
+        Boolean(link.watch.confirmed) &&
+        !hostUpdate.updating &&
+        !paused,
+      fps: () => getPrefs()?.fps,
+      askKeyframe: () => link.sendText('request-keyframe'),
+      onStall: (sample) => recoverFromStall(link, sample),
+      onBehind: () => {
+        if (link.current) onDecoderBehind(link);
+      },
+    });
 
     video.onloadeddata = () => {
       if (!link.current || video.srcObject !== stream || !video.videoWidth) return;
@@ -260,6 +281,19 @@ export function createSessionController({
     return link;
   }
 
+  // Video kept arriving and nothing was decoded, even after a key frame: a new session for
+  // the same display or window, with H.264 if HEVC was in use (the saved codec choice stays).
+  // Once per page, so it never loops.
+  const recoverFromStall = createStallRecovery({
+    ledger: startup,
+    isCurrent: (link) => link.current,
+    notify: () => getTransfer?.()?.showToast(t('link.hevcStopped'), 6000),
+    reconnect() {
+      retries.cancel(false);
+      connect();
+    },
+  });
+
   function reportTrouble(link) {
     link.playout.stop();
     sampleRtcStats(link.pc);
@@ -271,6 +305,7 @@ export function createSessionController({
       if (!video.srcObject && link.stream.getVideoTracks().length > 0) video.srcObject = link.stream;
       link.playback.resume();
       link.watch.arm();
+      link.decodeWatch.start();
       scheduleHide();
       link.playout.start();
     },

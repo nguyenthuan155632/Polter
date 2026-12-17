@@ -12,6 +12,7 @@ export default {
     slow: 'Weak connection',
     slowViaRelay: 'Weak connection · see the relay under Stream',
     nowH264: 'Now using H.264 for steadier playback.',
+    hevcStopped: 'H.265 stopped on this device. Using H.264 now.',
   },
   notice: {
     dismiss: 'Close',
@@ -135,6 +136,7 @@ export default {
     relayCopy: 'Copy a fix prompt for AI',
     relayCopied: 'Copied',
     relayPrompt: 'Polter on {host} is relayed through {path}{detail}. Work out why and help me switch to a direct peer-to-peer connection.',
+    lowered: '{fps} fps: this device could not decode more smoothly.',
   },
   wake: {
     heading: 'Sleeping devices on this network',

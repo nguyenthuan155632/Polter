@@ -86,7 +86,11 @@ export function mountStreamPanel(popover, deps) {
       prefs.hud ? 'on' : 'off',
       setHud,
     );
-    body.append(mode.row, make('p', t('stream.modeNote'), 'sub'), hud.row);
+    body.append(mode.row, make('p', t('stream.modeNote'), 'sub'));
+    if (!prefs.dataSaver && deps.getFpsCeiling?.() < Infinity) {
+      body.append(make('p', t('stream.lowered', { fps: prefs.fps }), 'sub'));
+    }
+    body.append(hud.row);
 
     if (host?.platform === 'windows') {
       const cad = make('button', t('stream.sendCad'), 'pop-wide-button');

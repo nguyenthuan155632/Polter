@@ -161,9 +161,9 @@ export async function countDecodedFrames(pc) {
   }
 }
 
-const VIDEO_COUNTERS = ['framesDecoded', 'framesReceived', 'packetsReceived', 'packetsLost'];
+const VIDEO_COUNTERS = ['framesDecoded', 'framesReceived', 'framesDropped', 'totalDecodeTime', 'packetsReceived', 'packetsLost'];
 
-/** Counters of the inbound video stream (frames, packets, loss and codec MIME type), or null. */
+/** Counters of the inbound video stream (frames, decode time, packets, loss and codec MIME type), or null. */
 export async function readVideoInbound(pc) {
   try {
     const stats = await pc.getStats();

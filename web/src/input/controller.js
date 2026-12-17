@@ -261,12 +261,16 @@ export function createInputController({
     isTextInputOpen: typing.isOpen,
     /** Client Y of the remote pointer, used to keep it visible above the on-screen keyboard. */
     pointerClientY: () => pointer.clientY(),
-    tapKey: (code) => keys.tap(code),
+    tapKey(code) {
+      typing.flush();
+      keys.tap(code);
+    },
     /**
      * Presses modCode+keyCode (for example MetaLeft+KeyC) and uses up the sticky modifiers.
      * Paste waits for the clipboard sync; copy and cut announce themselves to onRemoteCopy.
      */
     pressCombo(modCode, keyCode) {
+      typing.flush();
       const modifier = MODIFIER_MASKS[modCode];
       const clipboardChord = modifier === CONTROL || modifier === META;
       const taken = keys.takeSticky();
@@ -282,7 +286,10 @@ export function createInputController({
         queue.run(combo);
       }
     },
-    toggleModifier: (code) => keys.toggle(code),
+    toggleModifier(code) {
+      typing.flush();
+      keys.toggle(code);
+    },
     releaseStickyModifiers: () => keys.releaseSticky(),
     hasStickyModifier: (code) => keys.sticky.has(code),
     set onStickyChange(listener) {

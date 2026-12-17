@@ -223,16 +223,18 @@ test('createHevcStallCounter enforces failure->success->failure reset and delaye
   assert.equal(tracker.count, 2);
 });
 
-test('readVideoInbound reads framesDecoded, framesReceived, packetsReceived, packetsLost, and codec mimeType', async () => {
+test('readVideoInbound reads frame, decode time, packet and loss counters, and codec mimeType', async () => {
   const pc = {
     getStats: async () => new Map([
       ['c1', { type: 'codec', mimeType: 'video/H265' }],
-      ['in-v', { type: 'inbound-rtp', kind: 'video', codecId: 'c1', framesDecoded: 0, framesReceived: 4, packetsReceived: 64, packetsLost: 2 }],
+      ['in-v', { type: 'inbound-rtp', kind: 'video', codecId: 'c1', framesDecoded: 0, framesReceived: 4, framesDropped: 3, totalDecodeTime: 0.25, packetsReceived: 64, packetsLost: 2 }],
     ]),
   };
   assert.deepEqual(await readVideoInbound(pc), {
     framesDecoded: 0,
     framesReceived: 4,
+    framesDropped: 3,
+    totalDecodeTime: 0.25,
     packetsReceived: 64,
     packetsLost: 2,
     codec: 'video/H265',

@@ -12,6 +12,7 @@ export default {
     slow: '網路不佳',
     slowViaRelay: '網路不佳 · 請在「串流」中查看中繼',
     nowH264: '已改用 H.264，播放更穩定。',
+    hevcStopped: 'H.265 在此裝置上停止了。現在使用 H.264。',
   },
   notice: {
     dismiss: '關閉',
@@ -135,6 +136,7 @@ export default {
     relayCopy: '複製 AI 修正提示',
     relayCopied: '已複製',
     relayPrompt: '{host} 上的 Polter 正透過 {path}{detail} 中繼。請找出原因，並協助我改為直接的點對點連線。',
+    lowered: '{fps} fps：此裝置無法更流暢地解碼。',
   },
   wake: {
     heading: '這個網路上休眠中的裝置',

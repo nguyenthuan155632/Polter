@@ -18,6 +18,8 @@ export class StartupLedger {
   avoidHevc = false;
   /** The host said it cannot encode HEVC any more: every codec choice becomes H.264. */
   hostLacksHevc = false;
+  /** This device's decoder got stuck on HEVC: every codec choice becomes H.264 for the page. */
+  decoderLacksHevc = false;
   stalls = createHevcStallCounter();
 
   clearFailures() {
@@ -28,6 +30,7 @@ export class StartupLedger {
   allowHevc() {
     this.avoidHevc = false;
     this.hostLacksHevc = false;
+    this.decoderLacksHevc = false;
     this.stalls.reset();
   }
 
@@ -37,9 +40,15 @@ export class StartupLedger {
     this.fallBackToH264();
   }
 
-  /** The codec preference to ask for: `choice`, unless the host lost HEVC. */
+  /** The decoder stopped on HEVC in a running session; H.264 from now on, also when chosen. */
+  decoderStalled() {
+    this.decoderLacksHevc = true;
+    this.fallBackToH264();
+  }
+
+  /** The codec preference to ask for: `choice`, unless the host or this decoder lost HEVC. */
   codecFor(choice) {
-    return this.hostLacksHevc && choice !== 'auto' ? 'H264' : choice;
+    return (this.hostLacksHevc || this.decoderLacksHevc) && choice !== 'auto' ? 'H264' : choice;
   }
 
   fallBackToH264() {

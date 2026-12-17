@@ -4,11 +4,22 @@
 const PROBE_GAPS_MS = [200, 400, 900];
 const STEADY_GAP_MS = 5000;
 
-// Jitter buffer target in milliseconds for a round-trip time: null is the browser default,
-// undefined keeps whatever is set (the 15..20 ms band avoids flapping between two targets).
-function targetFor(roundTripMs) {
-  if (roundTripMs >= 80) return 50;
-  if (roundTripMs >= 20) return 30;
+/**
+ * Most the jitter buffer is asked to hold, in milliseconds, on any path. A larger fixed
+ * target (50 ms used to be set on relayed paths) added its full size to every key's echo
+ * and, after a hiccup, kept the buffer high for a long time; 20 ms absorbed the same
+ * relays' jitter with a few milliseconds of wait and recovered within seconds.
+ */
+export const MAX_TARGET_MS = 20;
+
+/**
+ * Jitter buffer target in milliseconds for a round-trip time: 0 on the same machine or
+ * network segment, the browser's own adaptive default (null) on a fast LAN, and
+ * MAX_TARGET_MS on slower and relayed paths. undefined keeps whatever is set: the 15..20 ms
+ * band avoids flapping between two targets.
+ */
+export function targetFor(roundTripMs) {
+  if (roundTripMs >= 20) return MAX_TARGET_MS;
   if (roundTripMs < 3) return 0;
   return roundTripMs < 15 ? null : undefined;
 }
