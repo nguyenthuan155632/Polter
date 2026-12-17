@@ -1,6 +1,11 @@
 // Pinch-zoomable view of the remote video for touch screens. Only the video element moves
 // (by CSS transform); `frame` is its on-screen rectangle, which input code uses to map touches
 // to remote coordinates. The view also leaves room for the on-screen keyboard.
+//
+// While one host window is shared (keyboard room reserved), the part of the stage above the
+// keyboard and key strip is the room the picture is laid out in: its bottom edge rests on the
+// strip, a taller picture can be panned down to show its top, and the host is asked to fit the
+// window to that room, so the picture that follows fills it at the same scale.
 import { watchLayout } from './layout-watch.js';
 
 /** Class that animates the video while it slides for the keyboard, and how long it stays on. */
@@ -42,6 +47,11 @@ class TouchViewport {
   #movedByUser = false;
   #slideTimer = null;
   #listener = null;
+  #insetListener = null;
+  /** True while the keyboard's room is taken out of the layout (a shared window). */
+  #reserve = false;
+  /** Tallest stage seen at the current width: the stage without a keyboard that shrinks it. */
+  #tallest = { width: 0, height: 0 };
 
   constructor(stage, video) {
     this.#stage = stage;
@@ -76,6 +86,28 @@ class TouchViewport {
     this.#listener = listener;
   }
 
+  /** Runs with the new inset whenever the room kept for the keyboard changes. */
+  set onInsetChange(listener) {
+    this.#insetListener = listener;
+  }
+
+  /**
+   * Takes the keyboard's room out of the layout (`on`, while a window is shared) or lays the
+   * picture out over the whole stage again as before.
+   */
+  reserveKeyboardRoom(on) {
+    if (this.#reserve === Boolean(on)) return;
+    this.#reserve = Boolean(on);
+    this.#forgetSlide();
+    this.#refit();
+  }
+
+  /** Height of the room the picture is laid out in: the stage, less the keyboard while reserved. */
+  #room() {
+    const height = this.#bounds.height;
+    return this.#reserve ? Math.max(1, height - this.#keyboardInset) : height;
+  }
+
   /** Zooms so that the image point now under `anchor` ends up under `target`. */
   zoomAt(requested, anchor, target = anchor) {
     if (!this.#frame) return;
@@ -103,9 +135,17 @@ class TouchViewport {
     const before = this.#keyboardInset;
     if (anchorClientY == null && inset === before) return;
     this.#keyboardInset = inset;
+    if (inset !== before) this.#insetListener?.(inset);
     const frame = this.#frame;
     const bounds = this.#bounds;
     if (!frame || !bounds) return;
+    if (this.#reserve) {
+      if (inset === before) return;
+      if (before === 0 || inset === 0) this.#forgetSlide();
+      this.#animateSlide();
+      this.#settleInRoom();
+      return;
+    }
 
     let wantedTop = frame.top;
     if (inset === 0) {
@@ -187,6 +227,29 @@ class TouchViewport {
     return { u: 0.5, v: 0.5, sharpness: 0 };
   }
 
+  // In the reserved room: a picture the user has not moved or zoomed rests on the key strip
+  // (or is centred when shorter than the room); otherwise it stays put within the new limits.
+  #settleInRoom() {
+    const frame = this.#frame;
+    const bounds = this.#bounds;
+    if (this.#zoom > 1 || this.#movedByUser) {
+      this.#moveTo(frame.left, frame.top);
+      return;
+    }
+    this.#show(1, { u: 0.5, v: 1 }, { x: bounds.left + bounds.width / 2, y: bounds.top + this.#room() });
+  }
+
+  // Scale that fits the picture: into the stage, or while reserved into the stage as it is
+  // without the keyboard, so that a picture taller than the room keeps its size and only
+  // moves up instead of shrinking.
+  #fitScale(bounds, videoWidth, videoHeight) {
+    if (!this.#reserve) return Math.min(bounds.width / videoWidth, bounds.height / videoHeight);
+    const tallest = this.#tallest;
+    if (Math.abs(tallest.width - bounds.width) > 1) this.#tallest = { width: bounds.width, height: bounds.height };
+    else tallest.height = Math.max(tallest.height, bounds.height);
+    return Math.min(bounds.width / videoWidth, this.#tallest.height / videoHeight);
+  }
+
   // Lays the picture out again after the stage, video or density changed.
   #refit() {
     const bounds = this.#stage.getBoundingClientRect();
@@ -200,7 +263,7 @@ class TouchViewport {
     }
     const keep = this.#sightlineToKeep(videoWidth, videoHeight);
     const density = window.devicePixelRatio;
-    const fit = Math.min(bounds.width / videoWidth, bounds.height / videoHeight);
+    const fit = this.#fitScale(bounds, videoWidth, videoHeight);
     this.#bounds = bounds;
     this.#density = density;
     this.#source = { width: videoWidth, height: videoHeight };
@@ -211,6 +274,7 @@ class TouchViewport {
     style.height = `${this.#fitted.height}px`;
     this.#endSlideAnimation();
     this.#show(keep.sharpness ? keep.sharpness / (fit * density) : 1, keep, midpoint(bounds));
+    if (this.#reserve && this.#keyboardInset > 0) this.#settleInRoom();
   }
 
   #moveTo(left, top) {
@@ -225,7 +289,9 @@ class TouchViewport {
     const width = this.#fitted.width * zoom;
     const height = this.#fitted.height * zoom;
     const x = settleOffset(at.x - bounds.left - u * width, bounds.width, width, 0);
-    const y = settleOffset(at.y - bounds.top - v * height, bounds.height, height, this.#keyboardInset);
+    const y = this.#reserve
+      ? settleOffset(at.y - bounds.top - v * height, this.#room(), height, 0)
+      : settleOffset(at.y - bounds.top - v * height, bounds.height, height, this.#keyboardInset);
     this.#zoom = zoom;
     this.#frame = { left: bounds.left + x, top: bounds.top + y, width, height };
     this.#video.style.transform = `translate3d(${x}px,${y}px,0) scale(${zoom})`;

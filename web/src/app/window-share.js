@@ -2,10 +2,17 @@
 // host for it, the host's description of it, and when a touch screen should ask the host to
 // fit it again.
 
-/** Window-related resizes are acted on once they have been quiet this long (rotation settles). */
+/** A rotation or other change of width is acted on once it has been quiet this long. */
 export const REFIT_DELAY_MS = 400;
-/** Fit changes smaller than this are not worth a request. */
-const FIT_SLACK_PX = 8;
+/**
+ * The keyboard opening or closing is acted on sooner, as the user waits for it: once its
+ * animation, the prediction bar and the key strip have settled.
+ */
+export const KEYBOARD_REFIT_DELAY_MS = 250;
+/** Width changes smaller than this are not worth a request. */
+const WIDTH_SLACK_PX = 8;
+/** Height changes smaller than this (a keyboard bar showing or hiding, rounding) neither. */
+const HEIGHT_SLACK_PX = 24;
 /** Longest app name or title kept from the host. */
 const LABEL_LIMIT = 200;
 
@@ -67,33 +74,48 @@ export function windowFields(windowId, fit) {
 
 /**
  * Whether a newly measured fit should be sent after `sent`: a different width (rotation,
- * split screen) or more height (keyboard or browser bar gone). Less height alone is the
- * on-screen keyboard opening, which the window should not follow.
+ * split screen) or a clearly different height (the keyboard opened or closed, so the window
+ * should fill what is left above it). Small height changes are not followed.
  */
 export function fitWorthSending(sent, next) {
   if (!next) return false;
   if (!sent) return true;
-  return Math.abs(next.width - sent.width) >= FIT_SLACK_PX || next.height - sent.height >= FIT_SLACK_PX;
+  return Math.abs(next.width - sent.width) >= WIDTH_SLACK_PX || Math.abs(next.height - sent.height) >= HEIGHT_SLACK_PX;
 }
 
 /**
- * Calls `refit()` once the viewer's size has been still for REFIT_DELAY_MS after a resize
- * or rotation, when `wanted()` says a window is shared and its fit is out of date.
- * Returns a function that stops watching.
+ * Calls `refit()` once things have been still after a rotation (REFIT_DELAY_MS) or after the
+ * keyboard moved (KEYBOARD_REFIT_DELAY_MS), when `wanted()` says a window is shared and its fit
+ * is out of date. A burst of changes gives one call; a rotation in the burst makes it wait the
+ * longer delay. A window resize that keeps the width is the keyboard (browsers that shrink the
+ * page for it). Returns { keyboardMoved(), stop() }.
  */
-export function watchWindowFit({ target = globalThis.window, wanted, refit, delay = REFIT_DELAY_MS }) {
+export function watchWindowFit({ target = globalThis.window, wanted, refit }) {
   let timer = null;
-  const settle = () => {
+  let rotating = false;
+  let width = target?.innerWidth;
+  const schedule = (rotation) => {
     clearTimeout(timer);
+    rotating ||= rotation;
     timer = setTimeout(() => {
       timer = null;
+      rotating = false;
       if (wanted()) refit();
-    }, delay);
+    }, rotating ? REFIT_DELAY_MS : KEYBOARD_REFIT_DELAY_MS);
+  };
+  const resized = (event) => {
+    const now = target?.innerWidth;
+    const turned = event?.type === 'orientationchange' || now !== width;
+    width = now;
+    schedule(turned);
   };
   const types = ['resize', 'orientationchange'];
-  for (const type of types) target?.addEventListener?.(type, settle);
-  return () => {
-    clearTimeout(timer);
-    for (const type of types) target?.removeEventListener?.(type, settle);
+  for (const type of types) target?.addEventListener?.(type, resized);
+  return {
+    keyboardMoved: () => schedule(false),
+    stop() {
+      clearTimeout(timer);
+      for (const type of types) target?.removeEventListener?.(type, resized);
+    },
   };
 }

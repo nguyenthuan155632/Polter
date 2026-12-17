@@ -32,6 +32,8 @@ export function createView(stage, { touchUi }) {
     window: null,
     /** The window size last asked for on this touch screen, or null. */
     sentFit: null,
+    /** Height covered by the on-screen keyboard and key strip; the touch viewport supplies it. */
+    keyboardInset: () => 0,
     prefs: null,
     /** Refresh rate of this screen; 60 until it has been measured. */
     screenHz: 60,
@@ -51,13 +53,16 @@ export function createView(stage, { touchUi }) {
       view.window = next || null;
     },
 
+    /** The size a shared window should take on this touch screen now (null on desktops). */
+    windowFit: () => (touchUi ? measureWindowFit(stage, view.keyboardInset()) : null),
+
     /**
      * Fields that ask the host for the shared window: its id and, on touch screens, the size
      * it should take here (remembered as sentFit). Empty while a whole display is shown.
      */
     windowFields() {
       if (!view.window) return {};
-      const fit = touchUi ? measureWindowFit(stage) : null;
+      const fit = view.windowFit();
       if (fit) view.sentFit = fit;
       return windowFields(view.window.id, fit);
     },

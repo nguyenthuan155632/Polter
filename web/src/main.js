@@ -131,6 +131,10 @@ const viewport = touchUi
   ? createTouchViewport(stage, video)
   : createDesktopViewport(stage, video, byId('scroll-extent'), pixelsPerPoint);
 parts.viewport = viewport;
+if (touchUi) {
+  view.keyboardInset = () => viewport.keyboardInset;
+  viewport.onInsetChange = picker.keyboardMoved;
+}
 
 function hostName() {
   return view.host?.name || 'host';

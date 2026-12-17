@@ -5,7 +5,7 @@
 import { byId } from '../core/dom.js';
 import { hostRequest } from '../core/http.js';
 import { LAST_DISPLAY_KEY } from '../core/storage-keys.js';
-import { matchTargetFor, measureWindowFit } from '../display/resolution.js';
+import { matchTargetFor } from '../display/resolution.js';
 import { t } from '../i18n/translate.js';
 import { live } from '../transport/session-store.js';
 import { hostUpdate } from '../ui/host-update.js';
@@ -86,6 +86,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
   function adopt(display, push, shared = null) {
     view.setDisplay(display);
     view.setWindow(shared);
+    parts.viewport.reserveKeyboardRoom?.(Boolean(shared));
     view.loadPrefs();
     localStorage.setItem(LAST_DISPLAY_KEY, display.id);
     const path = shared ? windowPath(display.id, shared.id) : displayPath(display);
@@ -193,17 +194,35 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     return select(display, true, view.newTicket(), false, shared);
   }
 
-  // Asks the host to fit the shared window to this screen again, in the running session.
-  function refit() {
-    const link = live.session;
-    if (!view.window || !canSwitchInPlace(link, view.prefs?.codec)) return;
-    switchInPlace(link, view.latestTicket());
+  const fitIsStale = () => Boolean(view.window) && fitWorthSending(view.sentFit, view.windowFit());
+
+  // Asks the host to fit the shared window to this screen again, in the running session. One
+  // request at a time: changes made meanwhile give one more request, measured when it is sent,
+  // so the last answer is always about the latest size.
+  let refitting = false;
+  let refitAgain = false;
+  async function refit() {
+    if (refitting) {
+      refitAgain = true;
+      return;
+    }
+    refitting = true;
+    try {
+      do {
+        refitAgain = false;
+        const link = live.session;
+        if (!fitIsStale() || !canSwitchInPlace(link, view.prefs?.codec)) break;
+        await switchInPlace(link, view.latestTicket());
+      } while (refitAgain);
+    } finally {
+      refitting = false;
+    }
   }
-  if (touchUi) {
-    watchWindowFit({
-      wanted: () => Boolean(view.window) && fitWorthSending(view.sentFit, measureWindowFit(byId('remote-stage'))),
-      refit,
-    });
+  const fitWatch = touchUi ? watchWindowFit({ wanted: fitIsStale, refit }) : null;
+
+  /** The room kept for the on-screen keyboard changed: refit the shared window once it settles. */
+  function keyboardMoved() {
+    if (view.window) fitWatch?.keyboardMoved();
   }
 
   /**
@@ -362,6 +381,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     selectWindow,
     watchDisplays,
     followWindow,
+    keyboardMoved,
     adoptWindowAnswer,
     windowGone,
     useLighterStream,
