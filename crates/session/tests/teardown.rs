@@ -1,6 +1,8 @@
 //! Closing a busy session stops its event thread and the
 //! engine's I/O thread and frees its socket; a burst of sessions leaks no file descriptors.
-//! One test only, so that no other session of this process runs at the same time.
+//! One test only, so that no other session of this process runs at the same time. It counts
+//! threads and descriptors the macOS and Linux way; Windows has no `/dev/fd`.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 mod common;
 

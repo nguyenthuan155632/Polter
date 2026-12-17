@@ -1,17 +1,20 @@
-//! Video encoding on Linux and hand-off of encoded frames to the RTC packetizer: the video half
-//! of a transport session.
+//! Video encoding on Linux and Windows and hand-off of encoded frames to the RTC packetizer:
+//! the video half of a transport session.
 //!
 //! Frames go into a one-slot mailbox and are encoded on a dedicated thread, so capture never
 //! waits on the encoder: a frame that arrives while the previous one is still waiting replaces
 //! it (counted as a dropped frame). The thread uses the first backend that opens, in the order
-//! NVENC, VA-API, openh264, and moves to the next one, with a key frame, when a backend fails
-//! or hangs.
+//! NVENC, VA-API, openh264 (Windows: hardware Media Foundation, then software), and moves to
+//! the next one, with a key frame, when a backend fails or hangs.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::backend::{all_backends, BackendKind, Codec, EncodedUnit, EncoderBackend, OpenParams};
+use super::backend::{
+    all_backends, BackendKind, Codec, EncodedUnit, EncoderBackend, OpenParams, LAST_RESORT,
+    NO_ENCODER,
+};
 use crate::clock::uptime_ns;
 use crate::limits::{H264Level, H264Profile, ProfileLevel};
 use crate::pixel::PixelBuffer;
@@ -59,10 +62,8 @@ pub fn encoder_unavailable_reason() -> Option<String> {
             Err(reason) => reasons.push(reason),
         }
     }
-    // openh264 is last and its reason names the packages.
-    reasons
-        .pop()
-        .or_else(|| Some(super::openh264::MISSING.to_string()))
+    // The last resort is last and its reason names what to install.
+    reasons.pop().or_else(|| Some(NO_ENCODER.to_string()))
 }
 
 /// (H.264 works, HEVC works) over all backends.
@@ -660,8 +661,8 @@ impl Worker {
                         return;
                     };
                     eprintln!("Video encoder {} failed: {error}", session.kind);
-                    // openh264 is the last resort: keep it, a fresh instance may work.
-                    if session.kind != super::openh264::KIND.name {
+                    // The last resort is kept: a fresh instance may work.
+                    if session.kind != LAST_RESORT {
                         lock(&self.shared.excluded).push(session.kind);
                     }
                     drop(session);
@@ -925,7 +926,7 @@ fn annexb_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 impl VideoEncoder {
     /// Waits until the queued frame has been encoded (tests only).
     fn wait_idle(&self) {
@@ -943,7 +944,9 @@ impl VideoEncoder {
     }
 }
 
-#[cfg(test)]
+// The tests use openh264 and Linux test pictures; the shared logic they cover is the same on
+// Windows.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     //! Unit tests run everywhere. The `#[ignore]` ones need libopenh264 and write streams for
     //! external checks: `POLTER_H264_OUT=<dir> cargo test --release -- --ignored --nocapture`.

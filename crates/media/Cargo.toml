@@ -30,6 +30,11 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 polter-desktop = { path = "../desktop" }
 
+[target.'cfg(target_os = "windows")'.dependencies]
+polter-desktop = { path = "../desktop" }
+polter-win-media = { path = "../win-media" }
+polter-win-system = { path = "../win-system" }
+
 [workspace]
 
 [[test]]

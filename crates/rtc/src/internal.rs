@@ -2,7 +2,6 @@
 //! state, and the engine's sizes.
 
 use std::net::{SocketAddr, UdpSocket};
-use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -14,7 +13,7 @@ use polter_sdp::{CodecChoice, SdpOffer};
 use polter_srtp::Srtp;
 use polter_stun::PendingCheck;
 
-use crate::platform::WakeSignal;
+use crate::platform::{RawSock, WakeSignal};
 use crate::SessionCallbacks;
 
 /// Outstanding outbound STUN transactions remembered for response matching.
@@ -125,7 +124,7 @@ pub(crate) struct Inner {
     pub(crate) callbacks: Box<dyn SessionCallbacks>,
 
     pub(crate) sock: UdpSocket,
-    pub(crate) raw_fd: RawFd,
+    pub(crate) raw_fd: RawSock,
     pub(crate) v4_mapped: bool,
     pub(crate) near_port: u16,
     pub(crate) wake: WakeSignal,

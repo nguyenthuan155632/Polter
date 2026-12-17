@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -386,12 +387,14 @@ pub struct Client {
     buffer: Vec<u8>,
 }
 
+#[cfg(unix)]
 #[repr(C)]
 struct Linger {
     l_onoff: i32,
     l_linger: i32,
 }
 
+#[cfg(unix)]
 extern "C" {
     fn setsockopt(fd: i32, level: i32, name: i32, value: *const Linger, len: u32) -> i32;
 }
@@ -424,8 +427,11 @@ impl Client {
         self.stream.write_all(data.as_bytes())
     }
 
-    /// Closes the socket; `reset` aborts it with an RST.
+    /// Closes the socket; `reset` aborts it with an RST (on Unix; Windows closes normally).
     pub fn close(self, reset: bool) {
+        #[cfg(not(unix))]
+        let _ = reset;
+        #[cfg(unix)]
         if reset {
             let option = Linger {
                 l_onoff: 1,

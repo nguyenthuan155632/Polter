@@ -2,12 +2,20 @@
 //! foreground of a terminal or as a systemd user service, with no window. It prints how to
 //! reach it (with a QR code in a terminal), says plainly what is missing, follows network
 //! changes and system sleep, and stops cleanly on SIGTERM, SIGINT or SIGHUP.
+//!
+//! The Windows host is the same program in a console (or without one when started at logon);
+//! its system hooks (stop requests, background start, one copy per session, network and sleep
+//! watching) are in `windows.rs`.
 
 use std::cell::RefCell;
+#[cfg(target_os = "linux")]
 use std::fs::OpenOptions;
 use std::io::{IsTerminal, Write};
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -16,9 +24,11 @@ use std::time::{Duration, Instant};
 use polter_brand::{APP_NAME, CLI_NAME};
 use polter_desktop::Desktop;
 use polter_json::{Object, Value};
+#[cfg(target_os = "linux")]
 use polter_net::settings::SettingsStore;
 use polter_net::{direct, tailnet, TailnetMender};
 use polter_platform::ScreenSet;
+#[cfg(target_os = "linux")]
 use polter_portal::Status as PortalStatus;
 use polter_transfer::{ClipboardSync, PlatformTransfer, UploadRequest};
 
@@ -26,17 +36,23 @@ use crate::host::{AppEngineHooks, Host, HostSystem};
 use crate::main_thread::{FileDisplayStore, MainExecutor, MainServices, ThreadMain};
 use crate::server::{HostServer, ServerConfig};
 use crate::web::WebAssets;
+#[cfg(target_os = "windows")]
+pub use crate::windows::{launch_in_background, stop_running};
+#[cfg(target_os = "windows")]
+use crate::windows::{watch_network, watch_sleep, StopRequests};
 
 /// Exit code when the desktop can never be shared (a service manager should not retry).
 pub const EXIT_UNSUPPORTED: i32 = 3;
 /// How long the shared portal session stays open after the last viewer left.
+#[cfg(target_os = "linux")]
 const PORTAL_IDLE_CLOSE: Duration = Duration::from_secs(10);
 /// Quiet time after a network change before Tailscale is checked again.
+#[cfg(target_os = "linux")]
 const NETWORK_SETTLE: Duration = Duration::from_millis(1500);
 /// A gap between the boot clock and the monotonic clock growing by this much means sleep.
-const SLEEP_GAP: Duration = Duration::from_secs(5);
+pub(crate) const SLEEP_GAP: Duration = Duration::from_secs(5);
 /// Longest clean stop before the process exits anyway.
-const STOP_LIMIT: Duration = Duration::from_secs(10);
+pub(crate) const STOP_LIMIT: Duration = Duration::from_secs(10);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -48,14 +64,26 @@ fn desktop() -> &'static Desktop {
     DESKTOP.get_or_init(polter_desktop::detect)
 }
 
-/// Fields `/api/status` adds on Linux: the desktop, what this host can offer (so the viewer
-/// hides the rest), why video or sound is off, and the screen sharing approval state.
+/// Whether this desktop lets the host switch display modes: RandR on X11, never on Wayland.
+#[cfg(target_os = "linux")]
+fn modes_switchable(desktop: &Desktop) -> bool {
+    *desktop == Desktop::X11
+}
+
+/// Whether this desktop lets the host switch display modes: always on Windows.
+#[cfg(target_os = "windows")]
+fn modes_switchable(_desktop: &Desktop) -> bool {
+    true
+}
+
+/// Fields `/api/status` adds on Linux and Windows: the desktop, what this host can offer (so
+/// the viewer hides the rest), why video or sound is off, and the screen sharing approval state.
 pub fn host_report() -> Object {
     let desktop = desktop();
     let mut report = polter_json::object! {
         "desktop" => desktop.label(),
         "virtualDisplays" => false,
-        "displayModes" => *desktop == Desktop::X11,
+        "displayModes" => modes_switchable(desktop),
         "dropAtPoint" => false,
     };
     if let Some(why) = polter_media::encoder::encoder_unavailable_reason() {
@@ -64,6 +92,7 @@ pub fn host_report() -> Object {
     if let Some(why) = sound_problem() {
         report.insert("soundProblem", why.as_str());
     }
+    #[cfg(target_os = "linux")]
     if *desktop == Desktop::Portal {
         report.insert(
             "screenSharing",
@@ -116,6 +145,7 @@ fn sound_problem() -> &'static Option<String> {
 
 /// `{"state": "...", ...}` for a portal status: `waiting` (with `seconds`), `ready`,
 /// `opening`, `idle`, `closed`, or `failed` (with `message`).
+#[cfg(target_os = "linux")]
 pub fn sharing_json(status: &PortalStatus) -> Object {
     match status {
         PortalStatus::Idle => polter_json::object! { "state" => "idle" },
@@ -132,6 +162,7 @@ pub fn sharing_json(status: &PortalStatus) -> Object {
 }
 
 /// Control message for viewers about the screen sharing approval.
+#[cfg(target_os = "linux")]
 pub fn sharing_message(status: &PortalStatus) -> String {
     let mut message = sharing_json(status);
     message.insert("type", "screen-sharing");
@@ -139,6 +170,7 @@ pub fn sharing_message(status: &PortalStatus) -> String {
 }
 
 /// Folder for the pid file: `$XDG_RUNTIME_DIR/polter`, else a private folder in /tmp.
+#[cfg(target_os = "linux")]
 fn runtime_dir() -> PathBuf {
     match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir).join(CLI_NAME),
@@ -147,11 +179,13 @@ fn runtime_dir() -> PathBuf {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn pid_file() -> PathBuf {
     runtime_dir().join("host.pid")
 }
 
 /// Log file of a host started with `polter start` without the user service.
+#[cfg(target_os = "linux")]
 fn log_file() -> PathBuf {
     let base = match std::env::var_os("XDG_STATE_HOME") {
         Some(v) if std::path::Path::new(&v).is_absolute() => PathBuf::from(v),
@@ -160,6 +194,7 @@ fn log_file() -> PathBuf {
     base.join(CLI_NAME).join("host.log")
 }
 
+#[cfg(target_os = "linux")]
 fn systemctl(args: &[&str]) -> Option<std::process::Output> {
     Command::new("systemctl")
         .arg("--user")
@@ -170,11 +205,13 @@ fn systemctl(args: &[&str]) -> Option<std::process::Output> {
 }
 
 /// Whether the user service is installed (systemd knows the unit).
+#[cfg(target_os = "linux")]
 fn service_installed() -> bool {
     systemctl(&["cat", crate::system::SERVICE_UNIT]).is_some_and(|o| o.status.success())
 }
 
 /// Whether the host runs as the user service right now.
+#[cfg(target_os = "linux")]
 fn service_active() -> bool {
     systemctl(&["is-active", crate::system::SERVICE_UNIT])
         .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "active")
@@ -182,6 +219,7 @@ fn service_active() -> bool {
 
 /// Starts the host in the background (`polter start`): through the user service when it is
 /// installed, else as a detached process logging to a file. Returns what was done.
+#[cfg(target_os = "linux")]
 pub fn launch_in_background() -> Result<String, String> {
     if service_installed() {
         let out = systemctl(&["start", crate::system::SERVICE_UNIT])
@@ -218,6 +256,7 @@ pub fn launch_in_background() -> Result<String, String> {
     Ok(format!("Started in the background; log: {}", log.display()))
 }
 
+#[cfg(target_os = "linux")]
 fn read_pid() -> Option<i32> {
     std::fs::read_to_string(pid_file())
         .ok()?
@@ -227,6 +266,7 @@ fn read_pid() -> Option<i32> {
 }
 
 /// Whether `pid` is a running copy of this program.
+#[cfg(target_os = "linux")]
 fn is_host_process(pid: i32) -> bool {
     let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
     let mine = std::env::current_exe().ok();
@@ -236,6 +276,7 @@ fn is_host_process(pid: i32) -> bool {
 
 /// Stops the running host (`polter stop`): the user service, else the process in the pid
 /// file. Returns how many hosts were stopped.
+#[cfg(target_os = "linux")]
 pub fn stop_running() -> Result<usize, String> {
     if service_active() {
         let out = systemctl(&["stop", crate::system::SERVICE_UNIT])
@@ -267,6 +308,7 @@ pub fn stop_running() -> Result<usize, String> {
 
 /// Blocks the stop signals in this thread and every thread started after; [`wait_for_stop`]
 /// receives them.
+#[cfg(target_os = "linux")]
 fn block_stop_signals() -> libc::sigset_t {
     // SAFETY: the set is initialized by sigemptyset before use; pthread_sigmask only reads it.
     unsafe {
@@ -281,6 +323,7 @@ fn block_stop_signals() -> libc::sigset_t {
 }
 
 /// Waits for one of the blocked stop signals and returns it.
+#[cfg(target_os = "linux")]
 fn wait_for_stop(set: &libc::sigset_t) -> i32 {
     loop {
         let mut sig: libc::c_int = 0;
@@ -290,6 +333,57 @@ fn wait_for_stop(set: &libc::sigset_t) -> i32 {
         }
     }
 }
+
+/// Stop requests of this process: SIGTERM, SIGINT and SIGHUP.
+#[cfg(target_os = "linux")]
+struct StopRequests(libc::sigset_t);
+
+#[cfg(target_os = "linux")]
+impl StopRequests {
+    /// Blocks the stop signals in this thread and every thread started after.
+    fn install() -> StopRequests {
+        StopRequests(block_stop_signals())
+    }
+
+    /// Waits for a stop signal and names it.
+    fn wait(&self) -> &'static str {
+        signal_name(wait_for_stop(&self.0))
+    }
+
+    /// Waits for another stop signal.
+    fn wait_again(&self) {
+        let _ = wait_for_stop(&self.0);
+    }
+
+    /// Nothing waits for the cleanup on Linux.
+    fn finished(&self) {}
+}
+
+/// Exit code when the desktop cannot be shared: final only for a running Wayland compositor
+/// that offers no way to share it. No session yet, or a display server that does not answer
+/// (yet), may change: a failure the service manager retries.
+#[cfg(target_os = "linux")]
+fn unsupported_exit_code() -> i32 {
+    if wayland_compositor_running() {
+        EXIT_UNSUPPORTED
+    } else {
+        1
+    }
+}
+
+/// Exit code when the desktop cannot be shared.
+#[cfg(target_os = "windows")]
+fn unsupported_exit_code() -> i32 {
+    EXIT_UNSUPPORTED
+}
+
+/// Arguments the host itself takes.
+#[cfg(target_os = "linux")]
+const HOST_ARGS: [&str; 1] = ["--headless"];
+/// Arguments the host itself takes; `--background` (start at logon, `polter start`) also
+/// lets go of the console.
+#[cfg(target_os = "windows")]
+const HOST_ARGS: [&str; 2] = ["--headless", crate::windows::BACKGROUND_ARG];
 
 /// Prints `text` as a QR code with half-block characters, dark on light whatever the
 /// terminal's colors, with the quiet zone the standard asks for.
@@ -388,6 +482,7 @@ fn print_checks(host: &Host) {
     if let Some(why) = sound_problem() {
         eprintln!("Sound: off ({why}). The screen still works without it.");
     }
+    #[cfg(target_os = "linux")]
     if *desktop() == Desktop::Portal {
         if let Err(e) = polter_portal::pipewire::library_version() {
             eprintln!("Screen capture: {e}");
@@ -418,6 +513,7 @@ fn print_checks(host: &Host) {
 
 /// Saves the portal's restore tokens in the settings file and tells viewers and the terminal
 /// about the approval question.
+#[cfg(target_os = "linux")]
 fn wire_portal(host: &Arc<Host>, settings: SettingsStore) {
     let shared = polter_portal::shared();
     let save = settings.clone();
@@ -463,6 +559,7 @@ fn wire_portal(host: &Arc<Host>, settings: SettingsStore) {
 
 /// Closes the shared portal session (and the desktop's "screen is shared" indicator) once no
 /// viewer has been connected for a while.
+#[cfg(target_os = "linux")]
 fn close_idle_portal(host: Arc<Host>, stopping: Arc<AtomicBool>) {
     let mut idle_since: Option<Instant> = None;
     while !stopping.load(Ordering::SeqCst) {
@@ -482,6 +579,7 @@ fn close_idle_portal(host: Arc<Host>, stopping: Arc<AtomicBool>) {
 
 /// Calls `changed` after network interfaces, addresses or routes changed and stayed quiet for
 /// a moment (rtnetlink multicast groups).
+#[cfg(target_os = "linux")]
 fn watch_network(changed: impl Fn() + Send + 'static) {
     // SAFETY: plain socket call; the descriptor is checked and owned below.
     let fd = unsafe {
@@ -563,6 +661,7 @@ fn watch_network(changed: impl Fn() + Send + 'static) {
         });
 }
 
+#[cfg(target_os = "linux")]
 fn clock_ns(clock: libc::clockid_t) -> i128 {
     // SAFETY: an all-zero timespec is valid and clock_gettime fills it.
     let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
@@ -573,6 +672,7 @@ fn clock_ns(clock: libc::clockid_t) -> i128 {
 
 /// Calls `woke` after the system slept: the boot clock counts sleep, the monotonic one does
 /// not, so their gap grows by the time asleep.
+#[cfg(target_os = "linux")]
 fn watch_sleep(woke: impl Fn() + Send + 'static) {
     let _ = std::thread::Builder::new()
         .name("sleep-watch".into())
@@ -637,6 +737,7 @@ fn other_host_running() -> bool {
 }
 
 /// Whether a Wayland compositor's socket is there to connect to.
+#[cfg(target_os = "linux")]
 fn wayland_compositor_running() -> bool {
     let Some(name) = std::env::var_os("WAYLAND_DISPLAY").filter(|n| !n.is_empty()) else {
         return false;
@@ -652,7 +753,14 @@ fn wayland_compositor_running() -> bool {
 
 /// Runs the host until a stop signal; returns the exit code.
 pub fn run(args: Vec<String>) -> i32 {
-    let signals = block_stop_signals();
+    let signals = StopRequests::install();
+    #[cfg(target_os = "windows")]
+    if args.iter().any(|a| a == crate::windows::BACKGROUND_ARG) {
+        polter_win_system::run::detach_console();
+    }
+    #[cfg(target_os = "windows")]
+    let tty = std::io::stdout().is_terminal() && polter_win_system::run::enable_console_escapes();
+    #[cfg(target_os = "linux")]
     let tty = std::io::stdout().is_terminal();
     println!(
         "{APP_NAME} {} on {} ({})",
@@ -660,21 +768,18 @@ pub fn run(args: Vec<String>) -> i32 {
         crate::system::os_version_string(),
         crate::system::arch()
     );
-    if let Some(unknown) = args.iter().skip(1).find(|a| *a != "--headless") {
+    if let Some(unknown) = args
+        .iter()
+        .skip(1)
+        .find(|a| !HOST_ARGS.contains(&a.as_str()))
+    {
         eprintln!("Unknown option {unknown}. Run `{CLI_NAME} --help`.");
         return 2;
     }
     let desktop = desktop();
     if let Desktop::Unsupported(why) = desktop {
         eprintln!("This desktop cannot be shared: {why}");
-        // Only a running Wayland compositor that offers no way to share it is final. No
-        // session yet, or a display server that does not answer (yet), may change: exit with
-        // a failure the service manager retries.
-        return if wayland_compositor_running() {
-            EXIT_UNSUPPORTED
-        } else {
-            1
-        };
+        return unsupported_exit_code();
     }
     println!("Desktop:  {}", desktop.label());
     if other_host_running() {
@@ -684,6 +789,17 @@ pub fn run(args: Vec<String>) -> i32 {
         );
         return 1;
     }
+    #[cfg(target_os = "windows")]
+    let _one_copy = match crate::windows::single_instance() {
+        crate::windows::Claim::Taken => {
+            eprintln!(
+                "{APP_NAME} is already running for this user. `{CLI_NAME} status` shows it, \
+                 `{CLI_NAME} stop` stops it."
+            );
+            return 1;
+        }
+        claim => claim,
+    };
 
     let settings_path = polter_net::settings::default_path();
     let transfer = PlatformTransfer::new();
@@ -712,6 +828,7 @@ pub fn run(args: Vec<String>) -> i32 {
     );
     let engine = host.media().clone();
     let _ = BROADCAST.set(Arc::new(move |message: &str| engine.broadcast(message)));
+    #[cfg(target_os = "linux")]
     if *desktop == Desktop::Portal {
         wire_portal(&host, SettingsStore::new(settings_path.clone()));
     }
@@ -768,11 +885,15 @@ pub fn run(args: Vec<String>) -> i32 {
         );
         return 1;
     }
+    #[cfg(target_os = "linux")]
     let pid_path = pid_file();
-    if let Some(dir) = pid_path.parent() {
-        let _ = std::fs::DirBuilder::new().recursive(true).create(dir);
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(dir) = pid_path.parent() {
+            let _ = std::fs::DirBuilder::new().recursive(true).create(dir);
+        }
+        let _ = std::fs::write(&pid_path, format!("{}\n", std::process::id()));
     }
-    let _ = std::fs::write(&pid_path, format!("{}\n", std::process::id()));
     println!(
         "Viewer:   http://127.0.0.1:{} on this computer",
         tailnet::LOOPBACK_PORT
@@ -783,6 +904,15 @@ pub fn run(args: Vec<String>) -> i32 {
         }
     }
     print_checks(&host);
+    #[cfg(target_os = "windows")]
+    if host.gate_settings().enabled {
+        if let Ok(exe) = std::env::current_exe() {
+            eprintln!(
+                "{}",
+                polter_win_system::run::firewall_advice(&exe, host.gate_settings().port)
+            );
+        }
+    }
 
     let stopping = Arc::new(AtomicBool::new(false));
     let access_host = host.clone();
@@ -801,6 +931,7 @@ pub fn run(args: Vec<String>) -> i32 {
     let wake_recovery = recovery.clone();
     watch_sleep(move || wake_recovery.on_system_wake());
 
+    #[cfg(target_os = "linux")]
     if *desktop == Desktop::Portal {
         let idle_host = host.clone();
         let idle_stop = stopping.clone();
@@ -824,17 +955,18 @@ pub fn run(args: Vec<String>) -> i32 {
         }
     }
 
-    let sig = wait_for_stop(&signals);
-    println!("Stopping ({}).", signal_name(sig));
+    let signals = Arc::new(signals);
+    println!("Stopping ({}).", signals.wait());
     stopping.store(true, Ordering::SeqCst);
     // A second signal, or a stop that hangs, ends the process at once.
+    let guard_signals = signals.clone();
     let _ = std::thread::Builder::new()
         .name("stop-guard".into())
         .spawn(move || {
             let started = Instant::now();
             let (tx, rx) = mpsc::channel::<()>();
             std::thread::spawn(move || {
-                let _ = wait_for_stop(&signals);
+                guard_signals.wait_again();
                 let _ = tx.send(());
             });
             let _ = rx.recv_timeout(STOP_LIMIT.saturating_sub(started.elapsed()));
@@ -842,8 +974,10 @@ pub fn run(args: Vec<String>) -> i32 {
             std::process::exit(1);
         });
     recovery.stop();
+    #[cfg(target_os = "linux")]
     polter_portal::shared().cancel_open();
     host.media().close_all();
+    #[cfg(target_os = "linux")]
     if *desktop == Desktop::Portal {
         polter_portal::shared().close();
     }
@@ -852,13 +986,16 @@ pub fn run(args: Vec<String>) -> i32 {
     });
     server.stop();
     polter_platform::power::keep_awake(false);
+    #[cfg(target_os = "linux")]
     if read_pid() == Some(std::process::id() as i32) {
         let _ = std::fs::remove_file(&pid_path);
     }
     println!("Stopped.");
+    signals.finished();
     0
 }
 
+#[cfg(target_os = "linux")]
 fn signal_name(sig: i32) -> &'static str {
     match sig {
         libc::SIGTERM => "SIGTERM",
@@ -891,6 +1028,7 @@ mod tests {
         assert!(lines[1].contains("  █▀▀▀▀▀█"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn sharing_states_for_the_viewer() {
         assert_eq!(

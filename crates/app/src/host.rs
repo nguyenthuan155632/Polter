@@ -169,7 +169,7 @@ impl HostSystem {
             gate_addresses: Arc::new(direct::interfaces),
             #[cfg(target_os = "macos")]
             main_display_id: Arc::new(|| objc2_core_graphics::CGMainDisplayID()),
-            #[cfg(target_os = "linux")]
+            #[cfg(not(target_os = "macos"))]
             main_display_id: Arc::new(|| {
                 polter_platform::screen_display_ids()
                     .first()
@@ -184,7 +184,7 @@ impl HostSystem {
             }),
             #[cfg(target_os = "macos")]
             host_report: Arc::new(Object::new),
-            #[cfg(target_os = "linux")]
+            #[cfg(not(target_os = "macos"))]
             host_report: Arc::new(crate::linux::host_report),
         }
     }
@@ -229,7 +229,7 @@ struct InputAdapter(polter_input::PlatformInputSession);
 impl InputSession for InputAdapter {
     fn handle(&mut self, data: &[u8]) {
         self.0.handle(data);
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "macos"))]
         crate::linux::note_input_problem(self.0.problem());
     }
     fn release_held(&mut self) {
@@ -1194,6 +1194,8 @@ const DISPLAYS_PREFIX: &str = "/api/displays/";
 const PLATFORM: &str = "macos";
 #[cfg(target_os = "linux")]
 const PLATFORM: &str = "linux";
+#[cfg(target_os = "windows")]
+const PLATFORM: &str = "windows";
 
 /// Refuses a call that did not come from this computer over loopback.
 fn local_only(req: &ApiCall) -> HostResult<()> {

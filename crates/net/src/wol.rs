@@ -406,9 +406,33 @@ const SKIPPED_IFACE_PREFIXES: [&str; 33] = [
 ];
 
 /// Wired or Wi-Fi interface names: `en*` on macOS; `en*` (predictable names), `eth*` and `wl*`
-/// on Linux.
+/// on Linux; on Windows the adapter names Settings shows (see [`is_primary_windows_name`]).
 pub fn is_primary_interface_name(name: &str) -> bool {
-    name.starts_with("en") || name.starts_with("eth") || name.starts_with("wl")
+    #[cfg(target_os = "windows")]
+    {
+        is_primary_windows_name(name)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        name.starts_with("en") || name.starts_with("eth") || name.starts_with("wl")
+    }
+}
+
+/// Windows names of wired and Wi-Fi adapters: `Ethernet`, `Ethernet 2`, `Wi-Fi`, `WLAN` (some
+/// languages), in any case. Hyper-V's `vEthernet (...)` switches are not.
+pub fn is_primary_windows_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["ethernet", "wi-fi", "wifi", "wlan"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+}
+
+/// True when an interface name is one of the virtual kinds never used for Wake-on-LAN. Windows
+/// adapter names are mixed case (`Tailscale`, `vEthernet (WSL)`), so they are compared in lower case.
+fn is_skipped_interface_name(name: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    let name = name.to_ascii_lowercase();
+    SKIPPED_IFACE_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 /// Physical-looking IPv4 LAN interfaces with a MAC, best first (`en*` and private ranges first).
@@ -418,7 +442,7 @@ pub fn lan_segments() -> Vec<LanSegment> {
 
 /// [`lan_segments`] over a given list of interface entries.
 pub fn active_lan_interfaces_from(entries: &[IfEntry]) -> Vec<LanSegment> {
-    let iface_skipped = |n: &str| SKIPPED_IFACE_PREFIXES.iter().any(|p| n.starts_with(p));
+    let iface_skipped = is_skipped_interface_name;
 
     let mut hw_by_iface: Vec<(String, String)> = Vec::new();
     for e in entries {

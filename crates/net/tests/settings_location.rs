@@ -32,6 +32,8 @@ fn default_location_follows_the_system_rules() {
         settings::default_path(),
         PathBuf::from("/home/someone/Library/Application Support/Polter/settings.json")
     );
+    #[cfg(target_os = "windows")]
+    assert!(settings::default_path().ends_with("Polter\\settings.json"));
     std::env::set_var(settings::settings_path_env_var(), "/tmp/x/s.json");
     assert_eq!(settings::default_path(), PathBuf::from("/tmp/x/s.json"));
 }

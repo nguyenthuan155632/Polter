@@ -581,3 +581,18 @@ fn magic_packet_reaches_a_socket_on_the_lan() {
         segments
     );
 }
+
+#[test]
+fn windows_adapter_names() {
+    for primary in ["Ethernet", "Ethernet 2", "Wi-Fi", "WLAN", "wi-fi 3"] {
+        assert!(is_primary_windows_name(primary), "{primary}");
+    }
+    for other in [
+        "vEthernet (WSL)",
+        "Tailscale",
+        "Bluetooth Network Connection",
+        "en0",
+    ] {
+        assert!(!is_primary_windows_name(other), "{other}");
+    }
+}

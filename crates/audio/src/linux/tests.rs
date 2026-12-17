@@ -6,7 +6,7 @@ use std::ffi::{c_int, c_void};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::opus::opus;
+use crate::opus::opus;
 use crate::tests::{goertzel_magnitude, opus_packet_duration_us};
 use crate::*;
 
@@ -55,7 +55,7 @@ impl Drop for OpusDecoder {
 #[test]
 fn missing_library_names_the_packages() {
     assert!(super::dl::Library::open(&["libdoes-not-exist.so.0"]).is_none());
-    let text = AudioError::MissingLibrary(super::opus::MISSING).to_string();
+    let text = AudioError::MissingLibrary(crate::opus::MISSING).to_string();
     assert!(text.contains("libopus0") && text.contains("Fedora") && text.contains("Arch"));
     let text = AudioError::MissingLibrary(super::pulse::MISSING).to_string();
     assert!(text.contains("libpulse0") && text.contains("pulseaudio-libs"));

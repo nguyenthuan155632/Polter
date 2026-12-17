@@ -8,6 +8,7 @@ use crate::paths::{
 use std::collections::HashMap;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -403,9 +404,12 @@ impl PlatformTransfer {
             || TransferError::new("The destination folder could not be reserved.", 500);
         let try_hold = |name: &str| -> Result<bool, TransferError> {
             let candidate = anchor_dir.join(name);
-            match DirBuilder::new().mode(0o755).create(&candidate) {
+            let mut builder = DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o755);
+            match builder.create(&candidate) {
                 Ok(()) => Ok(true),
-                Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(false),
+                Err(e) if e.raw_os_error() == Some(EEXIST) => Ok(false),
                 Err(_) => Err(reserve_error()),
             }
         };
@@ -618,15 +622,35 @@ fn make_safe_subfolders(root: &Path, segments: &[String]) -> Result<PathBuf, Tra
     Ok(cur)
 }
 
+/// "File exists": `EEXIST`, and on Windows `ERROR_FILE_EXISTS` and `ERROR_ALREADY_EXISTS`.
+#[cfg(unix)]
+const EEXIST: i32 = libc::EEXIST;
+#[cfg(windows)]
+const EEXIST: i32 = 80;
+#[cfg(windows)]
+const ALREADY_EXISTS: i32 = 183;
+/// "Bad file descriptor": `EBADF`, `ERROR_INVALID_HANDLE` on Windows.
+#[cfg(unix)]
+const EBADF: i32 = libc::EBADF;
+#[cfg(windows)]
+const EBADF: i32 = 6;
+
+fn exists(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(ALREADY_EXISTS) {
+        return true;
+    }
+    e.raw_os_error() == Some(EEXIST)
+}
+
 fn try_open_exclusive(candidate: &Path) -> Result<Option<File>, TransferError> {
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .open(candidate)
-    {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o644);
+    match options.open(candidate) {
         Ok(f) => Ok(Some(f)),
-        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => Ok(None),
+        Err(e) if exists(&e) => Ok(None),
         Err(e) => Err(TransferError::from_io(&e)),
     }
 }
@@ -663,7 +687,7 @@ fn create_fresh_file(directory: &Path, filename: &str) -> Result<(PathBuf, File)
     match try_open_exclusive(&fallback)? {
         Some(f) => Ok((fallback, f)),
         None => Err(TransferError::from_io(&std::io::Error::from_raw_os_error(
-            libc::EEXIST,
+            EEXIST,
         ))),
     }
 }
@@ -701,7 +725,7 @@ impl UploadWriter {
     fn write_all(&mut self, data: &[u8]) -> Result<(), TransferError> {
         let Some(file) = self.file.as_mut() else {
             return Err(TransferError::from_io(&std::io::Error::from_raw_os_error(
-                libc::EBADF,
+                EBADF,
             )));
         };
         file.write_all(data).map_err(|e| TransferError::from_io(&e))
@@ -733,10 +757,7 @@ impl UploadWriter {
             self.write_all(&tail)?;
         }
         if let Some(file) = self.file.take() {
-            let fd = std::os::fd::IntoRawFd::into_raw_fd(file);
-            // SAFETY: `fd` was just released from the File and is closed exactly once here.
-            if unsafe { libc::close(fd) } != 0 {
-                let err = std::io::Error::last_os_error();
+            if let Err(err) = close_file(file) {
                 let _ = std::fs::remove_file(&self.path);
                 return Err(TransferError::from_io(&err));
             }
@@ -766,6 +787,25 @@ impl Drop for UploadWriter {
     fn drop(&mut self) {
         self.discard();
     }
+}
+
+/// Closes a written file, reporting a failed close (a delayed write error on some file
+/// systems).
+#[cfg(unix)]
+fn close_file(file: File) -> std::io::Result<()> {
+    let fd = std::os::fd::IntoRawFd::into_raw_fd(file);
+    // SAFETY: `fd` was just released from the File and is closed exactly once here.
+    if unsafe { libc::close(fd) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Closes a written file. Windows reports no error on close, so the data is flushed first and
+/// a failed flush is the error.
+#[cfg(windows)]
+fn close_file(file: File) -> std::io::Result<()> {
+    file.sync_all()
 }
 
 #[cfg(test)]

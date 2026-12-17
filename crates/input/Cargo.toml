@@ -3,7 +3,7 @@ name = "polter-input"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "Remote input: data-channel input decoding and injection (Quartz events and the Lock Screen helper on macOS, XTEST and wlr virtual input on Linux)"
+description = "Remote input: data-channel input decoding and injection (Quartz events and the Lock Screen helper on macOS, XTEST and wlr virtual input on Linux, SendInput on Windows)"
 
 [dependencies]
 polter-brand = { path = "../brand" }
@@ -35,5 +35,9 @@ x11rb = { version = "0.13", default-features = false, features = ["xtest", "xkb"
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+polter-desktop = { path = "../desktop" }
+polter-win-system = { path = "../win-system" }
 
 [workspace]

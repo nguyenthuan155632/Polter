@@ -1,9 +1,14 @@
 //! The seam between `ScreenFeed` and the capture backends (X11, wlroots screencopy and the
-//! desktop portal). A backend runs its own thread and reports through [`SourceEvents`].
+//! desktop portal on Linux, `polter-win-media`'s capture on Windows). A backend runs its own
+//! thread and reports through [`SourceEvents`]. The [`Control`] and [`Worker`] helpers of the
+//! Linux backends are Linux only.
 
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use polter_desktop::{Desktop, Output};
@@ -23,8 +28,8 @@ pub(crate) struct SourceOptions {
 
 /// What a running backend reports. Called on the backend's thread.
 pub(crate) trait SourceEvents: Send + Sync {
-    /// A new picture of the whole output, in BGRX at its pixel size, taken at `timestamp_ns`
-    /// (`CLOCK_MONOTONIC`).
+    /// A new picture of the whole output, in BGRX at its pixel size (a texture on Windows),
+    /// taken at `timestamp_ns` (`CLOCK_MONOTONIC`; the performance counter on Windows).
     fn frame(&self, image: PixelBuffer, timestamp_ns: i64);
     /// The viewer's cursor should change.
     fn cursor(&self, report: CursorReport);
@@ -53,15 +58,21 @@ pub(crate) fn start_source(
     events: Arc<dyn SourceEvents>,
 ) -> Result<Box<dyn CaptureSource>, MediaError> {
     match desktop {
+        #[cfg(target_os = "linux")]
         Desktop::X11 => super::x11::start(output, options, events),
+        #[cfg(target_os = "linux")]
         Desktop::Wlroots => super::wlr::start(output, options, events),
+        #[cfg(target_os = "linux")]
         Desktop::Portal => super::portal::start(output, options, events),
+        #[cfg(target_os = "windows")]
+        Desktop::Windows => crate::windows::source::start(output, options, events),
         Desktop::Unsupported(why) => Err(MediaError::Message(why.clone())),
     }
 }
 
 /// Settings shared between a backend handle and its thread, plus a wake-up file descriptor so
 /// the thread can sleep in `poll` and still react at once.
+#[cfg(target_os = "linux")]
 pub(crate) struct Control {
     fps: AtomicI64,
     show_cursor: AtomicBool,
@@ -69,6 +80,7 @@ pub(crate) struct Control {
     wake: OwnedFd,
 }
 
+#[cfg(target_os = "linux")]
 impl Control {
     pub(crate) fn new(options: SourceOptions) -> Result<Arc<Control>, MediaError> {
         // SAFETY: eventfd has no memory preconditions; the result is checked below.
@@ -186,11 +198,13 @@ impl Control {
 }
 
 /// A backend thread and its control; stopping joins the thread.
+#[cfg(target_os = "linux")]
 pub(crate) struct Worker {
     control: Arc<Control>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(target_os = "linux")]
 impl Worker {
     pub(crate) fn spawn(
         name: &str,
@@ -208,6 +222,7 @@ impl Worker {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl CaptureSource for Worker {
     fn set_fps(&self, fps: i64) {
         self.control.set_fps(fps);
@@ -227,6 +242,7 @@ impl CaptureSource for Worker {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop();

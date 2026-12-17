@@ -45,6 +45,17 @@ pub(crate) fn posix_description(err: &std::io::Error) -> String {
     }
 }
 
+/// The system's message for an error code, without Rust's "(os error N)" suffix.
+#[cfg(not(unix))]
+fn strerror(code: i32) -> String {
+    let text = std::io::Error::from_raw_os_error(code).to_string();
+    match text.rfind(" (os error ") {
+        Some(at) => text[..at].trim_end_matches(['.', ' ']).to_string(),
+        None => text,
+    }
+}
+
+#[cfg(unix)]
 fn strerror(code: i32) -> String {
     let mut buf = [0 as libc::c_char; 256];
     // SAFETY: `buf` is a writable buffer of the given length; strerror_r NUL-terminates it.
@@ -57,7 +68,7 @@ fn strerror(code: i32) -> String {
     cstr.to_string_lossy().into_owned()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -63,6 +63,12 @@ pub fn uptime_ns() -> u64 {
         .wrapping_add(ts.tv_nsec as u64)
 }
 
+/// Monotonic time in nanoseconds: the performance counter, the clock video timestamps use too.
+#[cfg(target_os = "windows")]
+pub fn uptime_ns() -> u64 {
+    polter_win_media::clock::now_ns().max(0) as u64
+}
+
 struct AudioState {
     sink: Option<Box<dyn OpusPacketSink>>,
     encoder: Option<PacketEncoder>,

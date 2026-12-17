@@ -3,7 +3,7 @@
 // that the touch controls, popovers and session code drive.
 import { onOrderedChannelClosed } from './channel-sender.js';
 import { readPastePayload } from './clipboard-capture.js';
-import { CommandKeys } from './command-keys.js';
+import { CommandKeys, usesCtrlShortcuts } from './command-keys.js';
 import { InputQueue, PasteWait } from './command-queue.js';
 import { KeyLedger } from './key-ledger.js';
 import { BUTTON_MASKS, CONTROL, META, MODIFIER_MASKS, eventModifierFlags, isClipboardChord } from './keycodes.js';
@@ -55,8 +55,8 @@ export function createInputController({
   };
   const queue = new InputQueue(transmit);
   const keys = new KeyLedger(queue, transmit);
-  // Command shortcuts from an Apple keyboard become Ctrl shortcuts on a Linux host.
-  const commandKeys = new CommandKeys(() => getHost?.()?.platform === 'linux' && appleKeyboard());
+  // Command shortcuts from an Apple keyboard become Ctrl shortcuts on a Linux or Windows host.
+  const commandKeys = new CommandKeys(() => usesCtrlShortcuts(getHost?.()?.platform) && appleKeyboard());
   const post = (message) => queue.post(message);
   const pointer = new RemotePointer(viewport, post, () => cursor.draw());
   const magnify = new MagnifyRelay(post);

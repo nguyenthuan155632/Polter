@@ -57,6 +57,17 @@ pub fn random_bytes(out: &mut [u8]) -> Result<(), CryptoError> {
     }
 }
 
+/// Fills `out` with cryptographically secure random bytes from the system.
+#[cfg(target_os = "windows")]
+pub fn random_bytes(out: &mut [u8]) -> Result<(), CryptoError> {
+    if polter_win_system::random::fill_random(out) {
+        Ok(())
+    } else {
+        zeroize(out);
+        Err(CryptoError::Random)
+    }
+}
+
 /// Overwrites `buf` with zeros in a way the optimizer does not remove.
 pub fn zeroize(buf: &mut [u8]) {
     for b in buf.iter_mut() {

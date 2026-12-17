@@ -53,7 +53,7 @@ pub fn os_summary() -> String {
     };
     #[cfg(target_os = "macos")]
     return format!("macOS {} ({arch})", crate::system::os_version_string());
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     return format!("{} ({arch})", crate::system::os_version_string());
 }
 

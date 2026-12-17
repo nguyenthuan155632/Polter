@@ -15,3 +15,6 @@ polter-bwe = { path = "../bwe" }
 polter-sctp = { path = "../sctp" }
 
 [workspace]
+
+[target.'cfg(target_os = "windows")'.dependencies]
+polter-win-system = { path = "../win-system" }

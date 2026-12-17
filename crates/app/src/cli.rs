@@ -18,7 +18,7 @@ use polter_net::{desktops, direct, tailnet, LanAccess};
 type Handler = fn(&mut Cli, &[String]) -> i32;
 
 /// Every command the binary answers to, with its handler.
-const COMMANDS: [(&str, Handler); 8] = [
+const COMMANDS: &[(&str, Handler)] = &[
     ("start", Cli::start_host),
     ("stop", Cli::stop_host),
     ("url", Cli::show_url),
@@ -27,17 +27,21 @@ const COMMANDS: [(&str, Handler); 8] = [
     ("display", Cli::display_command),
     ("direct", Cli::gate_command),
     ("wake", Cli::wake_command),
+    #[cfg(target_os = "windows")]
+    ("autostart", Cli::autostart_command),
 ];
 
 /// Spellings that print the help text.
 const HELP_WORDS: [&str; 3] = ["help", "--help", "-h"];
 
 /// Usage and description of each help row; `{app}` stands for the product name.
-const HELP_ROWS: [(&str, &str); 13] = [
+const HELP_ROWS: &[(&str, &str)] = &[
     #[cfg(target_os = "macos")]
     ("", "Open the {app} desktop window"),
     #[cfg(target_os = "linux")]
     ("", "Run the {app} host in the foreground"),
+    #[cfg(target_os = "windows")]
+    ("", "Run the {app} host in this console"),
     (
         "start [--headless]",
         "Launch host in background and wait until ready",
@@ -66,6 +70,11 @@ const HELP_ROWS: [(&str, &str); 13] = [
     (
         "wake <peer|mac>",
         "Send Wake-on-LAN packet to an offline peer or MAC",
+    ),
+    #[cfg(target_os = "windows")]
+    (
+        "autostart on|off",
+        "Start the {app} host when you sign in, or not",
     ),
     ("--help", "Show this help message"),
 ];
@@ -753,7 +762,7 @@ impl Cli {
                 crate::main_thread::io_text(&e)
             ));
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "macos"))]
         match crate::linux::launch_in_background() {
             Ok(how) => self.say(&how),
             Err(e) => return self.fail(&format!("Could not launch {APP_NAME}: {e}")),
@@ -786,7 +795,7 @@ impl Cli {
             .iter()
             .filter(|copy| copy.terminate())
             .count();
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "macos"))]
         let stopped = match crate::linux::stop_running() {
             Ok(count) => count,
             Err(e) => return self.fail(&e),
@@ -827,6 +836,38 @@ impl Cli {
             "\nNeeds attention:\n  - {APP_NAME} is not running. Run `{CLI_NAME} start`.\n"
         );
         1
+    }
+
+    /// `autostart on|off`: the host starts when this user signs in (the user's `Run` key, no
+    /// administrator rights), or not.
+    #[cfg(target_os = "windows")]
+    fn autostart_command(&mut self, args: &[String]) -> i32 {
+        let enable = match args.first().map(String::as_str) {
+            Some("on") => true,
+            Some("off") => false,
+            _ => {
+                let state = if crate::system::starts_at_login() {
+                    "on"
+                } else {
+                    "off"
+                };
+                self.say(&format!(
+                    "Start at sign-in is {state}. Usage: {CLI_NAME} autostart on|off"
+                ));
+                return 2;
+            }
+        };
+        match polter_win_system::run::set_starts_at_logon(enable) {
+            Ok(()) if enable => {
+                self.say(&format!("{APP_NAME} now starts when you sign in."));
+                0
+            }
+            Ok(()) => {
+                self.say(&format!("{APP_NAME} no longer starts when you sign in."));
+                0
+            }
+            Err(e) => self.fail(&format!("Could not change start at sign-in: {e}")),
+        }
     }
 
     fn self_update(&mut self, _args: &[String]) -> i32 {
@@ -1166,14 +1207,14 @@ impl Cli {
 /// Name of this computer in messages when it has none.
 #[cfg(target_os = "macos")]
 const THIS_HOST: &str = "this Mac";
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 const THIS_HOST: &str = "this computer";
 
 /// The system and its version for the `Host:` line.
 pub fn host_os() -> String {
     #[cfg(target_os = "macos")]
     return format!("macOS {}", crate::system::os_version_string());
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     return crate::system::os_version_string();
 }
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CommandKeys, commandAsControl } from '../src/input/command-keys.js';
+import { CommandKeys, commandAsControl, usesCtrlShortcuts } from '../src/input/command-keys.js';
 import { CONTROL, META, SHIFT } from '../src/input/keycodes.js';
 
 const on = () => new CommandKeys(() => true);
@@ -64,4 +64,11 @@ test('nothing changes when the host does not want it', () => {
   assert.deepEqual(keys.translate('up', 'KeyC', META), [['up', 'KeyC', META]]);
   assert.deepEqual(keys.translate('up', 'MetaLeft', 0), [['up', 'MetaLeft', 0]]);
   assert.equal(commandAsControl(SHIFT), SHIFT);
+});
+
+test('Linux and Windows hosts take Ctrl shortcuts, a Mac host Command ones', () => {
+  assert.equal(usesCtrlShortcuts('linux'), true);
+  assert.equal(usesCtrlShortcuts('windows'), true);
+  assert.equal(usesCtrlShortcuts('macos'), false);
+  assert.equal(usesCtrlShortcuts(undefined), false);
 });

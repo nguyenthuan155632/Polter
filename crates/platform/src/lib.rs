@@ -2,9 +2,11 @@
 //! "match screen", the virtual display, capture and control permissions, and display sleep
 //! prevention.
 //!
-//! macOS uses CoreGraphics, AppKit and IOKit. Linux uses RandR on X11 and the output list of
-//! Wayland compositors (through `polter-desktop`); its modules live in `src/linux/` and are
-//! re-exported under the same names.
+//! macOS uses CoreGraphics, AppKit and IOKit. Linux and Windows list their displays and modes
+//! through `polter-desktop` (RandR on X11, the output list of Wayland compositors, the display
+//! list of `polter-win-media` on Windows); the display service, permission report and virtual
+//! display stub they share are in the crate root. Power control lives in `src/linux/` and
+//! `src/windows/`. Everything is re-exported under the same names.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(target_os = "macos")]
@@ -18,11 +20,20 @@ mod linux;
 mod mode;
 #[cfg(target_os = "macos")]
 pub mod permissions;
+#[cfg(not(target_os = "macos"))]
+#[path = "permissions_plain.rs"]
+pub mod permissions;
 #[cfg(target_os = "macos")]
 pub mod power;
+#[cfg(not(target_os = "macos"))]
+mod screens;
 mod settings;
 #[cfg(target_os = "macos")]
 mod virtual_monitor;
+#[cfg(not(target_os = "macos"))]
+mod virtual_none;
+#[cfg(target_os = "windows")]
+mod windows;
 
 use std::fmt;
 
@@ -31,17 +42,20 @@ pub use cg::{connected_screens, CGDirectDisplayID};
 #[cfg(target_os = "macos")]
 pub use displays::{screen_display_ids, ScreenSet};
 #[cfg(target_os = "linux")]
-pub use linux::{
-    connected_screens, permissions, power, screen_display_ids, CGDirectDisplayID, ScreenSet,
-    VirtualMonitor, VirtualMonitorError,
-};
+pub use linux::power;
 pub use mode::{ModeChoice, ScreenMode};
+#[cfg(not(target_os = "macos"))]
+pub use screens::{connected_screens, screen_display_ids, CGDirectDisplayID, ScreenSet};
 pub use settings::{
     DisplayRow, DisplaySettings, DisplaySettingsStore, MemorySettingsStore, VirtualSize,
     VIRTUAL_DISPLAY_KEY,
 };
 #[cfg(target_os = "macos")]
 pub use virtual_monitor::{VirtualMonitor, VirtualMonitorError};
+#[cfg(not(target_os = "macos"))]
+pub use virtual_none::{VirtualMonitor, VirtualMonitorError};
+#[cfg(target_os = "windows")]
+pub use windows::power;
 
 /// Error with a user-visible message and the HTTP status the API answers with.
 #[derive(Debug, Clone, PartialEq, Eq)]

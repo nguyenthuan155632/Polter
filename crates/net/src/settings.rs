@@ -5,12 +5,18 @@
 //! the direct-mode token and the screen-sharing portal's restore token.
 //!
 //! Location: `~/Library/Application Support/<SETTINGS_DIR_NAME>/settings.json` on macOS,
-//! `$XDG_CONFIG_HOME/<CONFIG_DIR_NAME>/settings.json` (default `~/.config/...`) on Linux; the
-//! `<CLI>_SETTINGS_PATH` variable overrides both.
+//! `$XDG_CONFIG_HOME/<CONFIG_DIR_NAME>/settings.json` (default `~/.config/...`) on Linux,
+//! `%APPDATA%\<SETTINGS_DIR_NAME>\settings.json` on Windows (folder and file readable by the user
+//! only, through their DACL); the `<CLI>_SETTINGS_PATH` variable overrides all of them.
 
 use std::fmt;
-use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{self, Write};
+#[cfg(unix)]
+use std::fs::DirBuilder;
+use std::fs::{File, OpenOptions};
+use std::io;
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -36,19 +42,15 @@ fn lock_file(path: &Path) -> FileGuard {
     name.push(".lock");
     let lock_path = PathBuf::from(name);
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = DirBuilder::new().recursive(true).mode(0o700).create(parent);
+        let _ = create_private_dir(parent);
     }
     // Without a lock file (read-only folder) the process lock still serializes this process;
     // a write there fails on its own.
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)
-        .ok()
-        .filter(|f| f.lock().is_ok());
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(&lock_path).ok().filter(|f| f.lock().is_ok());
     FileGuard {
         _file: file,
         _process: process,
@@ -96,6 +98,13 @@ fn system_settings_dir() -> PathBuf {
     base.join(polter_brand::CONFIG_DIR_NAME)
 }
 
+/// `%APPDATA%\<SETTINGS_DIR_NAME>`.
+#[cfg(target_os = "windows")]
+fn system_settings_dir() -> PathBuf {
+    polter_win_system::settings::settings_dir()
+}
+
+#[cfg(unix)]
 fn home_dir() -> PathBuf {
     match std::env::var_os("HOME") {
         Some(h) if !h.is_empty() => PathBuf::from(h),
@@ -249,10 +258,7 @@ fn store_plist_raw(dict: &Object, path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             // New folders are private; an existing folder keeps its mode.
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)?;
+            create_private_dir(parent)?;
         }
     }
     let value = polter_json::Value::Object(dict.clone());
@@ -261,8 +267,28 @@ fn store_plist_raw(dict: &Object, path: &Path) -> io::Result<()> {
     write_atomic(path, &data)
 }
 
+/// Creates `dir` and missing parents; new folders are owner-only (mode 0700).
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
+
+/// Creates `dir` and missing parents with a DACL that grants the user alone access.
+#[cfg(target_os = "windows")]
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    polter_win_system::settings::create_private_dir(dir)
+}
+
+/// Writes `data` to a new user-only file next to `path`, flushes it and moves it over `path`
+/// (`MoveFileExW` with write-through).
+#[cfg(target_os = "windows")]
+fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    polter_win_system::settings::write_private_atomic(path, data)
+}
+
 /// Writes `data` to a new owner-only temporary file next to `path`, syncs it and renames it over
 /// `path`. `create_new` refuses a planted file or link at the temporary name.
+#[cfg(unix)]
 fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     let leaf_text = path
         .file_name()

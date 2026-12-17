@@ -555,7 +555,7 @@ impl ToneGenerator {
 }
 
 /// A new BGRX frame with a pattern that moves with `frame_no`.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 pub fn synthetic_frame(width: usize, height: usize, frame_no: u64) -> PixelBuffer {
     let mut bytes = vec![0u8; width * height * 4];
     for (i, px) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {

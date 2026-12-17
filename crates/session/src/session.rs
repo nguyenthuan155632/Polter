@@ -272,7 +272,7 @@ impl RtcSession {
             return Err(engine_init_error());
         }
         link.attach(Arc::downgrade(&inner));
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "macos"))]
         inner.watch_encoder_failure();
         inner.in_transfer_pacer.store(true, Ordering::SeqCst);
         TransferPacer::shared().session_started();
@@ -292,7 +292,7 @@ fn engine_init_error() -> MediaError {
 impl SessionInner {
     /// When no backend can encode the negotiated codec any more (an HEVC GPU encoder failed),
     /// tells the viewer to connect again with H.264.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     fn watch_encoder_failure(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         self.encoder.set_on_encoder_failure(Some(Arc::new(move || {
@@ -802,8 +802,8 @@ impl SessionInner {
     }
 }
 
-/// Encoder names reported until an encoder opens. On Linux the running backend then reports
-/// its own name (openh264, VA-API, NVENC).
+/// Encoder names reported until an encoder opens. On Linux and Windows the running backend
+/// then reports its own name (openh264, VA-API, NVENC, the Media Foundation encoder).
 #[cfg(target_os = "macos")]
 const HEVC_ENCODER_NAME: &str = "VideoToolbox HEVC";
 #[cfg(target_os = "macos")]

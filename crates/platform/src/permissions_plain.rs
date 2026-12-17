@@ -1,6 +1,7 @@
-//! Linux asks for no capture or input permission: the host may capture and control the screen
-//! whenever the desktop is supported. On an unsupported desktop both are reported missing and
-//! [`problem`] says why.
+//! Linux and Windows ask for no capture or input permission: the host may capture and control
+//! the screen whenever the desktop is supported. On an unsupported desktop both are reported
+//! missing and [`problem`] says why. On Windows, input that an elevated window or the secure
+//! desktop blocks is reported per event by `polter-input` instead.
 
 use polter_desktop::Desktop;
 
@@ -30,7 +31,7 @@ pub fn problem() -> Option<String> {
     }
 }
 
-/// Nothing to ask for on Linux; returns whether `screen` or `control` is available.
+/// Nothing to ask for; returns whether `screen` or `control` is available.
 pub fn request(name: &str) -> bool {
     let s = status();
     match name {

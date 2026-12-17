@@ -1,9 +1,17 @@
 //! Virtual displays need compositor support that Linux desktops do not offer to other programs,
-//! so creating one always fails with [`VirtualMonitorError::Unsupported`].
+//! and an indirect display driver on Windows that the host does not ship, so creating one always
+//! fails with [`VirtualMonitorError::Unsupported`].
 
 use std::fmt;
 
-use super::displays::CGDirectDisplayID;
+use crate::screens::CGDirectDisplayID;
+
+/// Name of the system in messages.
+#[cfg(target_os = "linux")]
+pub(crate) const SYSTEM_NAME: &str = "Linux";
+/// Name of the system in messages.
+#[cfg(target_os = "windows")]
+pub(crate) const SYSTEM_NAME: &str = "Windows";
 
 /// Why the virtual display could not be created or configured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,13 +22,13 @@ pub enum VirtualMonitorError {
 
 impl fmt::Display for VirtualMonitorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("virtual displays are not available on Linux")
+        write!(f, "virtual displays are not available on {SYSTEM_NAME}")
     }
 }
 
 impl std::error::Error for VirtualMonitorError {}
 
-/// A virtual monitor; never created on Linux.
+/// A virtual monitor; never created on this system.
 #[derive(Debug)]
 pub struct VirtualMonitor {
     id: CGDirectDisplayID,

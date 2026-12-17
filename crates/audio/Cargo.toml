@@ -20,3 +20,6 @@ dispatch2 = { version = "0.3", default-features = false, features = ["std", "obj
 libc = "0.2"
 
 [workspace]
+
+[target.'cfg(target_os = "windows")'.dependencies]
+polter-win-media = { path = "../win-media" }

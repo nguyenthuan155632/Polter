@@ -1,17 +1,20 @@
-//! Display capture on Linux with the same interface as the macOS capture. A backend (X11,
-//! wlroots screencopy, later the desktop portal) delivers whole-output BGRX pictures; this layer
-//! scales them to the negotiated size, keeps only the newest picture when the pipeline is
-//! behind, and hands them to the shared frame queue.
+//! Display capture on Linux and Windows with the same interface as the macOS capture. A backend
+//! (X11, wlroots screencopy, the desktop portal; on Windows the capture of `polter-win-media`)
+//! delivers whole-output pictures; this layer sizes them for the negotiated limits, keeps only
+//! the newest picture when the pipeline is behind, and hands them to the shared frame queue.
+//! Linux scales the BGRX picture here; a Windows picture is usually a Direct3D texture, which
+//! only takes the new size and is scaled by the encoder's video processor.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use polter_desktop::{Desktop, Output};
 
+#[cfg(target_os = "linux")]
 use super::convert::{scale, BufferPool};
-use super::cursor::note_shape;
 use super::source::{start_source, CaptureSource, SourceEvents, SourceOptions};
 use crate::clock::monotonic_host_ns;
+use crate::cursor::note_shape;
 use crate::error::MediaError;
 use crate::feed::{FrameQueue, OPENING_REPUSH_NS};
 use crate::limits::{fit_pixels, CaptureLimits};
@@ -102,6 +105,7 @@ struct CaptureInner {
     frames: Arc<FrameQueue>,
     main: Mutex<MainState>,
     pending: Mutex<Option<(PixelBuffer, i64)>>,
+    #[cfg(target_os = "linux")]
     scaler: Mutex<BufferPool>,
     opening_timer: Mutex<Option<QueueTimer>>,
     cursor: Mutex<CursorReport>,
@@ -173,6 +177,7 @@ impl ScreenFeed {
                 display_id: 0,
             }),
             pending: Mutex::new(None),
+            #[cfg(target_os = "linux")]
             scaler: Mutex::new(BufferPool::default()),
             opening_timer: Mutex::new(None),
             cursor: Mutex::new(CursorReport::Shape("default")),
@@ -441,12 +446,9 @@ impl CaptureInner {
             })
         };
         let image = match target {
-            Some((w, h)) if (w as usize, h as usize) != (image.width(), image.height()) => scale(
-                &image,
-                w.max(1) as usize,
-                h.max(1) as usize,
-                &mut lock(&self.scaler),
-            ),
+            Some((w, h)) if (w as usize, h as usize) != (image.width(), image.height()) => {
+                self.resize(&image, w.max(1) as usize, h.max(1) as usize)
+            }
             _ => image,
         };
         let replaced = lock(&self.pending).replace((image, timestamp_ns)).is_some();
@@ -459,6 +461,19 @@ impl CaptureInner {
                 inner.ingest_pending(stream_id);
             }
         });
+    }
+
+    /// The picture at the negotiated size: scaled in memory on Linux.
+    #[cfg(target_os = "linux")]
+    fn resize(&self, image: &PixelBuffer, width: usize, height: usize) -> PixelBuffer {
+        scale(image, width, height, &mut lock(&self.scaler))
+    }
+
+    /// The picture at the negotiated size: on Windows the same pixels with the size the
+    /// encoder scales them to on the GPU.
+    #[cfg(target_os = "windows")]
+    fn resize(&self, image: &PixelBuffer, width: usize, height: usize) -> PixelBuffer {
+        image.sized(width, height)
     }
 
     fn ingest_pending(&self, stream_id: usize) {

@@ -16,8 +16,8 @@ use polter_stun::{
 use crate::internal::{lock, Inner, Io, CHECK_SLOTS};
 use crate::media::{drain_audio_ring, drain_tx_slab, handle_rtcp_packet, maybe_send_rtcp_sr};
 use crate::platform::{
-    now_micros, now_millis, poll_sock_and_pipe, select_sock_and_pipe,
-    set_thread_qos_user_interactive, EINTR, SELECT_LIMIT,
+    datagram_truncated, now_micros, now_millis, poll_sock_and_pipe, select_sock_and_pipe,
+    selectable, set_thread_qos_user_interactive, EINTR,
 };
 use crate::{RtcError, Session, SCTP_MAX_MSG_SIZE};
 
@@ -504,10 +504,8 @@ fn run_io_loop(inner: Arc<Inner>, mut io: Box<Io>) {
         if pressure == 3
             && io.pacer.wait_micros > 0
             && io.pacer.wait_micros < 15000
-            && inner.raw_fd >= 0
-            && inner.raw_fd < SELECT_LIMIT
-            && inner.wake.rd >= 0
-            && inner.wake.rd < SELECT_LIMIT
+            && selectable(inner.raw_fd)
+            && selectable(inner.wake.rd)
         {
             match select_sock_and_pipe(inner.raw_fd, inner.wake.rd, io.pacer.wait_micros) {
                 Err(e) if e != EINTR => break,
@@ -546,6 +544,7 @@ fn run_io_loop(inner: Arc<Inner>, mut io: Box<Io>) {
                 }
                 let (n, raw_from) = match inner.sock.recv_from(&mut inbox) {
                     Ok((n, a)) if n > 0 => (n, a),
+                    Err(e) if datagram_truncated(&e) => continue,
                     _ => break,
                 };
 

@@ -1,4 +1,5 @@
-//! Serial task queues with one-shot timers: libdispatch on macOS, a worker thread on Linux.
+//! Serial task queues with one-shot timers: libdispatch on macOS, a worker thread on Linux and
+//! Windows.
 //! Tasks run one at a time in submission order; timer handlers run on the same queue.
 
 pub(crate) use imp::{QueueTimer, SerialQueue};
@@ -82,7 +83,7 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 mod imp {
     use std::cmp::Reverse;
     use std::collections::{BinaryHeap, HashMap, VecDeque};

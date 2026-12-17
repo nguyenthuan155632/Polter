@@ -1,10 +1,13 @@
 //! System calls the standard library does not offer: socket options set before `bind`, the
 //! wake pipe, `poll`/`select` on two descriptors, `inet_pton`, the monotonic clock and the
 //! I/O thread's priority. Constants, structure layouts and the calls whose types differ live in
-//! the per-system module `os`.
+//! the per-system module `os`. On Windows `os` is a thin layer over `polter-win-system`, and the
+//! Unix descriptor code below is left out.
 
+#[cfg(unix)]
 use std::ffi::{c_char, c_int, c_void};
 use std::net::UdpSocket;
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, RawFd};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,13 +17,58 @@ mod os;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod os;
+#[cfg(target_os = "windows")]
+#[path = "windows.rs"]
+mod os;
 
-pub(crate) use os::{EAGAIN, EINTR, ENOBUFS, SELECT_LIMIT};
+#[cfg(target_os = "windows")]
+pub(crate) use os::{
+    create_udp_socket, inet_pton4, inet_pton6, poll_sock_and_pipe, select_sock_and_pipe, WakeSignal,
+};
+pub(crate) use os::{EAGAIN, EINTR, ENOBUFS};
 
+/// A socket as the I/O loop waits on it: a descriptor on Unix, a `SOCKET` on Windows.
+#[cfg(unix)]
+pub(crate) type RawSock = RawFd;
+/// A socket as the I/O loop waits on it: a descriptor on Unix, a `SOCKET` on Windows.
+#[cfg(target_os = "windows")]
+pub(crate) type RawSock = std::os::windows::io::RawSocket;
+
+/// True when `select` can take the socket: Unix `fd_set`s hold descriptors below
+/// `SELECT_LIMIT`; a Windows `FD_SET` lists sockets by handle, so any socket fits.
+#[cfg(unix)]
+pub(crate) fn selectable(fd: RawSock) -> bool {
+    (0..os::SELECT_LIMIT).contains(&fd)
+}
+
+/// True when `select` can take the socket: Unix `fd_set`s hold descriptors below
+/// `SELECT_LIMIT`; a Windows `FD_SET` lists sockets by handle, so any socket fits.
+#[cfg(target_os = "windows")]
+pub(crate) fn selectable(_sock: RawSock) -> bool {
+    true
+}
+
+/// True for a receive error that only says one datagram was longer than the buffer: Windows
+/// reports it (`WSAEMSGSIZE`) where Unix truncates silently. The datagram is gone either way.
+#[cfg(target_os = "windows")]
+pub(crate) fn datagram_truncated(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(polter_win_system::net::MSG_TOO_BIG)
+}
+
+/// True for a receive error that only says one datagram was longer than the buffer: Windows
+/// reports it (`WSAEMSGSIZE`) where Unix truncates silently. Never on Unix.
+#[cfg(unix)]
+pub(crate) fn datagram_truncated(_err: &std::io::Error) -> bool {
+    false
+}
+
+#[cfg(unix)]
 const POLLIN: i16 = 0x0001;
+#[cfg(unix)]
 const POLLOUT: i16 = 0x0004;
 
 /// `struct pollfd` (same layout on both systems).
+#[cfg(unix)]
 #[repr(C)]
 pub(crate) struct PollEntry {
     fd: c_int,
@@ -28,6 +76,7 @@ pub(crate) struct PollEntry {
     revents: i16,
 }
 
+#[cfg(unix)]
 extern "C" {
     fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int;
     fn close(fd: c_int) -> c_int;
@@ -36,6 +85,7 @@ extern "C" {
     fn inet_pton(af: c_int, src: *const c_char, dst: *mut c_void) -> c_int;
 }
 
+#[cfg(unix)]
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
@@ -66,6 +116,7 @@ pub(crate) fn set_thread_qos_user_interactive() {
 }
 
 /// `inet_pton(AF_INET, ...)`: the address octets, or `None` when the text is rejected.
+#[cfg(unix)]
 pub(crate) fn inet_pton4(text: &[u8]) -> Option<[u8; 4]> {
     let c = c_text(text)?;
     let mut out = [0u8; 4];
@@ -75,6 +126,7 @@ pub(crate) fn inet_pton4(text: &[u8]) -> Option<[u8; 4]> {
 }
 
 /// `inet_pton(AF_INET6, ...)`: the address octets, or `None` when the text is rejected.
+#[cfg(unix)]
 pub(crate) fn inet_pton6(text: &[u8]) -> Option<[u8; 16]> {
     let c = c_text(text)?;
     let mut out = [0u8; 16];
@@ -84,6 +136,7 @@ pub(crate) fn inet_pton6(text: &[u8]) -> Option<[u8; 16]> {
 }
 
 /// Copy of `text` up to its first NUL, NUL-terminated.
+#[cfg(unix)]
 fn c_text(text: &[u8]) -> Option<Vec<u8>> {
     let end = text.iter().position(|&b| b == 0).unwrap_or(text.len());
     let mut v = Vec::with_capacity(end + 1);
@@ -92,6 +145,7 @@ fn c_text(text: &[u8]) -> Option<Vec<u8>> {
     Some(v)
 }
 
+#[cfg(unix)]
 fn set_int_opt(fd: RawFd, level: c_int, name: c_int, value: c_int) -> bool {
     // SAFETY: `value` lives across the call and its size is passed.
     unsafe {
@@ -105,6 +159,7 @@ fn set_int_opt(fd: RawFd, level: c_int, name: c_int, value: c_int) -> bool {
     }
 }
 
+#[cfg(unix)]
 fn close_fd(fd: RawFd) {
     // SAFETY: `fd` is a descriptor this module opened and nothing else owns.
     unsafe { close(fd) };
@@ -116,7 +171,7 @@ pub(crate) struct BoundSocket {
     /// The socket.
     pub(crate) sock: UdpSocket,
     /// Its descriptor (owned by `sock`).
-    pub(crate) fd: RawFd,
+    pub(crate) fd: RawSock,
     /// True when bound to the IPv6 wildcard with IPv4-mapped peers.
     pub(crate) v4_mapped: bool,
     /// Bound local port.
@@ -124,6 +179,7 @@ pub(crate) struct BoundSocket {
 }
 
 /// Creates and binds the session socket the way the engine always has.
+#[cfg(unix)]
 pub(crate) fn create_udp_socket() -> Option<BoundSocket> {
     let mut bound: Option<(RawFd, u16, bool)> = None;
     let fd = os::datagram_socket(os::V6_FAMILY);
@@ -174,6 +230,7 @@ pub(crate) fn create_udp_socket() -> Option<BoundSocket> {
 }
 
 /// Non-blocking self-pipe that wakes the I/O thread out of `poll`/`select`.
+#[cfg(unix)]
 pub(crate) struct WakeSignal {
     /// Read end.
     pub(crate) rd: RawFd,
@@ -181,6 +238,7 @@ pub(crate) struct WakeSignal {
     pub(crate) wr: RawFd,
 }
 
+#[cfg(unix)]
 impl WakeSignal {
     /// Opens the pipe with both ends non-blocking.
     pub(crate) fn new() -> Option<WakeSignal> {
@@ -203,6 +261,7 @@ impl WakeSignal {
     }
 }
 
+#[cfg(unix)]
 impl Drop for WakeSignal {
     fn drop(&mut self) {
         close_fd(self.rd);
@@ -212,6 +271,7 @@ impl Drop for WakeSignal {
 
 /// `poll` on the socket (POLLIN, plus POLLOUT when asked) and the wake pipe (POLLIN).
 /// Returns (socket readable, pipe readable), or the errno of a failed call.
+#[cfg(unix)]
 pub(crate) fn poll_sock_and_pipe(
     raw_fd: RawFd,
     want_write: bool,
@@ -242,12 +302,13 @@ pub(crate) fn poll_sock_and_pipe(
 /// `select` for readability of the socket and the wake pipe with a microsecond timeout
 /// (both descriptors must be below `SELECT_LIMIT`). Returns (ready count, socket readable,
 /// pipe readable), or the errno of a failed call.
+#[cfg(unix)]
 pub(crate) fn select_sock_and_pipe(
     raw_fd: RawFd,
     signal_fd: RawFd,
     timeout_us: u64,
 ) -> Result<(i32, bool, bool), i32> {
-    if !(0..SELECT_LIMIT).contains(&raw_fd) || !(0..SELECT_LIMIT).contains(&signal_fd) {
+    if !selectable(raw_fd) || !selectable(signal_fd) {
         return Err(os::EBADF);
     }
     let mut set = os::DescriptorSet::default();

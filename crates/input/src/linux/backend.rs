@@ -1,5 +1,5 @@
 //! The seam between the input session and a display server: one [`Injector`] per kind of
-//! desktop, shared by every session of the process.
+//! desktop, shared by every session of the process (on Windows the `SendInput` one).
 
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
@@ -66,6 +66,34 @@ pub(crate) trait Injector: Send {
     fn maintain(&mut self) -> Result<(), String> {
         Ok(())
     }
+    /// Why the system dropped the events of the last calls without an error, if it did: on
+    /// Windows an elevated foreground window or a secure desktop. Asking clears it.
+    fn take_blocked(&mut self) -> Option<String> {
+        None
+    }
+}
+
+/// The virtual-desktop pixel of a logical point `(x, y)` of `output`. Outputs on Windows have
+/// their origin in physical pixels and their size in logical ones.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn output_pixel(output: &Output, x: f64, y: f64) -> (i32, i32) {
+    let along = |v: f64, logical: u32, pixels: u32| -> i32 {
+        let span = f64::from(logical.saturating_sub(1).max(1));
+        let f = if v.is_finite() {
+            (v / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (f * f64::from(pixels.saturating_sub(1))).round() as i32
+    };
+    (
+        output
+            .x
+            .saturating_add(along(x, output.width, output.pixel_width)),
+        output
+            .y
+            .saturating_add(along(y, output.height, output.pixel_height)),
+    )
 }
 
 /// The injector shared by the sessions of the process.
@@ -81,9 +109,14 @@ pub(crate) fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Opens an injector for a desktop.
 fn open(desktop: &Desktop) -> Result<Box<dyn Injector>, String> {
     match desktop {
+        #[cfg(target_os = "linux")]
         Desktop::X11 => Ok(Box::new(super::x11::X11Injector::open()?)),
+        #[cfg(target_os = "linux")]
         Desktop::Wlroots => Ok(Box::new(super::wayland::WaylandInjector::open()?)),
+        #[cfg(target_os = "linux")]
         Desktop::Portal => Ok(Box::new(super::portal::PortalInjector::open()?)),
+        #[cfg(target_os = "windows")]
+        Desktop::Windows => Ok(Box::new(crate::windows::WinInjector::new())),
         Desktop::Unsupported(why) => Err(why.clone()),
     }
 }
@@ -118,5 +151,38 @@ pub(crate) fn discard(broken: &SharedInjector) {
         .is_some_and(|live| Arc::ptr_eq(&live, broken))
     {
         *slot = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(x: i32, y: i32, width: u32, height: u32, scale: u32) -> Output {
+        Output {
+            id: 1,
+            name: "DISPLAY2".into(),
+            x,
+            y,
+            width,
+            height,
+            pixel_width: width * scale,
+            pixel_height: height * scale,
+            refresh_mhz: 60_000,
+            primary: false,
+        }
+    }
+
+    #[test]
+    fn logical_points_become_desktop_pixels() {
+        // 2560 x 1440 pixels at 200 % left of the primary display.
+        let o = output(-2560, 0, 1280, 720, 2);
+        assert_eq!(output_pixel(&o, 0.0, 0.0), (-2560, 0));
+        assert_eq!(output_pixel(&o, 1279.0, 719.0), (-1, 1439));
+        assert_eq!(output_pixel(&o, 639.5, 359.5), (-1280, 720));
+        assert_eq!(output_pixel(&o, 5000.0, -3.0), (-1, 0));
+        assert_eq!(output_pixel(&o, f64::NAN, f64::INFINITY), (-2560, 0));
+        let one = output(0, 0, 1, 1, 1);
+        assert_eq!(output_pixel(&one, 0.0, 0.0), (0, 0));
     }
 }

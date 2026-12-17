@@ -1,9 +1,13 @@
 //! Transfer id and relative path validation, file name sanitizing and path helpers.
 //!
 //! Path semantics (last component, extension, symlink resolution) follow Foundation's file
-//! URLs: on macOS they are computed with Foundation, on Linux with the same rules in Rust.
+//! URLs: on macOS they are computed with Foundation, on Linux with the same rules in Rust. On
+//! Windows names also pass the Win32 rules of `polter-win-system` (reserved device names,
+//! trailing dots and spaces, alternate data streams).
 
+#[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -90,6 +94,8 @@ pub fn safe_rel_path(raw: &str, decode: bool) -> Option<Vec<String>> {
         }
         segments.push(seg.to_string());
     }
+    #[cfg(target_os = "windows")]
+    polter_win_system::paths::safe_rel_path(&path)?;
     Some(segments)
 }
 
@@ -97,7 +103,21 @@ pub fn safe_rel_path(raw: &str, decode: bool) -> Option<Vec<String>> {
 ///
 /// Percent-decodes when possible, keeps the last path component (as a file URL would),
 /// replaces `/` and `:` with `_`, trims whitespace, and falls back to `file-<unix seconds>`.
+#[cfg(target_os = "windows")]
 pub fn tame_filename(raw: &str) -> String {
+    polter_win_system::paths::tame_filename(&tame_filename_unix(raw))
+}
+
+/// Turns an upload's `X-Filename` into a single safe file name.
+///
+/// Percent-decodes when possible, keeps the last path component (as a file URL would),
+/// replaces `/` and `:` with `_`, trims whitespace, and falls back to `file-<unix seconds>`.
+#[cfg(not(target_os = "windows"))]
+pub fn tame_filename(raw: &str) -> String {
+    tame_filename_unix(raw)
+}
+
+fn tame_filename_unix(raw: &str) -> String {
     let decoded = unescape_percent(raw).unwrap_or_else(|| raw.to_string());
     let base = file_url_last_path_component(&decoded).replace(['/', ':'], "_");
     let base = base.trim();
@@ -139,7 +159,15 @@ pub(crate) fn climbs_out(path: &str) -> bool {
     path.split('/').any(|c| c == "..")
 }
 
+/// Whether the current user may write to `path`: not read-only. Access lists are not
+/// evaluated; a denied write fails later with its own error.
+#[cfg(target_os = "windows")]
+pub(crate) fn is_writable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| !m.permissions().readonly())
+}
+
 /// Whether the current user may write to `path` (`access(W_OK)`).
+#[cfg(unix)]
 pub(crate) fn is_writable(path: &Path) -> bool {
     let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
@@ -153,6 +181,9 @@ pub(crate) fn is_writable(path: &Path) -> bool {
 mod os;
 #[cfg(target_os = "linux")]
 #[path = "paths_linux.rs"]
+mod os;
+#[cfg(target_os = "windows")]
+#[path = "paths_windows.rs"]
 mod os;
 
 pub use os::{desktop_folder, downloads_folder, resolve_canonical_path, scratch_folder};

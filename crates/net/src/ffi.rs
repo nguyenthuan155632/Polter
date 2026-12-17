@@ -1,5 +1,7 @@
-//! Calls into the C library: interface addresses and file access checks.
+//! Interface addresses and file access checks: the C library on macOS and Linux, the IP helper
+//! API (through `polter-win-system`) on Windows.
 
+#[cfg(unix)]
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 
 /// `AF_INET`.
@@ -10,6 +12,9 @@ pub const AF_LINK: u8 = 18;
 /// Family of link-layer (MAC) addresses: `AF_PACKET` on Linux.
 #[cfg(target_os = "linux")]
 pub const AF_LINK: u8 = 17;
+/// Family of link-layer (MAC) addresses: `AF_LINK` on Windows (only used inside this crate).
+#[cfg(target_os = "windows")]
+pub const AF_LINK: u8 = 18;
 /// `IFF_UP`.
 pub const IFF_UP: u32 = 0x1;
 /// `IFF_LOOPBACK`.
@@ -19,6 +24,7 @@ pub const IFF_POINTOPOINT: u32 = 0x10;
 /// `IFF_RUNNING`.
 pub const IFF_RUNNING: u32 = 0x40;
 
+#[cfg(unix)]
 #[repr(C)]
 struct IfAddrs {
     ifa_next: *mut IfAddrs,
@@ -90,12 +96,14 @@ struct SockAddrLl {
     sll_addr: [u8; 8],
 }
 
+#[cfg(unix)]
 extern "C" {
     fn getifaddrs(ifap: *mut *mut IfAddrs) -> c_int;
     fn freeifaddrs(ifa: *mut IfAddrs);
     fn access(path: *const c_char, mode: c_int) -> c_int;
 }
 
+#[cfg(unix)]
 const X_OK: c_int = 1;
 
 /// A socket address from an interface entry.
@@ -195,6 +203,7 @@ unsafe fn read_sockaddr(sa: *const SockAddr) -> Option<IfSockAddr> {
 }
 
 /// Lists interface addresses; empty if `getifaddrs` fails.
+#[cfg(unix)]
 pub fn interface_entries() -> Vec<IfEntry> {
     let mut head: *mut IfAddrs = std::ptr::null_mut();
     // SAFETY: `head` is a valid out-pointer; on success the list is freed below.
@@ -275,10 +284,149 @@ fn add_sysfs_link_addresses(entries: &mut Vec<IfEntry>) {
 }
 
 /// True if `path` names a file the process may execute (`FileManager.isExecutableFile`).
+#[cfg(unix)]
 pub fn can_execute(path: &str) -> bool {
     let Ok(c) = CString::new(path) else {
         return false;
     };
     // SAFETY: `c` is a valid NUL-terminated string for the duration of the call.
     unsafe { access(c.as_ptr(), X_OK) == 0 }
+}
+
+/// Lists interface addresses in the `getifaddrs` shape: per adapter one link entry with its
+/// MAC, then one entry per IPv4 address. Empty if `GetAdaptersAddresses` fails.
+#[cfg(target_os = "windows")]
+pub fn interface_entries() -> Vec<IfEntry> {
+    let mut out = Vec::new();
+    for i in polter_win_system::net::interfaces() {
+        let v4: Vec<(u32, u8)> = i.v4.iter().map(|a| (u32::from(a.ip), a.prefix)).collect();
+        out.extend(adapter_entries(
+            &i.friendly_name,
+            AdapterFlags {
+                up: i.up,
+                loopback: i.loopback,
+                point_to_point: i.point_to_point,
+            },
+            i.mac,
+            &v4,
+        ));
+    }
+    out
+}
+
+/// True if `path` names an existing `.exe` file. Windows has no execute bit; the extension is
+/// what makes a file runnable.
+#[cfg(target_os = "windows")]
+pub fn can_execute(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
+/// State of a Windows adapter, as [`adapter_entries`] needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdapterFlags {
+    /// Operationally up.
+    pub up: bool,
+    /// Loopback adapter.
+    pub loopback: bool,
+    /// Tunnel, PPP or virtual adapter without broadcast (Tailscale is one).
+    pub point_to_point: bool,
+}
+
+/// The entries one Windows adapter gives, in the shape of `getifaddrs`: a link entry when it has
+/// a MAC, then each IPv4 address (host byte order) with its netmask. Kept OS neutral so the
+/// mapping is tested on every system.
+pub fn adapter_entries(
+    name: &str,
+    state: AdapterFlags,
+    mac: Option<[u8; 6]>,
+    v4: &[(u32, u8)],
+) -> Vec<IfEntry> {
+    let mut flags = 0;
+    if state.up {
+        flags |= IFF_UP | IFF_RUNNING;
+    }
+    if state.loopback {
+        flags |= IFF_LOOPBACK;
+    }
+    if state.point_to_point {
+        flags |= IFF_POINTOPOINT;
+    }
+    let mut out = Vec::new();
+    if let Some(mac) = mac {
+        let mut data = [0u8; 12];
+        data[..6].copy_from_slice(&mac);
+        out.push(IfEntry {
+            name: name.to_owned(),
+            flags,
+            addr: Some(IfSockAddr::Link {
+                nlen: 0,
+                alen: 6,
+                data,
+            }),
+            netmask: None,
+        });
+    }
+    for &(ip, prefix) in v4 {
+        let mask = if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - u32::from(prefix.min(32)))
+        };
+        out.push(IfEntry {
+            name: name.to_owned(),
+            flags,
+            addr: Some(IfSockAddr::Inet(ip)),
+            netmask: Some(IfSockAddr::Inet(mask)),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_adapter_becomes_link_and_inet_entries() {
+        let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let up = AdapterFlags {
+            up: true,
+            loopback: false,
+            point_to_point: false,
+        };
+        let e = adapter_entries(
+            "Ethernet",
+            up,
+            Some(mac),
+            &[(0xC0A8_0105, 24), (0x0A00_0001, 8)],
+        );
+        assert_eq!(e.len(), 3);
+        assert!(
+            matches!(e[0].addr, Some(IfSockAddr::Link { nlen: 0, alen: 6, data }) if data[..6] == mac)
+        );
+        assert_eq!(e[1].addr, Some(IfSockAddr::Inet(0xC0A8_0105)));
+        assert_eq!(e[1].netmask, Some(IfSockAddr::Inet(0xFFFF_FF00)));
+        assert_eq!(e[2].netmask, Some(IfSockAddr::Inet(0xFF00_0000)));
+        assert_eq!(e[1].flags & (IFF_UP | IFF_RUNNING), IFF_UP | IFF_RUNNING);
+
+        let tunnel = AdapterFlags {
+            up: true,
+            loopback: false,
+            point_to_point: true,
+        };
+        let t = adapter_entries("Tailscale", tunnel, None, &[(0x6440_0001, 32)]);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].netmask, Some(IfSockAddr::Inet(u32::MAX)));
+        assert_ne!(t[0].flags & IFF_POINTOPOINT, 0);
+
+        let down = AdapterFlags {
+            up: false,
+            loopback: true,
+            point_to_point: false,
+        };
+        let d = adapter_entries("Loopback", down, None, &[(0x7F00_0001, 0)]);
+        assert_eq!(d[0].flags, IFF_LOOPBACK);
+        assert_eq!(d[0].netmask, Some(IfSockAddr::Inet(0)));
+    }
 }

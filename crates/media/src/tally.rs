@@ -4,8 +4,11 @@
 #[cfg(target_os = "macos")]
 const DEFAULT_LABEL: &str = "VideoToolbox Low Latency";
 /// Name reported before an encoder has opened.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 const DEFAULT_LABEL: &str = "openh264";
+/// Name reported before an encoder has opened.
+#[cfg(target_os = "windows")]
+const DEFAULT_LABEL: &str = "Media Foundation";
 
 /// Encoder statistics.
 #[derive(Debug, Clone, PartialEq, Eq)]

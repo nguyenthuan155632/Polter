@@ -1,6 +1,7 @@
-//! Drop-target probing on Linux. No desktop offers a portable way to ask which folder or
-//! application lies under a point, so every probe answers Downloads (where the viewer's files
-//! then go) and paste-at-point reports that it did not paste.
+//! Drop-target probing on Linux and Windows. No Linux desktop offers a portable way to ask
+//! which folder or application lies under a point (and the Windows host does not ask yet), so
+//! every probe answers Downloads (where the viewer's files then go) and paste-at-point reports
+//! that it did not paste.
 
 pub use crate::drop_target::{DropTargetResult, DEFAULT_PASTE_SHORTCUT};
 
@@ -14,12 +15,12 @@ impl DropTargetProbe {
         Self
     }
 
-    /// What is under normalized `(unit_x, unit_y)` of `display_id`: always Downloads on Linux.
+    /// What is under normalized `(unit_x, unit_y)` of `display_id`: always Downloads here.
     pub fn probe(&self, _unit_x: f64, _unit_y: f64, _display_id: u32) -> DropTargetResult {
         DropTargetResult::downloads()
     }
 
-    /// Pasting at a point is not supported on Linux; the files stay on the clipboard.
+    /// Pasting at a point is not supported here; the files stay on the clipboard.
     pub fn paste_at(&self, _unit_x: f64, _unit_y: f64, _display_id: u32) -> bool {
         false
     }

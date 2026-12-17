@@ -1,5 +1,6 @@
 //! The interface every Linux video encoder backend implements (NVENC, VA-API, openh264), and
-//! the list `VideoEncoder` walks to pick one.
+//! the list `VideoEncoder` walks to pick one. Windows implements it too, with the Media
+//! Foundation encoders of `polter-win-media` (hardware first, then the software H.264 one).
 //!
 //! Contract for implementations:
 //! - `encode` is synchronous: it returns the access unit of the frame it was given, or nothing
@@ -132,19 +133,45 @@ pub(crate) struct BackendKind {
 }
 
 /// GPU backends in preference order (NVENC, then VA-API).
+#[cfg(target_os = "linux")]
 pub(crate) fn gpu_backends() -> Vec<BackendKind> {
     super::gpu::backends()
 }
 
 /// All backends in the order `VideoEncoder` tries them.
+#[cfg(target_os = "linux")]
 pub(crate) fn all_backends() -> Vec<BackendKind> {
     let mut list = gpu_backends();
     list.push(super::openh264::KIND);
     list
 }
 
+/// All backends in the order `VideoEncoder` tries them: the hardware Media Foundation
+/// encoder, then the software H.264 one.
+#[cfg(target_os = "windows")]
+pub(crate) fn all_backends() -> Vec<BackendKind> {
+    crate::windows::encode::backends()
+}
+
+/// The backend of last resort: kept after a failure (a fresh instance may work) instead of
+/// being excluded for the rest of the session.
+#[cfg(target_os = "linux")]
+pub(crate) const LAST_RESORT: &str = super::openh264::KIND.name;
+/// The backend of last resort: kept after a failure (a fresh instance may work) instead of
+/// being excluded for the rest of the session.
+#[cfg(target_os = "windows")]
+pub(crate) const LAST_RESORT: &str = crate::windows::encode::SOFTWARE;
+
+/// What to install when no backend works.
+#[cfg(target_os = "linux")]
+pub(crate) const NO_ENCODER: &str = super::openh264::MISSING;
+/// What to install when no backend works.
+#[cfg(target_os = "windows")]
+pub(crate) const NO_ENCODER: &str = crate::windows::encode::MISSING;
+
 /// A 4:2:0 picture in three planes with even dimensions (I420), the input format of software
 /// encoders. Buffers are reused across frames of the same size.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Default)]
 pub(crate) struct I420 {
     /// Even width (the source width rounded up).
@@ -160,13 +187,17 @@ pub(crate) struct I420 {
 }
 
 /// Luma, Cb and Cr slices of one band of rows.
+#[cfg(target_os = "linux")]
 type Band<'a> = ((&'a mut [u8], &'a mut [u8]), &'a mut [u8]);
 
 /// Rows per band when the conversion is split across threads.
+#[cfg(target_os = "linux")]
 const BAND_ROWS: usize = 128;
 /// Pictures below this many pixels are converted on the calling thread only.
+#[cfg(target_os = "linux")]
 const THREADED_PIXELS: usize = 1280 * 720;
 
+#[cfg(target_os = "linux")]
 impl I420 {
     /// Converts a BGRX picture: BT.709 matrix, limited (video) range, chroma sited at the
     /// centre of each 2x2 block, which is what the SPS colour description announces. Odd sizes
@@ -232,6 +263,7 @@ impl I420 {
 
 /// Limited-range BT.709 luma of one pixel (B, G, R order), 16-bit fixed point:
 /// 219/255 x (0.2126, 0.7152, 0.0722) x 65536.
+#[cfg(target_os = "linux")]
 #[inline(always)]
 pub(crate) fn luma(b: u8, g: u8, r: u8) -> u8 {
     ((11_966 * u32::from(r) + 40_255 * u32::from(g) + 4_064 * u32::from(b) + 32_768) >> 16) as u8
@@ -240,6 +272,7 @@ pub(crate) fn luma(b: u8, g: u8, r: u8) -> u8 {
 
 /// Limited-range BT.709 Cb and Cr from the sums of a 2x2 block's channels, 16-bit fixed point:
 /// 224/255 x the BT.709 colour-difference weights x 65536, divided by 4 for the sums.
+#[cfg(target_os = "linux")]
 #[inline(always)]
 fn chroma(b4: i32, g4: i32, r4: i32) -> (u8, u8) {
     let u = ((-6_596 * r4 - 22_189 * g4 + 28_785 * b4 + (1 << 17)) >> 18) + 128;
@@ -249,6 +282,7 @@ fn chroma(b4: i32, g4: i32, r4: i32) -> (u8, u8) {
 
 /// Converts two source rows of BGRX into two luma rows and one row of each chroma plane.
 /// Written as a plain loop over 2-pixel chunks so the compiler vectorizes it.
+#[cfg(target_os = "linux")]
 fn convert_row_pair(
     top: &[u8],
     bottom: &[u8],

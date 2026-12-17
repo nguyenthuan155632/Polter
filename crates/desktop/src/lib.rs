@@ -1,22 +1,35 @@
-//! Linux display server detection and the output list shared by capture, input and display rows.
-//! Empty on other systems.
-#![cfg(target_os = "linux")]
+//! Display server detection and the output list shared by capture, input and display rows, on
+//! Linux (X11, wlroots, the desktop portal) and Windows (the display list of
+//! `polter-win-media`). Empty on other systems.
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(target_os = "linux")]
 mod portal;
+#[cfg(target_os = "linux")]
 mod wayland;
+mod win_modes;
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "linux")]
 mod x11;
 
 /// Display server the host runs under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Desktop {
     /// An X11 session.
+    #[cfg(target_os = "linux")]
     X11,
     /// A Wayland compositor with the wlr screencopy protocol.
+    #[cfg(target_os = "linux")]
     Wlroots,
     /// A Wayland compositor without the wlr protocols whose session offers the
     /// xdg-desktop-portal RemoteDesktop and ScreenCast interfaces (GNOME, KDE Plasma).
+    #[cfg(target_os = "linux")]
     Portal,
+    /// The signed-in Windows desktop.
+    #[cfg(target_os = "windows")]
+    Windows,
     /// Anything else; the text tells the user why.
     Unsupported(String),
 }
@@ -25,18 +38,25 @@ impl Desktop {
     /// Short name for logs and the status API.
     pub fn label(&self) -> &str {
         match self {
+            #[cfg(target_os = "linux")]
             Desktop::X11 => "X11",
+            #[cfg(target_os = "linux")]
             Desktop::Wlroots => "Wayland (wlroots)",
+            #[cfg(target_os = "linux")]
             Desktop::Portal => "Wayland (portal)",
+            #[cfg(target_os = "windows")]
+            Desktop::Windows => "Windows",
             Desktop::Unsupported(_) => "unsupported",
         }
     }
 }
 
-/// One connected output, in the desktop's global coordinates.
+/// One connected output, in the desktop's global coordinates (logical on Linux, physical
+/// pixels of the virtual desktop on Windows).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Output {
-    /// Identifier derived from the connector name, stable across restarts and never 0.
+    /// Identifier derived from the connector name (the monitor device path on Windows), stable
+    /// across restarts and never 0.
     pub id: u32,
     /// Connector name, for example `DP-1`.
     pub name: String,
@@ -61,7 +81,8 @@ pub struct Output {
 /// One display mode of an output, in pixels and in the output's unrotated orientation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputMode {
-    /// Identifier to pass to [`set_mode`] (RandR mode id on X11, list index on Wayland).
+    /// Identifier to pass to [`set_mode`] (RandR mode id on X11, list index on Wayland, list
+    /// position plus one on Windows).
     pub id: u32,
     /// Width in pixels.
     pub width: u32,
@@ -89,21 +110,36 @@ pub struct ModeList {
 /// Lists the modes of output `id`.
 pub fn mode_list(desktop: &Desktop, id: u32) -> Result<ModeList, String> {
     match desktop {
+        #[cfg(target_os = "linux")]
         Desktop::X11 => x11::mode_list(id),
+        #[cfg(target_os = "linux")]
         Desktop::Wlroots | Desktop::Portal => wayland::mode_list(id),
+        #[cfg(target_os = "windows")]
+        Desktop::Windows => windows::mode_list(id),
         Desktop::Unsupported(why) => Err(why.clone()),
     }
 }
 
-/// Switches output `id` to mode `mode_id` of its [`mode_list`]. Only X11 (RandR) can do this.
+/// Switches output `id` to mode `mode_id` of its [`mode_list`]. X11 (RandR) and Windows can do
+/// this; Wayland compositors do not let other programs.
 pub fn set_mode(desktop: &Desktop, id: u32, mode_id: u32) -> Result<(), String> {
     match desktop {
+        #[cfg(target_os = "linux")]
         Desktop::X11 => x11::set_mode(id, mode_id),
+        #[cfg(target_os = "linux")]
         Desktop::Wlroots | Desktop::Portal => {
             Err("This Wayland desktop does not let other programs change display modes.".into())
         }
+        #[cfg(target_os = "windows")]
+        Desktop::Windows => windows::set_mode(id, mode_id),
         Desktop::Unsupported(why) => Err(why.clone()),
     }
+}
+
+/// The Windows desktop: a process of the signed-in user always has one.
+#[cfg(target_os = "windows")]
+pub fn detect() -> Desktop {
+    Desktop::Windows
 }
 
 /// Detects the display server from the environment and by connecting to it.
@@ -111,6 +147,7 @@ pub fn set_mode(desktop: &Desktop, id: u32, mode_id: u32) -> Result<(), String> 
 /// `WAYLAND_DISPLAY` is checked first: GNOME and KDE on Wayland also set `DISPLAY` for
 /// XWayland, and capturing through XWayland would show only X clients, so there is no silent
 /// fallback to X11 in a Wayland session.
+#[cfg(target_os = "linux")]
 pub fn detect() -> Desktop {
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
         || std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty());
@@ -140,8 +177,12 @@ pub fn outputs() -> Result<Vec<Output>, String> {
 /// Lists the connected outputs of an already detected desktop.
 pub fn outputs_of(desktop: &Desktop) -> Result<Vec<Output>, String> {
     let mut list = match desktop {
+        #[cfg(target_os = "linux")]
         Desktop::X11 => x11::outputs()?,
+        #[cfg(target_os = "linux")]
         Desktop::Wlroots | Desktop::Portal => wayland::outputs()?,
+        #[cfg(target_os = "windows")]
+        Desktop::Windows => windows::outputs()?,
         Desktop::Unsupported(why) => return Err(why.clone()),
     };
     if !list.iter().any(|o| o.primary) {
@@ -173,6 +214,7 @@ pub fn output_id(name: &str) -> u32 {
 
 /// Desktop of a Wayland compositor without wlr screencopy: the portal when the session has a
 /// RemoteDesktop portal backend, otherwise unsupported with the reason.
+#[cfg(target_os = "linux")]
 fn non_wlr_wayland() -> Desktop {
     let session = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {

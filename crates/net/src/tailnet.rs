@@ -4,6 +4,7 @@
 //! port that proxies to the local listener; media uses the host's tailnet address.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -43,16 +44,27 @@ pub const CLI_LOCATIONS: [&str; 5] = [
     "/run/current-system/sw/bin/tailscale",
 ];
 
+/// Where the Tailscale CLI is looked for on Windows: nothing fixed; [`cli_candidates`] asks
+/// `polter-win-system` (the override variable, Program Files, then `PATH`).
+#[cfg(target_os = "windows")]
+pub const CLI_LOCATIONS: [&str; 0] = [];
+
 /// What this device is called in messages.
 #[cfg(target_os = "macos")]
 const THIS_DEVICE: &str = "This Mac";
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 const THIS_DEVICE: &str = "This computer";
 
 /// CLI candidates in search order: [`CLI_LOCATIONS`]; on Linux the `tailscale` in each absolute
 /// `PATH` folder comes first, because a service or shell may have it elsewhere.
 pub fn cli_candidates() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    #[cfg(target_os = "windows")]
+    out.extend(
+        polter_win_system::tailscale::candidates()
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned()),
+    );
     #[cfg(target_os = "linux")]
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
@@ -297,7 +309,7 @@ pub fn own_device_message() -> String {
 }
 
 /// Message of the error for a viewer that is this device itself.
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 pub fn own_device_message() -> String {
     "This is your own computer. Open the viewer from another device.".to_owned()
 }
@@ -506,7 +518,38 @@ pub fn configure_with_cli(cli: &str) -> Result<TailnetAccess, Error> {
     })
 }
 
+/// Runs the CLI without a console window, returning stdout; a non-zero exit is a transient
+/// error. A run that takes longer than [`WINDOWS_CLI_TIMEOUT`] is stopped.
+#[cfg(target_os = "windows")]
+fn run(executable: &str, arguments: &[&str]) -> Result<Vec<u8>, Error> {
+    let output = polter_win_system::tailscale::run_hidden(
+        std::path::Path::new(executable),
+        arguments,
+        WINDOWS_CLI_TIMEOUT,
+    )
+    .map_err(|e| Error::Io(crate::error::os_error_text(&e)))?;
+    match output.code {
+        Some(0) => Ok(output.stdout),
+        code => {
+            let mut detail = output.stderr;
+            detail.extend_from_slice(&output.stdout);
+            let message = String::from_utf8_lossy(&detail).trim().to_owned();
+            let message = match (message.is_empty(), code) {
+                (false, _) => message,
+                (true, Some(code)) => format!("Tailscale exited with code {code}."),
+                (true, None) => "Tailscale did not answer in time.".to_owned(),
+            };
+            Err(TailnetFault::with_transient(message, true).into())
+        }
+    }
+}
+
+/// Longest wait for one Tailscale CLI run on Windows (`serve --bg` can take a few seconds).
+#[cfg(target_os = "windows")]
+pub const WINDOWS_CLI_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Runs the CLI with `TERM=dumb`, returning stdout; a non-zero exit is a transient error.
+#[cfg(unix)]
 fn run(executable: &str, arguments: &[&str]) -> Result<Vec<u8>, Error> {
     // Tailscale.app uses TERM to select its CLI when started by a GUI app.
     let output = Command::new(executable)
@@ -562,6 +605,7 @@ pub fn operator_message(cli_output: &str) -> String {
 }
 
 /// `Process.terminationStatus`: the exit code, or the signal number when killed by a signal.
+#[cfg(unix)]
 fn exit_status(status: &std::process::ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
     status.code().or_else(|| status.signal()).unwrap_or(-1)

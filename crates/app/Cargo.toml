@@ -3,7 +3,7 @@ name = "polter"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "The host application: HTTP API, web viewer and CLI; the status item and hub window on macOS, a foreground host or user service on Linux"
+description = "The host application: HTTP API, web viewer and CLI; the status item and hub window on macOS, a foreground host or user service on Linux, a console or start-at-logon host on Windows"
 build = "build.rs"
 
 [lib]
@@ -41,6 +41,11 @@ polter-audio = { path = "../audio" }
 polter-desktop = { path = "../desktop" }
 polter-portal = { path = "../portal" }
 libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+polter-audio = { path = "../audio" }
+polter-desktop = { path = "../desktop" }
+polter-win-system = { path = "../win-system" }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 polter-ui = { path = "../ui" }

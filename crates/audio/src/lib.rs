@@ -7,9 +7,15 @@
 //! - macOS: a dedicated ScreenCaptureKit stream (Float32) and an AudioToolbox `AudioConverter`.
 //! - Linux: the default sink's monitor through libpulse-simple (PulseAudio or PipeWire) and
 //!   libopus, both loaded at run time so a missing library only means no sound.
+//! - Windows: WASAPI loopback of the default playback device (`polter-win-media`) and the same
+//!   libopus encoder over the library `polter-win-media` links statically.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod framing;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod opus;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod opus_encoder;
 mod pipeline;
 
 #[cfg(target_os = "linux")]
@@ -20,6 +26,10 @@ use linux as sys;
 mod macos;
 #[cfg(target_os = "macos")]
 use macos as sys;
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+use windows as sys;
 
 pub use framing::{CHANNELS, OPUS_BPS, OUTPUT_BUFFER_SIZE, PACKET_FRAMES, RATE_HZ};
 pub use pipeline::{ticks_48k, uptime_ns, AudioPipeline, OpusPacketSink, GAP_RESYNC_NS};
@@ -46,8 +56,16 @@ pub fn missing_sound_library() -> Option<String> {
     PacketEncoder::new().err().map(|e| e.to_string())
 }
 
-/// Errors of this crate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why the host will send no sound because of a missing library: never on Windows, where
+/// libopus is linked in and WASAPI is part of the system.
+#[cfg(target_os = "windows")]
+pub fn missing_sound_library() -> Option<String> {
+    None
+}
+
+/// Errors of this crate. `Copy` except on Windows, whose capture errors carry text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), derive(Copy))]
 pub enum AudioError {
     /// `AudioConverterNew` failed with this `OSStatus`.
     #[cfg(target_os = "macos")]
@@ -62,8 +80,11 @@ pub enum AudioError {
     #[cfg(target_os = "linux")]
     Stream(i32),
     /// `opus_encoder_create` or a setting failed with this libopus error code.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     Opus(i32),
+    /// The WASAPI loopback stream could not be opened; says which step failed.
+    #[cfg(target_os = "windows")]
+    Capture(String),
 }
 
 impl core::fmt::Display for AudioError {
@@ -87,8 +108,10 @@ impl core::fmt::Display for AudioError {
                 "sound server monitor stream failed ({})",
                 linux::pulse::error_text(*code)
             ),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             AudioError::Opus(code) => write!(f, "libopus failed (error {code})"),
+            #[cfg(target_os = "windows")]
+            AudioError::Capture(what) => f.write_str(what),
         }
     }
 }

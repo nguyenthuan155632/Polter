@@ -1,7 +1,13 @@
-// Command key shortcuts from a Mac keyboard for a host whose shortcuts use Ctrl (Linux):
-// Cmd+C becomes Ctrl+C and so on, while a deliberate Super chord (Cmd+1, Cmd+arrow) and a
-// lone tap of Cmd still reach the host as the Super key.
+// Command key shortcuts from a Mac keyboard for a host whose shortcuts use Ctrl (Linux and
+// Windows): Cmd+C becomes Ctrl+C and so on, while a deliberate Super chord (Cmd+1, Cmd+arrow)
+// and a lone tap of Cmd still reach the host as the Super (Windows) key.
 import { CONTROL, META } from './keycodes.js';
+
+/** Host platforms whose editing shortcuts use Ctrl rather than Command. */
+const CTRL_SHORTCUT_HOSTS = new Set(['linux', 'windows']);
+
+/** Whether a host of this `platform` (from `/api/status`) uses Ctrl for its shortcuts. */
+export const usesCtrlShortcuts = (platform) => CTRL_SHORTCUT_HOSTS.has(platform);
 
 /** Keys that turn a held Command key into Ctrl: the usual editing and window shortcuts. */
 const CTRL_SHORTCUT_CODES = new Set([

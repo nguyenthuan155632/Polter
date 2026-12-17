@@ -1,4 +1,5 @@
-//! One viewer's input on one output, injected through the desktop's [`Injector`].
+//! One viewer's input on one output, injected through the desktop's [`Injector`]. Shared by
+//! Linux and Windows.
 
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,9 @@ pub struct PlatformInputSession {
     outputs_read: Option<Instant>,
     injector: Option<SharedInjector>,
     problem: Option<String>,
+    /// `problem` says that the system withholds input (Windows), and clears when it no longer
+    /// does.
+    withheld: bool,
     keys_pressed: Vec<u32>,
     pressed_buttons: Vec<Button>,
     newest_seq: u32,
@@ -51,6 +55,7 @@ impl PlatformInputSession {
             outputs_read: None,
             injector: None,
             problem: None,
+            withheld: false,
             keys_pressed: Vec::new(),
             pressed_buttons: Vec::new(),
             newest_seq: 0,
@@ -119,6 +124,13 @@ impl PlatformInputSession {
 
     /// Decodes and injects one message.
     pub fn apply_locally(&mut self, data: &[u8]) {
+        #[cfg(target_os = "windows")]
+        if crate::windows::is_secure_attention(data) {
+            // Reported like withheld input: the next event that goes through clears it.
+            self.problem = Some(crate::windows::SECURE_ATTENTION_UNSUPPORTED.to_string());
+            self.withheld = true;
+            return;
+        }
         if let Some(event) = decode_input(data) {
             self.handle_event(event);
         }
@@ -151,15 +163,28 @@ impl PlatformInputSession {
         let Some(injector) = self.injector.clone() else {
             return;
         };
-        let result = {
+        let (result, withheld) = {
             let mut guard = lock(&injector);
-            work(guard.as_mut())
+            let result = work(guard.as_mut());
+            (result, guard.take_blocked())
         };
+        match withheld {
+            Some(why) => {
+                self.problem = Some(why);
+                self.withheld = true;
+            }
+            None if self.withheld => {
+                self.problem = None;
+                self.withheld = false;
+            }
+            None => {}
+        }
         if let Err(why) = result {
             // The display connection is gone; the next event reconnects.
             backend::discard(&injector);
             self.injector = None;
             self.problem = Some(why);
+            self.withheld = false;
         }
     }
 
@@ -503,12 +528,23 @@ impl Drop for PlatformInputSession {
     }
 }
 
+/// Fills `bytes` from the system random source; false when it failed.
+#[cfg(target_os = "linux")]
+fn system_random(bytes: &mut [u8; 16]) -> bool {
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, bytes))
+        .is_ok()
+}
+
+/// Fills `bytes` from the system random source; false when it failed.
+#[cfg(target_os = "windows")]
+fn system_random(bytes: &mut [u8; 16]) -> bool {
+    polter_win_system::random::fill_random(bytes)
+}
+
 fn new_session_id() -> String {
     let mut bytes = [0u8; 16];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
-        .is_ok();
-    if !filled {
+    if !system_random(&mut bytes) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())

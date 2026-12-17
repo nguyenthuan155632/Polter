@@ -1,12 +1,47 @@
-//! Small system services on Linux: computer name, device type, versions and the user service.
+//! Small system services on Linux and Windows: computer name, device type, versions and the
+//! start at login (the systemd user service on Linux, the `Run` key on Windows).
 
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 
 /// Name of the systemd user unit the packages install.
+#[cfg(target_os = "linux")]
 pub const SERVICE_UNIT: &str = "polter.service";
 
+/// The computer's name (`COMPUTERNAME`).
+#[cfg(target_os = "windows")]
+pub fn computer_name() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok().filter(|n| !n.is_empty())
+}
+
+/// Name reported to viewers and peers: the computer name, else "Windows".
+#[cfg(target_os = "windows")]
+pub fn mac_name() -> String {
+    computer_name().unwrap_or_else(|| "Windows".to_string())
+}
+
+/// Always "desktop": the Windows host does not look for a battery yet.
+#[cfg(target_os = "windows")]
+pub fn this_mac_kind() -> &'static str {
+    "desktop"
+}
+
+/// "Windows"; the version is not read yet.
+#[cfg(target_os = "windows")]
+pub fn os_version_string() -> String {
+    "Windows".to_string()
+}
+
+/// Whether the host starts at logon (an entry under the user's `Run` key).
+#[cfg(target_os = "windows")]
+pub fn starts_at_login() -> bool {
+    polter_win_system::run::starts_at_logon()
+}
+
 /// The computer's pretty name (`/etc/machine-info`), else its host name.
+#[cfg(target_os = "linux")]
 pub fn computer_name() -> Option<String> {
     let pretty = std::fs::read_to_string("/etc/machine-info")
         .ok()
@@ -14,6 +49,7 @@ pub fn computer_name() -> Option<String> {
     pretty.or_else(host_name).filter(|n| !n.is_empty())
 }
 
+#[cfg(target_os = "linux")]
 fn host_name() -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is valid for its whole length; gethostname writes at most that much.
@@ -26,11 +62,13 @@ fn host_name() -> Option<String> {
 }
 
 /// Name reported to viewers and peers: the computer name, else "Linux".
+#[cfg(target_os = "linux")]
 pub fn mac_name() -> String {
     computer_name().unwrap_or_else(|| "Linux".to_string())
 }
 
 /// "laptop" when the computer has a battery, else "desktop".
+#[cfg(target_os = "linux")]
 pub fn this_mac_kind() -> &'static str {
     static KIND: OnceLock<&'static str> = OnceLock::new();
     KIND.get_or_init(|| {
@@ -61,6 +99,7 @@ pub fn host_version() -> String {
 }
 
 /// The distribution's name and version (`PRETTY_NAME` of os-release), else "Linux".
+#[cfg(target_os = "linux")]
 pub fn os_version_string() -> String {
     ["/etc/os-release", "/usr/lib/os-release"]
         .iter()
@@ -81,6 +120,7 @@ pub fn arch() -> &'static str {
 }
 
 /// Value of `KEY=value` in a shell-style file, without quotes.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn shell_value(text: &str, key: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let rest = line.trim().strip_prefix(key)?.strip_prefix('=')?;
@@ -94,6 +134,7 @@ pub fn shell_value(text: &str, key: &str) -> Option<String> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn config_home() -> PathBuf {
     match std::env::var_os("XDG_CONFIG_HOME") {
         Some(v) if std::path::Path::new(&v).is_absolute() => PathBuf::from(v),
@@ -102,6 +143,7 @@ fn config_home() -> PathBuf {
 }
 
 /// Whether the user service starts with the session (enabled under a target's `.wants`).
+#[cfg(target_os = "linux")]
 pub fn starts_at_login() -> bool {
     let units = config_home().join("systemd/user");
     ["default.target.wants", "graphical-session.target.wants"]

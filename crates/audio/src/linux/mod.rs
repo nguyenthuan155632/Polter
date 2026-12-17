@@ -2,9 +2,8 @@
 //! loaded at run time.
 
 pub(crate) mod capture;
-mod dl;
-pub(crate) mod encoder;
-mod opus;
+pub(crate) mod dl;
+pub(crate) use crate::opus_encoder as encoder;
 pub(crate) mod pulse;
 
 #[cfg(test)]

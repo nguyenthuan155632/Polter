@@ -2,6 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -20,10 +21,12 @@ pub struct FileBody {
 impl FileBody {
     /// Opens `path` without blocking (a FIFO fails instead of waiting) and requires a regular file.
     pub fn open(path: impl AsRef<Path>) -> io::Result<FileBody> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NONBLOCK)
-            .open(path)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        // Windows has no FIFOs in the file system; the regular-file check below is enough.
+        #[cfg(unix)]
+        options.custom_flags(O_NONBLOCK);
+        let file = options.open(path)?;
         let meta = file.metadata()?;
         if !meta.file_type().is_file() {
             return Err(io::Error::new(

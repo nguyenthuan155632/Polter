@@ -1,6 +1,7 @@
-//! Display rows, "match screen" and mode restore on Linux. Display ids are the output ids of
-//! `polter-desktop`; the stable API id is that number in hex. Modes can be switched on X11
-//! (RandR); Wayland desktops list their modes but do not let other programs change them.
+//! Display rows, "match screen" and mode restore on Linux and Windows. Display ids are the
+//! output ids of `polter-desktop`; the stable API id is that number in hex. Modes can be
+//! switched on X11 (RandR) and Windows; Wayland desktops list their modes but do not let other
+//! programs change them.
 
 use polter_desktop::{Desktop, ModeList, Output, OutputMode};
 
@@ -51,7 +52,7 @@ impl Panel {
             .into_iter()
             .find(|o| o.id == id)?;
         let list = polter_desktop::mode_list(&desktop, id).ok()?;
-        // Pixels per point: 1 on X11, the output scale on Wayland.
+        // Pixels per point: 1 on X11, the output scale on Wayland and Windows.
         let (pw, lw) = if list.quarter_turn {
             (output.pixel_height, output.height)
         } else {
@@ -139,7 +140,7 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
         &self.settings
     }
 
-    /// Always `None`: Linux has no virtual display.
+    /// Always `None`: there is no virtual display here.
     pub fn virtual_screen_id(&self) -> Option<CGDirectDisplayID> {
         None
     }
@@ -152,7 +153,7 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
         Ok(())
     }
 
-    /// Fails: virtual displays are not available on Linux.
+    /// Fails: virtual displays are not available on this system.
     pub fn ensure_virtual(
         &mut self,
         _width: i64,
@@ -160,7 +161,10 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
         _retina: bool,
     ) -> Result<(), SystemError> {
         Err(SystemError::new(
-            "Virtual displays are not available on Linux.",
+            format!(
+                "Virtual displays are not available on {}.",
+                crate::virtual_none::SYSTEM_NAME
+            ),
             501,
         ))
     }

@@ -3,11 +3,11 @@
 
 use std::ffi::{c_int, c_void};
 
-use super::opus::{
-    opus, Opus, MISSING, OPUS_APPLICATION_AUDIO, OPUS_OK, OPUS_SET_BITRATE_REQUEST,
+use crate::framing::{PcmFramer, CHANNELS, OPUS_BPS, OUTPUT_BUFFER_SIZE, PACKET_FRAMES};
+use crate::opus::{
+    opus_or_error, Opus, OPUS_APPLICATION_AUDIO, OPUS_OK, OPUS_SET_BITRATE_REQUEST,
     OPUS_SET_COMPLEXITY_REQUEST, OPUS_SET_SIGNAL_REQUEST, OPUS_SET_VBR_REQUEST, OPUS_SIGNAL_MUSIC,
 };
-use crate::framing::{PcmFramer, CHANNELS, OPUS_BPS, OUTPUT_BUFFER_SIZE, PACKET_FRAMES};
 use crate::AudioError;
 
 /// Opus encoder on libopus. PCM is gathered until one packet's worth is pending.
@@ -25,7 +25,7 @@ unsafe impl Send for PacketEncoder {}
 impl PacketEncoder {
     /// Creates a 48 kHz stereo encoder at 128 kbps (VBR, music signal).
     pub fn new() -> Result<Self, AudioError> {
-        let lib = opus().ok_or(AudioError::MissingLibrary(MISSING))?;
+        let lib = opus_or_error()?;
         let mut err: c_int = 0;
         // SAFETY: valid rate, channel count and application; `err` is a live out parameter.
         let encoder = unsafe {

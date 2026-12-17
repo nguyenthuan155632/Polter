@@ -20,6 +20,6 @@ fn main() {
         }
         polter_app::app::run(args);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     std::process::exit(polter_app::linux::run(args));
 }

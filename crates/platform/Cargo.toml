@@ -31,3 +31,7 @@ name = "main_thread"
 harness = false
 
 [workspace]
+
+[target.'cfg(target_os = "windows")'.dependencies]
+polter-desktop = { path = "../desktop" }
+polter-win-media = { path = "../win-media" }

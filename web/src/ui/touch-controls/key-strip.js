@@ -2,6 +2,7 @@
 // modifiers, copy and paste, and a button that puts the keyboard away.
 import { byId, make } from '../../core/dom.js';
 import { t } from '../../i18n/translate.js';
+import { usesCtrlShortcuts } from '../../input/command-keys.js';
 
 /** Height assumed for the strip before it has been laid out. */
 const UNMEASURED_HEIGHT_PX = 44;
@@ -16,15 +17,15 @@ const ARROWS = [
 ];
 
 /** Modifier keys in the order they sit on each kind of host keyboard. */
-const MODIFIERS = {
+export const MODIFIERS = {
   windows: [['ControlLeft', 'Ctrl'], ['MetaLeft', 'Win'], ['AltLeft', 'Alt'], ['ShiftLeft', 'Shift']],
   linux: [['ControlLeft', 'Ctrl'], ['MetaLeft', 'Super'], ['AltLeft', 'Alt'], ['ShiftLeft', 'Shift']],
   macos: [['ControlLeft', '⌃'], ['AltLeft', '⌥'], ['MetaLeft', '⌘'], ['ShiftLeft', '⇧']],
 };
 
 /** The copy and paste chords: [modifier code, key code, label]. */
-function clipboardChords(platform) {
-  const [modifier, mark] = platform === 'windows' || platform === 'linux' ? ['ControlLeft', '^'] : ['MetaLeft', '⌘'];
+export function clipboardChords(platform) {
+  const [modifier, mark] = usesCtrlShortcuts(platform) ? ['ControlLeft', '^'] : ['MetaLeft', '⌘'];
   return [
     [modifier, 'KeyC', `${mark}C`],
     [modifier, 'KeyV', `${mark}V`],

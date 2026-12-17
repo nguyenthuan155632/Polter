@@ -246,6 +246,8 @@ fn same_transfer_id_reuses_reserved_top_directory() {
     assert_eq!(rel, "Album (2)/3.jpg");
 }
 
+// Symlinks need privileges on Windows.
+#[cfg(unix)]
 #[test]
 fn subdirectory_through_a_file_or_symlink_is_rejected() {
     let root = temp_root("subdir");
@@ -300,6 +302,8 @@ fn dropped_writer_removes_partial_file() {
 }
 
 // Port of testValidateFolderDestinationRequiresLiveProbeAndRejectsUnprobedHomeTraversalAndSymlinks.
+// Symlinks need privileges on Windows.
+#[cfg(unix)]
 #[test]
 fn validate_folder_destination_requires_live_probe() {
     let root = temp_root("drop-test");
@@ -494,6 +498,8 @@ fn lease_release_is_idempotent() {
     assert_eq!(count(), 0);
 }
 
+// Symlinks need privileges on Windows.
+#[cfg(unix)]
 #[test]
 fn resolve_clipboard_files_skips_unsafe_and_symlinks() {
     let root = temp_root("clipres");

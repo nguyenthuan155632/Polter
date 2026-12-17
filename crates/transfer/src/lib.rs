@@ -5,9 +5,12 @@
 //! - [`upload`]: upload destinations, collision-free naming, folder leases, streaming writes.
 //! - [`clipboard`]: clipboard text, HTML and file read/write and change notices.
 //! - [`drag`]: synthesized native file drags into the app under the cursor (macOS; on Linux
-//!   every drop takes the caller's clipboard fallback).
+//!   and Windows every drop takes the caller's clipboard fallback).
 //! - [`probe`]: finding the drop target under the cursor, and paste-at-point (macOS; on Linux
-//!   the probe answers Downloads and paste-at-point is refused).
+//!   and Windows the probe answers Downloads and paste-at-point is refused).
+//!
+//! Windows shares the Linux clipboard sync (`src/linux/clipboard.rs`) over a clipboard backend
+//! of `polter-win-system` (`src/windows.rs`) and the Linux probe.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(target_os = "macos")]
@@ -21,15 +24,17 @@ mod drop_target;
 pub mod error;
 mod geometry;
 mod json;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod linux;
 pub mod paths;
 #[cfg(target_os = "macos")]
 pub mod probe;
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 #[path = "probe_linux.rs"]
 pub mod probe;
 pub mod upload;
+#[cfg(target_os = "windows")]
+mod windows;
 
 pub use cancel::CancelToken;
 pub use clipboard::{ClipboardEvent, ClipboardSync, DownloadRegistry, OutboundFile};

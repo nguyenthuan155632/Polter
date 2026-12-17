@@ -190,6 +190,7 @@ fn settings_path_override_variable_uses_cli_name() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn settings_store_is_owner_only_and_keeps_portal_token() {
     use std::os::unix::fs::PermissionsExt;
@@ -231,5 +232,28 @@ fn settings_store_is_owner_only_and_keeps_portal_token() {
         .collect();
     leftovers.sort();
     assert_eq!(leftovers, ["settings.json", "settings.json.lock"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn settings_store_is_user_only_on_windows() {
+    let dir = std::env::temp_dir().join(format!("net-tests-store-win-{}", std::process::id()));
+    let path = dir.join("new").join("settings.json");
+    let store = settings::SettingsStore::new(&path);
+    store.write_direct(&LanAccess::default()).unwrap();
+    store
+        .set_portal_restore_token(Some("secret-restore-token"))
+        .unwrap();
+    assert!(polter_win_system::settings::is_user_only(&path));
+    assert!(polter_win_system::settings::is_user_only(
+        path.parent().unwrap()
+    ));
+    assert_eq!(
+        store.portal_restore_token().as_deref(),
+        Some("secret-restore-token")
+    );
+    store.set_portal_restore_token(None).unwrap();
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("secret"));
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -1,5 +1,6 @@
 //! Direct (LAN / VPN) mode: configuration, interface addresses and share URLs.
 
+#[cfg(unix)]
 use std::io::Read;
 
 use polter_json::{Object, Value};
@@ -58,7 +59,7 @@ impl LanAccess {
     /// cannot be read: a predictable token would let anyone on the network in.
     pub fn fresh_token() -> std::io::Result<String> {
         let mut bytes = [0u8; 16];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        read_random(&mut bytes)?;
         token_text(&bytes)
     }
 
@@ -74,6 +75,20 @@ impl LanAccess {
             diff |= lhs[i] ^ rhs[i];
         }
         diff == 0
+    }
+}
+
+#[cfg(unix)]
+fn read_random(bytes: &mut [u8]) -> std::io::Result<()> {
+    std::fs::File::open("/dev/urandom")?.read_exact(bytes)
+}
+
+#[cfg(target_os = "windows")]
+fn read_random(bytes: &mut [u8]) -> std::io::Result<()> {
+    if polter_win_system::random::fill_random(bytes) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("The system's random source failed."))
     }
 }
 

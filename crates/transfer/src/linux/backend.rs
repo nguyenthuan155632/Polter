@@ -1,5 +1,5 @@
 //! The seam between [`ClipboardSync`](crate::ClipboardSync) and a display server's clipboard:
-//! one [`ClipboardBackend`] per kind of desktop.
+//! one [`ClipboardBackend`] per kind of desktop (on Windows the system clipboard).
 
 use std::sync::Arc;
 
@@ -35,14 +35,20 @@ pub(crate) trait ClipboardBackend: Send + Sync {
 pub(crate) fn open(desktop: &polter_desktop::Desktop) -> Result<Arc<dyn ClipboardBackend>, String> {
     use polter_desktop::Desktop;
     match desktop {
+        #[cfg(target_os = "linux")]
         Desktop::X11 => Ok(Arc::new(super::x11::X11Clipboard::open()?)),
+        #[cfg(target_os = "linux")]
         Desktop::Wlroots => Ok(Arc::new(super::wayland::DataControlClipboard::open()?)),
+        #[cfg(target_os = "linux")]
         Desktop::Portal => Ok(Arc::new(super::portal::PortalClipboard::open()?)),
+        #[cfg(target_os = "windows")]
+        Desktop::Windows => Ok(Arc::new(crate::windows::WinClipboard::open()?)),
         Desktop::Unsupported(why) => Err(why.clone()),
     }
 }
 
 /// A non-blocking pipe used to wake a backend thread.
+#[cfg(target_os = "linux")]
 pub(crate) fn wake_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     let mut fds = [0; 2];
     // SAFETY: `fds` is a valid array of two ints for the call to fill.
@@ -60,6 +66,7 @@ pub(crate) fn wake_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd:
 }
 
 /// Waits until one of `fds` is readable or `timeout_ms` passes; returns which are readable.
+#[cfg(target_os = "linux")]
 pub(crate) fn wait_readable(fds: &[i32], timeout_ms: i32) -> Vec<bool> {
     let mut polls: Vec<libc::pollfd> = fds
         .iter()
@@ -78,6 +85,7 @@ pub(crate) fn wait_readable(fds: &[i32], timeout_ms: i32) -> Vec<bool> {
 }
 
 /// Empties a non-blocking wake pipe.
+#[cfg(target_os = "linux")]
 pub(crate) fn drain_pipe(fd: i32) {
     let mut buf = [0u8; 64];
     // SAFETY: `buf` is valid for `buf.len()` bytes; the fd is non-blocking.
@@ -85,6 +93,7 @@ pub(crate) fn drain_pipe(fd: i32) {
 }
 
 /// Writes one byte to a wake pipe.
+#[cfg(target_os = "linux")]
 pub(crate) fn poke_pipe(fd: i32) {
     let byte = 1u8;
     // SAFETY: writes one byte from a valid buffer; a full pipe already wakes the reader.

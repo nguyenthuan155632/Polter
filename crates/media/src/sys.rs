@@ -202,15 +202,30 @@ mod imp {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 mod imp {
     use std::sync::atomic::AtomicBool;
 
     use super::{CursorReport, ScreensChanged};
     use crate::capture::ScreenFeed;
 
+    /// Fills `bytes` from the system random source; false when it failed.
+    #[cfg(target_os = "linux")]
+    fn system_random(bytes: &mut [u8; 16]) -> bool {
+        // SAFETY: `bytes` is a valid writable buffer of the given length.
+        let filled = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+        filled == bytes.len() as isize
+    }
+
+    /// Fills `bytes` from the system random source; false when it failed.
+    #[cfg(target_os = "windows")]
+    fn system_random(bytes: &mut [u8; 16]) -> bool {
+        polter_win_system::random::fill_random(bytes)
+    }
+
     /// A new random session ID (UUID in upper case, as on macOS).
     pub(crate) fn new_session_id() -> String {
+        #[cfg(target_os = "linux")]
         if let Ok(text) = std::fs::read_to_string("/proc/sys/kernel/random/uuid") {
             let id = text.trim().to_ascii_uppercase();
             if id.len() == 36 {
@@ -218,9 +233,7 @@ mod imp {
             }
         }
         let mut bytes = [0u8; 16];
-        // SAFETY: `bytes` is a valid writable buffer of the given length.
-        let filled = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
-        if filled != bytes.len() as isize {
+        if !system_random(&mut bytes) {
             let now = crate::clock::monotonic_host_ns() as u128 ^ u128::from(std::process::id());
             bytes = now.to_le_bytes();
         }
@@ -246,7 +259,8 @@ mod imp {
     }
 
     /// Captures follow resolution changes and report lost outputs themselves, and nothing
-    /// throttles a background process, so there is nothing to hold here.
+    /// throttles a background process (on Windows the display stays awake through the power
+    /// request of `polter-platform`), so there is nothing to hold here.
     pub(crate) struct ScreenWatch;
 
     impl ScreenWatch {

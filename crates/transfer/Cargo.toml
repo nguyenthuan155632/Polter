@@ -8,6 +8,8 @@ description = "File transfer, clipboard sync, transfer pacing and native drag-an
 [dependencies]
 polter-brand = { path = "../brand" }
 polter-http = { path = "../http" }
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -79,5 +81,9 @@ x11rb = { version = "0.13", default-features = false, features = ["xfixes"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+polter-desktop = { path = "../desktop" }
+polter-win-system = { path = "../win-system" }
 
 [workspace]

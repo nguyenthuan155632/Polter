@@ -4,10 +4,18 @@
 //! macOS uses ScreenCaptureKit and VideoToolbox. Linux captures X11 (MIT-SHM + DAMAGE) or
 //! wlroots compositors (wlr-screencopy) and encodes H.264 in software; its modules live in
 //! `src/linux/` and are re-exported under the same paths.
+//!
+//! Windows shares the Linux capture feed (`linux/capture.rs`), encoder thread with its backend
+//! fallback (`linux/encoder.rs`, `linux/backend.rs`) and source seam (`linux/source.rs`); its
+//! own parts in `src/windows/` are the pixel buffer (a captured Direct3D texture or BGRX in
+//! memory), the clock, the cursor names, the capture source over `polter-win-media` and the
+//! Media Foundation encoder backends.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod bgrx;
 #[cfg(target_os = "macos")]
 pub mod capture;
 #[cfg(target_os = "macos")]
@@ -22,7 +30,7 @@ pub mod engine;
 pub mod error;
 mod feed;
 pub mod limits;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod linux;
 #[cfg(target_os = "macos")]
 pub mod pixel;
@@ -32,9 +40,16 @@ mod sys;
 mod tally;
 pub mod trace;
 pub mod transport;
+mod win_profile;
+#[cfg(target_os = "windows")]
+mod windows;
 
 #[cfg(target_os = "linux")]
 pub use linux::{capture, clock, cursor, encoder, pixel};
+#[cfg(target_os = "windows")]
+pub use linux::{capture, encoder};
+#[cfg(target_os = "windows")]
+pub use windows::{clock, cursor, pixel};
 
 pub use capture::{CaptureStream, ScreenFeed};
 pub use cursor::sample_cursor;

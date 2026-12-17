@@ -184,6 +184,13 @@ pub fn uptime_ns() -> u64 {
         .wrapping_add(ts.nanos as u64)
 }
 
+/// Monotonic uptime in nanoseconds (`QueryPerformanceCounter`). Unlike the other systems it
+/// also counts while the computer sleeps: a cap hold or recovery step simply ends on wake.
+#[cfg(target_os = "windows")]
+pub fn uptime_ns() -> u64 {
+    polter_win_system::clock::uptime_ns()
+}
+
 impl Default for TransferPacer {
     fn default() -> Self {
         Self::new()

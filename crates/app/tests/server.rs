@@ -4,6 +4,7 @@
 mod common;
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1005,6 +1006,8 @@ fn oversized_header_closes_and_fresh_connection_works() {
     assert_eq!(f.get("/api/status").status, 200);
 }
 
+/// Descriptors of this process open on `path` (through `/dev/fd`, so Unix only).
+#[cfg(unix)]
 fn open_descriptors_for(path: &std::path::Path) -> usize {
     let Ok(expected) = fs::metadata(path) else {
         return 0;
@@ -1022,6 +1025,7 @@ fn open_descriptors_for(path: &std::path::Path) -> usize {
         .count()
 }
 
+#[cfg(unix)]
 #[test]
 fn stalled_download_allows_other_connections_and_releases_file() {
     let f = ServerFixture::start("stalled");

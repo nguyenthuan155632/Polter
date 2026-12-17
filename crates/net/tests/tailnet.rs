@@ -1,4 +1,7 @@
 //! Tailscale access checks: command resolution, status and Serve handling.
+//!
+//! The fake Tailscale CLIs here are shell scripts, so these tests run on macOS and Linux only.
+#![cfg(unix)]
 
 use std::cell::{Cell, RefCell};
 use std::fs;

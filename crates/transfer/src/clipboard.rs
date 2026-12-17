@@ -134,7 +134,7 @@ pub fn markup_embeds_media(html: &str) -> bool {
 #[cfg(target_os = "macos")]
 #[path = "clipboard_mac.rs"]
 mod platform;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 #[path = "linux/clipboard.rs"]
 mod platform;
 

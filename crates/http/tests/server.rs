@@ -4,6 +4,7 @@ mod common;
 
 use std::fs;
 use std::net::TcpListener;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -489,6 +490,8 @@ fn oversized_header_closes_and_fresh_connection_works() {
     assert_eq!(fx.get("/api/status").status, 200);
 }
 
+// Counts open handles through /dev/fd, which only Unix has.
+#[cfg(unix)]
 #[test]
 fn stalled_download_allows_other_connections_and_releases_file() {
     let fx = Fixture::start("stalled");

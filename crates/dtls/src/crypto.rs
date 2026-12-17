@@ -31,6 +31,17 @@ pub(crate) fn random_bytes(buf: &mut [u8]) {
     }
 }
 
+/// Fills `buf` with cryptographically secure random bytes from the system.
+///
+/// As on Linux, a failed `BCryptGenRandom` stops the process instead of going on with weak secrets.
+#[cfg(target_os = "windows")]
+pub(crate) fn random_bytes(buf: &mut [u8]) {
+    if !polter_win_system::random::fill_random(buf) {
+        eprintln!("DTLS: the system random source failed; stopping.");
+        std::process::abort();
+    }
+}
+
 /// SHA-256 of `data`.
 pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let digest = Sha256::digest(data);

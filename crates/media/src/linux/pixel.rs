@@ -20,19 +20,10 @@ impl PixelBuffer {
         stride: usize,
         bytes: Arc<Vec<u8>>,
     ) -> PixelBuffer {
-        let stride = stride.max(width.saturating_mul(4));
-        let rows = if stride == 0 {
-            0
-        } else if bytes.len() >= stride.saturating_mul(height) {
-            height
-        } else {
-            // The last row only needs `width * 4` bytes.
-            (bytes.len().saturating_sub(width * 4) / stride + 1).min(height)
-        };
-        let width = if bytes.len() < width * 4 { 0 } else { width };
+        let (width, height, stride) = crate::bgrx::fitted(width, height, stride, bytes.len());
         PixelBuffer {
             width,
-            height: if width == 0 { 0 } else { rows },
+            height,
             stride,
             bytes,
         }
