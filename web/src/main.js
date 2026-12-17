@@ -4,7 +4,7 @@ import { detectDevice } from './app/device.js';
 import { createDisplayPicker } from './app/display-picker.js';
 import { createToolbarLabels } from './app/toolbar-labels.js';
 import { createView } from './app/view.js';
-import { storeWindowText } from './app/window-share.js';
+import { sameChoice, storeWindowText } from './app/window-share.js';
 import { byId } from './core/dom.js';
 import { hostRequest } from './core/http.js';
 import { createDesktopViewport } from './display/desktop-viewport.js';
@@ -13,6 +13,7 @@ import { createTouchViewport } from './display/touch-viewport.js';
 import { onLanguageChange, startLanguageTracking, t } from './i18n/translate.js';
 import { createInputController } from './input/controller.js';
 import { createTransferHub } from './transfer/index.js';
+import { attachPhotoPicker, createPhotoSender } from './transfer/photo-send.js';
 import { normalizeCodecName } from './transport/local-offer.js';
 import { rememberRtcStats, sampleRtcStats } from './transport/rtc-stats.js';
 import { createSessionController } from './transport/session.js';
@@ -177,6 +178,8 @@ const input = createInputController({
   dropPending: () => live.session?.sendInput.cancelPending?.(),
   beforePaste: transfer.syncBeforePaste,
   onRemoteCopy: transfer.noteRemoteCopy,
+  // A flick switches the tabs of a shared window's app; a whole display has no one app.
+  tabFlicks: () => Boolean(view.window),
 });
 parts.input = input;
 
@@ -204,7 +207,7 @@ const panels = installPopovers({
   streamProfile: view.profile,
   getFpsCeiling: () => view.fpsCeiling,
   normalizeCodecName,
-  selectDisplay: picker.select,
+  selectDisplay: picker.selectDisplay,
   getWindow: viewed('window'),
   selectWindow: picker.selectWindow,
   getWindowText: () => view.windowText,
@@ -229,6 +232,25 @@ const panels = installPopovers({
 });
 parts.panels = panels;
 
+// Photos picked on this phone are saved on the host and their paths typed into what is shown
+// now: the same window (under a new id after a tab switch) or the same whole display.
+const photos = attachPhotoPicker(createPhotoSender({
+  flushTyping: input.flushTyping,
+  typeText: input.typeText,
+  currentTarget: () => ({ displayId: view.display?.id ?? null, windowId: view.window?.id ?? null }),
+  stillShows: ({ displayId, windowId }) =>
+    windowId ? sameChoice(view.window, windowId) : !view.window && view.display?.id === displayId,
+  inputReady() {
+    const link = live.session;
+    return document.visibilityState === 'visible' &&
+      link?.pc?.connectionState === 'connected' &&
+      link.control?.readyState === 'open';
+  },
+  getPlatform: () => view.host?.platform,
+  showToast: toast,
+}));
+byId('photo-button').onclick = () => photos.open();
+
 parts.refreshTouchMode = installTouchControls({
   touchUi,
   viewport,
@@ -237,6 +259,7 @@ parts.refreshTouchMode = installTouchControls({
   getPrefs: viewed('prefs'),
   save: view.save,
   closePanel: panels.closePanel,
+  sendPhoto: () => photos.open(),
 }).refreshTouchMode;
 
 window.addEventListener('popstate', picker.load);

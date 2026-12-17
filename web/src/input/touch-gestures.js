@@ -4,6 +4,9 @@
 // finger resting for 480 ms starts a drag. Two fingers either scroll or pinch-zoom the local
 // view, and a two-finger tap right-clicks. Three fingers pan the zoomed view.
 // Direct mode: the finger itself is the pointer.
+//
+// While a window is shared, a quick sideways two-finger flick switches the app's tab instead
+// of scrolling (see the FLICK_ constants).
 
 /** How long a finger rests before it starts a drag in trackpad mode. */
 const HOLD_TO_DRAG_MS = 480;
@@ -14,6 +17,38 @@ const PAIR_DEADZONE_PX = 12;
 /** A pair is a pinch when its spread is at least this, and at least this share of its travel. */
 const PINCH_MIN_SPREAD_PX = 10;
 const PINCH_SPREAD_RATIO = 0.7;
+
+// Two-finger flicks. A pair that has travelled PAIR_DEADZONE_PX is told apart as before; when
+// its travel so far is mostly sideways (horizontal at least FLICK_AXIS_RATIO times vertical,
+// within about 27 degrees of horizontal) it may be a flick, and its wheel deltas are held back
+// instead of sent. Anything steeper scrolls at once, exactly as without flicks, so vertical
+// scrolling gets no delay and a fast vertical scroll can never become a flick. A held pair
+// is a flick when its fingers lift within FLICK_MAX_MS of touching down, after at least
+// FLICK_MIN_PX of sideways travel at an average of FLICK_MIN_SPEED px/ms or more, still
+// within the angle. Otherwise (slower, longer, shorter or turning steeper) it is a sideways
+// scroll: the held deltas go out in one wheel message and it scrolls on from there. At worst
+// a sideways scroll starts FLICK_MAX_MS late, which only matters for horizontal scrolling.
+/** Sideways travel must be at least this many times the vertical travel. */
+const FLICK_AXIS_RATIO = 2;
+/** A flick lifts within this long of touching down; a longer pair is a drag. */
+export const FLICK_MAX_MS = 300;
+/** Least sideways travel of a flick, in CSS pixels (about a third of a phone's width). */
+const FLICK_MIN_PX = 40;
+/** Least average sideways speed of a flick, in CSS pixels per ms (300 px/s). */
+const FLICK_MIN_SPEED = 0.3;
+
+const mostlySideways = (dx, dy) => Math.abs(dx) >= FLICK_AXIS_RATIO * Math.abs(dy);
+
+/**
+ * The tab step of a two-finger move of (dx, dy) CSS pixels lasting `elapsed` ms: 1 (next tab)
+ * for a flick to the left, -1 (previous tab) for one to the right, 0 for no flick.
+ */
+export function flickStep(dx, dy, elapsed) {
+  if (!(elapsed >= 0) || elapsed > FLICK_MAX_MS) return 0;
+  if (Math.abs(dx) < FLICK_MIN_PX || !mostlySideways(dx, dy)) return 0;
+  if (Math.abs(dx) / Math.max(elapsed, 1) < FLICK_MIN_SPEED) return 0;
+  return dx < 0 ? 1 : -1;
+}
 
 function midpoint(touches) {
   let sumX = 0;
@@ -32,14 +67,31 @@ function fingerSpan([first, second]) {
 /**
  * Installs the touch handlers on the stage. `pointer` is the remote pointer (pos, buttons,
  * locate, emit), `cursor` its drawn counterpart, `keys` supplies the sticky modifier flags
- * and `queue` takes the wheel messages. Answers { cancel(), isActive() }.
+ * and `queue` takes the wheel messages. `flicks()` says whether two-finger flicks switch tabs
+ * now, and `onFlick(step)` switches (1 next, -1 previous); `now()` is the clock in ms.
+ * Answers { cancel(), isActive() }.
  */
-export function attachTouchGestures({ stage, viewport, touchUi, textSink, touchMode, pointer, cursor, keys, queue }) {
-  // The gesture in progress: { kind, fingers, origin, last, direct, moved, dragging } plus,
-  // for two fingers, { span, firstSpan, target }. `kind` is 'trackpad' or 'finger' for one
-  // finger, 'pan' for three or more, and for two 'pair' until it resolves to 'pinch' or 'scroll'.
+export function attachTouchGestures({
+  stage,
+  viewport,
+  touchUi,
+  textSink,
+  touchMode,
+  pointer,
+  cursor,
+  keys,
+  queue,
+  flicks = () => false,
+  onFlick = () => {},
+  now = () => performance.now(),
+}) {
+  // The gesture in progress: { kind, fingers, origin, last, direct, moved, dragging, began }
+  // plus, for two fingers, { span, firstSpan, target, held }. `kind` is 'trackpad' or 'finger'
+  // for one finger, 'pan' for three or more, and for two 'pair' until it resolves to 'pinch',
+  // 'scroll' or 'swipe' (a possible flick, whose wheel deltas are `held`), then 'flicked'.
   let gesture = null;
   let holdTimer = 0;
+  let swipeTimer = 0;
 
   const emit = (action, button = 0) => pointer.emit(action, button, keys.flagsWith());
 
@@ -52,6 +104,32 @@ export function attachTouchGestures({ stage, viewport, touchUi, textSink, touchM
   function releaseDrag() {
     if (gesture?.dragging) emit('up');
     clearTimeout(holdTimer);
+    clearTimeout(swipeTimer);
+  }
+
+  const postWheel = (dx, dy) => {
+    const { x, y } = pointer.pos;
+    queue.post({ type: 'wheel', x, y, dx, dy, modifiers: keys.flagsWith() });
+  };
+
+  // A possible flick turned out to be a sideways scroll: the held deltas go out now.
+  function swipeIsScroll(active) {
+    clearTimeout(swipeTimer);
+    active.kind = 'scroll';
+    const { dx, dy } = active.held;
+    if (active.target && (dx || dy)) postWheel(dx, dy);
+  }
+
+  // The first finger of a possible flick lifted: switch a tab, or scroll after all.
+  function settleSwipe(active) {
+    clearTimeout(swipeTimer);
+    const step = flickStep(active.last.x - active.origin.x, active.last.y - active.origin.y, now() - active.began);
+    if (!step) {
+      swipeIsScroll(active);
+      return;
+    }
+    active.kind = 'flicked';
+    onFlick(step);
   }
 
   function holdElapsed() {
@@ -80,6 +158,8 @@ export function attachTouchGestures({ stage, viewport, touchUi, textSink, touchM
       if (ended.target) click(2);
     },
     scroll() {},
+    swipe: settleSwipe,
+    flicked() {},
     pinch: bringPointerIntoView,
     pan: bringPointerIntoView,
   };
@@ -96,7 +176,7 @@ export function attachTouchGestures({ stage, viewport, touchUi, textSink, touchM
     const direct = touchMode() === 'direct' && pointer.buttons === 0;
     if (document.activeElement !== textSink) stage.focus({ preventScroll: true });
     const kind = fingers > 2 ? 'pan' : fingers === 2 ? 'pair' : direct ? 'finger' : 'trackpad';
-    gesture = { kind, fingers, origin: at, last: at, direct, moved: false, dragging: false };
+    gesture = { kind, fingers, origin: at, last: at, direct, moved: false, dragging: false, began: now() };
     if (kind === 'pair') {
       gesture.span = fingerSpan(touches);
       gesture.firstSpan = gesture.span;
@@ -125,13 +205,29 @@ export function attachTouchGestures({ stage, viewport, touchUi, textSink, touchM
       if (spread < PAIR_DEADZONE_PX && travel < PAIR_DEADZONE_PX) return false;
       const pinching = spread >= PINCH_MIN_SPREAD_PX && spread >= travel * PINCH_SPREAD_RATIO;
       active.kind = pinching ? 'pinch' : 'scroll';
+      const sideways = mostlySideways(at.x - active.origin.x, at.y - active.origin.y);
+      if (!pinching && sideways && flicks()) {
+        active.kind = 'swipe';
+        active.held = { dx: 0, dy: 0 };
+        const left = FLICK_MAX_MS - (now() - active.began);
+        swipeTimer = setTimeout(() => {
+          if (gesture === active && active.kind === 'swipe') swipeIsScroll(active);
+        }, Math.max(0, left));
+      }
+    }
+    if (active.kind === 'swipe') {
+      const overdue = now() - active.began > FLICK_MAX_MS;
+      const steep = !mostlySideways(at.x - active.origin.x, at.y - active.origin.y);
+      if (overdue || steep) swipeIsScroll(active);
     }
     if (active.kind === 'pinch') {
       if (active.span > 0) viewport.zoomAt((viewport.scale * span) / active.span, active.last, at);
       if (!active.direct) cursor.keepInView();
-    } else if (active.target) {
-      const { x, y } = pointer.pos;
-      queue.post({ type: 'wheel', x, y, dx: -dx, dy: -dy, modifiers: keys.flagsWith() });
+    } else if (active.kind === 'swipe') {
+      active.held.dx -= dx;
+      active.held.dy -= dy;
+    } else if (active.kind === 'scroll' && active.target) {
+      postWheel(-dx, -dy);
     }
     active.span = span;
     return true;
@@ -176,6 +272,8 @@ export function attachTouchGestures({ stage, viewport, touchUi, textSink, touchM
     if (!ended) return;
     if (event.cancelable) event.preventDefault();
     clearTimeout(holdTimer);
+    // Fingers of a flick rarely lift together: the first one up decides.
+    if (ended.kind === 'swipe') settleSwipe(ended);
     if (event.targetTouches.length > 0) return;
     lift[ended.kind](ended);
     gesture = null;
@@ -194,6 +292,7 @@ export function attachTouchGestures({ stage, viewport, touchUi, textSink, touchM
   return {
     cancel() {
       clearTimeout(holdTimer);
+      clearTimeout(swipeTimer);
       gesture = null;
     },
     isActive: () => gesture !== null,

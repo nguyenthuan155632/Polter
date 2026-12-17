@@ -15,6 +15,12 @@ export const usableSizeKey = (displayId) => 'polter.usable.' + displayId;
 /** localStorage: id of the display that was viewed last. */
 export const LAST_DISPLAY_KEY = 'polter.lastDisplay';
 
+/**
+ * localStorage: JSON { id, app, displayId }, the window shared last on this host (never its
+ * title); removed when a whole display is chosen.
+ */
+export const LAST_WINDOW_KEY = 'polter.lastWindow';
+
 /** localStorage: cached MediaCapabilities decode answers, invalidated by user agent. */
 export const DECODE_CACHE_KEY = 'polter.mc.v1';
 

@@ -37,6 +37,15 @@ export default {
     group: 'Zusatztasten',
     hide: 'Tastatur ausblenden',
   },
+  photo: {
+    button: 'Foto',
+    label: 'Foto senden: sein Pfad wird an der Einfügemarke getippt',
+    sending: 'Foto {n} von {count} wird gesendet · {percent} %',
+    failed: 'Foto nicht gesendet: {error}',
+    noPath: 'Das Foto wurde auf dem Host gespeichert, aber sein Pfad konnte nicht getippt werden.',
+    notTyped: 'Das Foto liegt unter Downloads. Sein Pfad wurde nicht getippt, weil sich die Ansicht geändert hat oder die Verbindung nicht zurückkam.',
+    typed: '{count} Fotopfad(e) getippt',
+  },
   start: {
     connecting: 'Verbindung zu deinem Desktop wird aufgebaut…',
     tagline: 'Dein Desktop, wo immer du bist.',

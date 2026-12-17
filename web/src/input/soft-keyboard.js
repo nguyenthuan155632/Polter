@@ -280,6 +280,11 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
     cancel,
     /** Sends what is still waiting in the field; called before a key from elsewhere goes out. */
     flush,
+    /** Types `text` from elsewhere (not the field) after what the field still holds. */
+    type(text) {
+      flush();
+      typeText(text);
+    },
     open() {
       abandoned = false;
       emptyField();

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { attachTouchGestures } from '../src/input/touch-gestures.js';
+import { attachTouchGestures, flickStep, FLICK_MAX_MS } from '../src/input/touch-gestures.js';
 import { SyntheticPointer, trackpadAcceleration } from '../src/input/touch-pointer.js';
 import { createTouchViewport } from '../src/display/touch-viewport.js';
 import { createDesktopViewport } from '../src/display/desktop-viewport.js';
@@ -47,7 +47,7 @@ function createFakeClock() {
     globalThis.clearTimeout = origClearTimeout;
   }
 
-  return { advance, restore };
+  return { advance, restore, now: () => now };
 }
 
 function makeClassList() {
@@ -77,6 +77,8 @@ function createTouchHarness({
   initialMode = 'trackpad',
   touchViewer = true,
   initialPos = { x: 0.5, y: 0.5 },
+  flicksOn = false,
+  now = () => 0,
 } = {}) {
   const stageListeners = new Map();
   const windowListeners = new Map();
@@ -150,6 +152,8 @@ function createTouchHarness({
   let curMode = initialMode;
   const pointerEvents = [];
   const sent = [];
+  const flicks = [];
+  let flicking = flicksOn;
 
   function pointAt(clientX, clientY, clampOut = false) {
     const f = zoom.frame;
@@ -189,6 +193,9 @@ function createTouchHarness({
     cursor,
     keys: { flagsWith: () => 0 },
     queue: { post: (msg) => sent.push(msg) },
+    flicks: () => flicking,
+    onFlick: (step) => flicks.push(step),
+    now,
   });
 
   function dispatchTouch(type, coords) {
@@ -215,6 +222,9 @@ function createTouchHarness({
     touchCursor,
     pointerEvents,
     sent,
+    flicks,
+    setFlicks(on) { flicking = on; },
+    wheels: () => sent.filter((m) => m.type === 'wheel'),
     dispatchTouch,
     setStageRect,
     setMode(next) { curMode = next; },
@@ -565,4 +575,151 @@ test('createDesktopViewport handles fit vs actual pixel scaling and scroll offse
   view.setViewMode('fit');
   assert.equal(stageClasses.contains('native-scale'), false);
   assert.ok(Math.abs(view.frame.width - 1000) < 1e-6);
+});
+
+// ----- two-finger flicks between tabs
+
+// Moves a pair of fingers 100 px apart from (x, 400) along `path` ([dx, dy, ms] steps), then
+// lifts them one after the other.
+function pairStroke(h, clock, path, { liftGapMs = 0 } = {}) {
+  let x = 200;
+  let y = 400;
+  const at = () => [[x - 50, y], [x + 50, y]];
+  h.dispatchTouch('touchstart', at());
+  for (const [dx, dy, ms] of path) {
+    clock.advance(ms);
+    x += dx;
+    y += dy;
+    h.dispatchTouch('touchmove', at());
+  }
+  h.dispatchTouch('touchend', [at()[0]]);
+  clock.advance(liftGapMs);
+  h.dispatchTouch('touchend', []);
+}
+
+test('flickStep: distance, speed, angle and time limits', () => {
+  assert.equal(flickStep(-80, 0, 150), 1, 'left flick shows the next tab');
+  assert.equal(flickStep(80, 10, 150), -1, 'right flick shows the previous tab');
+  assert.equal(flickStep(-30, 0, 60), 0, 'too short');
+  assert.equal(flickStep(-80, 0, FLICK_MAX_MS + 1), 0, 'too long');
+  assert.equal(flickStep(-60, 0, 250), 0, 'too slow (0.24 px/ms)');
+  assert.equal(flickStep(-80, -45, 120), 0, 'too steep');
+  assert.equal(flickStep(0, -300, 80), 0, 'a vertical fling is never a flick');
+});
+
+test('a quick sideways flick switches exactly one tab and sends no wheel', () => {
+  const clock = createFakeClock();
+  try {
+    const h = createTouchHarness({ flicksOn: true, now: clock.now });
+    pairStroke(h, clock, [[-20, 2, 30], [-40, 2, 40], [-40, 0, 40]], { liftGapMs: 30 });
+    assert.deepEqual(h.flicks, [1]);
+    assert.equal(h.wheels().length, 0, 'no scroll leaked into the app');
+    assert.equal(h.pointerEvents.some((e) => e.action === 'down'), false, 'no right-click');
+    clock.advance(1000);
+    assert.equal(h.wheels().length, 0, 'nothing sent later either');
+
+    pairStroke(h, clock, [[25, 0, 20], [60, 5, 50]]);
+    assert.deepEqual(h.flicks, [1, -1]);
+    assert.equal(h.wheels().length, 0);
+  } finally {
+    clock.restore();
+  }
+});
+
+test('a fast vertical scroll scrolls from the first move and never flicks', () => {
+  const clock = createFakeClock();
+  try {
+    const h = createTouchHarness({ flicksOn: true, now: clock.now });
+    h.dispatchTouch('touchstart', [[150, 400], [250, 400]]);
+    clock.advance(16);
+    // Slightly diagonal but mostly vertical: 10 across, 30 down.
+    h.dispatchTouch('touchmove', [[160, 430], [260, 430]]);
+    assert.equal(h.wheels().length, 1, 'wheel sent at once, no delay');
+    assert.deepEqual([h.wheels()[0].dx, h.wheels()[0].dy], [-10, -30]);
+    clock.advance(16);
+    h.dispatchTouch('touchmove', [[100, 600], [200, 600]]);
+    assert.equal(h.wheels().length, 2);
+    h.dispatchTouch('touchend', []);
+    assert.deepEqual(h.flicks, []);
+  } finally {
+    clock.restore();
+  }
+});
+
+test('a slow sideways drag scrolls after the flick window, with nothing lost', () => {
+  const clock = createFakeClock();
+  try {
+    const h = createTouchHarness({ flicksOn: true, now: clock.now });
+    h.dispatchTouch('touchstart', [[150, 400], [250, 400]]);
+    clock.advance(100);
+    h.dispatchTouch('touchmove', [[135, 400], [235, 400]]);
+    clock.advance(100);
+    h.dispatchTouch('touchmove', [[120, 401], [220, 401]]);
+    assert.equal(h.wheels().length, 0, 'held while it could still be a flick');
+    // The flick window ends while the fingers rest: the held deltas go out.
+    clock.advance(FLICK_MAX_MS);
+    assert.equal(h.wheels().length, 1);
+    assert.deepEqual([h.wheels()[0].dx, h.wheels()[0].dy], [30, -1]);
+    h.dispatchTouch('touchmove', [[110, 401], [210, 401]]);
+    assert.equal(h.wheels().length, 2);
+    assert.equal(h.wheels()[1].dx, 10);
+    h.dispatchTouch('touchend', []);
+    assert.deepEqual(h.flicks, []);
+  } finally {
+    clock.restore();
+  }
+});
+
+test('a short sideways nudge that lifts scrolls instead of switching tabs', () => {
+  const clock = createFakeClock();
+  try {
+    const h = createTouchHarness({ flicksOn: true, now: clock.now });
+    pairStroke(h, clock, [[-14, 0, 20], [-10, 0, 20]]);
+    assert.deepEqual(h.flicks, []);
+    assert.equal(h.wheels().length, 1);
+    assert.equal(h.wheels()[0].dx, 24);
+  } finally {
+    clock.restore();
+  }
+});
+
+test('a sideways start that turns steep becomes a scroll at once', () => {
+  const clock = createFakeClock();
+  try {
+    const h = createTouchHarness({ flicksOn: true, now: clock.now });
+    h.dispatchTouch('touchstart', [[150, 400], [250, 400]]);
+    clock.advance(20);
+    h.dispatchTouch('touchmove', [[135, 402], [235, 402]]);
+    assert.equal(h.wheels().length, 0);
+    clock.advance(20);
+    h.dispatchTouch('touchmove', [[130, 440], [230, 440]]);
+    // The held part, then this move: together the whole travel.
+    assert.equal(h.wheels().length, 2);
+    const total = h.wheels().reduce((sum, m) => [sum[0] + m.dx, sum[1] + m.dy], [0, 0]);
+    assert.deepEqual(total, [20, -40]);
+    h.dispatchTouch('touchend', []);
+    assert.deepEqual(h.flicks, []);
+  } finally {
+    clock.restore();
+  }
+});
+
+test('pinch still zooms and flicks stay off while a display is shared', () => {
+  const clock = createFakeClock();
+  try {
+    const h = createTouchHarness({ flicksOn: true, now: clock.now });
+    h.dispatchTouch('touchstart', [[150, 400], [250, 400]]);
+    clock.advance(30);
+    h.dispatchTouch('touchmove', [[100, 400], [300, 400]]);
+    h.dispatchTouch('touchend', []);
+    assert.ok(h.zoom.scale > 1.9);
+    assert.deepEqual(h.flicks, []);
+
+    h.setFlicks(false);
+    pairStroke(h, clock, [[-20, 0, 30], [-60, 0, 40]]);
+    assert.deepEqual(h.flicks, []);
+    assert.equal(h.wheels().length, 2, 'without flicks a sideways move scrolls at once');
+  } finally {
+    clock.restore();
+  }
 });

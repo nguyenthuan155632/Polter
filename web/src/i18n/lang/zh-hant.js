@@ -37,6 +37,15 @@ export default {
     group: '額外按鍵',
     hide: '收起鍵盤',
   },
+  photo: {
+    button: '照片',
+    label: '傳送照片：在游標處輸入其路徑',
+    sending: '正在傳送照片 {n}/{count} · {percent}%',
+    failed: '照片未傳送：{error}',
+    noPath: '照片已儲存到主機，但無法輸入其路徑。',
+    notTyped: '照片已儲存到「下載」。由於畫面已變更或連線未恢復，未輸入其路徑。',
+    typed: '已輸入 {count} 個照片路徑',
+  },
   start: {
     connecting: '正在連線到你的桌面…',
     tagline: '無論身在何處，桌面隨時可用。',

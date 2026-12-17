@@ -25,7 +25,7 @@ body:not(.touch-layout) .touch-only {
 
   /* Finger-sized targets. */
   #control-bar button,
-  #control-bar :is(#sound-button, #mouse-button, #keyboard-button, #fullscreen-button, #pin-button, #update-button) {
+  #control-bar :is(#sound-button, #mouse-button, #keyboard-button, #photo-button, #fullscreen-button, #pin-button, #update-button) {
     width: auto;
     min-width: 44px;
     height: 44px;
@@ -189,7 +189,8 @@ body:not(.touch-layout) .touch-only {
   width: 100%;
 }
 
-.strip-away {
+.strip-away,
+.strip-photo {
   flex: none !important;
   width: 48px;
 }
@@ -230,7 +231,7 @@ body:not(.touch-layout) .touch-only {
   background: var(--violet);
 }
 
-#key-strip .strip-away {
+#key-strip :is(.strip-away, .strip-photo) {
   color: var(--text-dim);
   background: transparent;
   box-shadow: inset 0 0 0 1px rgb(var(--c-lilac) / 0.16);

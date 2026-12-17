@@ -102,7 +102,8 @@ pub fn safe_rel_path(raw: &str, decode: bool) -> Option<Vec<String>> {
 /// Turns an upload's `X-Filename` into a single safe file name.
 ///
 /// Percent-decodes when possible, keeps the last path component (as a file URL would),
-/// replaces `/` and `:` with `_`, trims whitespace, and falls back to `file-<unix seconds>`.
+/// replaces `/`, `:` and control characters with `_`, trims whitespace, and falls back to
+/// `file-<unix seconds>`.
 #[cfg(target_os = "windows")]
 pub fn tame_filename(raw: &str) -> String {
     polter_win_system::paths::tame_filename(&tame_filename_unix(raw))
@@ -111,7 +112,8 @@ pub fn tame_filename(raw: &str) -> String {
 /// Turns an upload's `X-Filename` into a single safe file name.
 ///
 /// Percent-decodes when possible, keeps the last path component (as a file URL would),
-/// replaces `/` and `:` with `_`, trims whitespace, and falls back to `file-<unix seconds>`.
+/// replaces `/`, `:` and control characters with `_`, trims whitespace, and falls back to
+/// `file-<unix seconds>`.
 #[cfg(not(target_os = "windows"))]
 pub fn tame_filename(raw: &str) -> String {
     tame_filename_unix(raw)
@@ -119,7 +121,16 @@ pub fn tame_filename(raw: &str) -> String {
 
 fn tame_filename_unix(raw: &str) -> String {
     let decoded = unescape_percent(raw).unwrap_or_else(|| raw.to_string());
-    let base = file_url_last_path_component(&decoded).replace(['/', ':'], "_");
+    let base: String = file_url_last_path_component(&decoded)
+        .chars()
+        .map(|c| {
+            if c == '/' || c == ':' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
     let base = base.trim();
     if base.is_empty() || base == "." || base == ".." {
         let secs = std::time::SystemTime::now()

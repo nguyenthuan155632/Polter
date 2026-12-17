@@ -37,6 +37,15 @@ export default {
     group: '추가 키',
     hide: '키보드 내리기',
   },
+  photo: {
+    button: '사진',
+    label: '사진 보내기: 경로가 커서 위치에 입력됩니다',
+    sending: '사진 {n}/{count} 보내는 중 · {percent}%',
+    failed: '사진을 보내지 못했습니다: {error}',
+    noPath: '사진은 호스트에 저장되었지만 경로를 입력하지 못했습니다.',
+    notTyped: '사진은 다운로드에 저장되었습니다. 화면이 바뀌었거나 연결이 돌아오지 않아 경로는 입력되지 않았습니다.',
+    typed: '사진 경로 {count}개 입력됨',
+  },
   start: {
     connecting: '데스크탑에 연결하는 중…',
     tagline: '어디에 있든 내 데스크탑 그대로.',

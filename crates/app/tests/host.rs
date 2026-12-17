@@ -402,6 +402,9 @@ impl polter_app::window::WindowSystem for TableWindows {
     fn raise(&self, _window: &polter_app::window::WindowInfo) -> bool {
         false
     }
+    fn app_id(&self, window: &polter_app::window::WindowInfo) -> Option<String> {
+        (window.app == "Ghostty").then(|| "com.mitchellh.ghostty".to_string())
+    }
 }
 
 fn window_fixture(tag: &str) -> HostFixture {
@@ -461,7 +464,11 @@ fn windows_are_listed_front_to_back_with_their_display() {
     assert_eq!(rows[0].int("width"), Some(1200));
     assert_eq!(rows[0].int("height"), Some(800));
     assert_eq!(rows[0].str("displayId"), Some("main-1"));
+    assert_eq!(rows[0].str("appId"), Some("com.mitchellh.ghostty"));
     assert_eq!(rows[1].str("id"), Some("77"));
+    // An app without a known identity is listed without one.
+    assert_eq!(rows[1].str("app"), Some("Notes"));
+    assert!(!rows[1].contains_key("appId"));
 }
 
 #[test]

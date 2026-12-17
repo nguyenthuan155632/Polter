@@ -37,6 +37,15 @@ export default {
     group: 'Extra keys',
     hide: 'Put the keyboard away',
   },
+  photo: {
+    button: 'Photo',
+    label: 'Send a photo: its path is typed at the cursor',
+    sending: 'Sending photo {n} of {count} · {percent}%',
+    failed: 'Photo not sent: {error}',
+    noPath: 'The photo was saved on the host, but its path could not be typed.',
+    notTyped: 'The photo was saved in Downloads. Its path was not typed because the view changed or the connection did not come back.',
+    typed: '{count} photo path(s) typed',
+  },
   start: {
     connecting: 'Reaching your desktop…',
     tagline: 'Your desktop, wherever you are.',

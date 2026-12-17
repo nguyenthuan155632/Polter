@@ -157,9 +157,48 @@ fn lowercase_upload_headers_preserve_filename_and_body() {
     assert_eq!(json.int("size"), Some(body.len() as i64));
     assert_eq!(
         json.keys().cloned().collect::<Vec<_>>(),
-        ["name", "path", "destination", "size"]
+        ["name", "path", "destination", "size", "absolutePath"]
     );
-    assert_eq!(fs::read(f.uploads().join("lowercase.bin")).unwrap(), body);
+    let saved = f.uploads().join("lowercase.bin");
+    assert_eq!(json.str("absolutePath"), saved.to_str());
+    assert_eq!(fs::read(saved).unwrap(), body);
+}
+
+#[test]
+fn an_upload_answers_where_the_file_lasts_without_overwriting() {
+    let f = ServerFixture::start("absolute");
+    let origin = f.origin();
+    let send = |name: &str, body: &[u8]| {
+        f.request(
+            "/api/files/upload",
+            "POST",
+            &[
+                ("Origin", origin.as_str()),
+                ("X-Filename", name),
+                ("X-Destination", "downloads"),
+            ],
+            body,
+        )
+        .json()
+    };
+    let first = send("IMG_0001.jpg", b"first photo");
+    let second = send("IMG_0001.jpg", b"second photo");
+    let first_path = first.str("absolutePath").map(std::path::PathBuf::from);
+    let second_path = second.str("absolutePath").map(std::path::PathBuf::from);
+    assert_eq!(first_path, Some(f.uploads().join("IMG_0001.jpg")));
+    assert_eq!(second_path, Some(f.uploads().join("IMG_0001 (1).jpg")));
+    assert_eq!(fs::read(first_path.unwrap()).unwrap(), b"first photo");
+    assert_eq!(fs::read(second_path.unwrap()).unwrap(), b"second photo");
+
+    // Names from the phone are untrusted: no way out of the folder, no control characters.
+    let sneaky = send("..%2F..%2Fphoto%0A%1B%7F.jpg", b"third photo");
+    let saved = sneaky.str("absolutePath").unwrap().to_string();
+    assert_eq!(
+        std::path::PathBuf::from(&saved),
+        f.uploads().join("photo___.jpg")
+    );
+    assert!(!saved.chars().any(char::is_control));
+    assert_eq!(fs::read(&saved).unwrap(), b"third photo");
 }
 
 #[test]
@@ -1178,6 +1217,8 @@ fn relative_path_and_transfer_id_upload_headers() {
     assert_eq!(json.str("name"), Some("file.txt"));
     assert_eq!(json.str("path"), Some("job_42-abc/My Folder/sub/file.txt"));
     assert_eq!(json.str("destination"), Some("clipboard"));
+    // Clipboard staging is swept: there is no lasting place to give.
+    assert!(!json.contains_key("absolutePath"));
     assert_eq!(json.int("size"), Some(body.len() as i64));
     assert_eq!(
         fs::read(f.uploads().join("job_42-abc/My Folder/sub/file.txt")).unwrap(),

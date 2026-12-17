@@ -1293,3 +1293,180 @@ pageTest('the Windows section offers Sharp and Large text on touch screens, with
   assert.ok(desktop.some((node) => String(node.textContent).includes('Ghostty')), 'desktops list the windows');
   assert.equal(desktop.some((node) => node.textContent === 'Sharp'), false, 'but fit none to their screen');
 });
+
+// ---- The window shared last ------------------------------------------------------------------
+
+const LAST_WINDOW = 'polter.lastWindow';
+const windowListRequests = () => requests.filter((request) => request.path === '/api/windows').length;
+
+/** Shares GHOSTTY on one page, then opens the viewer again at `path` with `windows` open. */
+async function reopen({ path = '/', windows = [GHOSTTY], status = macStatus() } = {}) {
+  resetPage();
+  const first = pickerHarness({ status: macStatus() });
+  await first.picker.load();
+  await first.picker.selectWindow(share.readWindow(GHOSTTY));
+  await settle();
+  resetPage(path);
+  const page = pickerHarness({ status, windows });
+  await page.picker.load();
+  await settle();
+  return page;
+}
+
+pageTest('the window shared last is remembered by id and app, never by title', async () => {
+  resetPage();
+  const page = pickerHarness({ status: macStatus() });
+  await page.picker.load();
+  assert.equal(localStorage.getItem(LAST_WINDOW), null);
+  await page.picker.selectWindow(share.readWindow(GHOSTTY));
+  await settle();
+  assert.deepEqual(JSON.parse(localStorage.getItem(LAST_WINDOW)), { id: '77', app: 'Ghostty', displayId: '1' });
+  assert.ok(!localStorage.getItem(LAST_WINDOW).includes('~/work'));
+});
+
+pageTest('opening again shows the remembered window at once, with no display first', async () => {
+  const page = await reopen();
+  assert.equal(page.offers.length, 1, 'one session, for the window');
+  assert.equal(page.offers[0].windowId, '77');
+  assert.equal(page.switches.length, 0, 'no switch from display to window');
+  assert.ok(!addresses.some(([, path]) => path === '/display/1'), 'the display address never showed');
+  assert.equal(location.pathname, '/display/1/window/77');
+  assert.equal(page.view.window.app, 'Ghostty');
+  assert.equal(page.toasts.length, 0);
+});
+
+pageTest('a restarted app is matched by its front window', async () => {
+  const notes = { id: '12', app: 'Notes', title: 'n', width: 500, height: 500, displayId: '2' };
+  const front = { ...GHOSTTY, id: '91', displayId: '2' };
+  const back = { ...GHOSTTY, id: '92', displayId: '1' };
+  const page = await reopen({ windows: [notes, front, back] });
+  assert.equal(page.offers.length, 1);
+  assert.equal(page.offers[0].windowId, '91');
+  assert.equal(page.offers[0].displayID, '2', 'on the display the window is on');
+  assert.equal(page.view.window.id, '91');
+  assert.equal(JSON.parse(localStorage.getItem(LAST_WINDOW)).id, '91', 'the new id is remembered');
+});
+
+pageTest('without a match the display shows as before, with no error', async () => {
+  const notes = { id: '12', app: 'Notes', title: 'n', width: 500, height: 500, displayId: '2' };
+  const page = await reopen({ windows: [notes] });
+  assert.equal(page.offers.length, 1);
+  assert.equal('windowId' in page.offers[0], false);
+  assert.equal(page.view.display.id, '1');
+  assert.equal(page.view.window, null);
+  assert.equal(page.toasts.length, 0);
+  // Still remembered: the app may be opened again later.
+  assert.equal(JSON.parse(localStorage.getItem(LAST_WINDOW)).app, 'Ghostty');
+});
+
+pageTest('a remembered window that is gone by the offer falls back once, without a loop', async () => {
+  resetPage();
+  const first = pickerHarness({ status: macStatus() });
+  await first.picker.load();
+  await first.picker.selectWindow(share.readWindow(GHOSTTY));
+  await settle();
+  resetPage();
+  const page = pickerHarness({ status: macStatus(), windows: [] });
+  // The list still names it; the window closes before the offer.
+  routes['GET /api/windows'] = () => [200, { windows: [GHOSTTY] }];
+  await page.picker.load();
+  for (let i = 0; i < 5; i++) await settle();
+  assert.equal(windowListRequests(), 1);
+  assert.deepEqual(page.offers.map((offer) => offer.windowId ?? null), ['77', null]);
+  assert.equal(page.view.window, null);
+  assert.equal(location.pathname, '/display/1');
+});
+
+pageTest('an address naming a display wins over the remembered window', async () => {
+  const page = await reopen({ path: '/display/2' });
+  assert.equal(windowListRequests(), 0, 'the list is not even asked for');
+  assert.equal(page.offers.length, 1);
+  assert.equal('windowId' in page.offers[0], false);
+  assert.equal(page.view.display.id, '2');
+});
+
+pageTest('an address naming another window wins; the remembered one\'s address is matched again', async () => {
+  const other = { id: '55', app: 'Safari', title: 's', width: 900, height: 700, displayId: '1' };
+  const page = await reopen({ path: '/display/1/window/55', windows: [GHOSTTY, other] });
+  assert.equal(windowListRequests(), 0);
+  assert.equal(page.offers[0].windowId, '55');
+
+  // The address of the window shared last, whose app restarted under a new id.
+  const restarted = { ...GHOSTTY, id: '88' };
+  const again = await reopen({ path: '/display/1/window/77', windows: [restarted] });
+  assert.equal(again.offers.length, 1);
+  assert.equal(again.offers[0].windowId, '88');
+});
+
+pageTest('choosing a display forgets the window', async () => {
+  resetPage();
+  const page = pickerHarness({ status: macStatus() });
+  await page.picker.load();
+  await page.picker.selectWindow(share.readWindow(GHOSTTY));
+  await settle();
+  await page.picker.selectDisplay(DISPLAYS[1], true);
+  await settle();
+  assert.equal(localStorage.getItem(LAST_WINDOW), null);
+  resetPage();
+  const next = pickerHarness({ status: macStatus() });
+  await next.picker.load();
+  await settle();
+  assert.equal(windowListRequests(), 0);
+  assert.equal('windowId' in next.offers[0], false);
+});
+
+pageTest('hosts without window sharing never look for the remembered window', async () => {
+  const page = await reopen({ status: macStatus({ windowSharing: false }) });
+  assert.equal(windowListRequests(), 0);
+  assert.equal('windowId' in page.offers[0], false);
+});
+
+pageTest('a slow or failing window list gives up and leaves the display', async () => {
+  const { findRememberedWindow } = await import('../src/app/display-picker.js');
+  const remembered = { id: '77', app: 'Ghostty', displayId: '1' };
+  const never = () => new Promise(() => {});
+  assert.equal(await findRememberedWindow({ remembered, displays: DISPLAYS, listWindows: never, waitMs: 5 }), null);
+  const failing = async () => {
+    throw new Error('offline');
+  };
+  assert.equal(await findRememberedWindow({ remembered, displays: DISPLAYS, listWindows: failing }), null);
+  const found = await findRememberedWindow({
+    remembered,
+    displays: DISPLAYS,
+    listWindows: async () => [share.readWindow(GHOSTTY)],
+  });
+  assert.equal(found.display.id, '1');
+  assert.equal(found.shared.id, '77');
+  // A row of an app with the same id but another name is not the remembered window.
+  assert.equal(share.matchRememberedWindow(remembered, [{ id: '77', app: 'Other' }]), null);
+  assert.equal(share.matchRememberedWindow({ id: '1', app: '' }, [{ id: '1', app: '' }]), null);
+});
+
+pageTest('the app is told by its bundle id when the host gives one', async () => {
+  const ghostty = { ...GHOSTTY, appId: 'com.mitchellh.ghostty' };
+  const remembered = { id: '77', app: 'Ghostty', appId: 'com.mitchellh.ghostty' };
+  const rows = (list) => list.map(share.readWindow);
+  // Same id, same bundle id: that window, even behind another of the same app.
+  const front = { ...ghostty, id: '90' };
+  assert.equal(share.matchRememberedWindow(remembered, rows([front, ghostty])).id, '77');
+  // Same id now taken by another app: the app's front window instead.
+  const reused = { id: '77', app: 'Ghostty', appId: 'org.example.fake', displayId: '1' };
+  assert.equal(share.matchRememberedWindow(remembered, rows([reused, front])).id, '90');
+  // A renamed app is still found by its bundle id.
+  assert.equal(share.matchRememberedWindow(remembered, rows([{ ...front, app: 'Ghostty Beta' }])).id, '90');
+  // Rows without a bundle id fall back to the name.
+  assert.equal(share.matchRememberedWindow(remembered, rows([{ id: '5', app: 'Ghostty' }])).id, '5');
+
+  resetPage();
+  const page = pickerHarness({ status: macStatus(), windows: [ghostty] });
+  await page.picker.load();
+  await page.picker.selectWindow(share.readWindow(ghostty));
+  await settle();
+  assert.deepEqual(JSON.parse(localStorage.getItem(LAST_WINDOW)), {
+    id: '77',
+    app: 'Ghostty',
+    appId: 'com.mitchellh.ghostty',
+    displayId: '1',
+  });
+  assert.deepEqual(share.readRememberedWindow(), { id: '77', app: 'Ghostty', appId: 'com.mitchellh.ghostty', displayId: '1' });
+});

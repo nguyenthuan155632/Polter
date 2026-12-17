@@ -88,6 +88,8 @@ fn sanitize_filename_cases() {
     assert_eq!(tame_filename("caf%C3%A9.txt"), "caf\u{e9}.txt");
     assert_eq!(tame_filename("bad%zz.txt"), "bad%zz.txt");
     assert_eq!(tame_filename("a:b.txt"), "a_b.txt");
+    assert_eq!(tame_filename("a%0Ab%09c%1B%7F.png"), "a_b_c__.png");
+    assert_eq!(tame_filename("photo\r\n.jpg"), "photo__.jpg");
     assert_eq!(tame_filename("  spaced  "), "spaced");
     assert_eq!(tame_filename("/"), "_");
     // An absolute path ending in ".." or "." keeps that as its last component, which

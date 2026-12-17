@@ -37,6 +37,15 @@ export default {
     group: 'Touches supplémentaires',
     hide: 'Ranger le clavier',
   },
+  photo: {
+    button: 'Photo',
+    label: 'Envoyer une photo : son chemin est saisi au curseur',
+    sending: 'Envoi de la photo {n} sur {count} · {percent} %',
+    failed: 'Photo non envoyée : {error}',
+    noPath: 'La photo a été enregistrée sur l’hôte, mais son chemin n’a pas pu être saisi.',
+    notTyped: 'La photo est dans Téléchargements. Son chemin n’a pas été saisi, car la vue a changé ou la connexion n’est pas revenue.',
+    typed: '{count} chemin(s) de photo saisi(s)',
+  },
   start: {
     connecting: 'Connexion à votre bureau…',
     tagline: 'Votre bureau, où que vous soyez.',

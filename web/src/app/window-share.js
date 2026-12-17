@@ -1,7 +1,7 @@
 // Sharing one host window instead of a whole display: its address, the fields that ask the
 // host for it, the host's description of it, and when a touch screen should ask the host to
 // fit it again.
-import { usableSizeKey, WINDOW_TEXT_KEY } from '../core/storage-keys.js';
+import { LAST_WINDOW_KEY, usableSizeKey, WINDOW_TEXT_KEY } from '../core/storage-keys.js';
 
 /** A rotation or other change of width is acted on once it has been quiet this long. */
 export const REFIT_DELAY_MS = 400;
@@ -59,6 +59,8 @@ export function readWindow(raw) {
     height: positive(raw.height),
   };
   if (typeof raw.displayId === 'string') record.displayId = raw.displayId;
+  const appId = cleanLabel(raw.appId);
+  if (appId) record.appId = appId;
   if (typeof raw.resized === 'boolean') record.resized = raw.resized;
   const usable = { width: positive(raw.usable?.width), height: positive(raw.usable?.height) };
   if (usable.width && usable.height) record.usable = usable;
@@ -209,4 +211,51 @@ export function scaleFit(fit, factor) {
   if (!fit || factor === 1) return fit;
   const down = (side) => Math.floor(side * factor + 1e-6);
   return { width: down(fit.width), height: down(fit.height) };
+}
+
+// The window shared last. Window ids change when an app restarts, so the app's identity (its
+// bundle id where the host gives one, and its name) is kept with the id; the title never is.
+
+/** The window shared last ({ id, app, appId, displayId }), or null. */
+export function readRememberedWindow() {
+  try {
+    const stored = JSON.parse(globalThis.localStorage?.getItem(LAST_WINDOW_KEY) || 'null');
+    if (typeof stored?.id !== 'string' || !stored.id) return null;
+    const remembered = { id: stored.id, app: typeof stored.app === 'string' ? stored.app : '' };
+    if (typeof stored.appId === 'string' && stored.appId) remembered.appId = stored.appId;
+    if (typeof stored.displayId === 'string') remembered.displayId = stored.displayId;
+    return remembered;
+  } catch {
+    return null;
+  }
+}
+
+/** Remembers `shared` (a window record) as the window to show next time; needs its app. */
+export function rememberWindow(shared, displayId) {
+  if (!shared?.id || !(shared.app || shared.appId)) return;
+  const record = { id: shared.id, app: shared.app || '' };
+  if (shared.appId) record.appId = shared.appId;
+  if (typeof displayId === 'string') record.displayId = displayId;
+  try {
+    globalThis.localStorage?.setItem(LAST_WINDOW_KEY, JSON.stringify(record));
+  } catch {}
+}
+
+export function forgetWindow() {
+  try {
+    globalThis.localStorage?.removeItem(LAST_WINDOW_KEY);
+  } catch {}
+}
+
+/**
+ * The row of `windows` (GET /api/windows, front to back) to show for `remembered`: the same
+ * window if its id is still there and still belongs to the same app, else the app's front
+ * window; null without a match. The app is told by its bundle id when both sides have one,
+ * else by its name.
+ */
+export function matchRememberedWindow(remembered, windows) {
+  if (!(remembered?.app || remembered?.appId) || !Array.isArray(windows)) return null;
+  const sameApp = (row) =>
+    remembered.appId && row.appId ? row.appId === remembered.appId : Boolean(remembered.app) && row.app === remembered.app;
+  return windows.find((row) => row.id === remembered.id && sameApp(row)) ?? windows.find(sameApp) ?? null;
 }

@@ -165,6 +165,11 @@ pub trait WindowSystem: Send + Sync {
     fn has_tabs(&self, _window: &WindowInfo) -> bool {
         false
     }
+    /// A name of the window's app that stays the same across restarts (the bundle identifier);
+    /// `None` when unknown.
+    fn app_id(&self, _window: &WindowInfo) -> Option<String> {
+        None
+    }
 }
 
 /// Where a shared window is now.
@@ -1044,6 +1049,13 @@ mod mac {
                         child.string_attribute(ax::K_AX_ROLE).as_deref() == Some("AXTabGroup")
                     })
                 })
+        }
+
+        fn app_id(&self, window: &WindowInfo) -> Option<String> {
+            NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)?
+                .bundleIdentifier()
+                .map(|id| id.to_string())
+                .filter(|id| !id.is_empty())
         }
 
         fn raise(&self, window: &WindowInfo) -> bool {

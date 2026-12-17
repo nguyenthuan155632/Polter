@@ -709,3 +709,50 @@ test('Command shortcuts from a Mac keyboard reach Linux and Windows hosts as Ctr
     else delete globalThis.navigator;
   }
 });
+
+test('switchTab sends Ctrl+Tab and Ctrl+Shift+Tab, without latched modifiers', () => {
+  const { sent, input } = createStageHarness();
+  const keys = () => sent.filter((m) => m.type === 'key').map((m) => `${m.action} ${m.code} ${m.modifiers}`);
+  input.switchTab(1);
+  assert.deepEqual(keys(), ['down ControlLeft 2', 'down Tab 2', 'up Tab 2', 'up ControlLeft 0']);
+
+  sent.length = 0;
+  input.switchTab(-1);
+  assert.deepEqual(keys(), ['down ControlLeft 2', 'down ShiftLeft 3', 'down Tab 3', 'up Tab 3', 'up ShiftLeft 2', 'up ControlLeft 0']);
+
+  // A latched Shift would turn "next" into "previous": it is let go first.
+  sent.length = 0;
+  input.toggleModifier('ShiftLeft');
+  input.switchTab(1);
+  assert.deepEqual(keys(), ['down ShiftLeft 1', 'up ShiftLeft 0', 'down ControlLeft 2', 'down Tab 2', 'up Tab 2', 'up ControlLeft 0']);
+  assert.equal(input.hasStickyModifier('ShiftLeft'), false);
+});
+
+test('typeText sends the word still being committed first, as text messages', async () => {
+  const listeners = new Map();
+  const sink = {
+    value: '​',
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    setSelectionRange() {},
+    focus() {},
+    blur() {},
+  };
+  const emitSink = (type, event = {}) => {
+    for (const fn of listeners.get(type) ?? []) fn(event);
+  };
+  const { sent, input } = createStageHarness({ textSink: sink });
+  emitSink('compositionstart');
+  sink.value = '​ảnh';
+  emitSink('compositionend');
+  // The commit is read one task later; the path must not overtake it.
+  input.typeText("'/Users/me/Downloads/ảnh 1.jpg' ");
+  assert.deepEqual(sent, [
+    { type: 'text', text: 'ảnh' },
+    { type: 'text', text: "'/Users/me/Downloads/ảnh 1.jpg' " },
+  ]);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sent.length, 2, 'the word is not sent twice');
+});

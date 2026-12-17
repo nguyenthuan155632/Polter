@@ -37,6 +37,15 @@ export default {
     group: '附加按键',
     hide: '收起键盘',
   },
+  photo: {
+    button: '照片',
+    label: '发送照片：在光标处输入其路径',
+    sending: '正在发送照片 {n}/{count} · {percent}%',
+    failed: '照片未发送：{error}',
+    noPath: '照片已保存到主机，但无法输入其路径。',
+    notTyped: '照片已保存到“下载”。由于视图已更改或连接未恢复，未输入其路径。',
+    typed: '已输入 {count} 个照片路径',
+  },
   start: {
     connecting: '正在连接你的桌面…',
     tagline: '无论身在何处，桌面随时可用。',

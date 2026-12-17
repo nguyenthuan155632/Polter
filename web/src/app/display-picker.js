@@ -10,14 +10,56 @@ import { t } from '../i18n/translate.js';
 import { live } from '../transport/session-store.js';
 import { hostUpdate } from '../ui/host-update.js';
 import { modeOf, sameSize } from './view.js';
-import { fitWorthSending, readWindow, routedWindowId, sameChoice, succeed, watchWindowFit, windowPath } from './window-share.js';
+import {
+  fitWorthSending,
+  forgetWindow,
+  matchRememberedWindow,
+  readRememberedWindow,
+  readWindow,
+  readWindowList,
+  rememberWindow,
+  routedWindowId,
+  sameChoice,
+  succeed,
+  watchWindowFit,
+  windowPath,
+} from './window-share.js';
 
 /** A 'closed' message this soon after a switch may be about the window shown before it. */
 const RECENT_SWITCH_MS = 2000;
 const NOTICE_MS = 4000;
+/**
+ * How long opening waits for the host's window list to find the window shared last. Past it
+ * the display is shown, as without a remembered window; a slow list must not hold up the start.
+ */
+export const WINDOW_LOOKUP_MS = 1500;
 
 const displayPath = (display) => `/display/${encodeURIComponent(display.id)}`;
 const firstChoice = (displays) => displays.find((display) => display.primary) || displays[0];
+
+/**
+ * What to open with when the host shares windows and `remembered` is the window shared last:
+ * the row of `listWindows()` (front to back) that matches it (see matchRememberedWindow) and
+ * its display among `displays`, or null when nothing matches, the list fails or takes longer
+ * than `waitMs`. Never throws.
+ */
+export async function findRememberedWindow({ remembered, displays, listWindows, waitMs = WINDOW_LOOKUP_MS }) {
+  if (!remembered) return null;
+  let timer;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(null), waitMs);
+  });
+  try {
+    const rows = await Promise.race([listWindows().catch(() => null), late]);
+    const shared = matchRememberedWindow(remembered, rows);
+    if (!shared) return null;
+    const display = displays.find((item) => item.id === shared.displayId) ??
+      displays.find((item) => item.id === remembered.displayId);
+    return display ? { display, shared } : null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // The display id in a '/display/<id>' address; null on any other address.
 function routedDisplayId() {
@@ -89,6 +131,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     parts.viewport.reserveKeyboardRoom?.(Boolean(shared));
     view.loadPrefs();
     localStorage.setItem(LAST_DISPLAY_KEY, display.id);
+    if (shared) rememberWindow(shared, display.id);
     const path = shared ? windowPath(display.id, shared.id) : displayPath(display);
     if (push) history.pushState(null, '', path);
     else if (location.pathname !== path) history.replaceState(null, '', path);
@@ -181,6 +224,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
   function follow(next, moved = false) {
     const before = view.window.id;
     view.window = succeed(view.window, next, moved);
+    rememberWindow(view.window, view.display.id);
     if (view.window.id !== before) history.replaceState(null, '', windowPath(view.display.id, view.window.id));
     nameTheTab();
   }
@@ -206,6 +250,12 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     }
     notify(t('windows.gone'));
     select(view.display, false, view.newTicket(), false);
+  }
+
+  /** The user chose a whole display: it is shown, and no window is remembered any more. */
+  function selectDisplay(display, push, ticket) {
+    forgetWindow();
+    return select(display, push, ticket);
   }
 
   /** Shares one window: `shared` is a row of GET /api/windows. */
@@ -300,8 +350,8 @@ export function createDisplayPicker({ view, device, labels, parts }) {
   // Picks the display for a freshly read status and shows it.
   async function open(status, ticket) {
     const wanted = routedDisplayId();
-    const remembered = wanted ?? localStorage.getItem(LAST_DISPLAY_KEY);
-    const match = status.displays.find((display) => display.id === remembered);
+    const lastDisplay = wanted ?? localStorage.getItem(LAST_DISPLAY_KEY);
+    const match = status.displays.find((display) => display.id === lastDisplay);
     const next = match ?? firstChoice(status.displays);
     if (!status.screenRecording && status.platform === 'macos') throw new Error(t('start.needCapture'));
     if (!next) {
@@ -310,7 +360,23 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     }
     // An address that names a display the host no longer has moves on to the one shown instead.
     if (wanted && !match) history.replaceState(null, '', displayPath(next));
-    const windowId = match && status.windowSharing === true ? routedWindowId(location.pathname) : null;
+    const sharing = status.windowSharing === true;
+    const windowId = match && sharing ? routedWindowId(location.pathname) : null;
+    // Without an address (or with the address of the window shared last, which a restarted
+    // app may have given a new id), the window shared last is looked up before anything is
+    // shown, so the display does not flash up first. It is looked up once per opening: when
+    // it has gone by the time it is asked for, its display stays.
+    const remembered = sharing ? readRememberedWindow() : null;
+    const lookUp = remembered && (wanted === null || (windowId && windowId === remembered.id));
+    if (lookUp) {
+      const listWindows = async () => readWindowList(await hostRequest('/api/windows'));
+      const found = await findRememberedWindow({ remembered, displays: status.displays, listWindows });
+      if (!view.ticketHolds(ticket)) return;
+      if (found) {
+        await select(found.display, false, ticket, false, found.shared);
+        return;
+      }
+    }
     await select(next, false, ticket, !windowId, windowId ? { id: windowId } : null);
   }
 
@@ -410,6 +476,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
   return {
     load,
     select,
+    selectDisplay,
     selectWindow,
     watchDisplays,
     followWindow,

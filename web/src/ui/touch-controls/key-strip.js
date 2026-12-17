@@ -1,5 +1,5 @@
 // The row of special keys above the on-screen keyboard: Esc, Tab, arrows, Delete, sticky
-// modifiers, copy and paste, and a button that puts the keyboard away.
+// modifiers, copy and paste, a button that sends a photo and one that puts the keyboard away.
 import { byId, make } from '../../core/dom.js';
 import { t } from '../../i18n/translate.js';
 import { usesCtrlShortcuts } from '../../input/command-keys.js';
@@ -28,6 +28,8 @@ const DRAWINGS = {
   '⌥': 'M2 4h3.5l5 8H14M9.5 4H14',
   '⌘': 'M6 6V4.25A1.75 1.75 0 1 0 4.25 6H6Zm0 0h4v4H6Zm4 0h1.75A1.75 1.75 0 1 0 10 4.25V6Zm0 4v1.75A1.75 1.75 0 1 0 11.75 10H10Zm-4 0H4.25A1.75 1.75 0 1 0 6 11.75V10Z',
   '⇧': 'M8 2.5 2.75 8H5.5v5h5V8h2.75Z',
+  // A camera: send a photo.
+  photo: 'M2.75 5.25A1.5 1.5 0 0 1 4.25 3.75h1.5l1-1.5h2.5l1 1.5h1.5a1.5 1.5 0 0 1 1.5 1.5v6a1.5 1.5 0 0 1-1.5 1.5h-7.5a1.5 1.5 0 0 1-1.5-1.5ZM10.25 8.25a2.25 2.25 0 1 1-4.5 0 2.25 2.25 0 0 1 4.5 0Z',
   // A keyboard with an arrow below it: put the keyboard away.
   '⌄': 'M3 2h10a1.5 1.5 0 0 1 1.5 1.5v4A1.5 1.5 0 0 1 13 9H3a1.5 1.5 0 0 1-1.5-1.5v-4A1.5 1.5 0 0 1 3 2ZM4.5 4.6h.01M6.85 4.6h.01M9.15 4.6h.01M11.5 4.6h.01M5.75 6.8h4.5M5.75 12 8 14.25 10.25 12',
 };
@@ -72,7 +74,7 @@ function stripButton(label, onPress, className) {
   return button;
 }
 
-export function mountKeyStrip({ touchUi, viewport, input, getHost, onHidden }) {
+export function mountKeyStrip({ touchUi, viewport, input, getHost, onHidden, sendPhoto }) {
   const strip = byId('key-strip');
   const sink = byId('text-sink');
   const keyboardButton = () => byId('keyboard-button');
@@ -114,6 +116,12 @@ export function mountKeyStrip({ touchUi, viewport, input, getHost, onHidden }) {
     arrows.append(...ARROWS.map(([code, label]) => tap(code, label)));
     const keys = make('div', null, 'strip-row');
     keys.append(tap('Escape', 'Esc'), tap('Tab', 'Tab'), arrows, tap('Delete', 'Del'));
+    if (sendPhoto) {
+      // Not a key: set apart like the button that puts the keyboard away.
+      const photo = stripButton('photo', () => sendPhoto(), 'strip-photo');
+      photo.setAttribute('aria-label', t('photo.label'));
+      keys.append(photo);
+    }
 
     const chords = make('div', null, 'strip-row');
     for (const [code, label] of MODIFIERS[platform] ?? MODIFIERS.macos) {

@@ -32,7 +32,8 @@ const appleKeyboard = () => /Mac|iPhone|iPad|iPod/i.test(navigator.platform || n
  * keyboard); `deliver(message)`, answering false when the message was not sent;
  * `dropPending()`; `touchMode()` giving 'trackpad' or 'direct'; `getHost()`;
  * `beforePaste(payloadPromise)`, answering whether the paste may go ahead; `onRemoteCopy()`,
- * run for copy and cut shortcuts.
+ * run for copy and cut shortcuts; `tabFlicks()`, whether a two-finger flick switches the
+ * app's tab now.
  */
 export function createInputController({
   stage,
@@ -46,6 +47,7 @@ export function createInputController({
   getHost,
   beforePaste,
   onRemoteCopy,
+  tabFlicks = () => false,
 }) {
   // Every message leaves through here, so the pointer can follow the host's button state.
   const transmit = (message) => {
@@ -62,7 +64,19 @@ export function createInputController({
   const magnify = new MagnifyRelay(post);
   const pasteWait = new PasteWait(PASTE_EVENT_WAIT_MS);
   const cursor = new SyntheticPointer({ viewport, touchUi, pointerEl, touchMode, pointer });
-  const gestures = attachTouchGestures({ stage, viewport, touchUi, textSink, touchMode, pointer, cursor, keys, queue });
+  const gestures = attachTouchGestures({
+    stage,
+    viewport,
+    touchUi,
+    textSink,
+    touchMode,
+    pointer,
+    cursor,
+    keys,
+    queue,
+    flicks: tabFlicks,
+    onFlick: (step) => switchTab(step),
+  });
   const typing = attachTextSink({ stage, textSink, keys, queue, beforePaste, onRemoteCopy });
 
   const isOnStage = (node) => node === stage || stage.contains(node);
@@ -253,8 +267,32 @@ export function createInputController({
     settle(taken);
   }
 
+  // Presses the modifiers, taps the key and lets the modifiers go again; a modifier the host
+  // already holds is left alone.
+  function typeChord(modifierCodes, keyCode) {
+    const own = modifierCodes.filter((code) => !keys.isOnWire(code));
+    for (const code of own) keys.write('down', code);
+    keys.write('down', keyCode);
+    keys.write('up', keyCode);
+    for (const code of own.reverse()) keys.write('up', code);
+  }
+
+  /** Next tab (step 1, Ctrl+Tab) or previous tab (step -1, Ctrl+Shift+Tab) of the app. */
+  function switchTab(step) {
+    typing.flush();
+    // A latched modifier would change the chord (Shift turns next into previous).
+    keys.releaseSticky();
+    const modifiers = step < 0 ? ['ControlLeft', 'ShiftLeft'] : ['ControlLeft'];
+    queue.run(() => typeChord(modifiers, 'Tab'));
+  }
+
   return {
     releaseAll: releaseEverything,
+    switchTab,
+    /** Sends the word being composed now, before something from elsewhere is typed. */
+    flushTyping: () => typing.flush(),
+    /** Types `text` at the cursor the way the on-screen keyboard does, after any pending word. */
+    typeText: (text) => typing.type(text),
     sendSecureAttention,
     openTextInput: typing.open,
     closeTextInput: typing.close,

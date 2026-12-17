@@ -37,6 +37,15 @@ export default {
     group: 'Teclas extra',
     hide: 'Guardar el teclado',
   },
+  photo: {
+    button: 'Foto',
+    label: 'Enviar una foto: su ruta se escribe en el cursor',
+    sending: 'Enviando foto {n} de {count} · {percent} %',
+    failed: 'No se envió la foto: {error}',
+    noPath: 'La foto se guardó en el equipo, pero no se pudo escribir su ruta.',
+    notTyped: 'La foto se guardó en Descargas. Su ruta no se escribió porque la vista cambió o la conexión no volvió.',
+    typed: '{count} ruta(s) de foto escrita(s)',
+  },
   start: {
     connecting: 'Conectando con tu escritorio…',
     tagline: 'Tu escritorio, estés donde estés.',

@@ -37,6 +37,15 @@ export default {
     group: 'Teclas extras',
     hide: 'Recolher o teclado',
   },
+  photo: {
+    button: 'Foto',
+    label: 'Enviar uma foto: o caminho é digitado no cursor',
+    sending: 'Enviando foto {n} de {count} · {percent}%',
+    failed: 'Foto não enviada: {error}',
+    noPath: 'A foto foi salva no host, mas o caminho não pôde ser digitado.',
+    notTyped: 'A foto foi salva em Downloads. O caminho não foi digitado porque a visualização mudou ou a conexão não voltou.',
+    typed: '{count} caminho(s) de foto digitado(s)',
+  },
   start: {
     connecting: 'Conectando à sua área de trabalho…',
     tagline: 'Sua área de trabalho, onde você estiver.',

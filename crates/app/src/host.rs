@@ -981,9 +981,13 @@ impl Host {
         Ok(wol::wake_segments(&targets, None, &context)?)
     }
 
+    /// The windows that can be shared, front to back: the first row of an app is its front
+    /// window. `appId` names the app across restarts (window ids do not last), when known.
     fn list_windows(&self, _req: &ApiCall) -> HostResult<Object> {
-        let windows = self.window_shares()?.system().list();
+        let system = self.window_shares()?.system();
+        let windows = system.list();
         let mut keys: HashMap<u32, Option<String>> = HashMap::new();
+        let mut app_ids: HashMap<i32, Option<String>> = HashMap::new();
         let mut rows = Vec::new();
         for window in windows {
             let key = match keys.get(&window.display) {
@@ -1003,6 +1007,12 @@ impl Host {
             };
             if let Some(key) = key {
                 row.insert("displayId", key);
+            }
+            let app_id = app_ids
+                .entry(window.pid)
+                .or_insert_with(|| system.app_id(&window));
+            if let Some(app_id) = app_id {
+                row.insert("appId", app_id.as_str());
             }
             rows.push(Value::Object(row));
         }

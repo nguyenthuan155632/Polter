@@ -727,17 +727,20 @@ impl Inner {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        // Where the entry lasts; clipboard staging is swept, so it gets none.
+        let lasting = (spec.destination != "clipboard" && path.is_absolute())
+            .then(|| path.to_string_lossy().into_owned());
         let stored = |size: i64| {
-            json_response(
-                polter_json::object! {
-                    "name" => name.as_str(),
-                    "path" => stored_as.as_str(),
-                    "destination" => spec.destination.as_str(),
-                    "size" => size,
-                },
-                200,
-                &[],
-            )
+            let mut answer = polter_json::object! {
+                "name" => name.as_str(),
+                "path" => stored_as.as_str(),
+                "destination" => spec.destination.as_str(),
+                "size" => size,
+            };
+            if let Some(lasting) = &lasting {
+                answer.insert("absolutePath", lasting.as_str());
+            }
+            json_response(answer, 200, &[])
         };
         let Some(file) = file.filter(|_| !spec.folder) else {
             // A folder entry has no content; whatever body came with it is read and dropped.
