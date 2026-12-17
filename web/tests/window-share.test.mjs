@@ -63,12 +63,15 @@ const store = () => {
 const addresses = [];
 const PAGE_GLOBALS = [
   'localStorage', 'sessionStorage', 'screen', 'location', 'history', 'window', 'document', 'getComputedStyle', 'fetch',
-  'matchMedia', 'ResizeObserver',
+  'matchMedia', 'ResizeObserver', 'requestAnimationFrame', 'cancelAnimationFrame',
 ];
 
 // The other test files share this process: the page is put in place for each test of this
 // file and taken away again afterwards.
 function installPage() {
+  // Without animation frames a slide ends at once; animatedTest() supplies frames on demand.
+  delete globalThis.requestAnimationFrame;
+  delete globalThis.cancelAnimationFrame;
   globalThis.localStorage = store();
   globalThis.sessionStorage = store();
   globalThis.screen = { width: 390, height: 844 };
@@ -158,8 +161,8 @@ const { createToolbarLabels } = await import('../src/app/toolbar-labels.js');
 const { createDisplayPicker } = await import('../src/app/display-picker.js');
 const { live } = await import('../src/transport/session-store.js');
 const { t } = await import('../src/i18n/translate.js');
-const { createTouchViewport } = await import('../src/display/touch-viewport.js');
-const { KEYBOARD_ROOM_MIN_HEIGHT } = await import('../src/display/resolution.js');
+const { createTouchViewport, LIFT_SLIDE_MS } = await import('../src/display/touch-viewport.js');
+const { ClosedRoom } = await import('../src/display/closed-room.js');
 const { mountDisplayPanel } = await import('../src/ui/panels/display-panel.js');
 
 // ---- Helpers ---------------------------------------------------------------------------------
@@ -200,22 +203,19 @@ pageTest('window rows put titles in as text, never as markup', () => {
   assert.deepEqual(current.children[0].children[1].children.map((node) => node.textContent), [t('windows.unnamed')]);
 });
 
-pageTest('the fit leaves out safe areas and the keyboard, down to a usable minimum', () => {
+pageTest('the fit leaves out safe areas, and the closed stage stands in for a shrunk one', () => {
   Object.assign(safeArea, { '--safe-top': '47px', '--safe-bottom': '34px' });
   try {
     assert.deepEqual(measureWindowFit(stage), { width: 390, height: 763 });
-    // The keyboard and key strip cover the bottom safe area too.
-    assert.deepEqual(measureWindowFit(stage, 380), { width: 390, height: 417 });
-    assert.deepEqual(measureWindowFit(stage, 20), { width: 390, height: 763 });
+    // A keyboard that shrinks the page: the stage with the keyboard closed is measured instead.
+    const shrunk = { getBoundingClientRect: () => ({ width: 390, height: 464 }) };
+    assert.deepEqual(measureWindowFit(shrunk, { width: 390, height: 844 }), { width: 390, height: 763 });
     assert.equal(measureWindowFit({ getBoundingClientRect: () => ({ width: 0, height: 0 }) }), null);
-    // Landscape: what is left above the keyboard is too low, the window keeps a usable height.
     const landscape = { getBoundingClientRect: () => ({ width: 844, height: 390 }) };
     Object.assign(safeArea, { '--safe-top': '0px', '--safe-bottom': '21px' });
-    assert.deepEqual(measureWindowFit(landscape, 250), { width: 844, height: KEYBOARD_ROOM_MIN_HEIGHT });
-    assert.deepEqual(measureWindowFit(landscape, 0), { width: 844, height: 369 });
-    // Never taller than the screen without a keyboard.
+    assert.deepEqual(measureWindowFit(landscape), { width: 844, height: 369 });
     const tiny = { getBoundingClientRect: () => ({ width: 300, height: 180 }) };
-    assert.deepEqual(measureWindowFit(tiny, 100), { width: 300, height: 159 });
+    assert.deepEqual(measureWindowFit(tiny), { width: 300, height: 159 });
   } finally {
     Object.assign(safeArea, { '--safe-top': '0px', '--safe-bottom': '0px' });
   }
@@ -325,9 +325,15 @@ function pickerHarness({ status, windows = [GHOSTTY], touchUi = true, windowText
 
   const device = { touchUi, phoneUi: touchUi };
   const view = createView(stage, device);
-  let inset = 0;
   const reserved = [];
-  view.keyboardInset = () => inset;
+  // The real touch viewport, without a picture: it knows the stage with the keyboard closed.
+  globalThis.ResizeObserver = class {
+    observe() {}
+  };
+  globalThis.matchMedia = () => ({ addEventListener() {} });
+  const video = { videoWidth: 0, videoHeight: 0, style: {}, classList: { add() {}, remove() {} }, addEventListener() {} };
+  const touchViewport = touchUi ? createTouchViewport(stage, video) : null;
+  if (touchUi) view.closedStage = () => touchViewport.closedStage();
   const labels = createToolbarLabels(view, device);
   const parts = {
     screenHzKnown: Promise.resolve(60),
@@ -338,7 +344,13 @@ function pickerHarness({ status, windows = [GHOSTTY], touchUi = true, windowText
       resetWeakNetworkDetector() {},
       refreshHud() {},
     },
-    viewport: { setViewMode() {}, reserveKeyboardRoom: (on) => reserved.push(on) },
+    viewport: {
+      setViewMode() {},
+      reserveKeyboardRoom(on) {
+        reserved.push(on);
+        touchViewport?.reserveKeyboardRoom(on);
+      },
+    },
     sound: { refresh() {} },
     refreshTouchMode() {},
     panels: { closePanel() {} },
@@ -387,10 +399,15 @@ function pickerHarness({ status, windows = [GHOSTTY], touchUi = true, windowText
     transport: parts.transport,
     reserved,
     closeWindow: (id) => open.delete(id),
-    /** The keyboard and key strip now cover `px` at the bottom, as the touch viewport reports it. */
-    setInset(px) {
-      inset = px;
-      picker.keyboardMoved();
+    touchViewport,
+    /**
+     * The keyboard and key strip now cover `px` at the bottom, as the key strip reports it,
+     * with the page resized (a keyboard that shrinks the page sets `stageHeight` first).
+     */
+    setInset(px, stageHeight) {
+      if (stageHeight) stageBox = { ...stageBox, height: stageHeight };
+      touchViewport.setKeyboardInset(px);
+      emitWindow('resize');
     },
   };
 }
@@ -649,53 +666,44 @@ const wait = async (context, ms) => {
   await flush();
 };
 
-pageTest('the keyboard opening and closing refits the window to the room above it', async (context) => {
+pageTest('the keyboard opening, closing and changing height never resizes the window', async (context) => {
   const page = await sharedOnPhone(context);
-  assert.deepEqual(page.reserved.at(-1), true, 'the viewport keeps room for the keyboard');
-  page.setInset(380);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS - 1);
-  assert.equal(page.switches.length, 1, 'waits for the keyboard to settle');
-  await wait(context, 1);
-  assert.equal(page.switches.length, 2);
-  assert.equal(page.switches[1].windowId, '77');
-  assert.deepEqual(page.switches[1].windowFit, { width: 390, height: 464 });
-  assert.equal(page.view.window.height, 464);
-
-  page.setInset(0);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  assert.equal(page.switches.length, 3);
-  assert.deepEqual(page.switches[2].windowFit, { width: 390, height: 844 });
-});
-
-pageTest('opening and closing quickly, or small height changes, make no request', async (context) => {
-  const page = await sharedOnPhone(context);
-  page.setInset(300);
-  await wait(context, 60);
-  page.setInset(380);
-  await wait(context, 60);
-  page.setInset(0);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  assert.equal(page.switches.length, 1, 'back where it started: nothing to ask');
-
-  // Open: one request after the animation's steps settle.
-  for (const step of [120, 260, 340, 380]) {
-    page.setInset(step);
-    await wait(context, 40);
+  assert.deepEqual(page.reserved.at(-1), true, 'the viewport lays the window out for the keyboard');
+  const before = requests.length;
+  // Covering keyboard: opens, the suggestion bar comes and goes, an emoji panel, closes.
+  for (const inset of [380, 424, 380, 470, 44, 0]) {
+    page.setInset(inset);
+    await wait(context, share.REFIT_DELAY_MS);
   }
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  assert.equal(page.switches.length, 2);
-  assert.deepEqual(page.switches[1].windowFit, { width: 390, height: 464 });
-  // The prediction bar or emoji panel moves it by a few points; focus moves between fields.
-  page.setInset(400);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  page.setInset(0);
-  await wait(context, 30);
-  page.setInset(392);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  assert.equal(page.switches.length, 2);
+  // A keyboard that shrinks the page: the stage loses its height, the strip stays above it.
+  page.setInset(44);
+  for (const height of [700, 520, 480, 520]) {
+    page.setInset(44, height);
+    await wait(context, share.REFIT_DELAY_MS);
+  }
+  page.setInset(0, 844);
+  await wait(context, share.REFIT_DELAY_MS);
+  assert.equal(requests.length, before, 'no request at all');
+  assert.equal(page.switches.length, 1);
+  assert.deepEqual(page.view.windowFit(), { width: 390, height: 844 });
 });
 
-pageTest('a quick open and close ends on the latest size, never an older answer', async (context) => {
+pageTest('fast keyboard toggles make no request either', async (context) => {
+  const page = await sharedOnPhone(context);
+  for (let round = 0; round < 5; round++) {
+    page.setInset(380);
+    await wait(context, 30);
+    page.setInset(0);
+    await wait(context, 30);
+    page.setInset(44, 520);
+    await wait(context, 30);
+    page.setInset(0, 844);
+  }
+  await wait(context, share.REFIT_DELAY_MS * 2);
+  assert.equal(page.switches.length, 1);
+});
+
+pageTest('turning the phone back and forth ends on the latest size, never an older answer', async (context) => {
   const page = await sharedOnPhone(context);
   let release;
   const held = new Promise((resolve) => {
@@ -705,50 +713,64 @@ pageTest('a quick open and close ends on the latest size, never an older answer'
   const sent = [];
   routes['POST /api/sessions/s1/display'] = async (body) => {
     sent.push(body.windowFit);
-    if (body.windowFit?.height === 464) await held;
+    if (body.windowFit?.width === 844) await held;
     return answer(body);
   };
-  page.setInset(380);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  assert.deepEqual(sent, [{ width: 390, height: 464 }], 'the open fit is on its way');
-  // Closed, opened a little, closed again, each time long enough to ask.
-  for (const inset of [0, 200, 0]) {
-    page.setInset(inset);
-    await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  }
+  stageBox = { left: 0, top: 0, width: 844, height: 390 };
+  emitWindow('orientationchange');
+  await wait(context, share.REFIT_DELAY_MS);
+  assert.deepEqual(sent, [{ width: 844, height: 390 }], 'the landscape fit is on its way');
+  stageBox = { left: 0, top: 0, width: 390, height: 844 };
+  emitWindow('orientationchange');
+  await wait(context, share.REFIT_DELAY_MS);
   assert.equal(sent.length, 1, 'one request at a time');
   release();
   await flush();
   await flush();
-  assert.deepEqual(sent, [{ width: 390, height: 464 }, { width: 390, height: 844 }]);
+  assert.deepEqual(sent, [{ width: 844, height: 390 }, { width: 390, height: 844 }]);
   assert.equal(page.view.window.height, 844);
   assert.deepEqual(page.view.sentFit, { width: 390, height: 844 });
 });
 
-pageTest('rotation with the keyboard open ends on the landscape room, after the longer wait', async (context) => {
-  const page = await sharedOnPhone(context);
-  page.setInset(380);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  assert.equal(page.switches.length, 2);
+pageTest('turned with the keyboard open, the fit is the room with the keyboard closed', async (context) => {
+  // A keyboard that covers the page: the turned stage is whole.
+  const covering = await sharedOnPhone(context);
+  covering.setInset(380);
   stageBox = { left: 0, top: 0, width: 844, height: 390 };
   emitWindow('orientationchange');
-  await wait(context, 100);
-  page.setInset(250);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  assert.equal(page.switches.length, 2, 'a rotation waits longer');
-  await wait(context, share.REFIT_DELAY_MS - share.KEYBOARD_REFIT_DELAY_MS);
-  assert.equal(page.switches.length, 3);
-  assert.deepEqual(page.switches[2].windowFit, { width: 844, height: KEYBOARD_ROOM_MIN_HEIGHT });
+  covering.setInset(250);
+  await wait(context, share.REFIT_DELAY_MS);
+  assert.equal(covering.switches.length, 2);
+  assert.deepEqual(covering.switches[1].windowFit, { width: 844, height: 390 });
+  context.mock.timers.reset();
+
+  // A keyboard that shrinks the page: the turned stage is short; the portrait room turned on
+  // its side stands in for it until the keyboard closes.
+  const shrinking = await sharedOnPhone(context);
+  shrinking.setInset(44, 520);
+  stageBox = { left: 0, top: 0, width: 844, height: 170 };
+  emitWindow('orientationchange');
+  await wait(context, share.REFIT_DELAY_MS);
+  assert.equal(shrinking.switches.length, 2);
+  assert.deepEqual(shrinking.switches[1].windowFit, { width: 844, height: 390 });
+  // The keyboard closes on a landscape stage of that height: nothing more to ask.
+  shrinking.setInset(0, 390);
+  await wait(context, share.REFIT_DELAY_MS);
+  assert.equal(shrinking.switches.length, 2);
 });
 
-pageTest('a reconnect with the keyboard open asks for the reduced fit', async (context) => {
+pageTest('a session started with the keyboard open asks for the full size', async (context) => {
   const page = await sharedOnPhone(context);
   page.setInset(380);
   live.session = null;
   await page.transport.connect();
-  assert.deepEqual(page.offers.at(-1).windowFit, { width: 390, height: 464 });
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  assert.equal(page.switches.length, 1, 'the new session already has it');
+  assert.deepEqual(page.offers.at(-1).windowFit, { width: 390, height: 844 });
+  page.setInset(44, 520);
+  live.session = null;
+  await page.transport.connect();
+  assert.deepEqual(page.offers.at(-1).windowFit, { width: 390, height: 844 }, 'also on a page the keyboard shrank');
+  await wait(context, share.REFIT_DELAY_MS);
+  assert.equal(page.switches.length, 1, 'and no refit follows');
 });
 
 pageTest('a whole display does not follow the keyboard', async (context) => {
@@ -828,83 +850,286 @@ pageTest('a whole display keeps today\'s keyboard layout exactly', () => {
   assert.deepEqual(round(toggled.viewport.frame), round(plain.viewport.frame));
 });
 
-pageTest('with the keyboard open the picture rests on the key strip and can be panned to its top', () => {
+/**
+ * Animation frames and the clock on demand. tick(ms) moves time on and runs the frames asked
+ * for; frames() lists the frames painted so far.
+ */
+function animationClock() {
+  let now = 1000;
+  let next = 0;
+  const queued = new Map();
+  const saved = {
+    raf: globalThis.requestAnimationFrame,
+    caf: globalThis.cancelAnimationFrame,
+    now: Object.getOwnPropertyDescriptor(performance, 'now'),
+  };
+  globalThis.requestAnimationFrame = (run) => {
+    queued.set(++next, run);
+    return next;
+  };
+  globalThis.cancelAnimationFrame = (handle) => queued.delete(handle);
+  Object.defineProperty(performance, 'now', { value: () => now, configurable: true, writable: true });
+  return {
+    tick(ms = 16) {
+      now += ms;
+      const due = [...queued.values()];
+      queued.clear();
+      for (const run of due) run(now);
+    },
+    /** Runs frames for `ms`, calling `each()` after every one. */
+    run(ms, each = () => {}) {
+      for (let spent = 0; spent < ms; spent += 16) {
+        this.tick(16);
+        each();
+      }
+    },
+    pending: () => queued.size,
+    restore() {
+      globalThis.requestAnimationFrame = saved.raf;
+      globalThis.cancelAnimationFrame = saved.caf;
+      if (saved.now) Object.defineProperty(performance, 'now', saved.now);
+      else delete performance.now;
+    },
+  };
+}
+
+/** A test with animation frames on demand. */
+function animatedTest(name, run) {
+  pageTest(name, async (context) => {
+    const frames = animationClock();
+    try {
+      await run(frames, context);
+    } finally {
+      frames.restore();
+    }
+  });
+}
+
+/** A keyboard that lies over the page: the visual viewport loses its height, the stage keeps it. */
+function coveringKeyboard(height) {
+  window.innerHeight = 844;
+  window.visualViewport = { height: 844 - height, offsetTop: 0 };
+}
+
+const toPicture = (viewport, { x, y }) => ({
+  u: (x - viewport.frame.left) / viewport.frame.width,
+  v: (y - viewport.frame.top) / viewport.frame.height,
+});
+
+animatedTest('the keyboard lifts the picture onto the strip in one slide, and lowers it back exactly', (frames) => {
+  const page = viewportHarness();
+  const { viewport, video } = page;
+  viewport.reserveKeyboardRoom(true);
+  const closed = { frame: round(viewport.frame), width: video.style.width, height: video.style.height };
+  assert.deepEqual(closed.frame, { left: 0, top: 0, width: 390, height: 844 });
+
+  coveringKeyboard(380);
+  viewport.setKeyboardInset(424);
+  assert.equal(viewport.frame.top, 0, 'starts where it was: no jump');
+  const tops = [];
+  frames.run(LIFT_SLIDE_MS + 32, () => {
+    tops.push(viewport.frame.top);
+    assertFrameMatchesPicture(page);
+  });
+  assert.ok(tops.length > 5, 'drawn over several frames');
+  assert.ok(tops.every((top, i) => i === 0 || top <= tops[i - 1]), 'always upwards');
+  assert.equal(bottomOf(viewport.frame), 420, 'bottom edge on the key strip');
+  assert.equal(viewport.frame.width, 390, 'same scale');
+  assert.deepEqual([video.style.width, video.style.height], [closed.width, closed.height], 'no layout change');
+  assert.equal(frames.pending(), 0, 'the animation has ended');
+
+  window.visualViewport = { height: 844, offsetTop: 0 };
+  viewport.setKeyboardInset(0);
+  frames.run(LIFT_SLIDE_MS + 32, () => assertFrameMatchesPicture(page));
+  assert.deepEqual(round(viewport.frame), closed.frame, 'back exactly where it was');
+});
+
+animatedTest('a keyboard that shrinks the page gives the same picture, still sliding', (frames) => {
+  const page = viewportHarness();
+  const { viewport, video } = page;
+  viewport.reserveKeyboardRoom(true);
+  const width = video.style.width;
+  // Focus: the key strip shows; then the page loses the keyboard's height in one jump.
+  viewport.setKeyboardInset(44);
+  frames.run(LIFT_SLIDE_MS + 32);
+  assert.equal(bottomOf(viewport.frame), 800);
+  page.setStage({ height: 520 });
+  const start = viewport.frame.top;
+  frames.tick(16);
+  assert.ok(viewport.frame.top < start && viewport.frame.top > 476 - 844, 'slides rather than jumps');
+  frames.run(LIFT_SLIDE_MS + 32, () => assertFrameMatchesPicture(page));
+  assert.equal(bottomOf(viewport.frame), 476, 'on the strip, as with a covering keyboard');
+  assert.equal(viewport.frame.width, 390);
+  assert.equal(video.style.width, width);
+  assert.deepEqual(viewport.closedStage(), { width: 390, height: 844 }, 'the window keeps the closed size');
+
+  // Put away: the key strip goes first, the page grows back a little later.
+  const height = video.style.height;
+  viewport.setKeyboardInset(0);
+  assert.deepEqual(viewport.closedStage(), { width: 390, height: 844 }, 'the short page is not the closed room');
+  const tops = [];
+  frames.run(64, () => tops.push(viewport.frame.top));
+  page.setStage({ height: 844 });
+  frames.run(LIFT_SLIDE_MS, () => tops.push(viewport.frame.top));
+  assert.ok(tops.every((top, i) => i === 0 || top >= tops[i - 1]), 'one movement down, no jump');
+  assert.deepEqual([video.style.width, video.style.height], [width, height], 'never laid out again');
+  assert.deepEqual(round(viewport.frame), { left: 0, top: 0, width: 390, height: 844 });
+});
+
+animatedTest('a suggestion bar or emoji panel only moves the slide', (frames) => {
   const page = viewportHarness();
   const { viewport } = page;
-  const seen = [];
-  viewport.onInsetChange = (inset) => seen.push(inset);
   viewport.reserveKeyboardRoom(true);
-  assert.deepEqual(round(viewport.frame), { left: 0, top: 0, width: 390, height: 844 });
+  coveringKeyboard(380);
+  viewport.setKeyboardInset(424);
+  frames.run(LIFT_SLIDE_MS);
+  for (const [keyboard, bottom] of [[420, 380], [380, 420], [300, 500]]) {
+    coveringKeyboard(keyboard);
+    viewport.setKeyboardInset(keyboard + 44);
+    frames.run(LIFT_SLIDE_MS + 32);
+    assert.equal(bottomOf(viewport.frame), bottom);
+    assert.equal(viewport.frame.width, 390);
+  }
+});
 
-  // Until the refitted picture arrives (or when the window keeps its size: resized:false).
-  viewport.setKeyboardInset(380, 200);
-  viewport.setKeyboardInset(380, 260);
-  assert.deepEqual(seen, [380], 'one report per change of inset');
-  assert.equal(viewport.frame.width, 390, 'same scale, no shrinking');
-  assert.equal(bottomOf(viewport.frame), 464, 'bottom edge just above the strip');
-  assertFrameMatchesPicture(page);
+animatedTest('a place tapped near the top stays in sight, and never ends under the keyboard', (frames) => {
+  const page = viewportHarness();
+  const { viewport } = page;
+  viewport.reserveKeyboardRoom(true);
+  coveringKeyboard(380);
+  const settle = (share) => {
+    viewport.setKeyboardInset(424, undefined, share);
+    frames.run(LIFT_SLIDE_MS + 32);
+    const y = viewport.frame.top + share * viewport.frame.height;
+    viewport.setKeyboardInset(0);
+    frames.run(LIFT_SLIDE_MS + 32);
+    return y;
+  };
+  // A cleared terminal: the prompt at the top stays 24 px below the top of the screen.
+  assert.ok(Math.abs(settle(0.1) - 24) < 0.01);
+  // The middle: as much lift as keeps it in sight.
+  assert.ok(Math.abs(settle(0.5) - 24) < 0.01);
+  // Near the bottom: the picture rests on the strip and the place is above it.
+  const low = settle(0.9);
+  assert.ok(low > 24 && low <= 420 - 36);
+  assert.equal(viewport.frame.top, 0, 'closed again each time');
+
+  // Landscape, little room: the place stays above the keyboard first.
+  const turned = viewportHarness({ width: 844, height: 390, videoWidth: 2532, videoHeight: 1170 });
+  turned.viewport.reserveKeyboardRoom(true);
+  window.innerHeight = 390;
+  window.visualViewport = { height: 140, offsetTop: 0 };
+  for (const share of [0.1, 0.6, 0.9]) {
+    turned.viewport.setKeyboardInset(250, undefined, share);
+    frames.run(LIFT_SLIDE_MS + 32);
+    const y = turned.viewport.frame.top + share * turned.viewport.frame.height;
+    assert.ok(y <= 140 - 36 + 0.01, `share ${share}: above the keyboard`);
+    assert.ok(y >= 0, `share ${share}: on screen`);
+    assert.ok(bottomOf(turned.viewport.frame) >= 140 - 0.01, 'never lifted past the strip');
+    turned.viewport.setKeyboardInset(0);
+    frames.run(LIFT_SLIDE_MS + 32);
+  }
+});
+
+animatedTest('three fingers reach the hidden top, and typing does not undo it', (frames) => {
+  const page = viewportHarness();
+  const { viewport } = page;
+  viewport.reserveKeyboardRoom(true);
+  coveringKeyboard(380);
+  viewport.setKeyboardInset(424);
+  frames.run(LIFT_SLIDE_MS + 32);
   viewport.panBy(0, 1000);
   assert.equal(viewport.frame.top, 0, 'the top can be reached');
   viewport.panBy(0, -1000);
-  assert.equal(bottomOf(viewport.frame), 464, 'and never below the strip');
-
-  // The refitted picture fills the room at the same scale: nothing jumps.
-  page.newPicture(1170, 1392);
-  assert.deepEqual(round(viewport.frame), { left: 0, top: 0, width: 390, height: 464 });
+  assert.equal(bottomOf(viewport.frame), 420, 'and never below the strip');
+  viewport.panBy(0, 300);
   assertFrameMatchesPicture(page);
-
-  // Keyboard closed: the short picture is centred until the full one arrives and fills the stage.
+  const panned = viewport.frame.top;
+  // Typing: the key strip places itself again with the same inset, the suggestion bar grows.
+  viewport.setKeyboardInset(424, 300, 0.9);
+  coveringKeyboard(420);
+  viewport.setKeyboardInset(464, 300, 0.9);
+  frames.run(LIFT_SLIDE_MS + 32);
+  assert.equal(viewport.frame.top, panned, 'stays where the user put it');
+  // Closing the keyboard lowers it to where it was before.
   viewport.setKeyboardInset(0);
-  assert.deepEqual(seen, [380, 0]);
-  assert.deepEqual(round(viewport.frame), { left: 0, top: 190, width: 390, height: 464 });
-  page.newPicture(1170, 2532);
+  frames.run(LIFT_SLIDE_MS + 32);
   assert.deepEqual(round(viewport.frame), { left: 0, top: 0, width: 390, height: 844 });
 });
 
-pageTest('touches map to the right place in the window with the keyboard open', () => {
+animatedTest('fast toggles never overshoot and end where they started', (frames) => {
   const page = viewportHarness();
   const { viewport } = page;
   viewport.reserveKeyboardRoom(true);
-  viewport.setKeyboardInset(380);
-  const toPicture = ({ x, y }) => {
-    const { frame } = viewport;
-    return { u: (x - frame.left) / frame.width, v: (y - frame.top) / frame.height };
+  coveringKeyboard(380);
+  const tops = [];
+  const watch = () => {
+    tops.push(viewport.frame.top);
+    assertFrameMatchesPicture(page);
   };
-  assert.deepEqual(toPicture({ x: 195, y: 463 }), { u: 0.5, v: (463 + 380) / 844 });
-  assert.equal(toPicture({ x: 0, y: 464 }).v, 1, 'the top of the strip is the bottom of the window');
-  viewport.zoomAt(2, { x: 195, y: 400 });
-  assertFrameMatchesPicture(page);
-  assert.ok(bottomOf(viewport.frame) >= 464 - 0.01, 'zoomed, the picture still reaches the strip');
-  viewport.panBy(0, -5000);
-  assert.ok(Math.abs(bottomOf(viewport.frame) - 464) < 0.01);
-  assertFrameMatchesPicture(page);
+  for (const [inset, ms] of [[424, 48], [0, 32], [424, 16], [0, 64], [424, 32], [0, 400]]) {
+    viewport.setKeyboardInset(inset);
+    frames.run(ms, watch);
+  }
+  assert.ok(tops.every((top) => top <= 0.01 && top >= -424 - 0.01), 'between closed and resting, always');
+  assert.deepEqual(round(viewport.frame), { left: 0, top: 0, width: 390, height: 844 });
+  assert.equal(frames.pending(), 0);
 });
 
-pageTest('landscape: a window kept at the minimum height still ends above the strip', () => {
-  const page = viewportHarness({ width: 844, height: 390, videoWidth: 2532, videoHeight: 1170 });
-  const { viewport } = page;
-  viewport.reserveKeyboardRoom(true);
-  viewport.setKeyboardInset(250);
-  page.newPicture(2532, KEYBOARD_ROOM_MIN_HEIGHT * 3);
-  assert.equal(viewport.frame.width, 844);
-  assert.equal(bottomOf(viewport.frame), 140);
-  assert.equal(viewport.frame.top, 140 - KEYBOARD_ROOM_MIN_HEIGHT);
-  viewport.panBy(0, 500);
-  assert.equal(viewport.frame.top, 0);
-  assertFrameMatchesPicture(page);
-});
-
-pageTest('a browser that shrinks the page for the keyboard keeps the picture\'s scale', () => {
+animatedTest('a keyboard reported in steps is followed step by step', (frames) => {
   const page = viewportHarness();
   const { viewport } = page;
   viewport.reserveKeyboardRoom(true);
-  // The stage loses the keyboard's height; only the key strip is left to cover.
-  page.setStage({ height: 520 });
   viewport.setKeyboardInset(44);
-  assert.equal(viewport.frame.width, 390);
-  assert.equal(bottomOf(viewport.frame), 476);
-  page.newPicture(1170, 476 * 3);
-  assert.deepEqual(round(viewport.frame), { left: 0, top: 0, width: 390, height: 476 });
+  frames.run(LIFT_SLIDE_MS + 32);
+  for (let keyboard = 40; keyboard <= 360; keyboard += 40) {
+    coveringKeyboard(keyboard);
+    viewport.setKeyboardInset(keyboard + 44);
+    frames.tick(16);
+    // The first step after a quiet spell takes a little longer; then one frame each.
+    if (keyboard === 40) continue;
+    assert.ok(Math.abs(bottomOf(viewport.frame) - (800 - keyboard)) < 0.01, `in step at ${keyboard}`);
+  }
+});
+
+animatedTest('touches map to the right place during and after the slide, zoomed too', (frames) => {
+  const page = viewportHarness();
+  const { viewport } = page;
+  viewport.reserveKeyboardRoom(true);
+  coveringKeyboard(380);
+  viewport.setKeyboardInset(424);
+  frames.tick(16);
+  frames.tick(16);
+  // Halfway: the point under a finger is the one drawn there.
+  const halfway = viewport.frame.top;
+  assert.ok(halfway < 0 && halfway > -424);
+  assert.deepEqual(toPicture(viewport, { x: 195, y: 100 }), { u: 0.5, v: (100 - halfway) / 844 });
+  frames.run(LIFT_SLIDE_MS);
+  assert.deepEqual(toPicture(viewport, { x: 195, y: 419 }), { u: 0.5, v: (419 + 424) / 844 });
+  assert.equal(toPicture(viewport, { x: 0, y: 420 }).v, 1, 'the top of the strip is the bottom of the window');
+  viewport.zoomAt(2, { x: 195, y: 300 });
+  assertFrameMatchesPicture(page);
+  assert.ok(Math.abs(toPicture(viewport, { x: 195, y: 300 }).v - (300 + 424) / 844) < 1e-9, 'the pinched point stays put');
+  assert.ok(bottomOf(viewport.frame) >= 420 - 0.01, 'zoomed, the picture still reaches the strip');
+  viewport.panBy(0, -5000);
+  assert.ok(Math.abs(bottomOf(viewport.frame) - 420) < 0.01);
+  assertFrameMatchesPicture(page);
+  viewport.setKeyboardInset(0);
+  frames.run(LIFT_SLIDE_MS + 32, () => assertFrameMatchesPicture(page));
+  assert.equal(viewport.scale, 2, 'the zoom stays');
+});
+
+pageTest('the closed room survives a keyboard that shrinks the page, also turned', () => {
+  const room = new ClosedRoom();
+  assert.deepEqual(room.note({ width: 390, height: 844 }, false), { width: 390, height: 844 });
+  assert.deepEqual(room.note({ width: 390, height: 520 }, true), { width: 390, height: 844 });
+  // Turned while shrunk: the portrait room on its side.
+  assert.deepEqual(room.note({ width: 844, height: 170 }, true), { width: 844, height: 390 });
+  // Measured whole at last: the measure wins.
+  assert.deepEqual(room.note({ width: 844, height: 372 }, false), { width: 844, height: 372 });
+  assert.deepEqual(room.note({ width: 844, height: 150 }, true), { width: 844, height: 372 });
+  // A width that is not a turn: the stage as it is.
+  assert.deepEqual(room.note({ width: 600, height: 300 }, true), { width: 600, height: 300 });
 });
 
 // ---- Tabs: one choice of window living on under new ids -------------------------------------
@@ -914,7 +1139,7 @@ const tab = (id, title = `tab ${id}`) => ({ id, app: 'Ghostty', title, width: 39
 pageTest('a tab switch takes the new id without a request, notice, history entry or new fit', async (context) => {
   const page = await sharedOnPhone(context);
   page.setInset(380);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
+  await wait(context, share.REFIT_DELAY_MS);
   const before = { requests: requests.length, toasts: page.toasts.length, pushes: addresses.filter(([kind]) => kind === 'push').length, reserved: page.reserved.length };
   const fit = page.view.sentFit;
   page.picker.followWindow(live.session)({ type: 'window', state: 'moved', from: '77', window: tab('78', '~/other') });
@@ -934,7 +1159,7 @@ pageTest('a tab switch takes the new id without a request, notice, history entry
   live.session = null;
   await page.transport.connect();
   assert.equal(page.offers.at(-1).windowId, '78');
-  assert.deepEqual(page.offers.at(-1).windowFit, { width: 390, height: 464 });
+  assert.deepEqual(page.offers.at(-1).windowFit, { width: 390, height: 844 }, 'the full size, keyboard or not');
 });
 
 pageTest('several fast tab switches end on the last tab; stale moves are ignored', async (context) => {
@@ -1007,7 +1232,7 @@ pageTest('answers for an older choice still never win, whatever tab they name', 
   assert.equal(location.pathname, '/display/1/window/88');
 });
 
-/** A refit with the keyboard open whose answer is held until `release()`; `sent` lists the window ids asked for. */
+/** A refit after a rotation whose answer is held until `release()`; `sent` lists the window ids asked for. */
 async function refitHeld(context, respond) {
   const page = await sharedOnPhone(context);
   let release;
@@ -1024,20 +1249,21 @@ async function refitHeld(context, respond) {
     }
     return answer({ ...body, windowId: '77' }).map((part, index) => (index === 1 ? { window: { ...part.window, id: body.windowId } } : part));
   };
-  page.setInset(380);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
+  stageBox = { left: 0, top: 0, width: 844, height: 390 };
+  emitWindow('orientationchange');
+  await wait(context, share.REFIT_DELAY_MS);
   assert.deepEqual(sent, ['77'], 'the refit asks with the tab shown when it was sent');
   return { page, sent, release };
 }
 
 pageTest('a tab switch during a refit: the answer may name either tab, the newer one stays', async (context) => {
   for (const named of ['78', '77']) {
-    const { page, release } = await refitHeld(context, () => [200, { window: { ...tab(named), height: 464, resized: true } }]);
+    const { page, release } = await refitHeld(context, () => [200, { window: { ...tab(named), width: 844, height: 390, resized: true } }]);
     page.picker.followWindow(live.session)({ state: 'moved', from: '77', window: tab('78') });
     release();
     await flush();
     assert.equal(page.view.window.id, '78', `answer naming ${named}`);
-    assert.deepEqual(page.view.sentFit, { width: 390, height: 464 });
+    assert.deepEqual(page.view.sentFit, { width: 844, height: 390 });
     assert.equal(location.pathname, '/display/1/window/78');
     assert.equal(page.view.window.previousIds.length, 1);
     context.mock.timers.reset();
@@ -1045,7 +1271,7 @@ pageTest('a tab switch during a refit: the answer may name either tab, the newer
 });
 
 pageTest('a tab switch after the refit was answered, or answered first by the host, ends the same', async (context) => {
-  const { page, release } = await refitHeld(context, () => [200, { window: { ...tab('78'), height: 464, resized: true } }]);
+  const { page, release } = await refitHeld(context, () => [200, { window: { ...tab('78'), width: 844, height: 390, resized: true } }]);
   release();
   await flush();
   assert.equal(page.view.window.id, '78', 'the host resolved the tab before saying so');
@@ -1062,7 +1288,7 @@ pageTest('a 404 for the old tab while the new one is shown keeps sharing and ref
   await flush();
   assert.equal(page.view.window?.id, '78');
   assert.deepEqual(sent, ['77', '78'], 'the size is asked for again, for the new tab');
-  assert.deepEqual(page.view.sentFit, { width: 390, height: 464 });
+  assert.deepEqual(page.view.sentFit, { width: 844, height: 390 });
   assert.ok(!page.toasts.some(([, text]) => text === t('windows.gone')));
   assert.equal(location.pathname, '/display/1/window/78');
 });
@@ -1151,18 +1377,15 @@ async function sharpOnPhone(context, { density = 3, usable = null } = {}) {
   return page;
 }
 
-pageTest('Sharp on the phone: the largest factor that fits, the same with the keyboard open and closed', async (context) => {
+pageTest('Sharp on the phone: the largest factor that fits, kept while the keyboard comes and goes', async (context) => {
   const page = await sharpOnPhone(context);
-  assert.deepEqual(page.switches.at(-1).windowFit, { width: 558, height: 1169 }, 'keyboard closed: limited by the display');
+  assert.deepEqual(page.switches.at(-1).windowFit, { width: 558, height: 1169 }, 'limited by the display');
   page.setInset(380);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  const open = page.switches.at(-1).windowFit;
-  assert.deepEqual(open, share.scaleFit({ width: 420, height: 499 }, 1169 / 879), 'keyboard open: the same factor');
-  assert.deepEqual(open, { width: 558, height: 663 });
+  await wait(context, share.REFIT_DELAY_MS);
+  assert.deepEqual(page.view.windowFit(), { width: 558, height: 1169 }, 'keyboard open: the same fit');
   page.setInset(0);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  assert.deepEqual(page.switches.at(-1).windowFit, { width: 558, height: 1169 });
-  assert.equal(page.switches.length, 3);
+  await wait(context, share.REFIT_DELAY_MS);
+  assert.equal(page.switches.length, 1, 'never resized for the keyboard');
 });
 
 pageTest('Sharp at DPR 2 asks what Large text asks; at 2.625 the full factor fits', async (context) => {
@@ -1181,11 +1404,10 @@ pageTest('the host\'s usable area is kept per display and causes no second resiz
   assert.deepEqual(page.view.usable, usable);
   assert.deepEqual(JSON.parse(localStorage.getItem('polter.usable.1')), usable);
   page.setInset(380);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  assert.deepEqual(page.switches.at(-1).windowFit, share.scaleFit({ width: 420, height: 499 }, 1132 / 879), 'steady factor from the usable area');
+  await wait(context, share.REFIT_DELAY_MS);
   page.setInset(0);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  assert.deepEqual(page.switches.at(-1).windowFit, { width: 540, height: 1132 }, 'fits: the host takes it as asked');
+  await wait(context, share.REFIT_DELAY_MS);
+  assert.equal(page.switches.length, 1, 'the keyboard asks nothing either');
   // A later page asks the right size the first time.
   const later = createView(stage, { touchUi: true });
   later.setDisplay(MAC);
@@ -1211,16 +1433,14 @@ pageTest('switching between Sharp and Large text refits the live window without 
   assert.equal(page.switches.length, 3, 'no change, no request');
 });
 
-pageTest('a keyboard that shrinks the page keeps the Sharp factor of the full stage', async (context) => {
+pageTest('a keyboard that shrinks the page keeps the Sharp fit of the full stage', async (context) => {
   const page = await sharpOnPhone(context);
-  stageBox = { ...PHONE_STAGE, height: 520 };
-  page.setInset(44);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  assert.deepEqual(page.switches.at(-1).windowFit, share.scaleFit({ width: 420, height: 476 }, 1169 / 879));
-  stageBox = { ...PHONE_STAGE };
-  page.setInset(0);
-  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
-  assert.deepEqual(page.switches.at(-1).windowFit, { width: 558, height: 1169 });
+  page.setInset(44, 520);
+  await wait(context, share.REFIT_DELAY_MS);
+  assert.deepEqual(page.view.windowFit(), { width: 558, height: 1169 });
+  page.setInset(0, PHONE_STAGE.height);
+  await wait(context, share.REFIT_DELAY_MS);
+  assert.equal(page.switches.length, 1);
 });
 
 pageTest('rotation with Sharp refits once to the landscape room at its own factor', async (context) => {
@@ -1243,8 +1463,7 @@ pageTest('a Sharp picture fills the stage and taps map to the same window point'
   assert.equal(toPicture({ x: 210, y: 0 }).u, 0.5);
   assert.equal(toPicture({ x: 210, y: 879 }).v, 1);
   viewport.setKeyboardInset(380);
-  page.newPicture(1116, 1326);
-  assert.ok(Math.abs(bottomOf(viewport.frame) - 499) < 1, 'keyboard open: rests on the strip');
+  assert.ok(Math.abs(bottomOf(viewport.frame) - 499) < 1, 'keyboard open: rests on the strip, the same picture');
   assert.ok(Math.abs(viewport.frame.width - 420) < 0.5, 'fills the width at the screen scale');
   assertFrameMatchesPicture(page);
 });

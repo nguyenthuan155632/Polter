@@ -1,13 +1,12 @@
 // The display popover: the host's displays (switch, open in a new tab, remove or add a
 // virtual one), the windows that can be shared on their own (macOS hosts) with how they are
 // sized on touch screens, the fit/actual size choice and the resolution controls.
-import { readWindowList } from '../../app/window-share.js';
 import { byId, make } from '../../core/dom.js';
 import { hostRequest } from '../../core/http.js';
 import { modeChangeCounter, mountMacModeControls, mountWindowsModeControls } from '../../display/mode-controls.js';
 import { matchTargetFor } from '../../display/resolution.js';
 import { t } from '../../i18n/translate.js';
-import { addVirtualRow, displayReshaped, displayRow, listFingerprint, sizeLine, windowRow } from './display-rows.js';
+import { addVirtualRow, displayReshaped, displayRow, fetchWindows, listFingerprint, sizeLine, windowRow } from './display-rows.js';
 import { choiceRow } from './fields.js';
 
 /** Wait before telling a Windows user that the driver may ask for approval. */
@@ -103,7 +102,7 @@ export function mountDisplayPanel(popover, deps) {
     const asked = ticket();
     let windows;
     try {
-      windows = readWindowList(await hostRequest('/api/windows'));
+      windows = await fetchWindows();
     } catch (error) {
       if (box.isConnected) box.replaceChildren(heading, make('p', error.message, 'sub display-error'), ...tail);
       return;

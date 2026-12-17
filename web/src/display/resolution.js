@@ -47,31 +47,21 @@ export function matchTargetFor(platform, { hiDPI } = {}) {
 const SMALLEST_FIT = 120;
 
 /**
- * Lowest window height asked for while the keyboard is up. A terminal window needs its title
- * bar (about 28 points) plus some ten lines of text to stay useful; less is a sliver, and
- * many apps refuse it anyway. Where the room above the keyboard is lower (a phone in
- * landscape), the window keeps this height and the viewer lets it reach behind the top of
- * the screen, with its bottom line still just above the key strip.
- */
-export const KEYBOARD_ROOM_MIN_HEIGHT = 200;
-
-/**
  * Size, in CSS pixels, that a shared host window should take to fill this touch screen: the
  * stage without the safe areas (notch, home indicator), read from the --safe-* properties of
- * the root element, and without `inset`, the bottom strip the on-screen keyboard and the key
- * strip cover (which also hides the bottom safe area). With a keyboard up the height does
- * not go below KEYBOARD_ROOM_MIN_HEIGHT. Null while the stage has no usable size.
+ * the root element. `room` ({ width, height }) stands for the stage's own size: the stage with
+ * the on-screen keyboard closed, which the window keeps while the keyboard comes and goes.
+ * Null while the stage has no usable size.
  */
-export function measureWindowFit(stage, inset = 0) {
-  const box = nonEmpty(stage?.getBoundingClientRect?.());
+export function measureWindowFit(stage, room = null) {
+  const box = nonEmpty(room) ?? nonEmpty(stage?.getBoundingClientRect?.());
   const root = globalThis.document?.documentElement;
   if (!box) return null;
   const style = root && globalThis.getComputedStyle ? globalThis.getComputedStyle(root) : null;
   const safe = (side) => Math.max(0, parseFloat(style?.getPropertyValue(`--safe-${side}`)) || 0);
-  const covered = Math.max(0, Number(inset) || 0);
-  const open = box.height - safe('top');
-  let height = open - Math.max(safe('bottom'), covered);
-  if (covered > 0) height = Math.min(open - safe('bottom'), Math.max(height, KEYBOARD_ROOM_MIN_HEIGHT));
-  const fit = whole({ width: box.width - safe('left') - safe('right'), height });
+  const fit = whole({
+    width: box.width - safe('left') - safe('right'),
+    height: box.height - safe('top') - safe('bottom'),
+  });
   return fit.width >= SMALLEST_FIT && fit.height >= SMALLEST_FIT ? fit : null;
 }

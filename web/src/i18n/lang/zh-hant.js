@@ -46,6 +46,13 @@ export default {
     notTyped: '照片已儲存到「下載」。由於畫面已變更或連線未恢復，未輸入其路徑。',
     typed: '已輸入 {count} 個照片路徑',
   },
+  stack: {
+    open: '視窗',
+    label: '選擇視窗或顯示器',
+    wholeDisplay: '整個顯示器',
+    shown: '顯示中',
+    failed: '無法列出視窗：{error}',
+  },
   start: {
     connecting: '正在連線到你的桌面…',
     tagline: '無論身在何處，桌面隨時可用。',

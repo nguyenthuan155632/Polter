@@ -50,3 +50,13 @@ export async function hostRequest(path, method = 'GET', body) {
     authRequired: Boolean(payload.authRequired),
   });
 }
+
+/**
+ * Fetches a picture from the host (same origin, like every host request) and resolves to its
+ * Blob. Rejects with an Error carrying `status` for a non-2xx answer; `signal` cancels it.
+ */
+export async function hostImage(path, signal) {
+  const response = await fetch(path, { cache: 'no-store', signal });
+  if (!response.ok) throw Object.assign(new Error(describeUnexpectedResponse(response.status)), { status: response.status });
+  return response.blob();
+}

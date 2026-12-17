@@ -46,6 +46,13 @@ export default {
     notTyped: 'Das Foto liegt unter Downloads. Sein Pfad wurde nicht getippt, weil sich die Ansicht geändert hat oder die Verbindung nicht zurückkam.',
     typed: '{count} Fotopfad(e) getippt',
   },
+  stack: {
+    open: 'Fenster',
+    label: 'Fenster oder Bildschirm wählen',
+    wholeDisplay: 'Ganzer Bildschirm',
+    shown: 'Angezeigt',
+    failed: 'Fenster konnten nicht aufgelistet werden: {error}',
+  },
   start: {
     connecting: 'Verbindung zu deinem Desktop wird aufgebaut…',
     tagline: 'Dein Desktop, wo immer du bist.',

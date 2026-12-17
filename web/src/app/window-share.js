@@ -3,16 +3,11 @@
 // fit it again.
 import { LAST_WINDOW_KEY, usableSizeKey, WINDOW_TEXT_KEY } from '../core/storage-keys.js';
 
-/** A rotation or other change of width is acted on once it has been quiet this long. */
+/** A rotation or other change of the page's size is acted on once it has been quiet this long. */
 export const REFIT_DELAY_MS = 400;
-/**
- * The keyboard opening or closing is acted on sooner, as the user waits for it: once its
- * animation, the prediction bar and the key strip have settled.
- */
-export const KEYBOARD_REFIT_DELAY_MS = 250;
 /** Width changes smaller than this are not worth a request. */
 const WIDTH_SLACK_PX = 8;
-/** Height changes smaller than this (a keyboard bar showing or hiding, rounding) neither. */
+/** Height changes smaller than this (rounding, a browser bar) neither. */
 const HEIGHT_SLACK_PX = 24;
 /** Longest app name or title kept from the host. */
 const LABEL_LIMIT = 200;
@@ -100,8 +95,8 @@ export function windowFields(windowId, fit) {
 
 /**
  * Whether a newly measured fit should be sent after `sent`: a different width (rotation,
- * split screen) or a clearly different height (the keyboard opened or closed, so the window
- * should fill what is left above it). Small height changes are not followed.
+ * split screen) or a clearly different height (split screen). Fits are measured with the
+ * keyboard closed, so the keyboard never makes one worth sending.
  */
 export function fitWorthSending(sent, next) {
   if (!next) return false;
@@ -110,35 +105,23 @@ export function fitWorthSending(sent, next) {
 }
 
 /**
- * Calls `refit()` once things have been still after a rotation (REFIT_DELAY_MS) or after the
- * keyboard moved (KEYBOARD_REFIT_DELAY_MS), when `wanted()` says a window is shared and its fit
- * is out of date. A burst of changes gives one call; a rotation in the burst makes it wait the
- * longer delay. A window resize that keeps the width is the keyboard (browsers that shrink the
- * page for it). Returns { keyboardMoved(), stop() }.
+ * Calls `refit()` once the page has kept its size for REFIT_DELAY_MS after a rotation or
+ * resize, when `wanted()` says a window is shared and its fit is out of date (a keyboard
+ * opening or closing never makes it so). A burst of changes gives one call.
+ * Returns { stop() }.
  */
 export function watchWindowFit({ target = globalThis.window, wanted, refit }) {
   let timer = null;
-  let rotating = false;
-  let width = target?.innerWidth;
-  const schedule = (rotation) => {
+  const resized = () => {
     clearTimeout(timer);
-    rotating ||= rotation;
     timer = setTimeout(() => {
       timer = null;
-      rotating = false;
       if (wanted()) refit();
-    }, rotating ? REFIT_DELAY_MS : KEYBOARD_REFIT_DELAY_MS);
-  };
-  const resized = (event) => {
-    const now = target?.innerWidth;
-    const turned = event?.type === 'orientationchange' || now !== width;
-    width = now;
-    schedule(turned);
+    }, REFIT_DELAY_MS);
   };
   const types = ['resize', 'orientationchange'];
   for (const type of types) target?.addEventListener?.(type, resized);
   return {
-    keyboardMoved: () => schedule(false),
     stop() {
       clearTimeout(timer);
       for (const type of types) target?.removeEventListener?.(type, resized);
@@ -192,10 +175,7 @@ export function storeUsable(displayId, usable) {
  * keyboard closed, fit into `usable` (the host's usable area, or else the display) whole, so
  * the window keeps the screen's shape. 1 when a size is unknown.
  *
- * The factor is taken from the room with the keyboard closed and kept while it is open, so the
- * window's text does not change size each time the keyboard comes or goes. With the keyboard
- * open the window could be a little larger and sharper; the steady size was preferred because
- * the app's own text size is set once for it.
+ * `base` is the room with the keyboard closed, which the window keeps while it is open.
  */
 export function sharpFactor({ base, density, display, usable }) {
   const hostScale = display?.width > 0 && display?.pixelWidth > 0 ? display.pixelWidth / display.width : 0;

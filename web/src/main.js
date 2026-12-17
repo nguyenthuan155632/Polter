@@ -149,8 +149,7 @@ const viewport = touchUi
   : createDesktopViewport(stage, video, byId('scroll-extent'), pixelsPerPoint);
 parts.viewport = viewport;
 if (touchUi) {
-  view.keyboardInset = () => viewport.keyboardInset;
-  viewport.onInsetChange = picker.keyboardMoved;
+  view.closedStage = () => viewport.closedStage();
 }
 
 function hostName() {
@@ -260,6 +259,11 @@ parts.refreshTouchMode = installTouchControls({
   save: view.save,
   closePanel: panels.closePanel,
   sendPhoto: () => photos.open(),
+  stage,
+  getWindow: viewed('window'),
+  getDisplay: viewed('display'),
+  selectWindow: picker.selectWindow,
+  selectDisplay: picker.selectDisplay,
 }).refreshTouchMode;
 
 window.addEventListener('popstate', picker.load);

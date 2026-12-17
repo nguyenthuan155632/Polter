@@ -1,7 +1,13 @@
 // Rows of the display popover's lists: one per host display, plus the "add virtual display"
-// row, and one per window that can be shared on its own.
+// row, and one per window that can be shared on its own. The window switcher on touch screens
+// reads the same list and labels its cards the same way.
+import { readWindowList } from '../../app/window-share.js';
 import { make } from '../../core/dom.js';
+import { hostRequest } from '../../core/http.js';
 import { t } from '../../i18n/translate.js';
+
+/** The host's shareable windows, front to back, read afresh. */
+export const fetchWindows = async () => readWindowList(await hostRequest('/api/windows'));
 
 const scaleOf = (display) => `${Number((display.pixelWidth / display.width).toFixed(2))}×`;
 
@@ -26,6 +32,31 @@ function newTabLink(display) {
   return link;
 }
 
+function tick(current) {
+  const mark = make('span', current ? '✓' : '', 'screen-tick');
+  mark.setAttribute('aria-hidden', 'true');
+  return mark;
+}
+
+/** A display's name and size, as the rows show them. */
+export function displayLabel(display) {
+  const text = make('span', null, 'screen-text');
+  text.append(make('span', display.name, 'screen-name'), make('span', sizeLine(display), 'screen-size'));
+  return text;
+}
+
+/**
+ * A window's app name, title and size, as plain text since window titles come from whatever
+ * runs on the host. `size` false leaves the size out.
+ */
+export function windowLabel(shared, { size = true } = {}) {
+  const text = make('span', null, 'screen-text');
+  text.append(make('span', shared.app || t('windows.unnamed'), 'screen-name'));
+  if (shared.title) text.append(make('span', shared.title, 'screen-title'));
+  if (size && shared.width && shared.height) text.append(make('span', `${shared.width} × ${shared.height}`, 'screen-size'));
+  return text;
+}
+
 /**
  * A display's row. onPick() runs when another display than the current one is chosen;
  * onRemove(button) is offered for virtual displays.
@@ -36,11 +67,7 @@ export function displayRow(display, current, { onPick, onRemove }) {
   pick.disabled = current;
   pick.setAttribute('aria-pressed', String(current));
   pick.onclick = onPick;
-  const mark = make('span', current ? '✓' : '', 'screen-tick');
-  mark.setAttribute('aria-hidden', 'true');
-  const text = make('span', null, 'screen-text');
-  text.append(make('span', display.name, 'screen-name'), make('span', sizeLine(display), 'screen-size'));
-  pick.append(mark, text);
+  pick.append(tick(current), displayLabel(display));
 
   const tools = make('div', null, 'screen-tools');
   tools.append(newTabLink(display));
@@ -65,16 +92,8 @@ export function windowRow(shared, current, onPick) {
   pick.disabled = current;
   pick.setAttribute('aria-pressed', String(current));
   pick.onclick = onPick;
-  const mark = make('span', current ? '✓' : '', 'screen-tick');
-  mark.setAttribute('aria-hidden', 'true');
-  const text = make('span', null, 'screen-text');
-  text.append(make('span', shared.app || t('windows.unnamed'), 'screen-name'));
-  if (shared.title) {
-    text.append(make('span', shared.title, 'screen-title'));
-    pick.title = shared.title;
-  }
-  if (shared.width && shared.height) text.append(make('span', `${shared.width} × ${shared.height}`, 'screen-size'));
-  pick.append(mark, text);
+  if (shared.title) pick.title = shared.title;
+  pick.append(tick(current), windowLabel(shared));
   const row = make('div', null, current ? 'screen-row active' : 'screen-row');
   row.append(pick);
   return row;

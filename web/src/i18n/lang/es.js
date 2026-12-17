@@ -46,6 +46,13 @@ export default {
     notTyped: 'La foto se guardó en Descargas. Su ruta no se escribió porque la vista cambió o la conexión no volvió.',
     typed: '{count} ruta(s) de foto escrita(s)',
   },
+  stack: {
+    open: 'Ventanas',
+    label: 'Elige una ventana o pantalla',
+    wholeDisplay: 'Pantalla completa',
+    shown: 'En pantalla',
+    failed: 'No se pudieron listar las ventanas: {error}',
+  },
   start: {
     connecting: 'Conectando con tu escritorio…',
     tagline: 'Tu escritorio, estés donde estés.',

@@ -1,8 +1,10 @@
-// Controls for touch screens: the trackpad/direct switch, the on-screen mouse and the
-// keyboard with its special-key strip.
+// Controls for touch screens: the trackpad/direct switch, the on-screen mouse with the
+// keyboard button on one side and the window switcher on the other, and the keyboard with its
+// special-key strip.
 import { byId } from '../../core/dom.js';
 import { mountKeyStrip } from './key-strip.js';
 import { mountMousePad } from './mouse-pad.js';
+import { mountWindowStack } from './window-stack.js';
 
 class TouchControls {
   pad = byId('mouse-pad');
@@ -10,13 +12,14 @@ class TouchControls {
   pointerSwitch = byId('mouse-button');
   strip = byId('key-strip');
 
-  constructor({ touchUi, input, getPrefs, save, closePanel }) {
-    Object.assign(this, { touchUi, input, getPrefs, save, closePanel });
+  constructor({ touchUi, input, getPrefs, save, closePanel, windowStack }) {
+    Object.assign(this, { touchUi, input, getPrefs, save, closePanel, windowStack });
   }
 
   #showPad(shown) {
     this.pad.hidden = !shown;
     if (this.padKeyboard) this.padKeyboard.hidden = !shown;
+    this.windowStack?.refresh(shown);
   }
 
   /** Trackpad mode shows the mouse pad while the keyboard is put away; direct mode hides it. */
@@ -54,10 +57,24 @@ class TouchControls {
 }
 
 export function installTouchControls(deps) {
-  const controls = new TouchControls(deps);
+  const windowStack = deps.touchUi && deps.selectWindow
+    ? mountWindowStack({
+        getHost: deps.getHost,
+        getWindow: deps.getWindow,
+        getDisplay: deps.getDisplay,
+        selectWindow: deps.selectWindow,
+        selectDisplay: deps.selectDisplay,
+        input: deps.input,
+        stage: deps.stage,
+      })
+    : null;
+  const controls = new TouchControls({ ...deps, windowStack });
   const refreshTouchMode = () => controls.refresh();
   controls.pointerSwitch.onclick = () => controls.flipPointerMode();
-  byId('keyboard-button').onclick = () => controls.toggleKeyboard();
+  byId('keyboard-button').onclick = () => {
+    windowStack?.close();
+    controls.toggleKeyboard();
+  };
   if (controls.padKeyboard) {
     controls.padKeyboard.onclick = (event) => {
       event.stopPropagation();

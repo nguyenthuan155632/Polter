@@ -46,6 +46,13 @@ export default {
     notTyped: 'A foto foi salva em Downloads. O caminho não foi digitado porque a visualização mudou ou a conexão não voltou.',
     typed: '{count} caminho(s) de foto digitado(s)',
   },
+  stack: {
+    open: 'Janelas',
+    label: 'Escolha uma janela ou tela',
+    wholeDisplay: 'Tela inteira',
+    shown: 'Exibida',
+    failed: 'Não foi possível listar as janelas: {error}',
+  },
   start: {
     connecting: 'Conectando à sua área de trabalho…',
     tagline: 'Sua área de trabalho, onde você estiver.',

@@ -25,14 +25,6 @@ export const sameSize = (mode, other) => mode.width === other.width && mode.heig
  */
 export function createView(stage, { touchUi }) {
   let ticket = 0;
-  // The tallest room seen at the current width with the keyboard closed: a keyboard that
-  // shrinks the page (rather than covering it) must not change the Sharp factor.
-  let base = null;
-  const steadyBase = (closed) => {
-    if (!closed) return base;
-    if (!base || Math.abs(base.width - closed.width) > 1 || closed.height > base.height) base = closed;
-    return base;
-  };
   const view = {
     host: undefined,
     display: null,
@@ -40,8 +32,11 @@ export function createView(stage, { touchUi }) {
     window: null,
     /** The window size last asked for on this touch screen, or null. */
     sentFit: null,
-    /** Height covered by the on-screen keyboard and key strip; the touch viewport supplies it. */
-    keyboardInset: () => 0,
+    /**
+     * The stage as it is with the on-screen keyboard closed ({ width, height }), or null for
+     * the stage as it is now; the touch viewport supplies it.
+     */
+    closedStage: () => null,
     prefs: null,
     /** Refresh rate of this screen; 60 until it has been measured. */
     screenHz: 60,
@@ -69,16 +64,16 @@ export function createView(stage, { touchUi }) {
     },
 
     /**
-     * The size a shared window should take on this touch screen now (null on desktops): the
-     * room above the keyboard in points, made larger by the Sharp factor when chosen.
+     * The size a shared window should take on this touch screen (null on desktops): the stage
+     * with the keyboard closed, in points, made larger by the Sharp factor when chosen. The
+     * keyboard never changes it: opening it only slides the picture up.
      */
     windowFit() {
       if (!touchUi) return null;
-      const fit = measureWindowFit(stage, view.keyboardInset());
+      const fit = measureWindowFit(stage, view.closedStage());
       if (!fit || view.windowText !== 'sharp') return fit;
-      const closed = steadyBase(measureWindowFit(stage, 0));
       const density = globalThis.window?.devicePixelRatio;
-      return scaleFit(fit, sharpFactor({ base: closed, density, display: view.display, usable: view.usable }));
+      return scaleFit(fit, sharpFactor({ base: fit, density, display: view.display, usable: view.usable }));
     },
 
     /**

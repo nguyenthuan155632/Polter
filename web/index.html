@@ -45,6 +45,7 @@
     <link rel="modulepreload" href="/src/core/mime.js" />
     <link rel="modulepreload" href="/src/core/storage-keys.js" />
     <link rel="modulepreload" href="/src/display/desktop-viewport.js" />
+    <link rel="modulepreload" href="/src/display/closed-room.js" />
     <link rel="modulepreload" href="/src/display/layout-watch.js" />
     <link rel="modulepreload" href="/src/display/mode-controls.js" />
     <link rel="modulepreload" href="/src/display/refresh-rate.js" />
@@ -125,6 +126,8 @@
     <link rel="modulepreload" href="/src/ui/toolbar.js" />
     <link rel="modulepreload" href="/src/ui/touch-controls/index.js" />
     <link rel="modulepreload" href="/src/ui/touch-controls/key-strip.js" />
+    <link rel="modulepreload" href="/src/ui/touch-controls/thumbnail-loader.js" />
+    <link rel="modulepreload" href="/src/ui/touch-controls/window-stack.js" />
     <link rel="modulepreload" href="/src/ui/touch-controls/mouse-pad.js" />
     <link rel="modulepreload" href="/src/ui/touch-controls/scroll-wheel.js" />
     <link rel="modulepreload" href="/src/ui/troubleshoot.js" />
@@ -216,6 +219,12 @@
         <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="1.5" y="3.75" width="13" height="8.5" rx="2.5" />
           <path d="M4.5 6.75h.01M6.85 6.75h.01M9.15 6.75h.01M11.5 6.75h.01M5.75 9.5h4.5" />
+        </svg>
+      </button>
+      <button id="pad-windows-button" class="touch-only" type="button" aria-label="Windows" data-text-label="stack.open" hidden>
+        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="1.75" y="6.25" width="9.5" height="7.5" rx="1.75" />
+          <path d="M4.25 4h7.5a1.75 1.75 0 0 1 1.75 1.75v5.5M6.75 1.75h6a1.75 1.75 0 0 1 1.75 1.75" />
         </svg>
       </button>
       <div id="key-strip" class="touch-only" role="toolbar" aria-label="Extra keys" data-text-label="strip.group" hidden></div>

@@ -46,6 +46,13 @@ export default {
     notTyped: '사진은 다운로드에 저장되었습니다. 화면이 바뀌었거나 연결이 돌아오지 않아 경로는 입력되지 않았습니다.',
     typed: '사진 경로 {count}개 입력됨',
   },
+  stack: {
+    open: '창',
+    label: '창 또는 디스플레이 선택',
+    wholeDisplay: '전체 디스플레이',
+    shown: '표시 중',
+    failed: '창 목록을 가져오지 못했습니다: {error}',
+  },
   start: {
     connecting: '데스크탑에 연결하는 중…',
     tagline: '어디에 있든 내 데스크탑 그대로.',

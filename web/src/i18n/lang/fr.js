@@ -46,6 +46,13 @@ export default {
     notTyped: 'La photo est dans Téléchargements. Son chemin n’a pas été saisi, car la vue a changé ou la connexion n’est pas revenue.',
     typed: '{count} chemin(s) de photo saisi(s)',
   },
+  stack: {
+    open: 'Fenêtres',
+    label: 'Choisir une fenêtre ou un écran',
+    wholeDisplay: 'Écran entier',
+    shown: 'Affichée',
+    failed: 'Impossible de lister les fenêtres : {error}',
+  },
   start: {
     connecting: 'Connexion à votre bureau…',
     tagline: 'Votre bureau, où que vous soyez.',

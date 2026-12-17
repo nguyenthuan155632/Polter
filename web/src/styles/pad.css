@@ -1,6 +1,7 @@
 /*
  * Part 5 of 7: the on-screen mouse for touch screens (two buttons and a roller under a
- * half-dome) and the round keyboard button beside it.
+ * half-dome), the round keyboard button beside it, the window switcher's button on the other
+ * side and the stack of window cards it opens.
  */
 
 #mouse-pad {
@@ -68,8 +69,48 @@
   transition: opacity 0.16s ease, transform 0.18s var(--glide);
 }
 
-/* The keyboard button steps aside while a pad button drags. */
-#app-shell:has(#mouse-pad.dragging) #pad-keyboard-button {
+/*
+ * The window switcher's button mirrors the keyboard button on the left of the pad. It is
+ * see-through: no fill, a thin light outline with a dark halo, so it reads over light and
+ * dark pictures alike.
+ */
+#pad-windows-button {
+  position: absolute;
+  z-index: 2;
+  right: calc(50% + var(--dock-kb-offset, 101px));
+  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 16px);
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  padding: 0;
+  border: 1px solid rgb(var(--c-paper) / 0.62);
+  border-radius: var(--pill);
+  color: rgb(var(--c-paper) / 0.95);
+  background: transparent;
+  box-shadow: 0 0 0 1px rgb(var(--c-shade) / 0.35), inset 0 0 0 1px rgb(var(--c-shade) / 0.25);
+  filter: drop-shadow(0 1px 1.5px rgb(var(--c-shade) / 0.55));
+  touch-action: manipulation;
+  transition: opacity 0.16s ease, transform 0.18s var(--glide);
+}
+
+#pad-windows-button .icon {
+  width: 20px;
+  height: 20px;
+}
+
+#pad-windows-button:active,
+#pad-windows-button[aria-expanded='true'] {
+  border-color: rgb(var(--c-violet) / 0.8);
+  background: rgb(var(--c-violet) / 0.22);
+}
+
+#pad-windows-button:active {
+  transform: scale(0.94);
+}
+
+/* The keyboard and window buttons step aside while a pad button drags. */
+#app-shell:has(#mouse-pad.dragging) :is(#pad-keyboard-button, #pad-windows-button) {
   opacity: 0;
   pointer-events: none;
   transform: scale(0.86);
@@ -81,7 +122,7 @@
     --dock-scale: 1.12;
   }
 
-  #pad-keyboard-button {
+  :is(#pad-keyboard-button, #pad-windows-button) {
     --dock-kb-offset: 112px;
   }
 }
@@ -91,7 +132,7 @@
     --dock-scale: 1.16;
   }
 
-  #pad-keyboard-button {
+  :is(#pad-keyboard-button, #pad-windows-button) {
     --dock-kb-offset: 116px;
   }
 }
@@ -222,4 +263,164 @@
 
 #mouse-pad.pointer-under .pad-roller .pad-roller-grooves {
   opacity: 0.75;
+}
+
+/* Window switcher ----------------------------------------------------------------------------- */
+
+/* Catches every tap outside the stack, so none reaches the host. */
+.stack-scrim {
+  position: fixed;
+  z-index: 9;
+  inset: 0;
+  background: rgb(var(--c-shade) / 0.32);
+  touch-action: none;
+}
+
+/* The stack rises from the bottom, above the buttons, within reach of the thumb. */
+.stack-sheet {
+  --stack-gap: max(10px, env(safe-area-inset-left), env(safe-area-inset-right));
+  position: fixed;
+  z-index: 10;
+  right: var(--stack-gap);
+  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 16px + 46px + 12px);
+  left: var(--stack-gap);
+  max-width: 420px;
+  max-height: min(68dvh, 560px);
+  margin: 0 auto;
+  overflow: hidden;
+  border: 1px solid rgb(var(--c-lilac) / 0.2);
+  border-radius: 22px;
+  background: var(--frosted);
+  -webkit-backdrop-filter: var(--frost-12);
+  backdrop-filter: var(--frost-12);
+  box-shadow: 0 18px 48px rgb(var(--c-shade) / 0.45), inset 0 1px 0 rgb(var(--c-lilac) / 0.16);
+  animation: stack-rise 0.22s var(--glide);
+}
+
+@keyframes stack-rise {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+}
+
+/* The front window is the first card and sits at the bottom; the whole display at the top. */
+.stack-list {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 6px;
+  max-height: inherit;
+  padding: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+}
+
+#app-shell.stack-open #pad-windows-button {
+  z-index: 11;
+}
+
+.stack-card {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 56px;
+  padding: 8px 12px 8px 8px;
+  border: 1px solid transparent;
+  border-radius: 16px;
+  color: var(--text);
+  background: rgb(var(--c-lilac) / 0.07);
+  text-align: left;
+}
+
+.stack-card:active {
+  background: rgb(var(--c-lilac) / 0.16);
+}
+
+.stack-card.current {
+  border-color: rgb(var(--c-violet) / 0.55);
+  background: var(--violet-wash);
+}
+
+.stack-card .screen-text {
+  flex: 1;
+}
+
+.stack-card .screen-title {
+  white-space: nowrap;
+}
+
+.stack-shown {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: var(--pill);
+  color: var(--on-violet);
+  background: var(--violet);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+/* A preview box of one size for every card; inside it the window's shape, then its picture. */
+.stack-preview {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 88px;
+  height: 60px;
+}
+
+.stack-shape {
+  position: relative;
+  overflow: hidden;
+  border-radius: 6px;
+  background: rgb(var(--c-lilac) / 0.12);
+  box-shadow: inset 0 0 0 1px rgb(var(--c-lilac) / 0.18);
+}
+
+.stack-picture {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.stack-shape.loaded .stack-picture {
+  opacity: 1;
+}
+
+/* No preview to be had: a quiet window outline, the card otherwise complete. */
+.stack-shape.missing::after {
+  content: '';
+  position: absolute;
+  inset: 22% 26%;
+  border: 1.5px solid rgb(var(--c-lilac) / 0.35);
+  border-top-width: 4px;
+  border-radius: 3px;
+}
+
+/* A display: a screen outline in the preview's place. */
+.stack-glyph {
+  flex: none;
+  width: 30px;
+  height: 22px;
+  margin: 0 4px;
+  border: 1.5px solid rgb(var(--c-lilac) / 0.55);
+  border-radius: 4px;
+}
+
+.stack-note {
+  margin: 0;
+  padding: 14px 12px;
+  color: var(--text-dim);
+  font-size: 13px;
+  text-align: center;
+}
+
+.stack-error {
+  color: var(--text);
 }

@@ -46,6 +46,13 @@ export default {
     notTyped: 'The photo was saved in Downloads. Its path was not typed because the view changed or the connection did not come back.',
     typed: '{count} photo path(s) typed',
   },
+  stack: {
+    open: 'Windows',
+    label: 'Choose a window or display',
+    wholeDisplay: 'Whole display',
+    shown: 'Shown',
+    failed: 'Could not list the windows: {error}',
+  },
   start: {
     connecting: 'Reaching your desktop…',
     tagline: 'Your desktop, wherever you are.',

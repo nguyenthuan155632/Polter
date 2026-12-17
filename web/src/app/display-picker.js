@@ -289,16 +289,11 @@ export function createDisplayPicker({ view, device, labels, parts }) {
       refitting = false;
     }
   }
-  const fitWatch = touchUi ? watchWindowFit({ wanted: fitIsStale, refit }) : null;
+  if (touchUi) watchWindowFit({ wanted: fitIsStale, refit });
 
   /** The window text choice changed: refit the shared window in the running session. */
   function windowTextChanged() {
     if (view.window && live.session) refit();
-  }
-
-  /** The room kept for the on-screen keyboard changed: refit the shared window once it settles. */
-  function keyboardMoved() {
-    if (view.window) fitWatch?.keyboardMoved();
   }
 
   /**
@@ -480,7 +475,6 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     selectWindow,
     watchDisplays,
     followWindow,
-    keyboardMoved,
     windowTextChanged,
     adoptWindowAnswer,
     windowGone,

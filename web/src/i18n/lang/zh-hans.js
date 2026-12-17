@@ -46,6 +46,13 @@ export default {
     notTyped: '照片已保存到“下载”。由于视图已更改或连接未恢复，未输入其路径。',
     typed: '已输入 {count} 个照片路径',
   },
+  stack: {
+    open: '窗口',
+    label: '选择窗口或显示器',
+    wholeDisplay: '整个显示器',
+    shown: '正在显示',
+    failed: '无法列出窗口：{error}',
+  },
   start: {
     connecting: '正在连接你的桌面…',
     tagline: '无论身在何处，桌面随时可用。',

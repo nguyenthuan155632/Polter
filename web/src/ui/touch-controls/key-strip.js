@@ -87,7 +87,7 @@ export function mountKeyStrip({ touchUi, viewport, input, getHost, onHidden, sen
     const covered = visual ? Math.max(0, window.innerHeight - visual.height - visual.offsetTop) : 0;
     strip.style.setProperty('--kb-offset', `${covered}px`);
     const inset = strip.hidden ? 0 : covered + (strip.offsetHeight || UNMEASURED_HEIGHT_PX);
-    viewport?.setKeyboardInset?.(inset, input.pointerClientY?.());
+    viewport?.setKeyboardInset?.(inset, input.pointerClientY?.(), input.pointerShare?.());
   }
   window.visualViewport?.addEventListener('resize', place);
   window.visualViewport?.addEventListener('scroll', place);

@@ -299,6 +299,8 @@ export function createInputController({
     isTextInputOpen: typing.isOpen,
     /** Client Y of the remote pointer, used to keep it visible above the on-screen keyboard. */
     pointerClientY: () => pointer.clientY(),
+    /** Height share (0..1) of the picture at the remote pointer: where the user last tapped. */
+    pointerShare: () => (viewport.frame ? pointer.pos.y : null),
     tapKey(code) {
       typing.flush();
       keys.tap(code);
