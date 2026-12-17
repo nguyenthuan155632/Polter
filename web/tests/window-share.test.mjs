@@ -992,42 +992,19 @@ animatedTest('a suggestion bar or emoji panel only moves the slide', (frames) =>
   }
 });
 
-animatedTest('a place tapped near the top stays in sight, and never ends under the keyboard', (frames) => {
+animatedTest('the bottom of the window rests on the key strip, wherever the pointer is', (frames) => {
   const page = viewportHarness();
   const { viewport } = page;
   viewport.reserveKeyboardRoom(true);
   coveringKeyboard(380);
-  const settle = (share) => {
+  for (const share of [0.02, 0.5, 0.9, undefined]) {
     viewport.setKeyboardInset(424, undefined, share);
     frames.run(LIFT_SLIDE_MS + 32);
-    const y = viewport.frame.top + share * viewport.frame.height;
+    const bottom = viewport.frame.top + viewport.frame.height;
+    assert.ok(Math.abs(bottom - 420) < 0.01, `pointer at ${share}: bottom on the strip`);
     viewport.setKeyboardInset(0);
     frames.run(LIFT_SLIDE_MS + 32);
-    return y;
-  };
-  // A cleared terminal: the prompt at the top stays 24 px below the top of the screen.
-  assert.ok(Math.abs(settle(0.1) - 24) < 0.01);
-  // The middle: as much lift as keeps it in sight.
-  assert.ok(Math.abs(settle(0.5) - 24) < 0.01);
-  // Near the bottom: the picture rests on the strip and the place is above it.
-  const low = settle(0.9);
-  assert.ok(low > 24 && low <= 420 - 36);
-  assert.equal(viewport.frame.top, 0, 'closed again each time');
-
-  // Landscape, little room: the place stays above the keyboard first.
-  const turned = viewportHarness({ width: 844, height: 390, videoWidth: 2532, videoHeight: 1170 });
-  turned.viewport.reserveKeyboardRoom(true);
-  window.innerHeight = 390;
-  window.visualViewport = { height: 140, offsetTop: 0 };
-  for (const share of [0.1, 0.6, 0.9]) {
-    turned.viewport.setKeyboardInset(250, undefined, share);
-    frames.run(LIFT_SLIDE_MS + 32);
-    const y = turned.viewport.frame.top + share * turned.viewport.frame.height;
-    assert.ok(y <= 140 - 36 + 0.01, `share ${share}: above the keyboard`);
-    assert.ok(y >= 0, `share ${share}: on screen`);
-    assert.ok(bottomOf(turned.viewport.frame) >= 140 - 0.01, 'never lifted past the strip');
-    turned.viewport.setKeyboardInset(0);
-    frames.run(LIFT_SLIDE_MS + 32);
+    assert.equal(viewport.frame.top, 0, 'closed again each time');
   }
 });
 

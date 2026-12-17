@@ -17,8 +17,6 @@ const SLIDE_CLASS = 'keys-pan';
 const KEYBOARD_PAN_MS = 240;
 /** Gap kept between the pointer and the top of the keyboard. */
 const KEYBOARD_ANCHOR_GAP = 36;
-/** Gap kept between the pointer and the top of the screen while the keyboard is open. */
-const TOP_ANCHOR_GAP = 24;
 /** Pinch range offered on every screen, also landscape phones and 1x streams. */
 const MIN_ZOOM_LIMIT = 5;
 /**
@@ -95,8 +93,6 @@ class TouchViewport {
   #liftChangedAt = -Infinity;
   /** The user panned or zoomed with the keyboard open: the lift is theirs until it closes. */
   #liftByUser = false;
-  /** Height share of the picture (0..1) to keep in sight while the keyboard is open, or null. */
-  #anchor = null;
 
   constructor(stage, video) {
     this.#stage = stage;
@@ -206,10 +202,7 @@ class TouchViewport {
       if (inset === before) return;
       this.#keyboardInset = inset;
       if (inset === 0) this.#closedAt = clock();
-      if (before === 0 || inset === 0) {
-        this.#liftByUser = false;
-        this.#anchor = inset > 0 && Number.isFinite(anchor) ? within(anchor, 0, 1) : null;
-      }
+      if (before === 0 || inset === 0) this.#liftByUser = false;
       this.#remeasure();
       return;
     }
@@ -281,20 +274,14 @@ class TouchViewport {
   }
 
   /**
-   * The lift the keyboard calls for: resting on the strip, less where the anchor would leave
-   * the top of the screen, but never so little that the anchor is under the keyboard.
+   * The lift the keyboard calls for: the picture's bottom edge rests on the key strip, since
+   * what is typed into (a terminal's prompt) is most often at the bottom of a window. Where
+   * the user panned to is kept.
    */
   #wantedLift() {
     if (this.#keyboardInset === 0) return 0;
     const resting = this.#restingLift();
-    if (this.#liftByUser) return within(this.#liftGoal, 0, resting);
-    const anchor = this.#anchor;
-    if (anchor === null) return resting;
-    const y = this.#base.y + anchor * this.#fitted.height * this.#zoom;
-    if (y < 0 || y > this.#closedHeight) return resting;
-    const keepsTop = y - TOP_ANCHOR_GAP;
-    const clearsKeyboard = y - (this.#roomBottom() - KEYBOARD_ANCHOR_GAP);
-    return within(Math.max(clearsKeyboard, Math.min(resting, keepsTop)), 0, resting);
+    return this.#liftByUser ? within(this.#liftGoal, 0, resting) : resting;
   }
 
   // The stage may have changed height (a keyboard that shrinks the page) or the inset moved:
