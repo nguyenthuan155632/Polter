@@ -1280,3 +1280,87 @@ fn directory_entry_upload_and_folder_collision_reservation() {
         b"drop 2 file"
     );
 }
+
+#[test]
+fn window_stills_pass_the_same_access_checks_as_the_window_list() {
+    struct Still;
+    impl polter_app::thumbnail::StillCamera for Still {
+        fn capture(
+            &self,
+            _window: u32,
+            _width: u32,
+        ) -> Result<Vec<u8>, polter_app::thumbnail::StillError> {
+            Ok(vec![0xFF, 0xD8, 0xFF, 0xD9])
+        }
+    }
+    let host = host_fixture_stills(
+        "stills-access",
+        Some(Arc::new(OneWindow)),
+        Some(Arc::new(Still)),
+        true,
+    );
+    let handler = host.host.clone();
+    let f = ServerFixture::serving("stills-access", Arc::new(move |call| handler.handle(call)));
+    let path = "/api/windows/42/thumbnail?width=200";
+    let ok = f.get(path);
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.body, [0xFF, 0xD8, 0xFF, 0xD9]);
+    assert_eq!(
+        ok.headers.get("cache-control").map(String::as_str),
+        Some("no-store")
+    );
+    assert_eq!(f.get("/api/windows").status, 200);
+    for headers in [
+        vec![("Host", "evil.example")],
+        vec![("Tailscale-Funnel-Request", "true")],
+        vec![("X-Forwarded-For", "203.0.113.5")],
+    ] {
+        assert_eq!(f.request(path, "GET", &headers, b"").status, 403);
+        assert_eq!(f.request("/api/windows", "GET", &headers, b"").status, 403);
+    }
+}
+
+/// One shareable window, 42.
+struct OneWindow;
+
+impl polter_app::window::WindowSystem for OneWindow {
+    fn list(&self) -> Vec<polter_app::window::WindowInfo> {
+        vec![polter_app::window::WindowInfo {
+            id: 42,
+            pid: 4242,
+            app: "Ghostty".into(),
+            title: "~".into(),
+            frame: polter_app::window::Rect::new(0.0, 0.0, 800.0, 600.0),
+            display: 1,
+            on_screen: true,
+        }]
+    }
+    fn window(&self, id: u32) -> Option<polter_app::window::WindowInfo> {
+        self.list().into_iter().find(|w| w.id == id)
+    }
+    fn visible_area(&self, _display: u32) -> Option<polter_app::window::Rect> {
+        None
+    }
+    fn display_bounds(&self, _display: u32) -> Option<polter_app::window::Rect> {
+        None
+    }
+    fn can_arrange(&self) -> bool {
+        false
+    }
+    fn is_full_screen(&self, _window: &polter_app::window::WindowInfo) -> bool {
+        false
+    }
+    fn set_frame(
+        &self,
+        _window: &polter_app::window::WindowInfo,
+        _frame: polter_app::window::Rect,
+    ) -> Option<polter_app::window::Rect> {
+        None
+    }
+    fn front_window(&self) -> Option<(u32, i32, polter_app::window::Rect)> {
+        None
+    }
+    fn raise(&self, _window: &polter_app::window::WindowInfo) -> bool {
+        false
+    }
+}

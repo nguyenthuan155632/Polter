@@ -18,6 +18,7 @@ use polter_transfer::{DropResult, DropTargetResult, PastedFile, PlatformTransfer
 
 use crate::main_thread::{display_row_json, on_main, MainExecutor};
 use crate::server::{json_response, ApiCall};
+use crate::thumbnail::{StillCamera, StillError, Thumbnails};
 use crate::window::{read_fit, read_window_id, WindowReport, WindowShares, WindowSystem};
 
 /// Frame rates a viewer may ask for.
@@ -148,6 +149,8 @@ pub struct HostSystem {
     pub host_report: Arc<dyn Fn() -> Object + Send + Sync>,
     /// The windows one window can be shared from; `None` where window sharing is not offered.
     pub windows: Option<Arc<dyn WindowSystem>>,
+    /// Takes small stills of shareable windows; `None` where that is not offered.
+    pub stills: Option<Arc<dyn StillCamera>>,
 }
 
 impl HostSystem {
@@ -190,6 +193,7 @@ impl HostSystem {
             #[cfg(not(target_os = "macos"))]
             host_report: Arc::new(crate::linux::host_report),
             windows: crate::window::live(),
+            stills: crate::thumbnail::live(),
         }
     }
 }
@@ -216,6 +220,7 @@ pub struct Host {
     transfer: PlatformTransfer,
     media: StreamHub,
     windows: Option<Arc<WindowShares>>,
+    thumbnails: Option<Thumbnails>,
     state: Mutex<HostState>,
     gate_change_lock: Mutex<()>,
     gate_applier: Mutex<Option<GateApplier>>,
@@ -360,6 +365,18 @@ impl Host {
             let follower = shares.clone();
             media.set_window_follower(Some(Arc::new(move |window| follower.lookup(window))));
         }
+        // Stills are of windows that could be shared, so only where windows can be shared.
+        let thumbnails = system
+            .stills
+            .clone()
+            .filter(|_| windows.is_some())
+            .map(|camera| {
+                Thumbnails::new(
+                    camera,
+                    crate::thumbnail::STILL_WAIT,
+                    crate::thumbnail::STILL_KEPT,
+                )
+            });
         let host = Arc::new_cyclic(|me: &Weak<Host>| Host {
             me: me.clone(),
             system,
@@ -367,6 +384,7 @@ impl Host {
             transfer,
             media,
             windows,
+            thumbnails,
             state: Mutex::new(HostState {
                 gate_settings,
                 ..HostState::default()
@@ -682,6 +700,14 @@ impl Host {
 
     /// Answers one API request.
     pub fn handle(&self, req: ApiCall) -> Response {
+        if let Some(window) = thumbnail_window(&req) {
+            return match self.window_thumbnail(window, &req) {
+                Ok(jpeg) => {
+                    Response::with_type(200, "image/jpeg", jpeg, &[("Cache-Control", "no-store")])
+                }
+                Err(e) => e.response(),
+            };
+        }
         match self.dispatch(&req) {
             Ok(value) => json_response(value, 200, &[]),
             Err(e) => e.response(),
@@ -890,6 +916,9 @@ impl Host {
             "direct" => self.gate_report(req.local),
             "lan" => lan_json(&my_lans),
         };
+        if self.thumbnails.is_some() {
+            status.insert("windowThumbnails", true);
+        }
         if !req.direct {
             let wakeable = self.wakeable_report(&my_lans, access.as_ref());
             if !wakeable.is_empty() {
@@ -1017,6 +1046,39 @@ impl Host {
             rows.push(Value::Object(row));
         }
         Ok(polter_json::object! { "windows" => Value::Array(rows) })
+    }
+
+    /// A JPEG of one window `/api/windows` lists (`raw` is the id in the path): 404 when it is
+    /// not listed or gone, 503 without Screen Recording or when no still came in time.
+    fn window_thumbnail(&self, raw: &str, req: &ApiCall) -> HostResult<Vec<u8>> {
+        let gone = || HostError::new("That window is not open.", 404);
+        let Some(thumbnails) = &self.thumbnails else {
+            return Err(HostError::new(
+                "Window pictures are not available on this computer.",
+                404,
+            ));
+        };
+        let id: u32 = raw.parse().map_err(|_| gone())?;
+        // Only what could be shared: never this app's own windows or system surfaces.
+        if !self
+            .window_shares()?
+            .system()
+            .list()
+            .iter()
+            .any(|w| w.id == id)
+        {
+            return Err(gone());
+        }
+        let unavailable = || HostError::new("No picture of that window could be taken.", 503);
+        if !(self.system.permissions)().0 {
+            return Err(unavailable());
+        }
+        let width = crate::thumbnail::still_width(req.query.get("width").map(String::as_str));
+        match thumbnails.still(id, width) {
+            Ok(jpeg) => Ok(jpeg.to_vec()),
+            Err(StillError::Gone) => Err(gone()),
+            Err(StillError::Unavailable) => Err(unavailable()),
+        }
     }
 
     fn offer(&self, req: &ApiCall) -> HostResult<Object> {
@@ -1422,6 +1484,17 @@ const PLATFORM: &str = "macos";
 const PLATFORM: &str = "linux";
 #[cfg(target_os = "windows")]
 const PLATFORM: &str = "windows";
+
+/// The id in `GET /api/windows/<id>/thumbnail`.
+fn thumbnail_window(req: &ApiCall) -> Option<&str> {
+    if req.method != "GET" {
+        return None;
+    }
+    req.path
+        .strip_prefix("/api/windows/")?
+        .strip_suffix("/thumbnail")
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+}
 
 /// The answer about a shared window that is not open (any more).
 fn window_gone() -> HostError {

@@ -135,6 +135,20 @@ impl ServerFixture {
     }
 
     pub fn build(tag: &str, icon: Option<Vec<u8>>, pacer: Arc<TransferPacer>) -> ServerFixture {
+        Self::build_with(tag, icon, pacer, Arc::new(echo_handler))
+    }
+
+    /// [`Self::start`] handing API calls to `handler`.
+    pub fn serving(tag: &str, handler: polter_app::server::HostHandler) -> ServerFixture {
+        Self::build_with(tag, None, Arc::new(TransferPacer::new()), handler)
+    }
+
+    pub fn build_with(
+        tag: &str,
+        icon: Option<Vec<u8>>,
+        pacer: Arc<TransferPacer>,
+        handler: polter_app::server::HostHandler,
+    ) -> ServerFixture {
         let root = temp_dir(tag);
         fs::write(root.join("Info.plist"), b"private parent resource").unwrap();
         let uploads = root.join("uploads");
@@ -143,7 +157,7 @@ impl ServerFixture {
         let server = HostServer::new(ServerConfig {
             port: 0,
             web: Arc::new(fixture_web()),
-            handler: Arc::new(echo_handler),
+            handler,
             open_upload: Arc::new(move |spec: &UploadSpec| {
                 let mut req = UploadRequest::new(&spec.filename, &spec.destination);
                 req.relative_path = spec.subpath.as_deref();
@@ -554,6 +568,16 @@ pub fn host_fixture_with(
     tag: &str,
     windows: Option<Arc<dyn polter_app::window::WindowSystem>>,
 ) -> HostFixture {
+    host_fixture_stills(tag, windows, None, true)
+}
+
+/// [`host_fixture_with`] taking window stills with `stills`, Screen Recording granted or not.
+pub fn host_fixture_stills(
+    tag: &str,
+    windows: Option<Arc<dyn polter_app::window::WindowSystem>>,
+    stills: Option<Arc<dyn polter_app::thumbnail::StillCamera>>,
+    screen_recording: bool,
+) -> HostFixture {
     let root = temp_dir(tag);
     let clipboard_dir = root.join("clipboard");
     let transfer = PlatformTransfer::with_clipboard_dir(clipboard_dir);
@@ -585,7 +609,7 @@ pub fn host_fixture_with(
         version: "9.9.9".into(),
         mac_name: Arc::new(|| "Test Mac".to_string()),
         mac_kind: "desktop".into(),
-        permissions: Arc::new(|| (true, false)),
+        permissions: Arc::new(move || (screen_recording, false)),
         starts_at_login: Arc::new(|| false),
         unlock_helper: Arc::new(|| false),
         rouse_display: Arc::new(|| {}),
@@ -610,6 +634,7 @@ pub fn host_fixture_with(
         ),
         host_report: Arc::new(Object::new),
         windows,
+        stills,
     };
     let host = Host::new(
         system,

@@ -37,6 +37,8 @@ pub mod pixel;
 pub mod policy;
 mod queue;
 pub mod source;
+#[cfg(target_os = "macos")]
+pub mod still;
 mod sys;
 mod tally;
 pub mod trace;
@@ -64,6 +66,7 @@ pub use engine::{
     AnswerRequest, EngineConfig, EngineHooks, InputSession, StreamHub, ViewerNode, WindowFollower,
 };
 pub use error::MediaError;
+pub use limits::still_size;
 pub use limits::{
     fit_pixels, resolve_h264_profile_and_limits, resolve_hevc_limits, AvcLevel, CaptureLimits,
     H264Level, H264Profile, ProfileLevel,

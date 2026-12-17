@@ -408,6 +408,11 @@ impl polter_app::window::WindowSystem for TableWindows {
 }
 
 fn window_fixture(tag: &str) -> HostFixture {
+    host_fixture_with(tag, Some(table_windows()))
+}
+
+/// Ghostty (123) in front of Notes (77), both on display 1.
+fn table_windows() -> std::sync::Arc<dyn polter_app::window::WindowSystem> {
     use polter_app::window::{Rect, WindowInfo};
     let window = |id: u32, app: &str, title: &str| WindowInfo {
         id,
@@ -418,13 +423,10 @@ fn window_fixture(tag: &str) -> HostFixture {
         display: 1,
         on_screen: true,
     };
-    host_fixture_with(
-        tag,
-        Some(std::sync::Arc::new(TableWindows(vec![
-            window(123, "Ghostty", "~/work"),
-            window(77, "Notes", "<b>list</b>"),
-        ]))),
-    )
+    std::sync::Arc::new(TableWindows(vec![
+        window(123, "Ghostty", "~/work"),
+        window(77, "Notes", "<b>list</b>"),
+    ]))
 }
 
 #[test]
@@ -511,4 +513,157 @@ fn drop_points_follow_a_window_only_while_it_is_shared() {
     assert_eq!(f.host.handle(get).status, 200);
     let probes = f.probes.lock().unwrap().clone();
     assert_eq!(probes, [(0.25, 0.75, 1), (0.5, 0.5, 1)]);
+}
+
+/// Stills for the thumbnail routes: answers `jpeg:<window>@<width>`, or what `result` says.
+#[derive(Default)]
+struct FakeCamera {
+    asked: std::sync::Mutex<Vec<(u32, u32)>>,
+    result: Option<polter_app::thumbnail::StillError>,
+    delay: std::time::Duration,
+}
+
+impl polter_app::thumbnail::StillCamera for FakeCamera {
+    fn capture(
+        &self,
+        window: u32,
+        width: u32,
+    ) -> Result<Vec<u8>, polter_app::thumbnail::StillError> {
+        self.asked.lock().unwrap().push((window, width));
+        std::thread::sleep(self.delay);
+        match &self.result {
+            Some(error) => Err(error.clone()),
+            None => Ok(format!("jpeg:{window}@{width}").into_bytes()),
+        }
+    }
+}
+
+fn still_fixture(
+    tag: &str,
+    camera: FakeCamera,
+    screen_recording: bool,
+) -> (HostFixture, std::sync::Arc<FakeCamera>) {
+    let camera = std::sync::Arc::new(camera);
+    let f = host_fixture_stills(
+        tag,
+        Some(table_windows()),
+        Some(camera.clone()),
+        screen_recording,
+    );
+    (f, camera)
+}
+
+fn thumbnail(f: &HostFixture, path: &str, width: Option<&str>) -> polter_http::Response {
+    let mut req = host_request("GET", path, "");
+    if let Some(width) = width {
+        req.query = HashMap::from([("width".to_string(), width.to_string())]);
+    }
+    f.host.handle(req)
+}
+
+#[test]
+fn window_stills_are_offered_only_with_a_camera_and_window_sharing() {
+    let (f, _) = still_fixture("stills-status", FakeCamera::default(), true);
+    let status = body_json(&f.host.handle(host_request("GET", "/api/status", "")));
+    assert_eq!(status.bool("windowThumbnails"), Some(true));
+
+    let f = window_fixture("stills-none");
+    let status = body_json(&f.host.handle(host_request("GET", "/api/status", "")));
+    assert!(!status.contains_key("windowThumbnails"));
+    assert_eq!(
+        thumbnail(&f, "/api/windows/123/thumbnail", None).status,
+        404
+    );
+
+    let camera: std::sync::Arc<dyn polter_app::thumbnail::StillCamera> =
+        std::sync::Arc::new(FakeCamera::default());
+    let f = host_fixture_stills("stills-no-windows", None, Some(camera), true);
+    let status = body_json(&f.host.handle(host_request("GET", "/api/status", "")));
+    assert!(!status.contains_key("windowThumbnails"));
+}
+
+#[test]
+fn a_window_still_is_a_jpeg_at_the_asked_width_never_stored() {
+    let (f, camera) = still_fixture("stills-ok", FakeCamera::default(), true);
+    let response = thumbnail(&f, "/api/windows/123/thumbnail", None);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("content-type"), Some("image/jpeg"));
+    assert_eq!(response.header("cache-control"), Some("no-store"));
+    assert_eq!(response.body, b"jpeg:123@360");
+    for (asked, width) in [("50", 120), ("9999", 640), ("480", 480), ("x", 360)] {
+        let response = thumbnail(&f, "/api/windows/77/thumbnail", Some(asked));
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, format!("jpeg:77@{width}").into_bytes());
+    }
+    assert_eq!(
+        *camera.asked.lock().unwrap(),
+        [(123, 360), (77, 120), (77, 640), (77, 480), (77, 360)]
+    );
+    // Repeats within a moment are answered from memory.
+    assert_eq!(
+        thumbnail(&f, "/api/windows/123/thumbnail", None).status,
+        200
+    );
+    assert_eq!(camera.asked.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn only_listed_windows_are_pictured() {
+    let (f, camera) = still_fixture("stills-404", FakeCamera::default(), true);
+    for path in [
+        "/api/windows/999/thumbnail",
+        "/api/windows/abc/thumbnail",
+        "/api/windows//thumbnail",
+        "/api/windows/123/4/thumbnail",
+    ] {
+        assert_eq!(thumbnail(&f, path, None).status, 404, "{path}");
+    }
+    let post = f
+        .host
+        .handle(host_request("POST", "/api/windows/123/thumbnail", ""));
+    assert_eq!(post.status, 404);
+    assert!(camera.asked.lock().unwrap().is_empty());
+
+    let gone = FakeCamera {
+        result: Some(polter_app::thumbnail::StillError::Gone),
+        ..FakeCamera::default()
+    };
+    let (f, _) = still_fixture("stills-gone", gone, true);
+    assert_eq!(
+        thumbnail(&f, "/api/windows/123/thumbnail", None).status,
+        404
+    );
+}
+
+#[test]
+fn no_still_without_screen_recording_or_in_time_is_503() {
+    let (f, camera) = still_fixture("stills-denied", FakeCamera::default(), false);
+    let response = thumbnail(&f, "/api/windows/123/thumbnail", None);
+    assert_eq!(response.status, 503);
+    assert!(body_json(&response).str("error").is_some());
+    assert!(camera.asked.lock().unwrap().is_empty());
+
+    let failing = FakeCamera {
+        result: Some(polter_app::thumbnail::StillError::Unavailable),
+        ..FakeCamera::default()
+    };
+    let (f, _) = still_fixture("stills-failing", failing, true);
+    assert_eq!(
+        thumbnail(&f, "/api/windows/123/thumbnail", None).status,
+        503
+    );
+
+    let slow = FakeCamera {
+        delay: std::time::Duration::from_millis(2500),
+        ..FakeCamera::default()
+    };
+    let (f, _) = still_fixture("stills-slow", slow, true);
+    let started = std::time::Instant::now();
+    assert_eq!(
+        thumbnail(&f, "/api/windows/123/thumbnail", None).status,
+        503
+    );
+    let took = started.elapsed();
+    assert!(took >= polter_app::thumbnail::STILL_WAIT, "{took:?}");
+    assert!(took < std::time::Duration::from_millis(2300), "{took:?}");
 }

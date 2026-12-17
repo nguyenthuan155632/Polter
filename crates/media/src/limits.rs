@@ -386,6 +386,26 @@ pub fn even_display_size(width: f64, height: f64) -> (i64, i64) {
     )
 }
 
+/// Pixel size of a still of a window `points` in size at `scale` pixels per point: the
+/// window's shape, at most `max_width` pixels wide and never larger than the window itself.
+/// `None` for an empty window.
+pub fn still_size(points: (f64, f64), scale: f64, max_width: u32) -> Option<(u32, u32)> {
+    let (width, height) = points;
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    if !(width.is_finite() && height.is_finite() && width >= 1.0 && height >= 1.0) {
+        return None;
+    }
+    let out_width = (width * scale)
+        .round()
+        .clamp(1.0, f64::from(max_width.max(1)));
+    let out_height = (out_width * height / width).round().max(1.0);
+    Some((out_width as u32, out_height as u32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,5 +489,17 @@ mod tests {
     fn even_sizes() {
         assert_eq!(even_display_size(2939.5, 1911.4), (2940, 1910));
         assert_eq!(even_display_size(0.0, 1.0), (2, 2));
+    }
+
+    #[test]
+    fn stills_keep_the_window_shape_within_the_width() {
+        assert_eq!(still_size((1200.0, 800.0), 2.0, 360), Some((360, 240)));
+        assert_eq!(still_size((420.0, 879.0), 2.0, 640), Some((640, 1339)));
+        // A small window is not blown up.
+        assert_eq!(still_size((100.0, 50.0), 1.0, 360), Some((100, 50)));
+        assert_eq!(still_size((100.0, 50.0), f64::NAN, 360), Some((100, 50)));
+        assert_eq!(still_size((3000.0, 2.0), 2.0, 120), Some((120, 1)));
+        assert_eq!(still_size((0.0, 50.0), 2.0, 360), None);
+        assert_eq!(still_size((f64::INFINITY, 50.0), 2.0, 360), None);
     }
 }
