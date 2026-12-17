@@ -29,6 +29,13 @@ const FOCUS_CACHE: Duration = Duration::from_millis(300);
 /// Checks, and the wait between them, for a window being brought forward.
 const FOCUS_CHECKS: u32 = 6;
 const FOCUS_CHECK_PAUSE: Duration = Duration::from_millis(40);
+/// How far a tab's left edge and width may be from the tab it replaced, in points.
+const TAB_SIDE_SLOP: f64 = 2.0;
+/// How far a tab's top and bottom edges may be from the tab it replaced, in points (the tab
+/// bar comes and goes with the second tab).
+const TAB_EDGE_SLOP: f64 = 40.0;
+/// Old window numbers remembered as moved to another tab.
+const MOVES_KEPT: usize = 64;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -140,6 +147,135 @@ pub trait WindowSystem: Send + Sync {
     fn front_window(&self) -> Option<(u32, i32, Rect)>;
     /// Activates the window's app and raises the window; false when it could not.
     fn raise(&self, window: &WindowInfo) -> bool;
+    /// The window is minimised, or its app is hidden.
+    fn is_set_aside(&self, _window: &WindowInfo) -> bool {
+        false
+    }
+    /// The Spaces the window is placed on (empty while it is ordered out, as an unselected
+    /// native tab is); `None` when unknown.
+    fn spaces(&self, _window: &WindowInfo) -> Option<Vec<u64>> {
+        None
+    }
+    /// Whether the window's app still counts it among its windows (Accessibility); `None` when
+    /// that cannot be asked.
+    fn in_app_windows(&self, _window: &WindowInfo) -> Option<bool> {
+        None
+    }
+    /// The window shows a native tab bar (Accessibility); false when unknown.
+    fn has_tabs(&self, _window: &WindowInfo) -> bool {
+        false
+    }
+}
+
+/// Where a shared window is now.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Follow {
+    /// On screen.
+    Shown(WindowInfo),
+    /// Minimised, its app hidden, on another Space, or off screen for an unknown reason.
+    SetAside(WindowInfo),
+    /// Off screen, and another window of the same app took its place: a native tab was
+    /// switched to, opened or closed.
+    Moved(WindowInfo),
+    /// Closed.
+    Gone,
+}
+
+/// The on-screen window of the same app that took `window`'s place: same left edge and width,
+/// top and bottom within the tab bar's height, and not on another Space than the window (when
+/// it is on one, `spaces`). Of several, the one showing tabs, else the frontmost.
+pub fn successor(
+    system: &dyn WindowSystem,
+    window: &WindowInfo,
+    spaces: Option<&[u64]>,
+) -> Option<WindowInfo> {
+    let (old, mut found) = (window.frame, Vec::new());
+    let placed = spaces.filter(|spaces| !spaces.is_empty());
+    for candidate in system.list() {
+        let frame = candidate.frame;
+        let in_place = candidate.pid == window.pid
+            && candidate.id != window.id
+            && candidate.on_screen
+            && (frame.x - old.x).abs() <= TAB_SIDE_SLOP
+            && (frame.width - old.width).abs() <= TAB_SIDE_SLOP
+            && (frame.y - old.y).abs() <= TAB_EDGE_SLOP
+            && (frame.y + frame.height - old.y - old.height).abs() <= TAB_EDGE_SLOP;
+        if !in_place {
+            continue;
+        }
+        let elsewhere = placed.is_some_and(|old| {
+            system
+                .spaces(&candidate)
+                .is_some_and(|new| !new.is_empty() && !new.iter().any(|s| old.contains(s)))
+        });
+        if !elsewhere {
+            found.push(candidate);
+        }
+    }
+    if found.len() > 1 {
+        if let Some(at) = found.iter().position(|c| system.has_tabs(c)) {
+            return Some(found.swap_remove(at));
+        }
+    }
+    found.into_iter().next()
+}
+
+/// Looks window `id` up and, when it left the screen, tells a tab switch from a window set
+/// aside or closed:
+/// - not listed: closed, unless another window of the app is on screen where it was last
+///   seen (`last`): the user closed the tab shown;
+/// - minimised or its app hidden: set aside, never replaced by a tab;
+/// - another window of the app on screen in its place, not on another Space: moved there;
+/// - still placed on a Space (so on one not shown now): set aside;
+/// - no longer among its app's windows (Accessibility): closed; otherwise set aside. Without
+///   Accessibility a window still listed off screen is never called closed.
+pub fn follow(system: &dyn WindowSystem, id: u32, last: Option<&WindowInfo>) -> Follow {
+    let Some(window) = system.window(id) else {
+        return match last.and_then(|last| successor(system, last, None)) {
+            Some(next) => Follow::Moved(next),
+            None => Follow::Gone,
+        };
+    };
+    if window.on_screen {
+        return Follow::Shown(window);
+    }
+    if system.is_set_aside(&window) {
+        return Follow::SetAside(window);
+    }
+    let spaces = system.spaces(&window);
+    if let Some(next) = successor(system, &window, spaces.as_deref()) {
+        return Follow::Moved(next);
+    }
+    if spaces.is_some_and(|spaces| !spaces.is_empty()) {
+        return Follow::SetAside(window);
+    }
+    match system.in_app_windows(&window) {
+        Some(false) => Follow::Gone,
+        _ => Follow::SetAside(window),
+    }
+}
+
+/// A [`Follow`] as the media engine's window watch wants it.
+fn to_lookup(found: Follow) -> polter_media::WindowLookup {
+    use polter_media::{WindowGeometry, WindowLookup, WindowSuccessor};
+    let geometry = |w: &WindowInfo, on_screen| WindowGeometry {
+        x: w.frame.x,
+        y: w.frame.y,
+        width: w.frame.width,
+        height: w.frame.height,
+        on_screen,
+    };
+    match found {
+        Follow::Shown(w) => WindowLookup::Present(geometry(&w, true)),
+        Follow::SetAside(w) => WindowLookup::Present(geometry(&w, false)),
+        Follow::Moved(w) => WindowLookup::Moved(WindowSuccessor {
+            window: w.id,
+            geometry: geometry(&w, true),
+            app: w.app,
+            title: w.title,
+        }),
+        Follow::Gone => WindowLookup::Gone,
+    }
 }
 
 /// The frame a window gets for a viewer whose usable screen is `fit` points: the viewer's
@@ -219,7 +355,19 @@ struct Saved {
 struct Share {
     users: usize,
     saved: Option<Saved>,
+    /// The viewer size the window was last fitted to.
+    fit: Option<(f64, f64)>,
     generation: u64,
+}
+
+impl Share {
+    /// Takes over `other` (the same share under the window number of an earlier tab).
+    fn absorb(&mut self, other: Share) {
+        self.users += other.users;
+        self.saved = other.saved.or(self.saved);
+        self.fit = other.fit.or(self.fit);
+        self.generation += other.generation + 1;
+    }
 }
 
 /// The windows sessions share: fits them, keeps their original frames and restores them once
@@ -228,6 +376,10 @@ pub struct WindowShares {
     me: Weak<WindowShares>,
     system: Arc<dyn WindowSystem>,
     shares: Mutex<HashMap<u32, Share>>,
+    /// Earlier tab -> the tab its share moved to.
+    moves: Mutex<HashMap<u32, u32>>,
+    /// Where windows were last seen, to find the tab shown after the one shown was closed.
+    seen: Mutex<HashMap<u32, WindowInfo>>,
     grace: Duration,
 }
 
@@ -238,6 +390,8 @@ impl WindowShares {
             me: me.clone(),
             system,
             shares: Mutex::new(HashMap::new()),
+            moves: Mutex::new(HashMap::new()),
+            seen: Mutex::new(HashMap::new()),
             grace,
         })
     }
@@ -247,29 +401,136 @@ impl WindowShares {
         &self.system
     }
 
-    /// A session starts sharing window `id`, fitted to `fit` when given. `None` when the
-    /// window is not open.
+    /// [`follow`] with where the window was last seen.
+    pub fn follow(&self, id: u32) -> Follow {
+        let last = lock(&self.seen).get(&id).cloned();
+        let found = follow(self.system.as_ref(), id, last.as_ref());
+        let mut seen = lock(&self.seen);
+        if seen.len() >= MOVES_KEPT {
+            seen.clear();
+        }
+        match &found {
+            Follow::Shown(w) | Follow::SetAside(w) => {
+                seen.insert(id, w.clone());
+            }
+            Follow::Moved(w) => {
+                seen.insert(w.id, w.clone());
+            }
+            Follow::Gone => {
+                seen.remove(&id);
+            }
+        }
+        found
+    }
+
+    /// The engine's window watch looks window `id` up.
+    pub fn lookup(&self, id: u32) -> polter_media::WindowLookup {
+        to_lookup(self.follow(id))
+    }
+
+    /// Window `id` as it is now: itself, or the tab showing in its place. `None` once closed.
+    pub fn current(&self, id: u32) -> Option<WindowInfo> {
+        match self.follow(id) {
+            Follow::Shown(w) | Follow::SetAside(w) | Follow::Moved(w) => Some(w),
+            Follow::Gone => None,
+        }
+    }
+
+    /// The number of window `id` now: the tab showing in its place, if one is.
+    pub fn resolve(&self, id: u32) -> u32 {
+        self.current(id).map_or(id, |w| w.id)
+    }
+
+    /// The share window `id` belongs to, following earlier tabs to the latest.
+    fn latest(&self, mut id: u32) -> u32 {
+        let moves = lock(&self.moves);
+        for _ in 0..MOVES_KEPT {
+            match moves.get(&id) {
+                Some(&next) if next != id => id = next,
+                _ => break,
+            }
+        }
+        id
+    }
+
+    /// Notes that the share of window `from` now lives under `to`.
+    fn carry(&self, shares: &mut HashMap<u32, Share>, from: u32, to: u32) {
+        if from == to {
+            return;
+        }
+        if let Some(share) = shares.remove(&from) {
+            shares.entry(to).or_default().absorb(share);
+        }
+        let mut moves = lock(&self.moves);
+        if moves.len() >= MOVES_KEPT {
+            moves.clear();
+        }
+        moves.remove(&to);
+        moves.insert(from, to);
+    }
+
+    /// A session starts sharing window `id` (or the tab now showing in its place), fitted to
+    /// `fit` when given. `None` when the window is not open.
     pub fn share(&self, id: u32, fit: Option<(f64, f64)>) -> Option<WindowReport> {
-        let window = self.system.window(id)?;
+        let window = self.current(id)?;
         {
             let mut shares = lock(&self.shares);
-            let share = shares.entry(id).or_default();
+            // A reconnect naming an earlier tab finds the frame saved for the group.
+            let earlier = self.latest(id);
+            self.carry(&mut shares, earlier, window.id);
+            self.carry(&mut shares, id, window.id);
+            let share = shares.entry(window.id).or_default();
             share.users += 1;
             share.generation += 1;
         }
         Some(self.fit(window, fit))
     }
 
-    /// Fits a window a session already shares to a new `fit` (the viewer turned). `None` when
-    /// the window is not open.
+    /// Fits a window a session already shares (or the tab now showing in its place) to a new
+    /// `fit` (the viewer turned). `None` when the window is not open.
     pub fn refit(&self, id: u32, fit: Option<(f64, f64)>) -> Option<WindowReport> {
-        let window = self.system.window(id)?;
+        let window = self.current(id)?;
+        {
+            let mut shares = lock(&self.shares);
+            let earlier = self.latest(id);
+            self.carry(&mut shares, earlier, window.id);
+            self.carry(&mut shares, id, window.id);
+        }
         Some(self.fit(window, fit))
     }
 
-    /// Whether a session shares window `id` now.
+    /// A session moved from window `from` to the tab `to` that took its place: the share,
+    /// the saved frame and the last fit go with it, and a tab of another size is fitted again.
+    pub fn moved(&self, from: u32, to: u32) {
+        let fit = {
+            let mut shares = lock(&self.shares);
+            self.carry(&mut shares, from, to);
+            shares.get(&to).and_then(|share| share.fit.zip(share.saved))
+        };
+        let Some((fit, saved)) = fit else {
+            return;
+        };
+        let weak = self.me.clone();
+        // Off the session's turn: the move itself stays quick.
+        std::thread::spawn(move || {
+            let Some(shares) = weak.upgrade() else {
+                return;
+            };
+            let Some(window) = shares.system.window(to) else {
+                return;
+            };
+            if !window.frame.same_size(&saved.fitted, SIZE_SLOP) {
+                shares.fit(window, Some(fit));
+            }
+        });
+    }
+
+    /// Whether a session shares window `id`, or the tab its share moved to, now.
     pub fn is_shared(&self, id: u32) -> bool {
-        lock(&self.shares).get(&id).is_some_and(|s| s.users > 0)
+        let shares = lock(&self.shares);
+        [id, self.latest(id)]
+            .iter()
+            .any(|id| shares.get(id).is_some_and(|s| s.users > 0))
     }
 
     fn fit(&self, window: WindowInfo, fit: Option<(f64, f64)>) -> WindowReport {
@@ -293,6 +554,7 @@ impl WindowShares {
         let original = {
             let mut shares = lock(&self.shares);
             let share = shares.entry(window.id).or_default();
+            share.fit = Some(fit);
             share.saved.map_or(before, |saved| saved.original)
         };
         let Some(after) = self.system.set_frame(&window, target) else {
@@ -319,6 +581,10 @@ impl WindowShares {
     /// A session stopped sharing window `id`; the last one lets it be restored after the
     /// grace period.
     pub fn release(&self, id: u32) {
+        let id = match lock(&self.shares).contains_key(&id) {
+            true => id,
+            false => self.latest(id),
+        };
         let generation = {
             let mut shares = lock(&self.shares);
             let Some(share) = shares.get_mut(&id) else {
@@ -370,7 +636,8 @@ impl WindowShares {
     /// Restores the original size, and the original place unless the window was moved, of a
     /// window still at its fitted size; a window resized meanwhile is left alone.
     fn restore(&self, id: u32, saved: Saved) {
-        let Some(window) = self.system.window(id) else {
+        // Through whichever tab of the group shows now.
+        let Some(window) = self.current(id) else {
             return;
         };
         if !window.frame.same_size(&saved.fitted, USER_RESIZE_SLOP)
@@ -434,7 +701,14 @@ impl WindowAim {
                         && frame.width * frame.height < window.frame.width * window.frame.height)))
     }
 
-    /// Brings the window forward when it is not in front; false when it cannot be.
+    /// The window input goes to now.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Brings the window forward when it is not in front; false when it cannot be. A window
+    /// that left the screen for another tab is followed first, so the old tab is never raised
+    /// over the new one.
     pub fn bring_forward(&mut self) -> bool {
         if self
             .in_front_at
@@ -442,9 +716,27 @@ impl WindowAim {
         {
             return true;
         }
-        let Some(window) = self.window(true) else {
+        let last = self.frame.as_ref().and_then(|(_, w)| w.clone());
+        let Some(mut window) = self.window(true).or_else(|| {
+            // The tab shown was closed: the one shown after it takes the input.
+            let next = successor(self.system.as_ref(), last.as_ref()?, None)?;
+            self.id = next.id;
+            self.frame = Some((Instant::now(), Some(next.clone())));
+            Some(next)
+        }) else {
             return false;
         };
+        if !window.on_screen {
+            match follow(self.system.as_ref(), window.id, None) {
+                Follow::Moved(next) => {
+                    self.id = next.id;
+                    self.frame = Some((Instant::now(), Some(next.clone())));
+                    window = next;
+                }
+                Follow::Gone => return false,
+                Follow::Shown(_) | Follow::SetAside(_) => {}
+            }
+        }
         let mut ready = self.in_front(&window);
         if !ready && self.system.raise(&window) {
             for _ in 0..FOCUS_CHECKS {
@@ -590,6 +882,15 @@ mod mac {
         by_frame
     }
 
+    /// The Accessibility element of window `window` by its number only (an off-screen tab has
+    /// the frame of the tab shown in its place).
+    fn ax_numbered(window: &WindowInfo) -> Option<AxElement> {
+        let app = AxElement::application(window.pid, AX_LIMIT_SECS)?;
+        app.elements_attribute(ax::K_AX_WINDOWS)
+            .into_iter()
+            .find(|candidate| candidate.window_number() == Some(window.id))
+    }
+
     /// Runs `f` on the main thread (AppKit's screens live there).
     fn on_main<R: Send>(f: impl FnOnce(MainThreadMarker) -> R + Send) -> R {
         if let Some(mtm) = MainThreadMarker::new() {
@@ -687,6 +988,46 @@ mod mac {
                 })
         }
 
+        fn is_set_aside(&self, window: &WindowInfo) -> bool {
+            let hidden = NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)
+                .is_some_and(|app| app.isHidden());
+            hidden
+                || (ax::is_process_trusted()
+                    && ax_numbered(window)
+                        .and_then(|w| w.bool_attribute(ax::K_AX_MINIMIZED))
+                        .unwrap_or(false))
+        }
+
+        fn spaces(&self, window: &WindowInfo) -> Option<Vec<u64>> {
+            ax::window_spaces(window.id)
+        }
+
+        fn in_app_windows(&self, window: &WindowInfo) -> Option<bool> {
+            if !ax::is_process_trusted() {
+                return None;
+            }
+            let app = AxElement::application(window.pid, AX_LIMIT_SECS)?;
+            let numbers: Vec<Option<u32>> = app
+                .elements_attribute(ax::K_AX_WINDOWS)
+                .iter()
+                .map(AxElement::window_number)
+                .collect();
+            if numbers.contains(&Some(window.id)) {
+                return Some(true);
+            }
+            // An app that answered without window numbers tells nothing.
+            (!numbers.is_empty() && numbers.iter().all(Option::is_some)).then_some(false)
+        }
+
+        fn has_tabs(&self, window: &WindowInfo) -> bool {
+            ax::is_process_trusted()
+                && ax_numbered(window).is_some_and(|w| {
+                    w.elements_attribute(ax::K_AX_CHILDREN).iter().any(|child| {
+                        child.string_attribute(ax::K_AX_ROLE).as_deref() == Some("AXTabGroup")
+                    })
+                })
+        }
+
         fn raise(&self, window: &WindowInfo) -> bool {
             let Some(app) =
                 NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)
@@ -724,6 +1065,16 @@ mod tests {
         sets: Mutex<Vec<Rect>>,
         lookups: AtomicUsize,
         raises: AtomicUsize,
+        /// Windows raised, in order.
+        raised: Mutex<Vec<u32>>,
+        /// Minimised windows, or windows of hidden apps.
+        set_aside: Mutex<Vec<u32>>,
+        /// Spaces per window; `None`: the window server cannot be asked.
+        spaces: Mutex<Option<HashMap<u32, Vec<u64>>>>,
+        /// The windows apps list (Accessibility); `None`: not trusted.
+        app_windows: Mutex<Option<Vec<u32>>>,
+        /// Windows showing a tab bar.
+        tabbed: Mutex<Vec<u32>>,
     }
 
     impl FakeWindows {
@@ -751,6 +1102,74 @@ mod tests {
                     w.frame = frame;
                 }
             }
+        }
+
+        /// A tab group of Ghostty (pid 42) at the same frame, `shown` on screen, the rest
+        /// ordered out; plus long-closed windows Ghostty keeps listed off screen.
+        fn tabs(ids: &[u32], shown: u32) -> FakeWindows {
+            let fake = FakeWindows::with(tab(ids[0], ids[0] == shown));
+            for &id in &ids[1..] {
+                lock(&fake.windows).push(tab(id, id == shown));
+            }
+            for closed in 500..503 {
+                lock(&fake.windows).push(tab(closed, false));
+            }
+            *lock(&fake.app_windows) = Some(ids.to_vec());
+            *lock(&fake.spaces) = Some(HashMap::new());
+            fake
+        }
+
+        /// The user selects tab `id`: it comes on screen in front, at the group's frame;
+        /// the other tabs leave the screen.
+        fn select(&self, id: u32) {
+            let mut windows = lock(&self.windows);
+            let group = lock(&self.app_windows).clone().unwrap_or_default();
+            let frame = windows
+                .iter()
+                .find(|w| w.on_screen && group.contains(&w.id))
+                .map(|w| w.frame);
+            for w in windows.iter_mut() {
+                if group.contains(&w.id) {
+                    w.on_screen = w.id == id;
+                    if let Some(frame) = frame {
+                        w.frame = frame;
+                    }
+                }
+            }
+            let at = windows.iter().position(|w| w.id == id).unwrap();
+            let front = windows.remove(at);
+            windows.insert(0, front);
+        }
+
+        /// Cmd+T: a new tab `id` is shown with a tab bar (the frame keeps its place).
+        fn open_tab(&self, id: u32) {
+            lock(&self.app_windows)
+                .get_or_insert_with(Vec::new)
+                .push(id);
+            let frame = lock(&self.windows)
+                .iter()
+                .find(|w| w.on_screen && w.pid == 42)
+                .map(|w| w.frame);
+            let mut new = tab(id, true);
+            new.frame = frame.unwrap_or(new.frame);
+            lock(&self.windows).insert(0, new);
+            self.select(id);
+        }
+
+        /// Closes window `id` for good: the app forgets it and it leaves the list.
+        fn close(&self, id: u32) {
+            lock(&self.windows).retain(|w| w.id != id);
+            if let Some(windows) = lock(&self.app_windows).as_mut() {
+                windows.retain(|w| *w != id);
+            }
+        }
+
+        fn shown(&self) -> Vec<u32> {
+            lock(&self.windows)
+                .iter()
+                .filter(|w| w.on_screen)
+                .map(|w| w.id)
+                .collect()
         }
     }
 
@@ -788,7 +1207,24 @@ mod tests {
         fn front_window(&self) -> Option<(u32, i32, Rect)> {
             *lock(&self.front)
         }
+        fn is_set_aside(&self, window: &WindowInfo) -> bool {
+            lock(&self.set_aside).contains(&window.id)
+        }
+        fn spaces(&self, window: &WindowInfo) -> Option<Vec<u64>> {
+            lock(&self.spaces)
+                .as_ref()
+                .map(|spaces| spaces.get(&window.id).cloned().unwrap_or_default())
+        }
+        fn in_app_windows(&self, window: &WindowInfo) -> Option<bool> {
+            lock(&self.app_windows)
+                .as_ref()
+                .map(|windows| windows.contains(&window.id))
+        }
+        fn has_tabs(&self, window: &WindowInfo) -> bool {
+            lock(&self.tabbed).contains(&window.id)
+        }
         fn raise(&self, window: &WindowInfo) -> bool {
+            lock(&self.raised).push(window.id);
             self.raises.fetch_add(1, Ordering::SeqCst);
             if self.raise_brings_front {
                 *lock(&self.front) = Some((window.id, window.pid, window.frame));
@@ -807,6 +1243,250 @@ mod tests {
             display: 1,
             on_screen: true,
         }
+    }
+
+    /// A Ghostty tab at its group's frame.
+    fn tab(id: u32, on_screen: bool) -> WindowInfo {
+        WindowInfo {
+            id,
+            pid: 42,
+            app: "Ghostty".into(),
+            title: format!("tab {id}"),
+            frame: Rect::new(0.0, 39.0, 420.0, 879.0),
+            display: 1,
+            on_screen,
+        }
+    }
+
+    fn moved_to(found: Follow) -> Option<u32> {
+        match found {
+            Follow::Moved(w) => Some(w.id),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_tab_switch_moves_to_the_tab_in_place() {
+        let system = FakeWindows::tabs(&[10, 11, 12], 10);
+        assert!(matches!(follow(&system, 10, None), Follow::Shown(_)));
+        system.select(11);
+        assert_eq!(moved_to(follow(&system, 10, None)), Some(11));
+        // Long-closed windows Ghostty keeps listed are never the successor.
+        system.select(12);
+        assert_eq!(moved_to(follow(&system, 11, None)), Some(12));
+        assert_eq!(moved_to(follow(&system, 10, None)), Some(12));
+    }
+
+    #[test]
+    fn a_new_tab_and_a_closed_tab_move_too() {
+        let system = FakeWindows::tabs(&[10], 10);
+        // Cmd+T: the new tab is shown; the tab bar takes 28 points of the old frame.
+        system.open_tab(11);
+        system.user_sets(11, Rect::new(0.0, 39.0, 420.0, 851.0));
+        assert_eq!(moved_to(follow(&system, 10, None)), Some(11));
+        // Closing the tab shown: it leaves the list and the tab beside it is shown.
+        let seen = system.window(11).unwrap();
+        system.close(11);
+        system.select(10);
+        assert_eq!(moved_to(follow(&system, 11, Some(&seen))), Some(10));
+        // Without a successor in place, a window that left the list is closed.
+        system.close(10);
+        assert_eq!(follow(&system, 10, Some(&tab(10, true))), Follow::Gone);
+    }
+
+    #[test]
+    fn a_second_window_over_the_shown_one_is_not_taken() {
+        let system = FakeWindows::tabs(&[10, 11], 10);
+        // Another Ghostty window right on top of the shared one, which is still on screen.
+        let mut other = tab(20, true);
+        other.frame = Rect::new(0.0, 39.0, 420.0, 879.0);
+        lock(&system.windows).insert(0, other);
+        assert!(matches!(follow(&system, 10, None), Follow::Shown(_)));
+    }
+
+    #[test]
+    fn minimised_hidden_and_other_space_windows_stay_set_aside() {
+        // Minimised (or its app hidden): the window behind it in the same place is not a tab.
+        let system = FakeWindows::tabs(&[10], 10);
+        lock(&system.windows).push(tab(20, true));
+        lock(&system.windows)[0].on_screen = false;
+        lock(&system.set_aside).push(10);
+        assert!(matches!(follow(&system, 10, None), Follow::SetAside(_)));
+
+        // Another Space: the window is still placed on its Space; the app's window on the
+        // Space now shown is in the same place but on another Space.
+        let system = FakeWindows::tabs(&[10], 10);
+        lock(&system.windows)[0].on_screen = false;
+        lock(&system.windows).push(tab(20, true));
+        let spaces = [(10, vec![1]), (20, vec![2])].into_iter().collect();
+        *lock(&system.spaces) = Some(spaces);
+        assert!(matches!(follow(&system, 10, None), Follow::SetAside(_)));
+        // Back on its Space it is shown again.
+        lock(&system.windows)[0].on_screen = true;
+        assert!(matches!(follow(&system, 10, None), Follow::Shown(_)));
+    }
+
+    #[test]
+    fn closed_and_hidden_are_told_apart_by_the_app_windows_when_trusted() {
+        let system = FakeWindows::tabs(&[10], 10);
+        // Off screen, nothing in its place, no longer among the app's windows: closed (as
+        // Ghostty's closed windows that stay listed).
+        lock(&system.windows)[0].on_screen = false;
+        lock(&system.app_windows).as_mut().unwrap().clear();
+        assert_eq!(follow(&system, 10, None), Follow::Gone);
+        // Without Accessibility the same window only counts as set aside.
+        *lock(&system.app_windows) = None;
+        assert!(matches!(follow(&system, 10, None), Follow::SetAside(_)));
+        // Among the app's windows: set aside.
+        *lock(&system.app_windows) = Some(vec![10]);
+        assert!(matches!(follow(&system, 10, None), Follow::SetAside(_)));
+    }
+
+    #[test]
+    fn of_several_windows_in_place_the_tabbed_then_the_frontmost_wins() {
+        let system = FakeWindows::tabs(&[10, 11], 11);
+        lock(&system.windows).push(tab(30, true));
+        // 11 is in front of 30.
+        assert_eq!(moved_to(follow(&system, 10, None)), Some(11));
+        lock(&system.tabbed).push(30);
+        assert_eq!(moved_to(follow(&system, 10, None)), Some(30));
+    }
+
+    #[test]
+    fn a_press_right_after_a_switch_goes_to_the_new_tab_without_raising_the_old() {
+        let mut fake = FakeWindows::tabs(&[10, 11], 10);
+        fake.raise_brings_front = true;
+        let system = Arc::new(fake);
+        *lock(&system.front) = Some((10, 42, tab(10, true).frame));
+        let mut aim = WindowAim::new(system.clone(), 10);
+        assert!(aim.bring_forward());
+        // Cmd+Shift+] switched tabs; the very next press comes before the watch noticed.
+        system.select(11);
+        *lock(&system.front) = Some((11, 42, tab(11, true).frame));
+        aim.in_front_at = None;
+        assert!(aim.bring_forward());
+        assert_eq!(aim.id(), 11);
+        assert!(
+            lock(&system.raised).is_empty(),
+            "the old tab is never raised"
+        );
+        // Behind another app now: the new tab is the one raised.
+        *lock(&system.front) = Some((3, 9, Rect::new(0.0, 0.0, 1512.0, 982.0)));
+        aim.in_front_at = None;
+        system.select(10);
+        assert!(aim.bring_forward());
+        assert_eq!(*lock(&system.raised), vec![10]);
+        assert_eq!(aim.id(), 10);
+        // The tab shown was closed: the press follows to the tab shown after it.
+        system.close(10);
+        system.select(11);
+        *lock(&system.front) = Some((11, 42, tab(11, true).frame));
+        aim.in_front_at = None;
+        assert!(aim.bring_forward());
+        assert_eq!(aim.id(), 11);
+        assert_eq!(*lock(&system.raised), vec![10]);
+    }
+
+    #[test]
+    fn a_share_follows_its_tabs_and_restores_through_the_one_shown() {
+        let system = Arc::new(FakeWindows::tabs(&[10, 11, 12], 10));
+        let shares = WindowShares::new(system.clone(), Duration::from_millis(40));
+        let original = system.frame(10);
+        shares.share(10, Some((844.0, 390.0))).unwrap();
+        system.select(11);
+        assert_eq!(shares.resolve(10), 11);
+        shares.moved(10, 11);
+        assert!(shares.is_shared(11));
+        assert!(shares.is_shared(10), "an earlier tab still names the share");
+        // A refit naming the old tab fits the tab shown and answers with its number.
+        let report = shares.refit(10, Some((390.0, 844.0))).unwrap();
+        assert_eq!(report.window.id, 11);
+        system.select(12);
+        shares.moved(11, 12);
+        // The session ends, naming the tab it started on: the group is restored once,
+        // through the tab shown, to the frame from before the first fit.
+        shares.release(10);
+        assert!(!shares.is_shared(12));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(system.frame(12).width, original.width);
+        assert_eq!(system.frame(12).height, original.height);
+        assert_eq!(system.shown(), vec![12]);
+    }
+
+    #[test]
+    fn a_reconnect_after_a_tab_change_keeps_the_original_frame() {
+        let system = Arc::new(FakeWindows::tabs(&[10, 11], 10));
+        let shares = WindowShares::new(system.clone(), Duration::from_millis(80));
+        let original = system.frame(10);
+        shares.share(10, Some((844.0, 390.0))).unwrap();
+        shares.release(10);
+        // The viewer is gone for a moment; meanwhile the user switches tabs.
+        system.select(11);
+        let report = shares.share(10, Some((844.0, 390.0))).unwrap();
+        assert_eq!(report.window.id, 11);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            system.frame(11).width,
+            844.0,
+            "still fitted after the grace"
+        );
+        shares.release(11);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            (system.frame(11).width, system.frame(11).height),
+            (original.width, original.height)
+        );
+    }
+
+    #[test]
+    fn a_tab_of_another_size_is_fitted_again_to_the_last_fit() {
+        let system = Arc::new(FakeWindows::tabs(&[10, 11], 10));
+        let shares = WindowShares::new(system.clone(), Duration::from_secs(5));
+        shares.share(10, Some((390.0, 700.0))).unwrap();
+        assert_eq!(system.frame(10).width, 390.0);
+        // A refit is under way when the user switches to a tab that kept another size.
+        shares.refit(10, Some((400.0, 700.0))).unwrap();
+        system.select(11);
+        system.user_sets(11, Rect::new(0.0, 39.0, 420.0, 879.0));
+        shares.moved(10, 11);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            (system.frame(11).width, system.frame(11).height),
+            (400.0, 700.0)
+        );
+        // A tab already at the fitted size is left alone.
+        let sets = lock(&system.sets).len();
+        system.select(10);
+        system.user_sets(10, system.frame(11));
+        shares.moved(11, 10);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(lock(&system.sets).len(), sets);
+    }
+
+    #[test]
+    fn rapid_switching_lands_on_the_last_tab_shown() {
+        let system = Arc::new(FakeWindows::tabs(&[10, 11, 12, 13], 10));
+        let shares = WindowShares::new(system.clone(), Duration::from_secs(5));
+        shares.share(10, None).unwrap();
+        let mut at = 10;
+        for next in [11, 12, 13, 12, 11, 10, 13] {
+            system.select(next);
+            // The watch catches some switches only after several happened.
+            if next % 2 == 1 {
+                continue;
+            }
+            // Switched away and back in between: still the same tab, nothing moved.
+            if let Some(found) = moved_to(shares.follow(at)) {
+                shares.moved(at, found);
+                at = found;
+            }
+        }
+        let found = moved_to(shares.follow(at)).unwrap();
+        shares.moved(at, found);
+        assert_eq!(found, 13);
+        assert!(shares.is_shared(13));
+        assert!(!lock(&shares.shares).contains_key(&10));
+        assert_eq!(shares.resolve(10), 13);
     }
 
     #[test]

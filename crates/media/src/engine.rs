@@ -6,7 +6,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use crate::capture::{CaptureStream, ScreenFeed};
@@ -14,7 +14,9 @@ use crate::error::MediaError;
 use crate::limits::CaptureLimits;
 use crate::policy::{self, DataChannelMessage};
 use crate::queue::SerialQueue;
-use crate::source::{CaptureSource, WindowChange, WindowGeometry, WindowTracker};
+use crate::source::{
+    wakes_window_watch, CaptureSource, WindowChange, WindowLookup, WindowSuccessor, WindowTracker,
+};
 use crate::sys::{self, ScreenWatch};
 use crate::trace::FrameJournal;
 use crate::transport::{
@@ -47,6 +49,11 @@ pub trait InputSession: Send {
     fn release_held(&mut self);
     /// Retargets input to another display or window.
     fn set_source(&mut self, source: CaptureSource);
+    /// Retargets input to the window that took the shared window's place (a native tab),
+    /// keeping held keys and buttons: the shortcut that switched tabs may still be held.
+    fn follow_window(&mut self, source: CaptureSource) {
+        self.set_source(source);
+    }
 }
 
 /// Services of the app the engine relies on.
@@ -59,12 +66,10 @@ pub trait EngineHooks: Send + Sync {
     fn route_to(&self, viewer_id: &str) -> Option<String>;
     /// Creates the input session for a display or window.
     fn make_input_session(&self, source: CaptureSource) -> Box<dyn InputSession>;
-    /// Where window `window` is now; `None` when it is gone. Only asked while a session
-    /// shares a window.
-    fn window_geometry(&self, _window: u32) -> Option<WindowGeometry> {
-        None
-    }
 }
+
+/// Looks a shared window up for the window watch.
+pub type WindowFollower = Arc<dyn Fn(u32) -> WindowLookup + Send + Sync>;
 
 /// Engine settings provided by the app.
 #[derive(Debug, Clone, Default)]
@@ -208,6 +213,14 @@ struct SessionCallbacks {
     started_ok: Callback,
     has_failed: Arc<dyn Fn(&MediaError) + Send + Sync>,
     window_released: Arc<dyn Fn(u32) + Send + Sync>,
+    window_moved: Arc<dyn Fn(u32, u32) + Send + Sync>,
+    follow_window: Arc<dyn Fn(u32) -> Option<WindowLookup> + Send + Sync>,
+}
+
+/// The running window watch of a session.
+struct WindowWatch {
+    cancel: Arc<AtomicBool>,
+    poke: mpsc::Sender<()>,
 }
 
 struct ViewerPhase {
@@ -218,7 +231,7 @@ struct ViewerPhase {
     prepare: Option<Arc<WarmupJob>>,
     cursor_cancel: Option<Arc<AtomicBool>>,
     cursor_sent: String,
-    window_watch: Option<Arc<AtomicBool>>,
+    window_watch: Option<WindowWatch>,
 }
 
 struct LiveViewer {
@@ -227,7 +240,6 @@ struct LiveViewer {
     capture: ScreenFeed,
     viewer: Option<ViewerNode>,
     direct: bool,
-    hooks: Arc<dyn EngineHooks>,
     controls: Mutex<Box<dyn InputSession>>,
     st: Mutex<ViewerPhase>,
     gate: SerialGate,
@@ -242,7 +254,14 @@ const CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(75);
 /// Delay before restarting capture after a display change.
 const CAPTURE_RESTART_DELAY: Duration = Duration::from_millis(300);
 /// Interval of the shared window's lookup.
-const WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// Pauses between the extra lookups after a press or key, which may switch tabs.
+const WINDOW_POKE_PAUSES: [Duration; 4] = [
+    Duration::from_millis(25),
+    Duration::from_millis(50),
+    Duration::from_millis(75),
+    Duration::from_millis(150),
+];
 
 impl LiveViewer {
     fn is_shut(&self) -> bool {
@@ -271,23 +290,46 @@ impl LiveViewer {
     }
 
     fn stop_window_watch(&self) {
-        if let Some(cancel) = lock(&self.st).window_watch.take() {
-            cancel.store(true, Ordering::SeqCst);
+        if let Some(watch) = lock(&self.st).window_watch.take() {
+            watch.cancel.store(true, Ordering::SeqCst);
         }
     }
 
-    /// Follows the shared window: resizes the stream with it, tells the viewer when it hides,
-    /// shows or changes size, and returns to the fallback display once it is gone.
+    /// Looks at the shared window again soon (after input that may have switched tabs).
+    fn poke_window_watch(&self) {
+        if let Some(watch) = &lock(&self.st).window_watch {
+            let _ = watch.poke.send(());
+        }
+    }
+
+    /// Follows the shared window: resizes the stream with it, moves to the tab that takes its
+    /// place, tells the viewer when it hides, shows, changes size or moves, and returns to the
+    /// fallback display once it is gone.
     fn watch_window(&self) {
         let cancel = Arc::new(AtomicBool::new(false));
-        if let Some(old) = lock(&self.st).window_watch.replace(Arc::clone(&cancel)) {
-            old.store(true, Ordering::SeqCst);
+        let (poke, poked) = mpsc::channel();
+        let watch = WindowWatch {
+            cancel: Arc::clone(&cancel),
+            poke,
+        };
+        if let Some(old) = lock(&self.st).window_watch.replace(watch) {
+            old.cancel.store(true, Ordering::SeqCst);
         }
         let weak = self.weak_self.clone();
         std::thread::spawn(move || {
             let mut tracker: Option<WindowTracker> = None;
+            let mut pauses: Vec<Duration> = Vec::new();
             loop {
-                std::thread::sleep(WINDOW_POLL_INTERVAL);
+                let pause = pauses.pop().unwrap_or(WINDOW_POLL_INTERVAL);
+                match poked.recv_timeout(pause) {
+                    Ok(()) => {
+                        while poked.try_recv().is_ok() {}
+                        pauses = WINDOW_POKE_PAUSES.iter().rev().copied().collect();
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
                 if cancel.load(Ordering::SeqCst) {
                     return;
                 }
@@ -300,14 +342,21 @@ impl LiveViewer {
                 let Some(window) = session.source().window_id() else {
                     return;
                 };
-                if tracker.is_none() {
-                    // The capture reports the window's size once its stream is prepared.
-                    tracker = session.capture.window_size().map(WindowTracker::new);
+                if tracker.as_ref().is_some_and(|t| t.window() != window) {
+                    tracker = None;
                 }
-                let Some(tracker) = tracker.as_mut() else {
+                let Some(seen) = (session.callbacks.follow_window)(window) else {
                     continue;
                 };
-                let seen = session.hooks.window_geometry(window);
+                let tracker = tracker.get_or_insert_with(|| {
+                    // The size the stream was prepared at, else the size seen now.
+                    let seen_size = match &seen {
+                        WindowLookup::Present(g) => (g.width, g.height),
+                        WindowLookup::Moved(to) => (to.geometry.width, to.geometry.height),
+                        WindowLookup::Gone => (0.0, 0.0),
+                    };
+                    WindowTracker::new(window, session.capture.window_size().unwrap_or(seen_size))
+                });
                 for change in tracker.observe(seen) {
                     if cancel.load(Ordering::SeqCst) {
                         return;
@@ -318,8 +367,50 @@ impl LiveViewer {
         });
     }
 
+    /// Looks at the shared window now and, if another tab took its place, moves there before
+    /// returning (the viewer is told before anything answered after this).
+    fn follow_now(&self) {
+        let Some(window) = self.source().window_id() else {
+            return;
+        };
+        if let Some(WindowLookup::Moved(to)) = (self.callbacks.follow_window)(window) {
+            self.move_window(window, to);
+        }
+    }
+
+    /// Shows `to` instead of `from` in place: same fallback display and stream settings, input
+    /// aimed at it without releasing what is held, the viewer told. Moves are made and told in
+    /// turn, so the viewer hears them in the order they happened.
+    fn move_window(&self, from: u32, to: WindowSuccessor) {
+        let moved = self.switch_in_turn(|| {
+            if self.is_shut() || self.source().window_id() != Some(from) {
+                return Ok(());
+            }
+            self.await_warmup()?;
+            let next = CaptureSource::Window {
+                window: to.window,
+                display: self.source().display_id(),
+            };
+            if self.capture.stream().is_some() {
+                if let Err(error) = self.capture.switch_source(next, None, None) {
+                    eprintln!("Following the window failed: {error}");
+                    return Err(error);
+                }
+            }
+            lock(&self.st).source = next;
+            lock(&self.controls).follow_window(next);
+            (self.callbacks.window_moved)(from, to.window);
+            self.post_text(&WindowChange::Moved { from, to }.message());
+            Ok(())
+        });
+        if moved.is_err() {
+            self.on_window_change(from, WindowChange::Closed);
+        }
+    }
+
     fn on_window_change(&self, window: u32, change: WindowChange) {
         match change {
+            WindowChange::Moved { from, to } => self.move_window(from, to),
             WindowChange::Closed => {
                 let _ = self.switch_in_turn(|| {
                     if self.is_shut() || self.source().window_id() != Some(window) {
@@ -340,6 +431,7 @@ impl LiveViewer {
                 });
             }
             WindowChange::Resized(..) => {
+                let message = change.message();
                 let _ = self.switch_in_turn(|| {
                     if self.is_shut() || self.source().window_id() != Some(window) {
                         return Ok(());
@@ -347,7 +439,7 @@ impl LiveViewer {
                     self.await_warmup()?;
                     self.capture.reload_geometry()
                 });
-                self.post_text(&change.message());
+                self.post_text(&message);
             }
             WindowChange::Hidden | WindowChange::Visible => self.post_text(&change.message()),
         }
@@ -635,7 +727,12 @@ impl LiveViewer {
                     return;
                 }
                 match policy::classify_data_channel_message(data) {
-                    DataChannelMessage::Control => lock(&session.controls).handle(data),
+                    DataChannelMessage::Control => {
+                        lock(&session.controls).handle(data);
+                        if wakes_window_watch(data) {
+                            session.poke_window_watch();
+                        }
+                    }
                     DataChannelMessage::PictureReady => session.capture.viewer_painted(),
                     DataChannelMessage::RequestKeyframe => session.capture.request_keyframe(),
                 }
@@ -744,6 +841,8 @@ struct EngineState {
     when_idle: Option<Callback>,
     when_count_changes: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     when_window_released: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+    when_window_moved: Option<Arc<dyn Fn(u32, u32) + Send + Sync>>,
+    window_follower: Option<WindowFollower>,
 }
 
 struct EngineInner {
@@ -896,6 +995,8 @@ impl StreamHub {
                     when_idle: None,
                     when_count_changes: None,
                     when_window_released: None,
+                    when_window_moved: None,
+                    window_follower: None,
                 }),
             }
         });
@@ -920,11 +1021,31 @@ impl StreamHub {
         lock(&self.inner.state).when_window_released = callback;
     }
 
+    /// Sets how the window watch looks a shared window up (without one, sessions are not told
+    /// about their window's changes).
+    pub fn set_window_follower(&self, follower: Option<WindowFollower>) {
+        lock(&self.inner.state).window_follower = follower;
+    }
+
+    /// Sets the callback fired with `(from, to)` when a session moved from a window to the one
+    /// that took its place (a native tab); `from` is not released then, the share moves on.
+    pub fn set_on_window_moved(&self, callback: Option<Arc<dyn Fn(u32, u32) + Send + Sync>>) {
+        lock(&self.inner.state).when_window_moved = callback;
+    }
+
     /// What a session captures; `None` when it is gone.
     pub fn session_source(&self, session_id: &str) -> Option<CaptureSource> {
         self.inner
             .session(session_id)
             .map(|session| session.source())
+    }
+
+    /// Moves a session sharing a window to the tab that took its place, if one did, telling the
+    /// viewer before returning; then what it captures. `None` when the session is gone.
+    pub fn follow_window(&self, session_id: &str) -> Option<CaptureSource> {
+        let session = self.inner.session(session_id)?;
+        session.follow_now();
+        Some(session.source())
     }
 
     /// Codecs the backend can send.
@@ -1084,7 +1205,6 @@ impl StreamHub {
             capture: capture.clone(),
             viewer: request.viewer.clone(),
             direct: request.direct,
-            hooks: Arc::clone(&engine.hooks),
             controls: Mutex::new(engine.hooks.make_input_session(source)),
             st: Mutex::new(ViewerPhase {
                 source,
@@ -1203,12 +1323,30 @@ impl StreamHub {
                 engine.window_released(window);
             }
         });
+        let weak = Arc::downgrade(&self.inner);
+        let window_moved = Arc::new(move |from: u32, to: u32| {
+            let Some(engine) = weak.upgrade() else {
+                return;
+            };
+            let callback = lock(&engine.state).when_window_moved.clone();
+            if let Some(callback) = callback {
+                callback(from, to);
+            }
+        });
+        let weak = Arc::downgrade(&self.inner);
+        let follow_window = Arc::new(move |window: u32| {
+            let engine = weak.upgrade()?;
+            let follower = lock(&engine.state).window_follower.clone()?;
+            Some(follower(window))
+        });
         SessionCallbacks {
             finished_ok,
             feed_ended,
             started_ok,
             has_failed,
             window_released,
+            window_moved,
+            follow_window,
         }
     }
 
@@ -1286,6 +1424,7 @@ impl StreamHub {
                 if fps.is_some() || show_cursor.is_some() {
                     session.capture.update(fps, show_cursor)?;
                 }
+                session.poke_window_watch();
             } else {
                 session.capture.switch_source(source, fps, show_cursor)?;
             }
@@ -1403,6 +1542,267 @@ fn viewer_has_address(session: &LiveViewer, address: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pixel::PixelBuffer;
+    use crate::source::{WindowGeometry, WindowSuccessor};
+    use crate::transport::{DataCallback, LabelCallback, MediaTransportAnswerResult};
+
+    /// A transport that only keeps the texts sent to the viewer.
+    #[derive(Default)]
+    struct TextLog(Mutex<Vec<String>>);
+
+    impl MediaTransportSession for TextLog {
+        fn has_audio(&self) -> bool {
+            false
+        }
+        fn set_on_connected(&self, _callback: Option<Callback>) {}
+        fn set_on_disconnected(&self, _callback: Option<Callback>) {}
+        fn set_on_data_channel_open(&self, _callback: Option<LabelCallback>) {}
+        fn set_on_data_channel_message(&self, _callback: Option<DataCallback>) {}
+        fn set_on_frame_dropped(&self, _callback: Option<Callback>) {}
+        fn set_on_keyframe_request(&self, _callback: Option<Callback>) {}
+        fn negotiate_offer(
+            &self,
+            _options: &MediaTransportOfferOptions,
+            _on_negotiated: &mut dyn FnMut(CaptureLimits) -> Result<(), MediaError>,
+        ) -> Result<MediaTransportAnswerResult, MediaError> {
+            Err(MediaError::SessionClosed)
+        }
+        fn renegotiate_audio(&self, _offer_sdp: &str) -> Result<Option<String>, MediaError> {
+            Ok(None)
+        }
+        fn update_stream(&self, _max: Option<i64>, _update: bool, _fps: Option<i64>) -> bool {
+            true
+        }
+        fn send_data_channel_text(&self, text: &str) -> bool {
+            lock(&self.0).push(text.to_string());
+            true
+        }
+        fn snapshot(&self) -> crate::transport::MediaTransportSessionSnapshot {
+            unreachable!()
+        }
+        fn stats(&self, _include_extended: bool) -> StatsMap {
+            StatsMap::new()
+        }
+        fn close(&self) {}
+        fn push_video_frame(&self, _buffer: &PixelBuffer, _timestamp_ns: i64, _key: bool) {}
+        fn push_audio_pcm(&self, _interleaved_i16: &[i16], _host_time: u64) {}
+    }
+
+    /// Input that records how it was retargeted.
+    struct AimLog(Arc<Mutex<Vec<String>>>);
+
+    impl InputSession for AimLog {
+        fn handle(&mut self, _data: &[u8]) {}
+        fn release_held(&mut self) {
+            lock(&self.0).push("release".into());
+        }
+        fn set_source(&mut self, source: CaptureSource) {
+            lock(&self.0).push(format!("set {:?}", source.window_id()));
+        }
+        fn follow_window(&mut self, source: CaptureSource) {
+            lock(&self.0).push(format!("follow {:?}", source.window_id()));
+        }
+    }
+
+    fn tab(window: u32) -> WindowSuccessor {
+        WindowSuccessor {
+            window,
+            app: "Ghostty".into(),
+            title: format!("tab {window}"),
+            geometry: WindowGeometry {
+                x: 0.0,
+                y: 39.0,
+                width: 420.0,
+                height: 879.0,
+                on_screen: true,
+            },
+        }
+    }
+
+    struct Rig {
+        viewer: Arc<LiveViewer>,
+        texts: Arc<TextLog>,
+        aims: Arc<Mutex<Vec<String>>>,
+        released: Arc<Mutex<Vec<u32>>>,
+        moved: Arc<Mutex<Vec<(u32, u32)>>>,
+        /// The tab shown in the shared group; the lookup of any other id says it moved there.
+        shown: Arc<Mutex<u32>>,
+    }
+
+    /// A session sharing window 1 (no capture stream) whose lookups follow `shown`.
+    fn rig() -> Rig {
+        let texts = Arc::new(TextLog::default());
+        let aims = Arc::new(Mutex::new(Vec::new()));
+        let released = Arc::new(Mutex::new(Vec::new()));
+        let moved = Arc::new(Mutex::new(Vec::new()));
+        let shown = Arc::new(Mutex::new(1u32));
+        let transport: Arc<dyn MediaTransportSession> = texts.clone();
+        let nothing: Callback = Arc::new(|| {});
+        let callbacks = SessionCallbacks {
+            finished_ok: nothing.clone(),
+            feed_ended: nothing.clone(),
+            started_ok: nothing,
+            has_failed: Arc::new(|_| {}),
+            window_released: {
+                let released = released.clone();
+                Arc::new(move |window| lock(&released).push(window))
+            },
+            window_moved: {
+                let moved = moved.clone();
+                Arc::new(move |from, to| lock(&moved).push((from, to)))
+            },
+            follow_window: {
+                let shown = shown.clone();
+                Arc::new(move |window| {
+                    let now = *lock(&shown);
+                    Some(if now == window {
+                        WindowLookup::Present(tab(now).geometry)
+                    } else {
+                        WindowLookup::Moved(tab(now))
+                    })
+                })
+            },
+        };
+        let source = CaptureSource::Window {
+            window: 1,
+            display: 7,
+        };
+        let viewer = Arc::new_cyclic(|weak| LiveViewer {
+            weak_self: weak.clone(),
+            transport: Arc::clone(&transport),
+            capture: ScreenFeed::new(transport),
+            viewer: None,
+            direct: false,
+            controls: Mutex::new(Box::new(AimLog(aims.clone()))),
+            st: Mutex::new(ViewerPhase {
+                source,
+                connected: true,
+                feed_running: false,
+                closed: false,
+                prepare: None,
+                cursor_cancel: None,
+                cursor_sent: "default".to_string(),
+                window_watch: None,
+            }),
+            gate: SerialGate::new(),
+            callbacks,
+            hop: SerialQueue::new("media.engine.test"),
+        });
+        Rig {
+            viewer,
+            texts,
+            aims,
+            released,
+            moved,
+            shown,
+        }
+    }
+
+    /// The `(from, to)` of every `moved` message, in the order sent.
+    fn moves(texts: &TextLog) -> Vec<(u32, u32)> {
+        lock(&texts.0)
+            .iter()
+            .filter_map(|text| {
+                let rest = text.strip_prefix(r#"{"type":"window","state":"moved","from":""#)?;
+                let (from, rest) = rest.split_once('"')?;
+                let rest = rest.strip_prefix(r#","window":{"id":""#)?;
+                let (to, _) = rest.split_once('"')?;
+                Some((from.parse().ok()?, to.parse().ok()?))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_move_made_before_an_answer_is_told_first_and_in_place() {
+        let rig = rig();
+        rig.viewer.follow_now();
+        assert!(lock(&rig.texts.0).is_empty(), "nothing moved yet");
+        *lock(&rig.shown) = 2;
+        rig.viewer.follow_now();
+        // Told before follow_now returns, so before any answer built after it.
+        assert_eq!(moves(&rig.texts), vec![(1, 2)]);
+        assert_eq!(
+            rig.viewer.source(),
+            CaptureSource::Window {
+                window: 2,
+                display: 7
+            }
+        );
+        assert_eq!(*lock(&rig.moved), vec![(1, 2)]);
+        // Moved in place: input follows without releasing, the share is not released.
+        assert_eq!(*lock(&rig.aims), vec!["follow Some(2)".to_string()]);
+        assert!(lock(&rig.released).is_empty());
+        // No hidden or closed for a tab switch.
+        assert_eq!(lock(&rig.texts.0).len(), 1);
+    }
+
+    #[test]
+    fn a_switch_during_a_refit_is_told_after_it_once() {
+        let rig = rig();
+        rig.viewer.watch_window();
+        let refit = {
+            let viewer = Arc::clone(&rig.viewer);
+            let shown = rig.shown.clone();
+            std::thread::spawn(move || {
+                viewer.gate.run(|| {
+                    // The user switches tabs while the refit holds the session's turn.
+                    *lock(&shown) = 2;
+                    std::thread::sleep(Duration::from_millis(400));
+                    viewer.post_text("refit done");
+                })
+            })
+        };
+        refit.join().unwrap();
+        // The request's own follow and the watch race for the move; it is made once.
+        rig.viewer.follow_now();
+        std::thread::sleep(Duration::from_millis(300));
+        rig.viewer.stop_window_watch();
+        let texts = lock(&rig.texts.0).clone();
+        assert_eq!(texts[0], "refit done");
+        assert_eq!(moves(&rig.texts), vec![(1, 2)]);
+        assert_eq!(texts.len(), 2);
+    }
+
+    #[test]
+    fn rapid_moves_are_told_once_each_in_order_from_the_id_just_before() {
+        let rig = rig();
+        rig.viewer.watch_window();
+        let switcher = {
+            let shown = rig.shown.clone();
+            std::thread::spawn(move || {
+                for tab in 2..=9 {
+                    *lock(&shown) = tab;
+                    std::thread::sleep(Duration::from_millis(7 + u64::from(tab % 3) * 20));
+                }
+            })
+        };
+        // Requests carrying an old id resolve at the same time as the watch.
+        for _ in 0..40 {
+            rig.viewer.follow_now();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        switcher.join().unwrap();
+        rig.viewer.follow_now();
+        rig.viewer.stop_window_watch();
+        let told = moves(&rig.texts);
+        assert!(!told.is_empty());
+        let mut at = 1;
+        for (from, to) in &told {
+            assert_eq!(
+                *from, at,
+                "each move starts where the last one ended: {told:?}"
+            );
+            assert_ne!(from, to);
+            at = *to;
+        }
+        assert_eq!(at, 9);
+        assert_eq!(*lock(&rig.moved), told);
+        assert_eq!(rig.viewer.source().window_id(), Some(9));
+        assert!(lock(&rig.released).is_empty());
+        assert!(lock(&rig.texts.0)
+            .iter()
+            .all(|text| text.contains(r#""state":"moved""#)));
+    }
 
     #[test]
     fn serial_gate_runs_in_order() {

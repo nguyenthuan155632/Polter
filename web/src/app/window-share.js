@@ -62,6 +62,27 @@ export function readWindow(raw) {
   return record;
 }
 
+/**
+ * One choice of window can live on under new ids: each tab of a macOS window is a window of
+ * its own, and switching tabs makes the host share the visible one instead. The record keeps
+ * the ids it had before as `previousIds`. True when `id` is the shared window's id or one it
+ * had earlier.
+ */
+export const sameChoice = (shared, id) => Boolean(shared && id) && (shared.id === id || Boolean(shared.previousIds?.includes(id)));
+
+/**
+ * The shared window after the host named `next` (a checked record) for it: the same window
+ * with fresher details or its successor, the old id kept in previousIds. An answer naming a
+ * tab already left behind may predate the switch and leaves the shared window unchanged; a
+ * `moved` message (`moved` true) is the host's latest word, also back to an earlier tab.
+ */
+export function succeed(shared, next, moved = false) {
+  const previousIds = shared.previousIds ?? [];
+  if (next.id === shared.id) return { ...shared, ...next, previousIds: shared.previousIds };
+  if (previousIds.includes(next.id) && !moved) return shared;
+  return { ...shared, ...next, previousIds: [...previousIds.filter((id) => id !== next.id), shared.id] };
+}
+
 /** The windows of a GET /api/windows answer, unreadable rows left out. */
 export const readWindowList = (answer) =>
   (Array.isArray(answer?.windows) ? answer.windows : []).map(readWindow).filter(Boolean);

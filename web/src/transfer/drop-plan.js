@@ -1,4 +1,5 @@
 // Decides where a drop goes: the destination of the upload job and what happens afterwards.
+import { sameChoice } from '../app/window-share.js';
 
 const isTrackable = (target) =>
   Boolean(target.trackWindow && target.windowId) &&
@@ -49,6 +50,17 @@ export function planDrop(zoneDestination, target, drop) {
       };
   }
   return { destination: 'downloads', options: {} };
+}
+
+/**
+ * The paste request `pasteInto` for the tab shown now: when the shared window's tabs were
+ * switched during the upload, the paste goes to the tab in its place (`shared` is the
+ * shared window now, or null).
+ */
+export function withLatestWindow(pasteInto, shared) {
+  const asked = pasteInto?.sharedWindowId;
+  if (!asked || asked === shared?.id || !sameChoice(shared, asked)) return pasteInto;
+  return { ...pasteInto, sharedWindowId: shared.id };
 }
 
 /**

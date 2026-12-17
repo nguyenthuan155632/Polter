@@ -60,14 +60,16 @@ pub use encoder::{
     hardware_hevc_supported, rtp_timestamp_90khz, supported_codecs, EncodeTally, EncoderReadout,
     VideoEncoder,
 };
-pub use engine::{AnswerRequest, EngineConfig, EngineHooks, InputSession, StreamHub, ViewerNode};
+pub use engine::{
+    AnswerRequest, EngineConfig, EngineHooks, InputSession, StreamHub, ViewerNode, WindowFollower,
+};
 pub use error::MediaError;
 pub use limits::{
     fit_pixels, resolve_h264_profile_and_limits, resolve_hevc_limits, AvcLevel, CaptureLimits,
     H264Level, H264Profile, ProfileLevel,
 };
 pub use pixel::PixelBuffer;
-pub use source::{CaptureSource, WindowChange, WindowGeometry};
+pub use source::{CaptureSource, WindowChange, WindowGeometry, WindowLookup, WindowSuccessor};
 pub use trace::FrameJournal;
 pub use transport::{
     BackendMaker, Callback, DataCallback, LabelCallback, MediaTransportAnswerResult,

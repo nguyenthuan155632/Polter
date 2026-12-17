@@ -146,7 +146,7 @@ const { measureWindowFit } = await import('../src/display/resolution.js');
 const { offerBody } = await import('../src/transport/local-offer.js');
 const { createControlRouter } = await import('../src/transport/host-messages.js');
 const { dropTargetUrl } = await import('../src/transfer/drop-target.js');
-const { pasteRequestFields, planDrop } = await import('../src/transfer/drop-plan.js');
+const { pasteRequestFields, planDrop, withLatestWindow } = await import('../src/transfer/drop-plan.js');
 const { windowRow } = await import('../src/ui/panels/display-rows.js');
 const { createView } = await import('../src/app/view.js');
 const { createToolbarLabels } = await import('../src/app/toolbar-labels.js');
@@ -893,4 +893,181 @@ pageTest('a browser that shrinks the page for the keyboard keeps the picture\'s 
   assert.equal(bottomOf(viewport.frame), 476);
   page.newPicture(1170, 476 * 3);
   assert.deepEqual(round(viewport.frame), { left: 0, top: 0, width: 390, height: 476 });
+});
+
+// ---- Tabs: one choice of window living on under new ids -------------------------------------
+
+const tab = (id, title = `tab ${id}`) => ({ id, app: 'Ghostty', title, width: 390, height: 844 });
+
+pageTest('a tab switch takes the new id without a request, notice, history entry or new fit', async (context) => {
+  const page = await sharedOnPhone(context);
+  page.setInset(380);
+  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
+  const before = { requests: requests.length, toasts: page.toasts.length, pushes: addresses.filter(([kind]) => kind === 'push').length, reserved: page.reserved.length };
+  const fit = page.view.sentFit;
+  page.picker.followWindow(live.session)({ type: 'window', state: 'moved', from: '77', window: tab('78', '~/other') });
+  await wait(context, share.REFIT_DELAY_MS);
+  assert.equal(page.view.window.id, '78');
+  assert.equal(page.view.window.title, '~/other');
+  assert.deepEqual(page.view.window.previousIds, ['77']);
+  assert.equal(page.view.sentFit, fit, 'the fit asked for stays');
+  assert.equal(requests.length, before.requests);
+  assert.equal(page.toasts.length, before.toasts);
+  assert.equal(addresses.filter(([kind]) => kind === 'push').length, before.pushes);
+  assert.equal(page.reserved.length, before.reserved, 'the viewport layout is left alone');
+  assert.deepEqual(addresses.at(-1), ['replace', '/display/1/window/78']);
+  assert.equal(document.getElementById('display-button').textContent, 'Ghostty');
+  // Reconnect, drop and paste use the new id.
+  assert.equal(page.view.windowFields().windowId, '78');
+  live.session = null;
+  await page.transport.connect();
+  assert.equal(page.offers.at(-1).windowId, '78');
+  assert.deepEqual(page.offers.at(-1).windowFit, { width: 390, height: 464 });
+});
+
+pageTest('several fast tab switches end on the last tab; stale moves are ignored', async (context) => {
+  const page = await sharedOnPhone(context);
+  const follow = page.picker.followWindow(live.session);
+  follow({ state: 'moved', from: '77', window: tab('78') });
+  follow({ state: 'moved', from: '78', window: tab('79') });
+  follow({ state: 'moved', from: '79', window: tab('80') });
+  assert.equal(page.view.window.id, '80');
+  assert.deepEqual(page.view.window.previousIds, ['77', '78', '79']);
+  // Neither from nor to is the current tab: ignored, also when it names an older tab.
+  follow({ state: 'moved', from: '78', window: tab('79') });
+  follow({ state: 'moved', from: '12', window: tab('13') });
+  assert.equal(page.view.window.id, '80');
+  // The current tab named again (as `window`): only its details are taken.
+  follow({ state: 'moved', from: '79', window: tab('80', 'renamed') });
+  assert.equal(page.view.window.id, '80');
+  assert.equal(page.view.window.title, 'renamed');
+  // A move back to a tab shown before is a move like any other.
+  follow({ state: 'moved', from: '80', window: tab('77') });
+  assert.equal(page.view.window.id, '77');
+  assert.equal(location.pathname, '/display/1/window/77');
+  assert.deepEqual(page.view.window.previousIds, ['78', '79', '80']);
+  // An answer naming a tab left behind may predate the switch: ignored.
+  page.picker.adoptWindowAnswer('80', tab('79'));
+  assert.equal(page.view.window.id, '77');
+  // Messages from a session that is no longer live do nothing.
+  page.picker.followWindow({})({ state: 'moved', from: '77', window: tab('90') });
+  assert.equal(page.view.window.id, '77');
+});
+
+pageTest('an answer naming another tab is the successor; no window means the whole display', async () => {
+  // A reload with an old tab's id: the host answers with the tab it shows instead.
+  resetPage('/display/1/window/77');
+  const page = pickerHarness({ status: macStatus() });
+  const offer = routes['POST /api/offer'];
+  routes['POST /api/offer'] = async (body) => {
+    const [status, answer] = await offer(body);
+    return [status, { ...answer, window: tab('78') }];
+  };
+  await page.picker.load();
+  await settle();
+  assert.equal(page.view.window.id, '78');
+  assert.equal(location.pathname, '/display/1/window/78');
+  assert.equal(page.toasts.length, 0);
+  // An answer without a window: the host shows the whole display.
+  page.picker.adoptWindowAnswer('78', {});
+  assert.equal(page.view.window, null);
+  assert.deepEqual(page.toasts.at(-1), ['toast', t('windows.gone')]);
+});
+
+pageTest('answers for an older choice still never win, whatever tab they name', async () => {
+  resetPage();
+  const other = { id: '88', app: 'Safari', title: 'Docs', width: 1000, height: 700, displayId: '1' };
+  const page = pickerHarness({ status: macStatus(), windows: [GHOSTTY, other] });
+  await page.picker.load();
+  await page.picker.selectWindow(share.readWindow(GHOSTTY));
+  await settle();
+  page.picker.followWindow(live.session)({ state: 'moved', from: '77', window: tab('78') });
+  await page.picker.selectWindow(share.readWindow(other));
+  await settle();
+  // Late answers and messages about the Ghostty tabs.
+  page.picker.adoptWindowAnswer('77', tab('79'));
+  page.picker.adoptWindowAnswer('78', tab('78'));
+  page.picker.followWindow(live.session)({ state: 'moved', from: '78', window: tab('79') });
+  page.picker.windowGone('77');
+  await settle();
+  assert.equal(page.view.window.id, '88');
+  assert.equal(page.view.window.previousIds, undefined);
+  assert.equal(location.pathname, '/display/1/window/88');
+});
+
+/** A refit with the keyboard open whose answer is held until `release()`; `sent` lists the window ids asked for. */
+async function refitHeld(context, respond) {
+  const page = await sharedOnPhone(context);
+  let release;
+  const held = new Promise((resolve) => {
+    release = resolve;
+  });
+  const sent = [];
+  const answer = routes['POST /api/sessions/s1/display'];
+  routes['POST /api/sessions/s1/display'] = async (body) => {
+    sent.push(body.windowId);
+    if (sent.length === 1) {
+      await held;
+      return respond(body);
+    }
+    return answer({ ...body, windowId: '77' }).map((part, index) => (index === 1 ? { window: { ...part.window, id: body.windowId } } : part));
+  };
+  page.setInset(380);
+  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
+  assert.deepEqual(sent, ['77'], 'the refit asks with the tab shown when it was sent');
+  return { page, sent, release };
+}
+
+pageTest('a tab switch during a refit: the answer may name either tab, the newer one stays', async (context) => {
+  for (const named of ['78', '77']) {
+    const { page, release } = await refitHeld(context, () => [200, { window: { ...tab(named), height: 464, resized: true } }]);
+    page.picker.followWindow(live.session)({ state: 'moved', from: '77', window: tab('78') });
+    release();
+    await flush();
+    assert.equal(page.view.window.id, '78', `answer naming ${named}`);
+    assert.deepEqual(page.view.sentFit, { width: 390, height: 464 });
+    assert.equal(location.pathname, '/display/1/window/78');
+    assert.equal(page.view.window.previousIds.length, 1);
+    context.mock.timers.reset();
+  }
+});
+
+pageTest('a tab switch after the refit was answered, or answered first by the host, ends the same', async (context) => {
+  const { page, release } = await refitHeld(context, () => [200, { window: { ...tab('78'), height: 464, resized: true } }]);
+  release();
+  await flush();
+  assert.equal(page.view.window.id, '78', 'the host resolved the tab before saying so');
+  page.picker.followWindow(live.session)({ state: 'moved', from: '77', window: tab('78') });
+  assert.equal(page.view.window.id, '78');
+  assert.deepEqual(page.view.window.previousIds, ['77']);
+});
+
+pageTest('a 404 for the old tab while the new one is shown keeps sharing and refits the new one', async (context) => {
+  const { page, sent, release } = await refitHeld(context, () => [404, { error: 'That window is no longer open.' }]);
+  page.picker.followWindow(live.session)({ state: 'moved', from: '77', window: tab('78') });
+  release();
+  await flush();
+  await flush();
+  assert.equal(page.view.window?.id, '78');
+  assert.deepEqual(sent, ['77', '78'], 'the size is asked for again, for the new tab');
+  assert.deepEqual(page.view.sentFit, { width: 390, height: 464 });
+  assert.ok(!page.toasts.some(([, text]) => text === t('windows.gone')));
+  assert.equal(location.pathname, '/display/1/window/78');
+});
+
+pageTest('a paste after a tab switch goes to the tab shown now', () => {
+  const request = { point: { x: 0.2, y: 0.9 }, display: '1', sharedWindowId: '77', session: 's', inputMark: 1 };
+  const shared = { ...tab('79'), previousIds: ['77', '78'] };
+  assert.equal(withLatestWindow(request, shared).sharedWindowId, '79');
+  assert.equal(pasteRequestFields(withLatestWindow(request, shared), 's', 1).windowId, '79');
+  assert.equal(withLatestWindow(request, tab('90')), request, 'another choice: left as it was');
+  assert.equal(withLatestWindow(request, null), request);
+  assert.equal(withLatestWindow(null, shared), null);
+  assert.equal(withLatestWindow({ ...request, sharedWindowId: '' }, shared).sharedWindowId, '');
+});
+
+pageTest('the popover marks the tab shown now', () => {
+  const shared = { ...tab('78'), previousIds: ['77'] };
+  const rows = [tab('77'), tab('78')].map((item) => windowRow(item, item.id === shared.id, () => {}));
+  assert.deepEqual(rows.map((row) => row.className), ['screen-row', 'screen-row active']);
 });

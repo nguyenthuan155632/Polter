@@ -1,6 +1,7 @@
 // File and clipboard transfer between this browser and the host: the toast, the upload
 // queue, file drops and clipboard sync.
 import { ClipboardBridge } from './clipboard-sync.js';
+import { withLatestWindow } from './drop-plan.js';
 import { attachDropZone } from './drop-zone.js';
 import { createUploadQueue } from './queue.js';
 import { NoticeToast } from './toast.js';
@@ -30,7 +31,7 @@ export function createTransferHub({ stage, viewport, getSession, getDisplay, get
     hideToast: toast.dismiss,
   });
   const enqueue = createUploadQueue(toast.present, (paths, pasteInto) =>
-    clipboard.putDroppedFiles(paths, pasteInto, inputMark()));
+    clipboard.putDroppedFiles(paths, withLatestWindow(pasteInto, getWindow?.()), inputMark()));
 
   attachDropZone({
     stage,

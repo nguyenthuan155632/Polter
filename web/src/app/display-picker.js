@@ -10,7 +10,7 @@ import { t } from '../i18n/translate.js';
 import { live } from '../transport/session-store.js';
 import { hostUpdate } from '../ui/host-update.js';
 import { modeOf, sameSize } from './view.js';
-import { fitWorthSending, readWindow, routedWindowId, watchWindowFit, windowPath } from './window-share.js';
+import { fitWorthSending, readWindow, routedWindowId, sameChoice, succeed, watchWindowFit, windowPath } from './window-share.js';
 
 /** A 'closed' message this soon after a switch may be about the window shown before it. */
 const RECENT_SWITCH_MS = 2000;
@@ -159,16 +159,24 @@ export function createDisplayPicker({ view, device, labels, parts }) {
   /**
    * Takes in the host's description of the shared window after asking for `windowId`. An
    * answer for an older choice changes nothing; an answer without the window means the host
-   * shows the whole display.
+   * shows the whole display; another id is the tab the host shows in its place.
    */
   function adoptWindowAnswer(windowId, answer) {
-    if (!windowId || view.window?.id !== windowId) return;
+    if (!sameChoice(view.window, windowId)) return;
     const shown = readWindow(answer);
-    if (shown?.id !== windowId) {
+    if (!shown) {
       leaveWindow(t('windows.gone'));
       return;
     }
-    view.window = { ...view.window, ...shown };
+    follow(shown);
+  }
+
+  // Makes `next` the shared window's current state (see succeed()); a new id replaces the
+  // address, and nothing else changes: no request, history entry, zoom or fit.
+  function follow(next, moved = false) {
+    const before = view.window.id;
+    view.window = succeed(view.window, next, moved);
+    if (view.window.id !== before) history.replaceState(null, '', windowPath(view.display.id, view.window.id));
     nameTheTab();
   }
 
@@ -182,7 +190,15 @@ export function createDisplayPicker({ view, device, labels, parts }) {
 
   /** The host no longer has `windowId`: show its display instead, with a short notice. */
   function windowGone(windowId) {
-    if (view.window?.id !== windowId) return;
+    if (view.window?.id !== windowId) {
+      // An id the shared window had before a tab switch: sharing goes on under the new one,
+      // whose size is asked for again.
+      if (!sameChoice(view.window, windowId)) return;
+      view.sentFit = null;
+      if (live.session) refit();
+      else parts.transport.connect();
+      return;
+    }
     notify(t('windows.gone'));
     select(view.display, false, view.newTicket(), false);
   }
@@ -227,12 +243,17 @@ export function createDisplayPicker({ view, device, labels, parts }) {
 
   /**
    * Returns the handler for the host's 'window' messages on `link`: the shared window was
-   * closed (the host already shows its display), hidden, shown again or resized.
+   * closed (the host already shows its display), hidden, shown again, resized, or moved to
+   * another tab of the same window, which the host already shows.
    */
   function followWindow(link) {
-    return ({ state, width, height }) => {
+    return (message) => {
+      const { state, width, height } = message;
       if (live.session !== link || !view.window) return;
-      if (state === 'closed') {
+      if (state === 'moved') {
+        const next = readWindow(message.window);
+        if (next && (message.from === view.window.id || next.id === view.window.id)) follow(next, true);
+      } else if (state === 'closed') {
         // Possibly about the window shown before the latest switch: ask again, and the host
         // answers 404 when it really is the current one that is gone.
         const recent = performance.now() - (link.switchedAt ?? -Infinity) < RECENT_SWITCH_MS;

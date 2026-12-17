@@ -10,7 +10,7 @@ use polter_http::Response;
 use polter_json::{Object, Value};
 use polter_media::{
     AnswerRequest, CaptureLimits, CaptureSource, EngineConfig, EngineHooks, InputSession,
-    MediaError, MediaTransportBackend, StreamHub, ViewerNode, WindowGeometry,
+    MediaError, MediaTransportBackend, StreamHub, ViewerNode,
 };
 use polter_net::wol::{self, LanSegment, WakeContext, WakeOutcome};
 use polter_net::{desktops, direct, tailnet, LanAccess, TailnetAccess};
@@ -257,6 +257,17 @@ impl InputSession for InputAdapter {
         }
         self.1 = source.window_id();
     }
+    fn follow_window(&mut self, source: CaptureSource) {
+        self.0.set_display(source.display_id());
+        #[cfg(target_os = "macos")]
+        if let Some((id, system)) = source.window_id().zip(crate::window::live()) {
+            if self.1 != Some(id) {
+                let aim = crate::window::WindowAim::new(system, id);
+                self.0.follow_window(Box::new(aim));
+            }
+        }
+        self.1 = source.window_id();
+    }
 }
 
 impl EngineHooks for AppEngineHooks {
@@ -287,17 +298,6 @@ impl EngineHooks for AppEngineHooks {
         );
         input.set_source(source);
         Box::new(input)
-    }
-
-    fn window_geometry(&self, window: u32) -> Option<WindowGeometry> {
-        let window = crate::window::live()?.window(window)?;
-        Some(WindowGeometry {
-            x: window.frame.x,
-            y: window.frame.y,
-            width: window.frame.width,
-            height: window.frame.height,
-            on_screen: window.on_screen,
-        })
     }
 }
 
@@ -353,8 +353,12 @@ impl Host {
             .clone()
             .map(|windows| WindowShares::new(windows, crate::window::RESTORE_GRACE));
         if let Some(shares) = &windows {
-            let shares = shares.clone();
-            media.set_on_window_released(Some(Arc::new(move |window| shares.release(window))));
+            let released = shares.clone();
+            media.set_on_window_released(Some(Arc::new(move |window| released.release(window))));
+            let moved = shares.clone();
+            media.set_on_window_moved(Some(Arc::new(move |from, to| moved.moved(from, to))));
+            let follower = shares.clone();
+            media.set_window_follower(Some(Arc::new(move |window| follower.lookup(window))));
         }
         let host = Arc::new_cyclic(|me: &Weak<Host>| Host {
             me: me.clone(),
@@ -472,7 +476,7 @@ impl Host {
             return Ok((x, y, self.display_or_main(display)?));
         };
         let system = shares.system();
-        let found = system.window(id).ok_or_else(window_gone)?;
+        let found = shares.current(id).ok_or_else(window_gone)?;
         let bounds = system
             .display_bounds(found.display)
             .ok_or_else(window_gone)?;
@@ -1061,7 +1065,7 @@ impl Host {
             Some(id) => Some(self.take_window(id, read_fit(&o), false)?),
             None => None,
         };
-        request.window_id = window;
+        request.window_id = shared.as_ref().map(|shared| shared.window.id);
         let (session, answer) = self.media.answer(request).map_err(window_error)?;
         let mut reply = polter_json::object! { "sessionID" => session, "sdp" => answer };
         if let Some(shared) = shared {
@@ -1128,19 +1132,37 @@ impl Host {
             }
             "stream" => None,
             "display" if body.contains_key("windowId") => {
-                let id = read_window_id(body.get("windowId")).ok_or_else(window_gone)?;
-                self.window_shares()?;
-                let current = self.media.session_source(session).ok_or_else(closed)?;
+                let asked = read_window_id(body.get("windowId")).ok_or_else(window_gone)?;
+                let shares = self.window_shares()?;
+                // A tab switched to since is followed first, and the viewer told with `moved`
+                // before this answer.
+                let current = self.media.follow_window(session).ok_or_else(closed)?;
                 let fallback = match body.opt_string("displayId")? {
                     Some(key) => self.resolve_display(key)?,
                     None => None,
                 };
-                let refit = current.window_id() == Some(id);
-                shared = Some(self.take_window(id, read_fit(&body), refit)?);
-                Some(CaptureSource::Window {
-                    window: id,
-                    display: fallback.unwrap_or(current.display_id()),
-                })
+                let display = fallback.unwrap_or(current.display_id());
+                let id = shares.resolve(asked);
+                let window = match current.window_id() {
+                    // The session's window, or an earlier tab of it: refit what it shows now.
+                    Some(now) if now == id || now == asked => {
+                        let report = self.take_window(now, read_fit(&body), true)?;
+                        let now = self
+                            .media
+                            .follow_window(session)
+                            .and_then(|source| source.window_id())
+                            .unwrap_or(now);
+                        shared = Some(report);
+                        now
+                    }
+                    _ => {
+                        let report = self.take_window(id, read_fit(&body), false)?;
+                        let id = report.window.id;
+                        shared = Some(report);
+                        id
+                    }
+                };
+                Some(CaptureSource::Window { window, display })
             }
             "display" => {
                 let found = match body.opt_string("displayId")? {

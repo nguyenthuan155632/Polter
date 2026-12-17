@@ -210,6 +210,12 @@ impl PlatformInputSession {
         self.window = window;
     }
 
+    /// Aims input at the window that took the shared window's place (a native tab), keeping
+    /// held keys and buttons: a shortcut that switched tabs may still be held.
+    pub fn follow_window(&mut self, window: Box<dyn WindowTarget>) {
+        self.window = Some(window);
+    }
+
     /// Releases the pinch, held keys and held buttons, and the helper's copy of this session.
     pub fn release_held(&mut self) {
         if let Some(pinch) = self.pinch_anchor {

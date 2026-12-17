@@ -930,6 +930,42 @@ fn a_release_still_goes_out_when_the_window_is_gone() {
 }
 
 #[test]
+fn following_a_tab_keeps_what_is_held() {
+    let (mut s, log) = session(0.0, 0.0, 3000.0, 2000.0);
+    let old_tab = FakeWindow::default();
+    {
+        let mut state = old_tab.state.lock().unwrap();
+        state.frame = Some(rect(0.0, 39.0, 421.0, 880.0));
+        state.can_focus = true;
+    }
+    s.set_window(Some(Box::new(old_tab.clone())));
+    // Cmd held, then Shift+] switches the tab; the next tab takes the input.
+    s.apply_locally(&make_key_frame(true, 0x08, false, "MetaLeft"));
+    let new_tab = FakeWindow::default();
+    {
+        let mut state = new_tab.state.lock().unwrap();
+        state.frame = Some(rect(0.0, 39.0, 421.0, 880.0));
+        state.can_focus = true;
+    }
+    clear(&log);
+    s.follow_window(Box::new(new_tab.clone()));
+    assert!(posted(&log).is_empty(), "nothing is released by following");
+    s.apply_locally(&make_key_frame(true, 0x08, false, "KeyT"));
+    s.apply_locally(&make_key_frame(false, 0x08, false, "KeyT"));
+    s.apply_locally(&make_key_frame(false, 0, false, "MetaLeft"));
+    let types: Vec<CGEventType> = posted(&log).iter().map(|p| p.ty).collect();
+    assert_eq!(
+        types,
+        vec![
+            CGEventType::KeyDown,
+            CGEventType::KeyUp,
+            CGEventType::FlagsChanged
+        ]
+    );
+    assert_eq!(new_tab.state.lock().unwrap().focus_asks, 1);
+}
+
+#[test]
 fn helper_positions_are_rewritten_from_the_window_to_its_display() {
     let window = rect(1000.0, 500.0, 401.0, 201.0);
     let display = rect(0.0, 0.0, 2001.0, 1001.0);

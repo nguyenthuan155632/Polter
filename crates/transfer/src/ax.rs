@@ -59,6 +59,16 @@ extern "C" {
     fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> CFTypeRef;
     fn CFBooleanGetTypeID() -> CFTypeID;
     fn CFBooleanGetValue(boolean: CFTypeRef) -> u8;
+    fn CFNumberCreate(allocator: CFTypeRef, kind: isize, value: *const c_void) -> CFTypeRef;
+    fn CFNumberGetTypeID() -> CFTypeID;
+    fn CFNumberGetValue(number: CFTypeRef, kind: isize, value: *mut c_void) -> u8;
+    fn CFArrayCreate(
+        allocator: CFTypeRef,
+        values: *const CFTypeRef,
+        count: isize,
+        callbacks: *const c_void,
+    ) -> CFTypeRef;
+    static kCFTypeArrayCallBacks: c_void;
     static kCFBooleanTrue: CFTypeRef;
     static kCFBooleanFalse: CFTypeRef;
 }
@@ -112,6 +122,94 @@ pub struct AxElement {
 
 fn to_cfstring(s: &str) -> Retained<NSString> {
     NSString::from_str(s)
+}
+
+/// `kCFNumberSInt32Type`.
+const CF_NUMBER_SINT32: isize = 3;
+/// `kCFNumberSInt64Type`.
+const CF_NUMBER_SINT64: isize = 4;
+/// Every Space: current, other and user Spaces.
+const ALL_SPACES: i32 = 7;
+
+type MainConnectionFn = unsafe extern "C" fn() -> i32;
+type SpacesForWindowsFn = unsafe extern "C" fn(i32, i32, CFTypeRef) -> CFTypeRef;
+
+/// A WindowServer function by name; not in the public headers, so looked up at run time.
+fn window_server_function(name: &'static std::ffi::CStr, slot: &OnceLock<usize>) -> usize {
+    *slot.get_or_init(|| {
+        // SAFETY: looking up a symbol by a NUL-terminated name in the loaded images.
+        unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) as usize }
+    })
+}
+
+/// The Spaces window `window` is placed on (empty when it is ordered out, as an unselected
+/// native tab is); `None` when the window server cannot be asked.
+pub fn window_spaces(window: u32) -> Option<Vec<u64>> {
+    static CONNECTION: OnceLock<usize> = OnceLock::new();
+    static SPACES: OnceLock<usize> = OnceLock::new();
+    let connection = window_server_function(c"CGSMainConnectionID", &CONNECTION);
+    let spaces = window_server_function(c"CGSCopySpacesForWindows", &SPACES);
+    if connection == 0 || spaces == 0 {
+        return None;
+    }
+    // SAFETY: found symbols are these functions with these signatures.
+    let (connection, spaces) = unsafe {
+        (
+            std::mem::transmute::<usize, MainConnectionFn>(connection),
+            std::mem::transmute::<usize, SpacesForWindowsFn>(spaces),
+        )
+    };
+    let number = window as i32;
+    // SAFETY: a CFNumber from a valid SInt32; owned below.
+    let number = CfRef(unsafe {
+        CFNumberCreate(
+            std::ptr::null(),
+            CF_NUMBER_SINT32,
+            (&number as *const i32).cast(),
+        )
+    });
+    if number.0.is_null() {
+        return None;
+    }
+    // SAFETY: a one-element array of a live CFNumber, with the standard callbacks.
+    let windows = CfRef(unsafe {
+        CFArrayCreate(
+            std::ptr::null(),
+            &number.0,
+            1,
+            std::ptr::addr_of!(kCFTypeArrayCallBacks),
+        )
+    });
+    if windows.0.is_null() {
+        return None;
+    }
+    // SAFETY: the connection of this process and a live array of window numbers; the result
+    // is a +1 array (or null), owned below.
+    let found = CfRef(unsafe { spaces(connection(), ALL_SPACES, windows.0) });
+    if found.0.is_null() {
+        return None;
+    }
+    // SAFETY: `found` is live; checked to be an array before reading it.
+    if unsafe { CFGetTypeID(found.0) != CFArrayGetTypeID() } {
+        return None;
+    }
+    let count = unsafe { CFArrayGetCount(found.0) };
+    let mut ids = Vec::new();
+    for index in 0..count {
+        // SAFETY: `index` is within the array; items are borrowed.
+        let item = unsafe { CFArrayGetValueAtIndex(found.0, index) };
+        if item.is_null() || unsafe { CFGetTypeID(item) != CFNumberGetTypeID() } {
+            continue;
+        }
+        let mut id = 0u64;
+        // SAFETY: `item` is a CFNumber; `id` has room for an SInt64.
+        let read =
+            unsafe { CFNumberGetValue(item, CF_NUMBER_SINT64, (&mut id as *mut u64).cast()) };
+        if read != 0 {
+            ids.push(id);
+        }
+    }
+    Some(ids)
 }
 
 /// `_AXUIElementGetWindow`, which gives the window number of a window element. It is not in
