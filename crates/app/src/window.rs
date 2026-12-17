@@ -147,6 +147,11 @@ pub trait WindowSystem: Send + Sync {
     fn front_window(&self) -> Option<(u32, i32, Rect)>;
     /// Activates the window's app and raises the window; false when it could not.
     fn raise(&self, window: &WindowInfo) -> bool;
+    /// The window's app is the one that receives keys. A window can be the front one listed
+    /// while another app is active (this host's own window is never listed).
+    fn is_active(&self, _window: &WindowInfo) -> bool {
+        true
+    }
     /// The window is minimised, or its app is hidden.
     fn is_set_aside(&self, _window: &WindowInfo) -> bool {
         false
@@ -717,6 +722,9 @@ impl WindowAim {
         let Some((front, pid, frame)) = self.system.front_window() else {
             return false;
         };
+        if !self.system.is_active(window) {
+            return false;
+        }
         front == window.id
             || (pid == window.pid
                 && (window.frame.contains(&frame)
@@ -1058,6 +1066,15 @@ mod mac {
                 .filter(|id| !id.is_empty())
         }
 
+        fn is_active(&self, window: &WindowInfo) -> bool {
+            if !ax::is_process_trusted() {
+                return true;
+            }
+            AxElement::application(window.pid, AX_LIMIT_SECS)
+                .and_then(|app| app.bool_attribute(ax::K_AX_FRONTMOST))
+                .unwrap_or(true)
+        }
+
         fn raise(&self, window: &WindowInfo) -> bool {
             let Some(app) =
                 NSRunningApplication::runningApplicationWithProcessIdentifier(window.pid)
@@ -1100,6 +1117,8 @@ mod tests {
         smallest: (f64, f64),
         front: Mutex<Option<(u32, i32, Rect)>>,
         raise_brings_front: bool,
+        /// Another app is the active one until a raise.
+        other_app_active: std::sync::atomic::AtomicBool,
         sets: Mutex<Vec<Rect>>,
         lookups: AtomicUsize,
         raises: AtomicUsize,
@@ -1261,9 +1280,13 @@ mod tests {
         fn has_tabs(&self, window: &WindowInfo) -> bool {
             lock(&self.tabbed).contains(&window.id)
         }
+        fn is_active(&self, _window: &WindowInfo) -> bool {
+            !self.other_app_active.load(Ordering::SeqCst)
+        }
         fn raise(&self, window: &WindowInfo) -> bool {
             lock(&self.raised).push(window.id);
             self.raises.fetch_add(1, Ordering::SeqCst);
+            self.other_app_active.store(false, Ordering::SeqCst);
             if self.raise_brings_front {
                 *lock(&self.front) = Some((window.id, window.pid, window.frame));
             }
@@ -1388,6 +1411,18 @@ mod tests {
         assert_eq!(moved_to(follow(&system, 10, None)), Some(11));
         lock(&system.tabbed).push(30);
         assert_eq!(moved_to(follow(&system, 10, None)), Some(30));
+    }
+
+    #[test]
+    fn a_front_window_of_an_app_that_is_not_active_is_raised_before_a_press() {
+        let fake = FakeWindows::tabs(&[10], 10);
+        fake.other_app_active.store(true, Ordering::SeqCst);
+        let system = Arc::new(fake);
+        // The host's own window is in front and never listed: the shared one is listed first.
+        *lock(&system.front) = Some((10, 42, tab(10, true).frame));
+        let mut aim = WindowAim::new(system.clone(), 10);
+        assert!(aim.bring_forward());
+        assert_eq!(*lock(&system.raised), vec![10]);
     }
 
     #[test]
