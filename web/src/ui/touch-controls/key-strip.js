@@ -16,11 +16,39 @@ const ARROWS = [
   ['ArrowRight', '▶'],
 ];
 
+/**
+ * Line drawings (16 x 16) for the symbols on the buttons. Phone fonts place these characters
+ * off centre and at different sizes, so they are drawn instead of written.
+ */
+const DRAWINGS = {
+  '▲': 'M8 13V3M3.75 7.25 8 3l4.25 4.25',
+  '▼': 'M8 3v10M3.75 8.75 8 13l4.25-4.25',
+  '◀': 'M13 8H3M7.25 3.75 3 8l4.25 4.25',
+  '▶': 'M3 8h10M8.75 3.75 13 8l-4.25 4.25',
+  '⌥': 'M2 4h3.5l5 8H14M9.5 4H14',
+  '⌘': 'M6 6V4.25A1.75 1.75 0 1 0 4.25 6H6Zm0 0h4v4H6Zm4 0h1.75A1.75 1.75 0 1 0 10 4.25V6Zm0 4v1.75A1.75 1.75 0 1 0 11.75 10H10Zm-4 0H4.25A1.75 1.75 0 1 0 6 11.75V10Z',
+  '⇧': 'M8 2.5 2.75 8H5.5v5h5V8h2.75Z',
+  // A keyboard with an arrow below it: put the keyboard away.
+  '⌄': 'M3 2h10a1.5 1.5 0 0 1 1.5 1.5v4A1.5 1.5 0 0 1 13 9H3a1.5 1.5 0 0 1-1.5-1.5v-4A1.5 1.5 0 0 1 3 2ZM4.5 4.6h.01M6.85 4.6h.01M9.15 4.6h.01M11.5 4.6h.01M5.75 6.8h4.5M5.75 12 8 14.25 10.25 12',
+};
+const SVG = 'http://www.w3.org/2000/svg';
+
+function drawing(path) {
+  const svg = document.createElementNS(SVG, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('class', 'strip-icon');
+  svg.setAttribute('aria-hidden', 'true');
+  const line = document.createElementNS(SVG, 'path');
+  line.setAttribute('d', path);
+  svg.append(line);
+  return svg;
+}
+
 /** Modifier keys in the order they sit on each kind of host keyboard. */
 export const MODIFIERS = {
   windows: [['ControlLeft', 'Ctrl'], ['MetaLeft', 'Win'], ['AltLeft', 'Alt'], ['ShiftLeft', 'Shift']],
   linux: [['ControlLeft', 'Ctrl'], ['MetaLeft', 'Super'], ['AltLeft', 'Alt'], ['ShiftLeft', 'Shift']],
-  macos: [['ControlLeft', '⌃'], ['AltLeft', '⌥'], ['MetaLeft', '⌘'], ['ShiftLeft', '⇧']],
+  macos: [['ControlLeft', 'Ctrl'], ['AltLeft', '⌥'], ['MetaLeft', '⌘'], ['ShiftLeft', '⇧']],
 };
 
 /** The copy and paste chords: [modifier code, key code, label]. */
@@ -34,8 +62,10 @@ export function clipboardChords(platform) {
 
 // A strip button never takes the focus, which would close the on-screen keyboard.
 function stripButton(label, onPress, className) {
-  const button = make('button', label, className);
+  const path = DRAWINGS[label];
+  const button = make('button', path ? null : label, className);
   button.type = 'button';
+  if (path) button.append(drawing(path));
   button.addEventListener('pointerdown', (event) => event.preventDefault());
   button.addEventListener('mousedown', (event) => event.preventDefault());
   button.onclick = onPress;
@@ -74,7 +104,11 @@ export function mountKeyStrip({ touchUi, viewport, input, getHost, onHidden }) {
   function fill() {
     const platform = getHost()?.platform;
     stickies.clear();
-    const tap = (code, label) => stripButton(label, () => input.tapKey(code));
+    const tap = (code, label) => {
+      const button = stripButton(label, () => input.tapKey(code));
+      if (DRAWINGS[label]) button.setAttribute('aria-label', code);
+      return button;
+    };
 
     const arrows = make('div', null, 'strip-arrows');
     arrows.append(...ARROWS.map(([code, label]) => tap(code, label)));
@@ -84,6 +118,7 @@ export function mountKeyStrip({ touchUi, viewport, input, getHost, onHidden }) {
     const chords = make('div', null, 'strip-row');
     for (const [code, label] of MODIFIERS[platform] ?? MODIFIERS.macos) {
       const sticky = stripButton(label, () => input.toggleModifier(code));
+      if (DRAWINGS[label]) sticky.setAttribute('aria-label', code.replace('Left', ''));
       sticky.setAttribute('aria-pressed', String(input.hasStickyModifier(code)));
       stickies.set(code, sticky);
       chords.append(sticky);

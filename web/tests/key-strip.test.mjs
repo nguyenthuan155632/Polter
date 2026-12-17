@@ -6,7 +6,7 @@ test('the key strip names the modifiers of the host keyboard', () => {
   const labels = (platform) => MODIFIERS[platform].map(([, label]) => label);
   assert.deepEqual(labels('windows'), ['Ctrl', 'Win', 'Alt', 'Shift']);
   assert.deepEqual(labels('linux'), ['Ctrl', 'Super', 'Alt', 'Shift']);
-  assert.deepEqual(labels('macos'), ['⌃', '⌥', '⌘', '⇧']);
+  assert.deepEqual(labels('macos'), ['Ctrl', '⌥', '⌘', '⇧']);
 });
 
 test('copy and paste use Ctrl on Linux and Windows hosts and Command on a Mac', () => {
