@@ -117,6 +117,10 @@ export default {
     closed: 'A janela compartilhada foi fechada. Mostrando a tela inteira.',
     hidden: 'A janela compartilhada está minimizada.',
     visible: 'A janela compartilhada voltou.',
+    text: 'Texto da janela',
+    sharp: 'Nítido',
+    large: 'Texto grande',
+    textNote: 'Nítido deixa o texto menor. Aumente-o no app (Cmd + em um terminal).',
   },
   stream: {
     mode: 'Qualidade',

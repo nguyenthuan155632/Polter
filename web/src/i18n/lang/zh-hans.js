@@ -117,6 +117,10 @@ export default {
     closed: '共享的窗口已关闭。正在显示整个显示器。',
     hidden: '共享的窗口已最小化。',
     visible: '共享的窗口已恢复。',
+    text: '窗口文字',
+    sharp: '清晰',
+    large: '大字',
+    textNote: '清晰模式下文字会变小，可在应用中放大（终端中按 Cmd +）。',
   },
   stream: {
     mode: '画质',

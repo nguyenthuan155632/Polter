@@ -35,20 +35,23 @@ test('a touch screen in Best gets its own pixels with room for a 1.5x pinch, not
   assert.equal(TOUCH_ZOOM_ROOM, 1.5);
   for (const screen of [PIXEL, { ...PIXEL, width: 915, height: 412 }]) {
     const limit = onScreen(screen, () => touchLimit(MAC));
-    assert.deepEqual(limit, { maxWidth: 3602, maxHeight: 1830 }, 'the same in portrait and landscape');
+    assert.deepEqual(limit, { maxWidth: 2432, maxHeight: 2402 }, 'the same in portrait and landscape');
     const [width, height] = fitted([3600, 2338], limit);
-    assert.ok(width * height < 3600 * 2032 * 0.75, `${width} x ${height} is well under the 4K-capped picture`);
-    assert.ok(height >= 412 * 2.625 * 1.5 - 2, 'still sharp at a 1.5x pinch');
+    assert.ok(width * height <= 412 * 915 * (2.625 * 1.5) ** 2, `${width} x ${height}: at most the screen's pixels x 1.5 squared`);
+    // The display shown whole in landscape is 1665 screen pixels wide; a 1.5x pinch stays sharp.
+    assert.ok(width >= ((412 * 2.625 * 3600) / 2338) * 1.45, 'still sharp at a 1.5x pinch');
   }
   const portraitDisplay = { ...MAC, width: 1169, height: 1800, pixelWidth: 2338, pixelHeight: 3600 };
-  assert.deepEqual(onScreen(PIXEL, () => touchLimit(portraitDisplay)), { maxWidth: 1830, maxHeight: 3602 });
-  assert.deepEqual(onScreen(IPHONE, () => touchLimit(MAC)), { maxWidth: 3798, maxHeight: 1754 });
+  assert.deepEqual(onScreen(PIXEL, () => touchLimit(portraitDisplay)), { maxWidth: 2402, maxHeight: 2432 });
+  assert.deepEqual(onScreen(IPHONE, () => touchLimit(MAC)), { maxWidth: 2632, maxHeight: 2532 });
 });
 
-test('a shared window fitted to the phone is never scaled, in either orientation', () => {
+test('a shared window fitted to the phone is never scaled, in Sharp or Large text, in either orientation', () => {
   for (const [screen, windows] of [
-    [PIXEL, [[840, 1758], [1830, 780], [824, 1830]]],
-    [IPHONE, [[780, 1688], [1688, 780]]],
+    // Large text (host points x 2), then Sharp (one picture pixel per screen pixel, the height
+    // at most the Mac's 2338), portrait and landscape.
+    [PIXEL, [[840, 1758], [1830, 780], [824, 1830], [1080, 2338], [2402, 1000]]],
+    [IPHONE, [[780, 1688], [1688, 780], [1170, 2338], [2532, 1000]]],
   ]) {
     const limit = onScreen(screen, () => touchLimit(MAC));
     for (const size of windows) assert.deepEqual(fitted(size, limit), size, `${size} on ${screen.width}`);
@@ -61,7 +64,7 @@ test('Data Saver, unknown screens and desktop viewers keep their limits', () => 
   const body = (touchUi, dataSaver) =>
     onScreen({ ...PIXEL, dpr: 2 }, () =>
       offerBody({ sdp: 'v=0', display: MAC, prefs: { fps: 60, codec: 'auto', dataSaver }, codec: {}, touchUi }));
-  assert.deepEqual([body(true, false).maxWidth, body(true, false).maxHeight], [2744, 1830]);
+  assert.deepEqual([body(true, false).maxWidth, body(true, false).maxHeight], [1854, 1830]);
   assert.deepEqual([body(true, true).maxWidth, body(true, true).maxHeight], [3840, 2160]);
   assert.deepEqual([body(false, false).maxWidth, body(false, false).maxHeight], [824, 1830], 'desktop: the screen in pixels, as before');
 });

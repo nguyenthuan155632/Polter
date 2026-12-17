@@ -117,6 +117,10 @@ export default {
     closed: 'The shared window was closed. Showing the whole display.',
     hidden: 'The shared window is minimized.',
     visible: 'The shared window is back.',
+    text: 'Window text',
+    sharp: 'Sharp',
+    large: 'Large text',
+    textNote: 'Sharp makes text smaller. Enlarge it in the app (Cmd + in a terminal).',
   },
   stream: {
     mode: 'Quality',

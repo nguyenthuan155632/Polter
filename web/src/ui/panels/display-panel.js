@@ -1,6 +1,6 @@
 // The display popover: the host's displays (switch, open in a new tab, remove or add a
-// virtual one), the windows that can be shared on their own (macOS hosts), the fit/actual
-// size choice and the resolution controls.
+// virtual one), the windows that can be shared on their own (macOS hosts) with how they are
+// sized on touch screens, the fit/actual size choice and the resolution controls.
 import { readWindowList } from '../../app/window-share.js';
 import { byId, make } from '../../core/dom.js';
 import { hostRequest } from '../../core/http.js';
@@ -82,16 +82,30 @@ export function mountDisplayPanel(popover, deps) {
     }
   }
 
+  // How a shared window is sized on this touch screen; changing it refits the shown window.
+  function windowTextChoice() {
+    const box = make('div', null, 'window-text');
+    const choice = choiceRow(
+      t('windows.text'),
+      [['sharp', t('windows.sharp')], ['large', t('windows.large')]],
+      deps.getWindowText(),
+      (picked) => deps.setWindowText(picked),
+    );
+    box.append(choice.row, make('p', t('windows.textNote'), 'sub'));
+    return box;
+  }
+
   // The "Windows" section: read afresh at every opening, the shared window marked.
   async function showWindows(box) {
     const heading = make('div', t('windows.heading'), 'pop-heading');
-    box.replaceChildren(heading, make('p', t('windows.loading'), 'sub'));
+    const tail = touchUi && deps.getWindowText ? [windowTextChoice()] : [];
+    box.replaceChildren(heading, make('p', t('windows.loading'), 'sub'), ...tail);
     const asked = ticket();
     let windows;
     try {
       windows = readWindowList(await hostRequest('/api/windows'));
     } catch (error) {
-      if (box.isConnected) box.replaceChildren(heading, make('p', error.message, 'sub display-error'));
+      if (box.isConnected) box.replaceChildren(heading, make('p', error.message, 'sub display-error'), ...tail);
       return;
     }
     if (!holds(asked) || !box.isConnected) return;
@@ -103,7 +117,7 @@ export function mountDisplayPanel(popover, deps) {
         deps.selectWindow(shared);
       }),
     );
-    box.replaceChildren(heading, ...(rows.length ? rows : [make('p', t('windows.none'), 'sub')]));
+    box.replaceChildren(heading, ...(rows.length ? rows : [make('p', t('windows.none'), 'sub')]), ...tail);
   }
 
   async function fill(body) {

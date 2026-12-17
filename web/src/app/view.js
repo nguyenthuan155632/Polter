@@ -3,7 +3,7 @@
 import { frameRateChoices, streamProfile } from '../display/refresh-rate.js';
 import { measureWindowFit } from '../display/resolution.js';
 import { readStoredPrefs, resolvePrefs, storePrefs } from './preferences.js';
-import { windowFields } from './window-share.js';
+import { readUsable, readWindowText, scaleFit, sharpFactor, storeUsable, windowFields } from './window-share.js';
 
 /**
  * A display's current mode in the units of the host's mode API: physical pixels on
@@ -25,6 +25,14 @@ export const sameSize = (mode, other) => mode.width === other.width && mode.heig
  */
 export function createView(stage, { touchUi }) {
   let ticket = 0;
+  // The tallest room seen at the current width with the keyboard closed: a keyboard that
+  // shrinks the page (rather than covering it) must not change the Sharp factor.
+  let base = null;
+  const steadyBase = (closed) => {
+    if (!closed) return base;
+    if (!base || Math.abs(base.width - closed.width) > 1 || closed.height > base.height) base = closed;
+    return base;
+  };
   const view = {
     host: undefined,
     display: null,
@@ -37,6 +45,10 @@ export function createView(stage, { touchUi }) {
     prefs: null,
     /** Refresh rate of this screen; 60 until it has been measured. */
     screenHz: 60,
+    /** How a shared window is sized on a touch screen: 'sharp' or 'large' (see window-share.js). */
+    windowText: readWindowText(),
+    /** Points a window can take on the current display, as the host last reported, or null. */
+    usable: null,
     /** Highest frame rate after the decoder fell behind, for the rest of the page's life. */
     fpsCeiling: Infinity,
 
@@ -46,6 +58,7 @@ export function createView(stage, { touchUi }) {
 
     /** Sets the display; the stage hides the local cursor when the host draws its own into the picture. */
     setDisplay(next) {
+      if (next?.id !== view.display?.id) view.usable = next ? readUsable(next.id) : null;
       view.display = next;
       stage.classList.toggle('cursor-baked', !touchUi && Boolean(next?.cursorBaked));
     },
@@ -55,8 +68,34 @@ export function createView(stage, { touchUi }) {
       view.window = next || null;
     },
 
-    /** The size a shared window should take on this touch screen now (null on desktops). */
-    windowFit: () => (touchUi ? measureWindowFit(stage, view.keyboardInset()) : null),
+    /**
+     * The size a shared window should take on this touch screen now (null on desktops): the
+     * room above the keyboard in points, made larger by the Sharp factor when chosen.
+     */
+    windowFit() {
+      if (!touchUi) return null;
+      const fit = measureWindowFit(stage, view.keyboardInset());
+      if (!fit || view.windowText !== 'sharp') return fit;
+      const closed = steadyBase(measureWindowFit(stage, 0));
+      const density = globalThis.window?.devicePixelRatio;
+      return scaleFit(fit, sharpFactor({ base: closed, density, display: view.display, usable: view.usable }));
+    },
+
+    /**
+     * Keeps the usable size the host reported for the current display; true when it changed.
+     * The fit last sent is then counted as the host applied it (shrunk into that size, its
+     * shape kept), so only a fit that really differs from the window's size is sent again.
+     */
+    rememberUsable(usable) {
+      if (!usable || !view.display) return false;
+      const same = view.usable?.width === usable.width && view.usable?.height === usable.height;
+      if (same) return false;
+      view.usable = { width: usable.width, height: usable.height };
+      storeUsable(view.display.id, view.usable);
+      const sent = view.sentFit;
+      if (sent) view.sentFit = scaleFit(sent, Math.min(1, usable.width / sent.width, usable.height / sent.height));
+      return true;
+    },
 
     /**
      * Fields that ask the host for the shared window: its id and, on touch screens, the size

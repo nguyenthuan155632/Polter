@@ -117,6 +117,10 @@ export default {
     closed: 'La ventana compartida se cerró. Se muestra la pantalla completa.',
     hidden: 'La ventana compartida está minimizada.',
     visible: 'La ventana compartida ha vuelto.',
+    text: 'Texto de la ventana',
+    sharp: 'Nítido',
+    large: 'Texto grande',
+    textNote: 'Nítido hace el texto más pequeño. Amplíalo en la app (Cmd + en un terminal).',
   },
   stream: {
     mode: 'Calidad',

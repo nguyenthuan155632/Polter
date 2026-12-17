@@ -117,6 +117,10 @@ export default {
     closed: 'La fenêtre partagée a été fermée. L’écran entier est affiché.',
     hidden: 'La fenêtre partagée est réduite.',
     visible: 'La fenêtre partagée est de retour.',
+    text: 'Texte de la fenêtre',
+    sharp: 'Net',
+    large: 'Grand texte',
+    textNote: 'Net rend le texte plus petit. Agrandissez-le dans l’app (Cmd + dans un terminal).',
   },
   stream: {
     mode: 'Qualité',

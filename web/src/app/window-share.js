@@ -1,6 +1,7 @@
 // Sharing one host window instead of a whole display: its address, the fields that ask the
 // host for it, the host's description of it, and when a touch screen should ask the host to
 // fit it again.
+import { usableSizeKey, WINDOW_TEXT_KEY } from '../core/storage-keys.js';
 
 /** A rotation or other change of width is acted on once it has been quiet this long. */
 export const REFIT_DELAY_MS = 400;
@@ -45,7 +46,7 @@ export function cleanLabel(text) {
 const positive = (value) => (Number.isFinite(value) && value > 0 ? Math.round(value) : 0);
 
 /**
- * A window record from a host answer ({ id, app, title, width, height, resized } or a row
+ * A window record from a host answer ({ id, app, title, width, height, resized, usable } or a row
  * of GET /api/windows), with checked fields; null without a string id.
  */
 export function readWindow(raw) {
@@ -59,6 +60,8 @@ export function readWindow(raw) {
   };
   if (typeof raw.displayId === 'string') record.displayId = raw.displayId;
   if (typeof raw.resized === 'boolean') record.resized = raw.resized;
+  const usable = { width: positive(raw.usable?.width), height: positive(raw.usable?.height) };
+  if (usable.width && usable.height) record.usable = usable;
   return record;
 }
 
@@ -139,4 +142,71 @@ export function watchWindowFit({ target = globalThis.window, wanted, refit }) {
       for (const type of types) target?.removeEventListener?.(type, resized);
     },
   };
+}
+
+/**
+ * How a shared window is sized on a touch screen: 'sharp' (default) gives the window as many
+ * points as make one picture pixel one screen pixel, so its text is smaller but crisp;
+ * 'large' fits it to the screen in points, so its text is as large as on the host but the
+ * picture is enlarged.
+ */
+export const WINDOW_TEXT_CHOICES = ['sharp', 'large'];
+
+/** The stored window text choice of this viewer ('sharp' unless 'large' was chosen). */
+export function readWindowText() {
+  try {
+    return globalThis.localStorage?.getItem(WINDOW_TEXT_KEY) === 'large' ? 'large' : 'sharp';
+  } catch {
+    return 'sharp';
+  }
+}
+
+export function storeWindowText(choice) {
+  try {
+    globalThis.localStorage?.setItem(WINDOW_TEXT_KEY, choice === 'large' ? 'large' : 'sharp');
+  } catch {}
+}
+
+/** The usable size ({ width, height } in points) last reported for display `displayId`, or null. */
+export function readUsable(displayId) {
+  try {
+    const stored = JSON.parse(globalThis.localStorage?.getItem(usableSizeKey(displayId)) || 'null');
+    return stored?.width > 0 && stored?.height > 0 ? { width: stored.width, height: stored.height } : null;
+  } catch {
+    return null;
+  }
+}
+
+export function storeUsable(displayId, usable) {
+  try {
+    globalThis.localStorage?.setItem(usableSizeKey(displayId), JSON.stringify(usable));
+  } catch {}
+}
+
+/**
+ * Factor by which a window fitted in Sharp is larger than the screen in points: the screen's
+ * device pixels per host pixel (devicePixelRatio over the host's pixels per point, read from
+ * the display), never below 1, and no more than lets `base`, the screen's room with the
+ * keyboard closed, fit into `usable` (the host's usable area, or else the display) whole, so
+ * the window keeps the screen's shape. 1 when a size is unknown.
+ *
+ * The factor is taken from the room with the keyboard closed and kept while it is open, so the
+ * window's text does not change size each time the keyboard comes or goes. With the keyboard
+ * open the window could be a little larger and sharper; the steady size was preferred because
+ * the app's own text size is set once for it.
+ */
+export function sharpFactor({ base, density, display, usable }) {
+  const hostScale = display?.width > 0 && display?.pixelWidth > 0 ? display.pixelWidth / display.width : 0;
+  if (!(hostScale > 0) || !(density > 0) || !(base?.width > 0 && base?.height > 0)) return 1;
+  const room = usable?.width > 0 && usable?.height > 0 ? usable : display;
+  const across = room.width > 0 ? room.width / base.width : Infinity;
+  const down = room.height > 0 ? room.height / base.height : Infinity;
+  return Math.max(1, Math.min(density / hostScale, across, down));
+}
+
+/** `fit` made `factor` times larger, in whole points (rounded down, so it stays inside a limit). */
+export function scaleFit(fit, factor) {
+  if (!fit || factor === 1) return fit;
+  const down = (side) => Math.floor(side * factor + 1e-6);
+  return { width: down(fit.width), height: down(fit.height) };
 }

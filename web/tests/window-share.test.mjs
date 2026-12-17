@@ -35,7 +35,12 @@ function fakeElement(tag = 'div') {
     append(...nodes) {
       this.children.push(...nodes);
     },
+    replaceChildren(...nodes) {
+      this.children = nodes;
+    },
+    isConnected: true,
     querySelector: () => null,
+    querySelectorAll: () => [],
   };
 }
 
@@ -155,6 +160,7 @@ const { live } = await import('../src/transport/session-store.js');
 const { t } = await import('../src/i18n/translate.js');
 const { createTouchViewport } = await import('../src/display/touch-viewport.js');
 const { KEYBOARD_ROOM_MIN_HEIGHT } = await import('../src/display/resolution.js');
+const { mountDisplayPanel } = await import('../src/ui/panels/display-panel.js');
 
 // ---- Helpers ---------------------------------------------------------------------------------
 
@@ -284,16 +290,22 @@ const GHOSTTY = { id: '77', app: 'Ghostty', title: '~/work', width: 1200, height
  * A picker with a fake transport whose connect() follows the session controller: it asks for
  * the view's window fields in POST /api/offer and reports the answer or a 404 back.
  */
-function pickerHarness({ status, windows = [GHOSTTY], touchUi = true }) {
+function pickerHarness({ status, windows = [GHOSTTY], touchUi = true, windowText = 'large', usable = null }) {
+  // The tests before Sharp existed describe Large text, today's sizing; Sharp has its own.
+  localStorage.setItem('polter.windowText', windowText);
   const open = new Map(windows.map((item) => [item.id, item]));
   const toasts = [];
   const connects = [];
   const switches = [];
   const offers = [];
   let session = 0;
+  // The host shrinks a fit larger than `usable` into it, keeping its shape, and reports it.
   const describe = (id, fit) => {
     const item = open.get(id);
-    return { id, app: item.app, title: item.title, width: fit?.width ?? item.width, height: fit?.height ?? item.height, resized: Boolean(fit) };
+    const shrink = fit && usable ? Math.min(1, usable.width / fit.width, usable.height / fit.height) : 1;
+    const size = fit ? { width: Math.floor(fit.width * shrink), height: Math.floor(fit.height * shrink) } : item;
+    const report = { id, app: item.app, title: item.title, width: size.width, height: size.height, resized: Boolean(fit) };
+    return fit && usable ? { ...report, usable } : report;
   };
   routes = {
     'GET /api/status': () => [200, status],
@@ -1070,4 +1082,214 @@ pageTest('the popover marks the tab shown now', () => {
   const shared = { ...tab('78'), previousIds: ['77'] };
   const rows = [tab('77'), tab('78')].map((item) => windowRow(item, item.id === shared.id, () => {}));
   assert.deepEqual(rows.map((row) => row.className), ['screen-row', 'screen-row active']);
+});
+
+// ---- Sharp and Large text: how many points a shared window gets --------------------------------
+
+/** The user's Mac: 1800 x 1169 points at 2 pixels per point. */
+const MAC = { id: '1', name: 'Built-in', primary: true, width: 1800, height: 1169, pixelWidth: 3600, pixelHeight: 2338 };
+const PHONE_STAGE = { left: 0, top: 0, width: 420, height: 879 };
+const ratio = (size) => size.width / size.height;
+
+pageTest('Sharp: one picture pixel per screen pixel at DPR 1, 2, 2.625 and 3, never below 1x', () => {
+  const base = { width: 420, height: 600 };
+  const big = { ...MAC, height: 4000, pixelHeight: 8000 };
+  const factor = (density, display = big) => share.sharpFactor({ base, density, display });
+  assert.equal(factor(1), 1, 'a 1x screen on a 2x Mac: not below 1x');
+  assert.equal(factor(2), 1);
+  assert.equal(factor(2.625), 1.3125);
+  assert.equal(factor(3), 1.5);
+  assert.equal(factor(3, { ...big, pixelWidth: 1800, pixelHeight: 4000 }), 3, 'the host scale is read from the display');
+});
+
+pageTest('Sharp keeps the stage shape inside the display or the host\'s usable area', () => {
+  const base = { width: 420, height: 879 };
+  const onMac = share.sharpFactor({ base, density: 3, display: MAC });
+  assert.ok(Math.abs(onMac - 1169 / 879) < 1e-9, 'the full 1.5x is too tall: the largest that fits');
+  const fit = share.scaleFit(base, onMac);
+  assert.deepEqual(fit, { width: 558, height: 1169 });
+  assert.ok(Math.abs(ratio(fit) - ratio(base)) < 0.003, 'the shape is kept, not only the height clamped');
+  const usable = { width: 1800, height: 1132 };
+  assert.ok(Math.abs(share.sharpFactor({ base, density: 3, display: MAC, usable }) - 1132 / 879) < 1e-9);
+  assert.equal(share.sharpFactor({ base, density: 2.625, display: MAC }), 1.3125, 'fits whole: the full factor');
+  const upright = { ...MAC, width: 1169, height: 1800, pixelWidth: 2338, pixelHeight: 3600 };
+  const across = share.sharpFactor({ base: { width: 879, height: 420 }, density: 3, display: upright });
+  assert.ok(Math.abs(across - 1169 / 879) < 1e-9, 'a landscape phone on an upright display: limited by the width');
+});
+
+pageTest('unknown sizes give 1x, the size Large text asks for', () => {
+  const base = { width: 420, height: 879 };
+  assert.equal(share.sharpFactor({ base, density: 3, display: { ...MAC, pixelWidth: undefined } }), 1);
+  assert.equal(share.sharpFactor({ base, density: 3, display: null }), 1);
+  assert.equal(share.sharpFactor({ base, density: undefined, display: MAC }), 1);
+  assert.equal(share.sharpFactor({ base: null, density: 3, display: MAC }), 1);
+  assert.deepEqual(share.sharpFactor({ base, density: 3, display: { ...MAC, height: 0 } }), 1.5, 'no height: no height limit');
+  assert.deepEqual(share.readWindow({ id: '7', usable: { width: 'x', height: 5 } }).usable, undefined);
+  assert.deepEqual(share.readWindow({ id: '7', usable: { width: 1800, height: 1132 } }).usable, { width: 1800, height: 1132 });
+});
+
+pageTest('the choice is saved for this viewer, Sharp by default', () => {
+  assert.equal(share.readWindowText(), 'sharp');
+  localStorage.setItem('polter.windowText', 'huge');
+  assert.equal(share.readWindowText(), 'sharp');
+  share.storeWindowText('large');
+  assert.equal(share.readWindowText(), 'large');
+  assert.equal(createView(stage, { touchUi: true }).windowText, 'large');
+  share.storeWindowText('sharp');
+  assert.equal(createView(stage, { touchUi: true }).windowText, 'sharp');
+});
+
+async function sharpOnPhone(context, { density = 3, usable = null } = {}) {
+  resetPage();
+  stageBox = { ...PHONE_STAGE };
+  window.devicePixelRatio = density;
+  const page = pickerHarness({ status: macStatus({ displays: [MAC] }), windowText: 'sharp', usable });
+  await page.picker.load();
+  await page.picker.selectWindow(share.readWindow(GHOSTTY));
+  await settle();
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  return page;
+}
+
+pageTest('Sharp on the phone: the largest factor that fits, the same with the keyboard open and closed', async (context) => {
+  const page = await sharpOnPhone(context);
+  assert.deepEqual(page.switches.at(-1).windowFit, { width: 558, height: 1169 }, 'keyboard closed: limited by the display');
+  page.setInset(380);
+  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
+  const open = page.switches.at(-1).windowFit;
+  assert.deepEqual(open, share.scaleFit({ width: 420, height: 499 }, 1169 / 879), 'keyboard open: the same factor');
+  assert.deepEqual(open, { width: 558, height: 663 });
+  page.setInset(0);
+  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
+  assert.deepEqual(page.switches.at(-1).windowFit, { width: 558, height: 1169 });
+  assert.equal(page.switches.length, 3);
+});
+
+pageTest('Sharp at DPR 2 asks what Large text asks; at 2.625 the full factor fits', async (context) => {
+  const two = await sharpOnPhone(context, { density: 2 });
+  assert.deepEqual(two.switches.at(-1).windowFit, { width: 420, height: 879 });
+  context.mock.timers.reset();
+  const pixel = await sharpOnPhone(context, { density: 2.625 });
+  assert.deepEqual(pixel.switches.at(-1).windowFit, { width: 551, height: 1153 });
+});
+
+pageTest('the host\'s usable area is kept per display and causes no second resize', async (context) => {
+  const usable = { width: 1800, height: 1132 };
+  const page = await sharpOnPhone(context, { usable });
+  assert.equal(page.switches.length, 1, 'the host already shrank the fit, keeping its shape: no refit');
+  assert.deepEqual([page.view.window.width, page.view.window.height], [540, 1132]);
+  assert.deepEqual(page.view.usable, usable);
+  assert.deepEqual(JSON.parse(localStorage.getItem('polter.usable.1')), usable);
+  page.setInset(380);
+  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
+  assert.deepEqual(page.switches.at(-1).windowFit, share.scaleFit({ width: 420, height: 499 }, 1132 / 879), 'steady factor from the usable area');
+  page.setInset(0);
+  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
+  assert.deepEqual(page.switches.at(-1).windowFit, { width: 540, height: 1132 }, 'fits: the host takes it as asked');
+  // A later page asks the right size the first time.
+  const later = createView(stage, { touchUi: true });
+  later.setDisplay(MAC);
+  assert.deepEqual(later.usable, usable);
+  assert.equal(createView(stage, { touchUi: true }).usable, null, 'nothing before a display is chosen');
+});
+
+pageTest('switching between Sharp and Large text refits the live window without reconnecting', async (context) => {
+  const page = await sharpOnPhone(context);
+  const offers = page.offers.length;
+  page.view.windowText = 'large';
+  page.picker.windowTextChanged();
+  await flush();
+  assert.deepEqual(page.switches.at(-1).windowFit, { width: 420, height: 879 });
+  page.view.windowText = 'sharp';
+  page.picker.windowTextChanged();
+  await flush();
+  assert.deepEqual(page.switches.at(-1).windowFit, { width: 558, height: 1169 });
+  assert.equal(page.offers.length, offers, 'no new session');
+  assert.equal(page.switches.length, 3);
+  page.picker.windowTextChanged();
+  await flush();
+  assert.equal(page.switches.length, 3, 'no change, no request');
+});
+
+pageTest('a keyboard that shrinks the page keeps the Sharp factor of the full stage', async (context) => {
+  const page = await sharpOnPhone(context);
+  stageBox = { ...PHONE_STAGE, height: 520 };
+  page.setInset(44);
+  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
+  assert.deepEqual(page.switches.at(-1).windowFit, share.scaleFit({ width: 420, height: 476 }, 1169 / 879));
+  stageBox = { ...PHONE_STAGE };
+  page.setInset(0);
+  await wait(context, share.KEYBOARD_REFIT_DELAY_MS);
+  assert.deepEqual(page.switches.at(-1).windowFit, { width: 558, height: 1169 });
+});
+
+pageTest('rotation with Sharp refits once to the landscape room at its own factor', async (context) => {
+  const page = await sharpOnPhone(context);
+  stageBox = { left: 0, top: 0, width: 879, height: 420 };
+  emitWindow('orientationchange');
+  await wait(context, share.REFIT_DELAY_MS);
+  assert.equal(page.switches.length, 2);
+  assert.deepEqual(page.switches.at(-1).windowFit, { width: 1318, height: 630 }, 'landscape: the full 1.5x fits');
+});
+
+pageTest('a Sharp picture fills the stage and taps map to the same window point', () => {
+  const page = viewportHarness({ width: 420, height: 879, videoWidth: 1116, videoHeight: 2338 });
+  const { viewport } = page;
+  viewport.reserveKeyboardRoom(true);
+  const filled = round(viewport.frame);
+  assert.equal(filled.height, 879);
+  assert.ok(Math.abs(filled.width - 420) < 0.5, 'whole-point rounding leaves under half a point unfilled');
+  const toPicture = ({ x, y }) => ({ u: (x - viewport.frame.left) / viewport.frame.width, v: (y - viewport.frame.top) / viewport.frame.height });
+  assert.equal(toPicture({ x: 210, y: 0 }).u, 0.5);
+  assert.equal(toPicture({ x: 210, y: 879 }).v, 1);
+  viewport.setKeyboardInset(380);
+  page.newPicture(1116, 1326);
+  assert.ok(Math.abs(bottomOf(viewport.frame) - 499) < 1, 'keyboard open: rests on the strip');
+  assert.ok(Math.abs(viewport.frame.width - 420) < 0.5, 'fills the width at the screen scale');
+  assertFrameMatchesPicture(page);
+});
+
+const allNodes = (node) => [node, ...(node.children ?? []).flatMap(allNodes)];
+
+pageTest('the Windows section offers Sharp and Large text on touch screens, with one line of advice', async () => {
+  resetPage();
+  routes = { 'GET /api/windows': () => [200, { windows: [GHOSTTY] }], 'GET /api/status': () => [200, macStatus()] };
+  const picked = [];
+  const popover = { body: fakeElement(), open: () => true, close() {}, untilRetired() {} };
+  const panel = (touchUi) => {
+    popover.body = fakeElement();
+    mountDisplayPanel(popover, {
+      touchUi,
+      phoneUi: touchUi,
+      viewport: { setViewMode() {} },
+      getHost: () => macStatus({ displayModes: false }),
+      setHost() {},
+      getDisplay: () => DISPLAYS[0],
+      setDisplay() {},
+      getPrefs: () => ({ view: 'fit' }),
+      getSession: () => null,
+      getWindow: () => null,
+      getSelectionGeneration: () => 1,
+      isSelectionCurrent: () => true,
+      getWindowText: () => 'sharp',
+      setWindowText: (choice) => picked.push(choice),
+      refreshBadges() {},
+    });
+    document.getElementById('display-button').onclick();
+    return popover.body;
+  };
+  const body = panel(true);
+  await settle();
+  const nodes = allNodes(body);
+  const buttons = nodes.filter((node) => node.tagName === 'BUTTON' && ['Sharp', 'Large text'].includes(node.textContent));
+  assert.deepEqual(buttons.map((node) => [node.textContent, node.getAttribute('aria-pressed')]), [['Sharp', 'true'], ['Large text', 'false']]);
+  assert.ok(nodes.some((node) => node.textContent === t('windows.textNote')));
+  assert.ok(nodes.some((node) => String(node.textContent).includes('Ghostty')), 'next to the windows');
+  buttons[1].onclick();
+  assert.deepEqual(picked, ['large']);
+  panel(false);
+  await settle();
+  const desktop = allNodes(popover.body);
+  assert.ok(desktop.some((node) => String(node.textContent).includes('Ghostty')), 'desktops list the windows');
+  assert.equal(desktop.some((node) => node.textContent === 'Sharp'), false, 'but fit none to their screen');
 });

@@ -4,6 +4,7 @@ import { detectDevice } from './app/device.js';
 import { createDisplayPicker } from './app/display-picker.js';
 import { createToolbarLabels } from './app/toolbar-labels.js';
 import { createView } from './app/view.js';
+import { storeWindowText } from './app/window-share.js';
 import { byId } from './core/dom.js';
 import { hostRequest } from './core/http.js';
 import { createDesktopViewport } from './display/desktop-viewport.js';
@@ -206,6 +207,13 @@ const panels = installPopovers({
   selectDisplay: picker.select,
   getWindow: viewed('window'),
   selectWindow: picker.selectWindow,
+  getWindowText: () => view.windowText,
+  setWindowText: (choice) => {
+    if (choice === view.windowText) return;
+    view.windowText = choice;
+    storeWindowText(choice);
+    picker.windowTextChanged();
+  },
   beginSelection: view.newTicket,
   getSelectionGeneration: view.latestTicket,
   isSelectionCurrent: view.ticketHolds,

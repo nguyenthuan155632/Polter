@@ -117,6 +117,10 @@ export default {
     closed: '分享的視窗已關閉。正在顯示整個顯示器。',
     hidden: '分享的視窗已最小化。',
     visible: '分享的視窗已恢復。',
+    text: '視窗文字',
+    sharp: '清晰',
+    large: '大字',
+    textNote: '清晰模式下文字會變小，可在 App 中放大（終端機中按 Cmd +）。',
   },
   stream: {
     mode: '畫質',

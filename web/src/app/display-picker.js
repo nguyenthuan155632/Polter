@@ -170,6 +170,10 @@ export function createDisplayPicker({ view, device, labels, parts }) {
       return;
     }
     follow(shown);
+    // The host's usable area may change the Sharp factor. The host has already shrunk a fit
+    // that was too large, keeping its shape, so a refit follows only when the size really
+    // differs from the one asked (see fitWorthSending).
+    if (view.rememberUsable(shown.usable) && live.session) refit();
   }
 
   // Makes `next` the shared window's current state (see succeed()); a new id replaces the
@@ -236,6 +240,11 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     }
   }
   const fitWatch = touchUi ? watchWindowFit({ wanted: fitIsStale, refit }) : null;
+
+  /** The window text choice changed: refit the shared window in the running session. */
+  function windowTextChanged() {
+    if (view.window && live.session) refit();
+  }
 
   /** The room kept for the on-screen keyboard changed: refit the shared window once it settles. */
   function keyboardMoved() {
@@ -405,6 +414,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     watchDisplays,
     followWindow,
     keyboardMoved,
+    windowTextChanged,
     adoptWindowAnswer,
     windowGone,
     useLighterStream,

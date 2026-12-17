@@ -117,6 +117,10 @@ export default {
     closed: 'Das geteilte Fenster wurde geschlossen. Der ganze Bildschirm wird gezeigt.',
     hidden: 'Das geteilte Fenster ist minimiert.',
     visible: 'Das geteilte Fenster ist wieder da.',
+    text: 'Fenstertext',
+    sharp: 'Scharf',
+    large: 'Große Schrift',
+    textNote: 'Scharf macht Text kleiner. Vergrößere ihn in der App (Cmd + im Terminal).',
   },
   stream: {
     mode: 'Qualität',

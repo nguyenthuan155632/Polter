@@ -166,13 +166,18 @@ export async function applyTunedOffer(pc, picture, fps, codec) {
 export const TOUCH_ZOOM_ROOM = 1.5;
 const even = (pixels) => Math.max(2, Math.floor(Math.round(pixels) / 2) * 2);
 
+/** Pixels of a 4K picture, the most a touch screen is ever sent. */
+const FOUR_K_AREA = 3840 * 2160;
+
 /**
- * Largest picture for a touch screen: its pixels (either orientation) times TOUCH_ZOOM_ROOM,
- * laid along the display's long side, and never above 4K. The short side is at least the
- * screen's long side in the host's points times the host's scale, so a window fitted to
- * this screen fits in either orientation without being scaled (the host applies the limit
- * per axis, for the whole session). Data Saver, and a screen of unknown size, keep the 4K
- * limit used before.
+ * Largest picture for a touch screen. The host applies it per axis for the whole session,
+ * to a display and to a shared window alike.
+ * - No side is below the screen's long side in the larger of its own and the host's pixels
+ *   per point: a window fitted to this screen (in Sharp, one picture pixel per screen pixel)
+ *   then fits in either orientation without being scaled.
+ * - Otherwise the picture has at most the screen's pixels times TOUCH_ZOOM_ROOM squared (and
+ *   never more than 4K), so a display shown whole keeps room for a 1.5x pinch.
+ * Data Saver, and a screen of unknown size, keep the 4K limit used before.
  */
 export function touchLimit(display, dataSaver = false) {
   const fourK = { maxWidth: 3840, maxHeight: 2160 };
@@ -184,8 +189,10 @@ export function touchLimit(display, dataSaver = false) {
   const shortPoints = Math.min(...sides);
   if (!(shortPoints >= 200)) return fourK;
   const hostScale = display?.width > 0 ? Math.max(1, (display.pixelWidth || display.width) / display.width) : 2;
-  const long = even(Math.min(3840, longPoints * scale * TOUCH_ZOOM_ROOM));
-  const short = even(Math.min(long, 2160, Math.max(shortPoints * scale * TOUCH_ZOOM_ROOM, longPoints * hostScale)));
+  const windowSide = Math.min(3840, longPoints * Math.max(scale, hostScale));
+  const area = Math.min(FOUR_K_AREA, longPoints * shortPoints * (scale * TOUCH_ZOOM_ROOM) ** 2);
+  const short = even(Math.max(windowSide, Math.min(shortPoints * scale * TOUCH_ZOOM_ROOM, Math.sqrt(area))));
+  const long = even(Math.min(3840, Math.max(short, area / short)));
   return wide ? { maxWidth: long, maxHeight: short } : { maxWidth: short, maxHeight: long };
 }
 

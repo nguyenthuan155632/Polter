@@ -6,6 +6,12 @@ export const displayPrefsKey = (displayId) => 'polter.display.' + displayId;
 /** localStorage: '1' when the control bar is pinned open, '0' otherwise. */
 export const PINNED_BAR_KEY = 'polter.pinBar';
 
+/** localStorage: 'sharp' or 'large', how a shared window is sized on this touch screen. */
+export const WINDOW_TEXT_KEY = 'polter.windowText';
+
+/** localStorage: JSON { width, height }, the points a window can take on a display, by display id. */
+export const usableSizeKey = (displayId) => 'polter.usable.' + displayId;
+
 /** localStorage: id of the display that was viewed last. */
 export const LAST_DISPLAY_KEY = 'polter.lastDisplay';
 
