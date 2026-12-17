@@ -2,6 +2,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod crypto;
+#[cfg(target_os = "linux")]
+mod linux;
 pub mod srtp;
 
 pub use crate::crypto::{mac_sha1, mac_sha256, random_bytes, zeroize, CryptoError};

@@ -3,8 +3,9 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::capture::SystemAudioCapture;
-use crate::encoder::{PacketEncoder, PACKET_FRAMES};
+use crate::framing::PACKET_FRAMES;
+use crate::sys::capture::SystemAudioCapture;
+use crate::sys::encoder::PacketEncoder;
 
 /// Silence gap after which the RTP timestamp is advanced by the elapsed wall time (100 ms).
 pub const GAP_RESYNC_NS: u64 = 100_000_000;
@@ -34,15 +35,32 @@ pub fn ticks_48k(ns: u64) -> u32 {
     samples as u32
 }
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn clock_gettime_nsec_np(clock_id: u32) -> u64;
 }
+#[cfg(target_os = "macos")]
 const CLOCK_UPTIME_RAW: u32 = 8;
 
 /// Monotonic uptime in nanoseconds (the clock behind `DispatchTime.now().uptimeNanoseconds`).
+#[cfg(target_os = "macos")]
 pub fn uptime_ns() -> u64 {
     // SAFETY: plain libc call with a valid clock id; no pointers involved.
     unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+}
+
+/// Monotonic time in nanoseconds (`CLOCK_MONOTONIC`, the clock video timestamps use too).
+#[cfg(target_os = "linux")]
+pub fn uptime_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec; CLOCK_MONOTONIC always exists on Linux.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    (ts.tv_sec as u64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(ts.tv_nsec as u64)
 }
 
 struct AudioState {

@@ -6,7 +6,7 @@
 //! whose OS session outlives the call keeps the slot until the session ends.
 
 use crate::cancel::CancelToken;
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use crate::geometry::{CGPoint, CGRect, CGSize};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -555,6 +555,7 @@ pub const DEFAULT_DRAG_TIMEOUT_SECONDS: f64 = 1.5;
 
 impl NativeFileDrag {
     /// A dispatcher using the real permission check, display bounds and live AppKit drag.
+    #[cfg(target_os = "macos")]
     pub fn new() -> Self {
         Self::with_providers(
             Box::new(crate::drag_live::preflight_post_event_access),
@@ -565,7 +566,21 @@ impl NativeFileDrag {
         )
     }
 
-    /// A dispatcher with injected providers; `executor: None` uses the live AppKit drag.
+    /// A dispatcher for Linux, which has no synthesized native drag: every drop goes to the
+    /// fallback the caller passes (the clipboard), as when event posting is not allowed.
+    #[cfg(not(target_os = "macos"))]
+    pub fn new() -> Self {
+        Self::with_providers(
+            Box::new(|| false),
+            Box::new(|_| CGRect::ZERO),
+            Box::new(|| 0.0),
+            DEFAULT_DRAG_TIMEOUT_SECONDS,
+            None,
+        )
+    }
+
+    /// A dispatcher with injected providers; `executor: None` uses the live AppKit drag (on
+    /// Linux a drag that is always rejected).
     pub fn with_providers(
         may_post_events: AccessCheck,
         screen_rect_source: BoundsProvider,
@@ -578,7 +593,7 @@ impl NativeFileDrag {
             screen_rect_source,
             main_height_source,
             limit_secs,
-            executor: executor.unwrap_or_else(|| Box::new(crate::drag_live::drive_live_drag)),
+            executor: executor.unwrap_or_else(|| Box::new(live_drag)),
             slot: Arc::new(Slot::default()),
         }
     }
@@ -671,6 +686,14 @@ impl NativeFileDrag {
         self.perform_drop_with_fallback(files, unit_x, unit_y, display_id, cancel, || false)
             .dropped
     }
+}
+
+#[cfg(target_os = "macos")]
+use crate::drag_live::drive_live_drag as live_drag;
+
+#[cfg(not(target_os = "macos"))]
+fn live_drag(_: &[PathBuf], _: &DragLayout, _: f64, _: &CancelToken) -> RunReport {
+    RunReport::new(DropVerdict::Rejected)
 }
 
 #[cfg(test)]

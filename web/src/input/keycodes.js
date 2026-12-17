@@ -1,6 +1,6 @@
 // Bit masks of the protocol's modifier byte and of the mouse `buttons` field.
 
-const SHIFT = 1;
+export const SHIFT = 1;
 export const CONTROL = 2;
 const ALT = 4;
 export const META = 8;

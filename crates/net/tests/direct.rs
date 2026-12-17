@@ -142,7 +142,9 @@ fn config_json_and_tokens() {
             .map(|c| c.port),
         Some(7444)
     );
-    let token = LanAccess::fresh_token();
+    let token = LanAccess::fresh_token().expect("random source");
+    assert_ne!(token, "0".repeat(32));
+    assert_ne!(LanAccess::fresh_token().expect("random source"), token);
     assert_eq!(token.len(), 32);
     assert!(token
         .bytes()
@@ -186,4 +188,48 @@ fn settings_path_override_variable_uses_cli_name() {
             polter_brand::CLI_NAME.to_ascii_uppercase()
         )
     );
+}
+
+#[test]
+fn settings_store_is_owner_only_and_keeps_portal_token() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("net-tests-store-{}", std::process::id()));
+    let path = dir.join("new/settings.json");
+    let store = settings::SettingsStore::new(&path);
+    assert_eq!(store.portal_restore_token(), None);
+    store.write_direct(&LanAccess::default()).unwrap();
+    store
+        .set_portal_restore_token(Some("secret-restore-token"))
+        .unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+    assert_eq!(
+        store.portal_restore_token().as_deref(),
+        Some("secret-restore-token")
+    );
+    assert_eq!(store.read_direct(), LanAccess::default());
+    // A file left with loose permissions is replaced by an owner-only one at the next write.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    store
+        .update(|root| {
+            root.insert("x", 1);
+        })
+        .unwrap();
+    assert_eq!(mode(&path), 0o600);
+    let public = settings::without_secrets(&store.read_object());
+    assert!(public.get(settings::PORTAL_RESTORE_TOKEN_KEY).is_none());
+    assert!(public.get("directNetwork").is_some());
+    assert!(!format!("{store:?}").contains("secret"));
+    store.set_portal_restore_token(None).unwrap();
+    assert_eq!(store.portal_restore_token(), None);
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("secret"));
+    // No temporary file is left; the lock file shared with other processes stays.
+    let mut leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    leftovers.sort();
+    assert_eq!(leftovers, ["settings.json", "settings.json.lock"]);
+    let _ = std::fs::remove_dir_all(dir);
 }

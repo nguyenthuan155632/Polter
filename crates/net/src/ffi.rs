@@ -1,11 +1,15 @@
-//! Calls into libSystem: interface addresses and file access checks.
+//! Calls into the C library: interface addresses and file access checks.
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 
-/// `AF_INET` on Darwin.
+/// `AF_INET`.
 pub const AF_INET: u8 = 2;
-/// `AF_LINK` on Darwin.
+/// Family of link-layer (MAC) addresses: `AF_LINK` on Darwin.
+#[cfg(target_os = "macos")]
 pub const AF_LINK: u8 = 18;
+/// Family of link-layer (MAC) addresses: `AF_PACKET` on Linux.
+#[cfg(target_os = "linux")]
+pub const AF_LINK: u8 = 17;
 /// `IFF_UP`.
 pub const IFF_UP: u32 = 0x1;
 /// `IFF_LOOPBACK`.
@@ -26,6 +30,7 @@ struct IfAddrs {
     ifa_data: *mut c_void,
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct SockAddr {
     sa_len: u8,
@@ -33,6 +38,7 @@ struct SockAddr {
     sa_data: [c_char; 14],
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct SockAddrIn {
     sin_len: u8,
@@ -42,6 +48,7 @@ struct SockAddrIn {
     sin_zero: [c_char; 8],
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct SockAddrDl {
     sdl_len: u8,
@@ -52,6 +59,35 @@ struct SockAddrDl {
     sdl_alen: u8,
     sdl_slen: u8,
     sdl_data: [u8; 12],
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct SockAddr {
+    sa_family: u16,
+    sa_data: [c_char; 14],
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct SockAddrIn {
+    sin_family: u16,
+    sin_port: u16,
+    sin_addr: u32,
+    sin_zero: [c_char; 8],
+}
+
+/// `struct sockaddr_ll`.
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct SockAddrLl {
+    sll_family: u16,
+    sll_protocol: u16,
+    sll_ifindex: i32,
+    sll_hatype: u16,
+    sll_pkttype: u8,
+    sll_halen: u8,
+    sll_addr: [u8; 8],
 }
 
 extern "C" {
@@ -97,6 +133,7 @@ pub struct IfEntry {
 ///
 /// # Safety
 /// `sa` must be null or point to a socket address whose length covers its family's structure.
+#[cfg(target_os = "macos")]
 unsafe fn read_sockaddr(sa: *const SockAddr) -> Option<IfSockAddr> {
     if sa.is_null() {
         return None;
@@ -119,6 +156,41 @@ unsafe fn read_sockaddr(sa: *const SockAddr) -> Option<IfSockAddr> {
             }
         }
         other => IfSockAddr::Other(other),
+    })
+}
+
+/// Copies one socket address. A packet (link-layer) address becomes [`IfSockAddr::Link`] with
+/// no name part (`nlen` 0) and the hardware address at the start of `data`.
+///
+/// # Safety
+/// `sa` must be null or point to a socket address whose length covers its family's structure.
+#[cfg(target_os = "linux")]
+unsafe fn read_sockaddr(sa: *const SockAddr) -> Option<IfSockAddr> {
+    if sa.is_null() {
+        return None;
+    }
+    // SAFETY: `sa` is non-null and points to at least a `sockaddr` header per the contract.
+    let family = unsafe { (*sa).sa_family };
+    Some(match u8::try_from(family) {
+        Ok(AF_INET) => {
+            // SAFETY: an AF_INET address from getifaddrs is a full `sockaddr_in`.
+            let sin = unsafe { &*(sa as *const SockAddrIn) };
+            IfSockAddr::Inet(u32::from_be(sin.sin_addr))
+        }
+        Ok(AF_LINK) => {
+            // SAFETY: an AF_PACKET address from getifaddrs is a full `sockaddr_ll`.
+            let sll = unsafe { &*(sa as *const SockAddrLl) };
+            let alen = sll.sll_halen.min(8);
+            let mut data = [0u8; 12];
+            data[..usize::from(alen)].copy_from_slice(&sll.sll_addr[..usize::from(alen)]);
+            IfSockAddr::Link {
+                nlen: 0,
+                alen,
+                data,
+            }
+        }
+        Ok(other) => IfSockAddr::Other(other),
+        Err(_) => IfSockAddr::Other(u8::MAX),
     })
 }
 
@@ -159,7 +231,47 @@ pub fn interface_entries() -> Vec<IfEntry> {
     }
     // SAFETY: `head` came from a successful getifaddrs call and is freed once.
     unsafe { freeifaddrs(head) };
+    #[cfg(target_os = "linux")]
+    add_sysfs_link_addresses(&mut out);
     out
+}
+
+/// Adds the `/sys/class/net/<name>/address` MAC of IPv4 interfaces that came without a packet
+/// address (a sandbox can hide those entries).
+#[cfg(target_os = "linux")]
+fn add_sysfs_link_addresses(entries: &mut Vec<IfEntry>) {
+    let mut missing: Vec<String> = Vec::new();
+    for e in entries.iter() {
+        let has_link = entries
+            .iter()
+            .any(|o| o.name == e.name && matches!(o.addr, Some(IfSockAddr::Link { .. })));
+        if matches!(e.addr, Some(IfSockAddr::Inet(_))) && !has_link && !missing.contains(&e.name) {
+            missing.push(e.name.clone());
+        }
+    }
+    for name in missing {
+        if name.is_empty() || name.contains('/') || name.starts_with('.') {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(format!("/sys/class/net/{name}/address")) else {
+            continue;
+        };
+        let Some(mac) = crate::wol::read_mac(text.trim()) else {
+            continue;
+        };
+        let mut data = [0u8; 12];
+        data[..6].copy_from_slice(&mac);
+        entries.push(IfEntry {
+            name,
+            flags: 0,
+            addr: Some(IfSockAddr::Link {
+                nlen: 0,
+                alen: 6,
+                data,
+            }),
+            netmask: None,
+        });
+    }
 }
 
 /// True if `path` names a file the process may execute (`FileManager.isExecutableFile`).

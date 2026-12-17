@@ -3,6 +3,7 @@
 // that the touch controls, popovers and session code drive.
 import { onOrderedChannelClosed } from './channel-sender.js';
 import { readPastePayload } from './clipboard-capture.js';
+import { CommandKeys } from './command-keys.js';
 import { InputQueue, PasteWait } from './command-queue.js';
 import { KeyLedger } from './key-ledger.js';
 import { BUTTON_MASKS, CONTROL, META, MODIFIER_MASKS, eventModifierFlags, isClipboardChord } from './keycodes.js';
@@ -20,6 +21,8 @@ const WHEEL_LINE_PX = 16;
 // Back and forward mouse buttons, which browsers would otherwise use for history navigation.
 const isNavigationButton = (button) => button === 3 || button === 4;
 const isCopyOrCut = (code) => code === 'KeyC' || code === 'KeyX';
+// A Mac, iPad or iPhone keyboard, whose Command key does what Ctrl does elsewhere.
+const appleKeyboard = () => /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
 
 /**
  * Installs the input handlers on the stage and returns the input controller.
@@ -52,6 +55,8 @@ export function createInputController({
   };
   const queue = new InputQueue(transmit);
   const keys = new KeyLedger(queue, transmit);
+  // Command shortcuts from an Apple keyboard become Ctrl shortcuts on a Linux host.
+  const commandKeys = new CommandKeys(() => getHost?.()?.platform === 'linux' && appleKeyboard());
   const post = (message) => queue.post(message);
   const pointer = new RemotePointer(viewport, post, () => cursor.draw());
   const magnify = new MagnifyRelay(post);
@@ -173,17 +178,23 @@ export function createInputController({
       return;
     }
     const flags = eventModifierFlags(event);
+    const sends = commandKeys.translate(down ? 'down' : 'up', code, flags);
     if (firstPress && isClipboardChord(flags)) {
       if (beforePaste && code === 'KeyV') {
+        // The V itself waits for the paste; a Ctrl standing in for Command goes first.
+        const paste = sends.pop();
+        for (const [action, key, keyFlags] of sends) keys.enqueue(action, key, keyFlags, false);
         // Not prevented: the browser must go on to fire the paste event.
-        pasteFromHardware(flags);
+        pasteFromHardware(paste ? paste[2] : flags);
         return;
       }
       if (onRemoteCopy && isCopyOrCut(code)) queue.run(() => onRemoteCopy());
     }
     event.preventDefault();
     keys.noteHardware(code, down);
-    keys.enqueue(down ? 'down' : 'up', code, flags, event.repeat);
+    for (const [action, key, keyFlags] of sends) {
+      keys.enqueue(action, key, keyFlags, key === code && event.repeat);
+    }
   }
   stage.addEventListener('keydown', onKey);
   stage.addEventListener('keyup', onKey);
@@ -206,6 +217,7 @@ export function createInputController({
     pasteWait.settle(undefined);
     magnify.end();
     keys.reset(tellHost);
+    commandKeys.reset();
     pointer.releaseButtons(tellHost);
     gestures.cancel();
   }

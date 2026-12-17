@@ -4,32 +4,17 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::path::PathBuf;
-use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
-use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
-use objc2_app_kit::{NSWorkspace, NSWorkspaceScreensDidWakeNotification};
-use objc2_core_graphics::{
-    CGDisplayChangeSummaryFlags, CGDisplayRegisterReconfigurationCallback,
-    CGDisplayRemoveReconfigurationCallback, CGError,
-};
-use objc2_foundation::{
-    NSActivityOptions, NSNotification, NSObjectProtocol, NSProcessInfo, NSString, NSUUID,
-};
-
 use crate::capture::{CaptureStream, ScreenFeed};
-use crate::cursor::sample_cursor;
 use crate::error::MediaError;
 use crate::limits::CaptureLimits;
 use crate::policy::{self, DataChannelMessage};
+use crate::queue::SerialQueue;
+use crate::sys::{self, ScreenWatch};
 use crate::trace::FrameJournal;
 use crate::transport::{
     Callback, MediaTransportBackend, MediaTransportOfferOptions, MediaTransportSession, StatsMap,
@@ -208,17 +193,6 @@ impl WarmupJob {
     }
 }
 
-/// Objective-C object handed between engine threads.
-struct ObjcToken(Retained<ProtocolObject<dyn NSObjectProtocol>>);
-// SAFETY: Activity and observer tokens are opaque, immutable objects only passed back to
-// NSProcessInfo / NSNotificationCenter, which accept them from any thread.
-unsafe impl Send for ObjcToken {}
-
-fn observer_object(token: &ObjcToken) -> &objc2::runtime::AnyObject {
-    let object: &ProtocolObject<dyn NSObjectProtocol> = &token.0;
-    object.as_ref()
-}
-
 struct SessionCallbacks {
     finished_ok: Callback,
     feed_ended: Callback,
@@ -246,7 +220,7 @@ struct LiveViewer {
     st: Mutex<ViewerPhase>,
     gate: SerialGate,
     callbacks: SessionCallbacks,
-    hop: DispatchRetained<DispatchQueue>,
+    hop: SerialQueue,
 }
 
 /// Delays between capture restart attempts.
@@ -600,25 +574,22 @@ impl LiveViewer {
             if session.is_shut() {
                 return;
             }
+            let capture = session.capture.clone();
             drop(session);
-            // AppKit vends the system cursor on the main thread.
-            let Some(shape) = shape_on_main_thread(&cancel) else {
+            let Some(report) = sys::cursor_report(&capture, &cancel) else {
                 return;
             };
             let Some(session) = weak.upgrade() else {
                 return;
             };
-            let changed = {
+            let messages = {
                 let mut st = lock(&session.st);
-                if shape != st.cursor_sent {
-                    st.cursor_sent = shape.to_string();
-                    true
-                } else {
-                    false
-                }
+                let (messages, sent) = policy::cursor_messages(&st.cursor_sent, report);
+                st.cursor_sent = sent;
+                messages
             };
-            if changed {
-                session.post_text(&policy::cursor_shape_message(shape));
+            for text in messages {
+                session.post_text(&text);
             }
             drop(session);
             std::thread::sleep(CURSOR_POLL_INTERVAL);
@@ -634,30 +605,9 @@ fn stop_and_remove(capture: ScreenFeed, stream: CaptureStream) {
     }
 }
 
-/// Reads the current cursor shape on the main queue; `None` once `cancel` is set while waiting.
-fn shape_on_main_thread(cancel: &AtomicBool) -> Option<&'static str> {
-    let (tx, rx) = mpsc::channel();
-    DispatchQueue::main().exec_async(move || {
-        let _ = tx.send(sample_cursor());
-    });
-    loop {
-        match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(shape) => return Some(shape),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if cancel.load(Ordering::SeqCst) {
-                    return None;
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-        }
-    }
-}
-
 struct EngineState {
     sessions: HashMap<String, Arc<LiveViewer>>,
-    activity: Option<ObjcToken>,
-    wake_watcher: Option<ObjcToken>,
-    reconfig_hooked: bool,
+    watch: ScreenWatch,
     restart_generation: u64,
     latest_failure: Option<String>,
     when_idle: Option<Callback>,
@@ -669,42 +619,14 @@ struct EngineInner {
     backend: Arc<dyn MediaTransportBackend>,
     hooks: Arc<dyn EngineHooks>,
     config: EngineConfig,
-    hop: DispatchRetained<DispatchQueue>,
+    hop: SerialQueue,
     state: Mutex<EngineState>,
-    reconfig_context: NonNull<Weak<EngineInner>>,
 }
-
-// SAFETY: `reconfig_context` points to a heap `Weak` owned by this value and only read by the
-// display reconfiguration callback; every other field is `Send + Sync`.
-unsafe impl Send for EngineInner {}
-// SAFETY: See `Send`.
-unsafe impl Sync for EngineInner {}
 
 /// Media engine managing every viewer session of the host.
 #[derive(Clone)]
 pub struct StreamHub {
     inner: Arc<EngineInner>,
-}
-
-unsafe extern "C-unwind" fn on_screens_changed(
-    _display: u32,
-    flags: CGDisplayChangeSummaryFlags,
-    notice_info: *mut c_void,
-) {
-    if notice_info.is_null() || !policy::display_change_needs_restart(flags.0) {
-        return;
-    }
-    // SAFETY: `notice_info` is the engine's reconfiguration context, alive while registered.
-    let weak = unsafe { &*notice_info.cast::<Weak<EngineInner>>() };
-    let Some(engine) = weak.upgrade() else {
-        return;
-    };
-    let weak = weak.clone();
-    engine.hop.exec_async(move || {
-        if let Some(engine) = weak.upgrade() {
-            engine.queue_feed_restart();
-        }
-    });
 }
 
 impl EngineInner {
@@ -725,67 +647,6 @@ impl EngineInner {
             .sessions
             .get(id)
             .is_some_and(|current| Arc::ptr_eq(current, session))
-    }
-
-    fn watch_screens(&self, state: &mut EngineState) {
-        if state.wake_watcher.is_none() {
-            let weak = self.weak_self.clone();
-            let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
-                let Some(engine) = weak.upgrade() else {
-                    return;
-                };
-                let weak = weak.clone();
-                engine.hop.exec_async(move || {
-                    if let Some(engine) = weak.upgrade() {
-                        engine.queue_feed_restart();
-                    }
-                });
-            });
-            let center = NSWorkspace::sharedWorkspace().notificationCenter();
-            // SAFETY: The notification name is an AppKit constant and the block has the
-            // observer signature.
-            let token = unsafe {
-                center.addObserverForName_object_queue_usingBlock(
-                    Some(NSWorkspaceScreensDidWakeNotification),
-                    None,
-                    None,
-                    &block,
-                )
-            };
-            state.wake_watcher = Some(ObjcToken(token));
-        }
-        if !state.reconfig_hooked {
-            // SAFETY: The callback matches the CoreGraphics signature and the context lives as
-            // long as the engine, which unregisters it before freeing it.
-            let status = unsafe {
-                CGDisplayRegisterReconfigurationCallback(
-                    Some(on_screens_changed),
-                    self.reconfig_context.as_ptr().cast(),
-                )
-            };
-            if status == CGError::Success {
-                state.reconfig_hooked = true;
-            }
-        }
-    }
-
-    fn unwatch_screens(&self, state: &mut EngineState) {
-        state.restart_generation += 1;
-        if let Some(observer) = state.wake_watcher.take() {
-            let center = NSWorkspace::sharedWorkspace().notificationCenter();
-            // SAFETY: The token came from this notification center.
-            unsafe { center.removeObserver(observer_object(&observer)) };
-        }
-        if state.reconfig_hooked {
-            // SAFETY: Unregisters the callback registered with the same context.
-            unsafe {
-                CGDisplayRemoveReconfigurationCallback(
-                    Some(on_screens_changed),
-                    self.reconfig_context.as_ptr().cast(),
-                );
-            }
-            state.reconfig_hooked = false;
-        }
     }
 
     fn queue_feed_restart(&self) {
@@ -833,24 +694,11 @@ impl EngineInner {
             callback(count);
         }
         let mut state = lock(&self.state);
-        if state.sessions.is_empty() {
-            self.unwatch_screens(&mut state);
-            if let Some(token) = state.activity.take() {
-                // SAFETY: The token came from `beginActivityWithOptions_reason`.
-                unsafe { NSProcessInfo::processInfo().endActivity(&token.0) };
-            }
-        } else {
-            self.watch_screens(&mut state);
-            if state.activity.is_none() {
-                let reason = NSString::from_str(&self.config.activity_reason);
-                let options = NSActivityOptions(
-                    NSActivityOptions::UserInitiated.0 | NSActivityOptions::LatencyCritical.0,
-                );
-                let token =
-                    NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, &reason);
-                state.activity = Some(ObjcToken(token));
-            }
+        let active = !state.sessions.is_empty();
+        if !active {
+            state.restart_generation += 1;
         }
+        state.watch.set_active(active, &self.config.activity_reason);
     }
 
     fn close(&self, session_id: &str) {
@@ -873,30 +721,6 @@ impl EngineInner {
     }
 }
 
-impl Drop for EngineInner {
-    fn drop(&mut self) {
-        let mut state = lock(&self.state);
-        if let Some(observer) = state.wake_watcher.take() {
-            let center = NSWorkspace::sharedWorkspace().notificationCenter();
-            // SAFETY: The token came from this notification center.
-            unsafe { center.removeObserver(observer_object(&observer)) };
-        }
-        if state.reconfig_hooked {
-            // SAFETY: Unregisters the callback registered with the same context.
-            unsafe {
-                CGDisplayRemoveReconfigurationCallback(
-                    Some(on_screens_changed),
-                    self.reconfig_context.as_ptr().cast(),
-                );
-            }
-            state.reconfig_hooked = false;
-        }
-        drop(state);
-        // SAFETY: The context came from `Box::into_raw` and the callback is unregistered.
-        drop(unsafe { Box::from_raw(self.reconfig_context.as_ptr()) });
-    }
-}
-
 impl StreamHub {
     /// Creates an engine on top of a transport backend and the app's hooks.
     pub fn new(
@@ -905,24 +729,33 @@ impl StreamHub {
         config: EngineConfig,
     ) -> StreamHub {
         let inner = Arc::new_cyclic(|weak: &Weak<EngineInner>| {
-            let context = NonNull::from(Box::leak(Box::new(weak.clone())));
+            let hop = SerialQueue::new("media.engine");
+            let notify = {
+                let weak = weak.clone();
+                let hop = hop.clone();
+                Arc::new(move || {
+                    let weak = weak.clone();
+                    hop.exec_async(move || {
+                        if let Some(engine) = weak.upgrade() {
+                            engine.queue_feed_restart();
+                        }
+                    });
+                })
+            };
             EngineInner {
                 weak_self: weak.clone(),
                 backend,
                 hooks,
                 config,
-                hop: DispatchQueue::new("media.engine", DispatchQueueAttr::SERIAL),
+                hop,
                 state: Mutex::new(EngineState {
                     sessions: HashMap::new(),
-                    activity: None,
-                    wake_watcher: None,
-                    reconfig_hooked: false,
+                    watch: ScreenWatch::new(notify),
                     restart_generation: 0,
                     latest_failure: None,
                     when_idle: None,
                     when_count_changes: None,
                 }),
-                reconfig_context: context,
             }
         });
         StreamHub { inner }
@@ -1053,7 +886,7 @@ impl StreamHub {
     /// negotiates and starts preparing capture. Returns `(session ID, answer SDP)`.
     pub fn answer(&self, request: AnswerRequest) -> Result<(String, String), MediaError> {
         let engine = &self.inner;
-        let id = NSUUID::new().UUIDString().to_string();
+        let id = sys::new_session_id();
         let transport = engine.backend.make_session()?;
         let capture = ScreenFeed::new(Arc::clone(&transport));
         let mut event_log_file: Option<String> = None;
@@ -1342,6 +1175,19 @@ impl StreamHub {
     /// Closes a session.
     pub fn close(&self, session_id: &str) {
         self.inner.close(session_id);
+    }
+
+    /// Closes every session (the host is stopping).
+    pub fn close_all(&self) {
+        let ids: Vec<String> = self
+            .inner
+            .sessions_snapshot()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        for id in ids {
+            self.close(&id);
+        }
     }
 }
 

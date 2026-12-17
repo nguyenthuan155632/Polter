@@ -255,8 +255,24 @@ fn refused_control_direction_closes_the_session() {
     assert!(engine.stats("missing").is_none());
 }
 
+#[cfg(target_os = "macos")]
+fn main_display() -> u32 {
+    objc2_core_graphics::CGMainDisplayID()
+}
+
+#[cfg(target_os = "linux")]
+fn main_display() -> u32 {
+    let outputs = polter_desktop::outputs().expect("a supported desktop session");
+    outputs
+        .iter()
+        .find(|o| o.primary)
+        .or(outputs.first())
+        .expect("an output")
+        .id
+}
+
 #[test]
-#[ignore = "needs Screen Recording permission and a display"]
+#[ignore = "needs a display (and Screen Recording permission on macOS)"]
 fn capture_and_encode_for_one_second() {
     let sink = Arc::new(CountingSink::default());
     let transport = EncodeOnlyTransport::new(sink.clone(), false);
@@ -264,7 +280,7 @@ fn capture_and_encode_for_one_second() {
     transport.encoder.configure_codec(false, 30, profile);
     transport.encoder.arm_key_frame();
     let capture = ScreenFeed::new(transport.clone());
-    let display = objc2_core_graphics::CGMainDisplayID();
+    let display = main_display();
     capture
         .prepare(display, 30, limits, Some((1280, 720)), false, None)
         .expect("prepare capture (Screen Recording permission?)");

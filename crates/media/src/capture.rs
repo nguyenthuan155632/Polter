@@ -1,5 +1,5 @@
-//! ScreenCaptureKit display capture: stream setup and reconfiguration, frame delivery on the
-//! capture queue, idle/settle re-pushes and dropped-frame retries.
+//! ScreenCaptureKit display capture: stream setup and reconfiguration and frame delivery on the
+//! capture queue. Re-pushes and key frame handling are in the shared frame queue.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,10 +7,6 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use block2::RcBlock;
-use dispatch2::{
-    DispatchObject, DispatchQoS, DispatchQueue, DispatchQueueAttr, DispatchRetained,
-    DispatchSource, DispatchTime,
-};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, AnyThread, DefinedClass};
@@ -27,11 +23,11 @@ use objc2_screen_capture_kit::{
 };
 
 use crate::cf::first_attachment;
-use crate::clock::{host_time_ms_from_system_units, monotonic_host_ns};
+use crate::clock::host_time_ms_from_system_units;
 use crate::error::MediaError;
+use crate::feed::FrameQueue;
 use crate::limits::{even_display_size, fit_pixels, CaptureLimits};
 use crate::pixel::PixelBuffer;
-use crate::policy;
 use crate::trace::FrameJournal;
 use crate::transport::{Callback, MediaTransportSession};
 
@@ -206,43 +202,6 @@ unsafe impl Send for ConfigHandle {}
 // SAFETY: See `Send`.
 unsafe impl Sync for ConfigHandle {}
 
-/// One-shot timer on the capture queue; cancelled when dropped.
-struct QueueTimer(DispatchRetained<DispatchSource>);
-
-impl QueueTimer {
-    fn schedule(
-        queue: &DispatchQueue,
-        pause_ms: i64,
-        leeway_ms: u64,
-        handler: impl Fn() + 'static,
-    ) -> QueueTimer {
-        // SAFETY: The timer source type is a valid libdispatch constant and the queue is live.
-        let source = unsafe {
-            DispatchSource::new(
-                std::ptr::addr_of!(dispatch2::_dispatch_source_type_timer).cast_mut(),
-                0,
-                0,
-                Some(queue),
-            )
-        };
-        let block = RcBlock::new(handler);
-        // SAFETY: libdispatch copies the block; it runs on the capture queue only.
-        unsafe {
-            source.set_event_handler_with_block(RcBlock::as_ptr(&block));
-        }
-        let start = DispatchTime::NOW.time(pause_ms.max(0) * 1_000_000);
-        source.set_timer(start, DispatchTime::FOREVER.0, leeway_ms * 1_000_000);
-        source.resume();
-        QueueTimer(source)
-    }
-}
-
-impl Drop for QueueTimer {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
 struct MainState {
     stream: Option<CaptureStream>,
     config: Option<ConfigHandle>,
@@ -254,32 +213,11 @@ struct MainState {
     display_id: u32,
 }
 
-struct QueueState {
-    first_paint_pending: bool,
-    intra_requested: bool,
-    opening_image: Option<PixelBuffer>,
-    latest_image: Option<PixelBuffer>,
-    submitted_ns: i64,
-    content_seen_ns: i64,
-    content_host_stamp: i64,
-    was_moving: bool,
-    queue_rate: i64,
-    motion_cadence_ms: i64,
-    polish_left: usize,
-    polish_timer: Option<QueueTimer>,
-    resend_budget: i64,
-    resend_timer: Option<QueueTimer>,
-    winding_down: bool,
-    live_feed_id: Option<usize>,
-}
-
 struct CaptureInner {
     weak_self: Weak<CaptureInner>,
-    transport: Arc<dyn MediaTransportSession>,
-    queue: DispatchRetained<DispatchQueue>,
+    frames: Arc<FrameQueue>,
     output: Retained<CaptureOutput>,
     main: Mutex<MainState>,
-    q: Mutex<QueueState>,
     trace: Mutex<Option<Arc<FrameJournal>>>,
     on_feed_stopped: Mutex<Option<Callback>>,
 }
@@ -354,16 +292,9 @@ fn decimal_text(value: f64) -> String {
 impl ScreenFeed {
     /// Creates an idle capture that will push frames to `transport`.
     pub fn new(transport: Arc<dyn MediaTransportSession>) -> ScreenFeed {
-        let attr = DispatchQueueAttr::with_qos_class(
-            DispatchQueueAttr::SERIAL,
-            DispatchQoS::UserInteractive,
-            0,
-        );
-        let queue = DispatchQueue::new("media.capture", Some(&attr));
         let inner = Arc::new_cyclic(|weak: &Weak<CaptureInner>| CaptureInner {
             weak_self: weak.clone(),
-            transport,
-            queue,
+            frames: FrameQueue::new(transport),
             output: CaptureOutput::new(weak.clone()),
             main: Mutex::new(MainState {
                 stream: None,
@@ -374,24 +305,6 @@ impl ScreenFeed {
                 size_limit: None,
                 show_cursor: false,
                 display_id: 0,
-            }),
-            q: Mutex::new(QueueState {
-                first_paint_pending: true,
-                intra_requested: false,
-                opening_image: None,
-                latest_image: None,
-                submitted_ns: 0,
-                content_seen_ns: 0,
-                content_host_stamp: 0,
-                was_moving: false,
-                queue_rate: 60,
-                motion_cadence_ms: 0,
-                polish_left: 0,
-                polish_timer: None,
-                resend_budget: 0,
-                resend_timer: None,
-                winding_down: false,
-                live_feed_id: None,
             }),
             trace: Mutex::new(None),
             on_feed_stopped: Mutex::new(None),
@@ -426,27 +339,12 @@ impl ScreenFeed {
 
     /// The viewer reported a picture: stop keeping the first frame for idle re-pushes.
     pub fn viewer_painted(&self) {
-        let inner = Arc::clone(&self.inner);
-        self.inner.queue.exec_async(move || {
-            let mut q = lock(&inner.q);
-            q.first_paint_pending = false;
-            q.opening_image = None;
-        });
+        self.inner.frames.viewer_painted();
     }
 
     /// Drops buffered frames and pending re-pushes.
     pub fn stop(&self) {
-        let inner = Arc::clone(&self.inner);
-        self.inner.queue.exec_async(move || {
-            let mut q = lock(&inner.q);
-            disarm_polish_timer(&mut q);
-            q.resend_timer = None;
-            q.winding_down = false;
-            q.was_moving = false;
-            q.content_host_stamp = 0;
-            q.opening_image = None;
-            q.latest_image = None;
-        });
+        self.inner.frames.stop();
     }
 
     /// Takes the stream out of the capture so frames from it are ignored.
@@ -456,27 +354,13 @@ impl ScreenFeed {
             main.config = None;
             main.stream.take()
         };
-        let inner = Arc::clone(&self.inner);
-        self.inner.queue.exec_sync(move || {
-            lock(&inner.q).live_feed_id = None;
-        });
+        self.inner.frames.set_live_id(None);
         current
     }
 
     /// Resets frame state before a new stream starts; the next frame is a key frame.
     pub fn clear_frame_state(&self) {
-        let inner = Arc::clone(&self.inner);
-        self.inner.queue.exec_sync(move || {
-            let mut q = lock(&inner.q);
-            disarm_polish_timer(&mut q);
-            q.resend_timer = None;
-            q.winding_down = false;
-            q.was_moving = false;
-            q.content_host_stamp = 0;
-            q.opening_image = None;
-            q.latest_image = None;
-            q.intra_requested = true;
-        });
+        self.inner.frames.clear_frame_state();
     }
 
     /// Removes this capture's output from `stream` (errors are ignored).
@@ -492,36 +376,19 @@ impl ScreenFeed {
 
     /// Re-pushes the last frame as a forced key frame.
     pub fn request_keyframe(&self) {
-        let inner = Arc::clone(&self.inner);
-        self.inner.queue.exec_async(move || {
-            let mut q = lock(&inner.q);
-            let Some(image) = q.latest_image.clone() else {
-                return;
-            };
-            q.resend_budget = q.resend_budget.max(policy::RESEND_LIMIT);
-            inner.transport.set_post_stop_settle(false);
-            inner.submit_frame(&mut q, &image, monotonic_host_ns(), true);
-        });
+        self.inner.frames.request_keyframe();
     }
 
     /// The encoder dropped a frame: re-push the last frame after a short delay.
     pub fn count_skip(&self) {
-        let weak = Arc::downgrade(&self.inner);
-        self.inner.queue.exec_async(move || {
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            inner.note_frame_dropped_locked();
-        });
+        self.inner.frames.count_skip();
     }
 
     /// Pushes an externally produced frame through the capture pipeline.
     pub fn accept_frame(&self, image: PixelBuffer, timestamp_ns: i64, force_key_frame: bool) {
-        let inner = Arc::clone(&self.inner);
-        self.inner.queue.exec_async(move || {
-            let mut q = lock(&inner.q);
-            inner.ingest_frame(&mut q, image, timestamp_ns, force_key_frame);
-        });
+        self.inner
+            .frames
+            .accept_frame(image, timestamp_ns, force_key_frame);
     }
 
     /// Creates (but does not start) a stream for `display_id` at `fps`, sized for `limits` and
@@ -537,14 +404,7 @@ impl ScreenFeed {
     ) -> Result<(), MediaError> {
         let inner = &self.inner;
         lock(&inner.main).fps = fps;
-        {
-            let q_inner = Arc::clone(inner);
-            inner.queue.exec_sync(move || {
-                let mut q = lock(&q_inner.q);
-                q.queue_rate = fps.max(1);
-                q.motion_cadence_ms = 0;
-            });
-        }
+        inner.frames.set_rate(fps);
         {
             let mut main = lock(&inner.main);
             main.limits = Some(limits);
@@ -600,7 +460,7 @@ impl ScreenFeed {
             stream.0.addStreamOutput_type_sampleHandlerQueue_error(
                 output,
                 SCStreamOutputType::Screen,
-                Some(&inner.queue),
+                Some(inner.frames.queue().dispatch()),
             )
         };
         if let Err(error) = added {
@@ -701,18 +561,8 @@ impl ScreenFeed {
         let result = (|| {
             stream.apply_config(&config)?;
             reconfigured_ok = true;
-            let queue_rate = lock(&self.inner.main).fps.max(1);
-            let inner = Arc::clone(&self.inner);
-            self.inner.queue.exec_sync(move || {
-                let mut q = lock(&inner.q);
-                q.queue_rate = queue_rate;
-                q.motion_cadence_ms = 0;
-                disarm_polish_timer(&mut q);
-                q.resend_timer = None;
-                q.opening_image = None;
-                q.latest_image = None;
-                q.intra_requested = true;
-            });
+            let queue_rate = lock(&self.inner.main).fps;
+            self.inner.frames.reset_for_switch(queue_rate);
             stream.swap_filter(&filter)
         })();
         if let Err(error) = result {
@@ -743,12 +593,7 @@ impl ScreenFeed {
     pub fn update(&self, fps: Option<i64>, show_cursor: Option<bool>) -> Result<(), MediaError> {
         if let Some(fps) = fps {
             lock(&self.inner.main).fps = fps;
-            let inner = Arc::clone(&self.inner);
-            self.inner.queue.exec_sync(move || {
-                let mut q = lock(&inner.q);
-                q.queue_rate = fps.max(1);
-                q.motion_cadence_ms = 0;
-            });
+            self.inner.frames.set_rate(fps);
         }
         if let Some(show_cursor) = show_cursor {
             lock(&self.inner.main).show_cursor = show_cursor;
@@ -791,171 +636,17 @@ fn adopt_fit(main: &MainState, config: &ConfigHandle) {
     }
 }
 
-fn disarm_polish_timer(q: &mut QueueState) {
-    q.polish_timer = None;
-    q.polish_left = 0;
-}
-
 impl CaptureInner {
     fn set_active_stream_id(&self, id: Option<usize>) {
-        let inner = self.weak_self.clone();
-        self.queue.exec_sync(move || {
-            if let Some(inner) = inner.upgrade() {
-                lock(&inner.q).live_feed_id = id;
-            }
-        });
+        self.frames.set_live_id(id);
     }
 
     fn clear_active_stream_id_if(&self, id: usize) {
-        let inner = self.weak_self.clone();
-        self.queue.exec_sync(move || {
-            if let Some(inner) = inner.upgrade() {
-                let mut q = lock(&inner.q);
-                if q.live_feed_id == Some(id) {
-                    q.live_feed_id = None;
-                }
-            }
-        });
-    }
-
-    fn current_cadence_ms(q: &QueueState) -> i64 {
-        policy::active_frame_interval_ms(q.queue_rate, q.motion_cadence_ms)
-    }
-
-    fn wind_down_pause_ms(q: &QueueState) -> i64 {
-        policy::post_stop_quiet_delay_ms(Self::current_cadence_ms(q), q.was_moving)
-    }
-
-    fn submit_frame(
-        &self,
-        q: &mut QueueState,
-        image: &PixelBuffer,
-        timestamp_ns: i64,
-        force_key_frame: bool,
-    ) {
-        let mark_ns = policy::submission_timestamp_ns(q.submitted_ns, timestamp_ns);
-        q.submitted_ns = mark_ns;
-        self.transport
-            .push_video_frame(image, mark_ns, force_key_frame);
-    }
-
-    fn note_frame_dropped_locked(&self) {
-        let mut q = lock(&self.q);
-        if q.latest_image.is_none() || q.resend_budget <= 0 {
-            return;
-        }
-        let first_pause_ms = Self::wind_down_pause_ms(&q);
-        let pause_ms = if q.winding_down {
-            policy::WIND_DOWN_RESEND_PAUSE_MS
-        } else {
-            first_pause_ms
-        };
-        q.resend_budget -= 1;
-        q.polish_timer = None;
-        q.resend_timer = None;
-        let weak = self.weak_self.clone();
-        let timer = QueueTimer::schedule(&self.queue, pause_ms, 2, move || {
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            let mut q = lock(&inner.q);
-            let fired = q.resend_timer.take();
-            let Some(image) = q.latest_image.clone() else {
-                drop(q);
-                drop(fired);
-                return;
-            };
-            let instant_ns = monotonic_host_ns();
-            let calm_ms = Self::wind_down_pause_ms(&q);
-            let is_calm = q.winding_down
-                || !q.was_moving
-                || (instant_ns - q.content_host_stamp) >= calm_ms * 1_000_000;
-            if is_calm {
-                q.winding_down = true;
-                inner.transport.set_post_stop_settle(true);
-            }
-            inner.submit_frame(&mut q, &image, instant_ns, false);
-            inner.arm_polish_timer(&mut q);
-            drop(q);
-            drop(fired);
-        });
-        q.resend_timer = Some(timer);
-    }
-
-    fn arm_polish_timer(&self, q: &mut QueueState) {
-        q.polish_timer = None;
-        if q.polish_left == 0 || q.latest_image.is_none() {
-            q.polish_left = 0;
-            return;
-        }
-        let step = policy::POLISH_STEPS_MS.len() - q.polish_left;
-        let pause_ms = policy::settle_delay_ms(step, Self::wind_down_pause_ms(q));
-        let weak = self.weak_self.clone();
-        let timer = QueueTimer::schedule(&self.queue, pause_ms, 5, move || {
-            let Some(inner) = weak.upgrade() else {
-                return;
-            };
-            let mut q = lock(&inner.q);
-            let fired = q.polish_timer.take();
-            let image = match q.latest_image.clone() {
-                Some(image) if q.polish_left > 0 => image,
-                _ => {
-                    q.polish_left = 0;
-                    drop(q);
-                    drop(fired);
-                    return;
-                }
-            };
-            q.polish_left -= 1;
-            q.winding_down = true;
-            inner.transport.set_post_stop_settle(true);
-            inner.submit_frame(&mut q, &image, monotonic_host_ns(), false);
-            if q.polish_left > 0 {
-                inner.arm_polish_timer(&mut q);
-            }
-            drop(q);
-            drop(fired);
-        });
-        q.polish_timer = Some(timer);
-    }
-
-    fn ingest_frame(
-        &self,
-        q: &mut QueueState,
-        image: PixelBuffer,
-        timestamp_ns: i64,
-        force_key_frame: bool,
-    ) {
-        let step_ns = if q.content_seen_ns > 0 {
-            timestamp_ns - q.content_seen_ns
-        } else {
-            0
-        };
-        let is_moving = q.content_seen_ns > 0 && step_ns <= 300_000_000;
-        if step_ns > 0 && step_ns <= 60_000_000 {
-            q.motion_cadence_ms = (step_ns + 999_999) / 1_000_000;
-        }
-        q.content_seen_ns = timestamp_ns;
-        q.content_host_stamp = monotonic_host_ns();
-        q.was_moving = is_moving;
-        q.latest_image = Some(image.clone());
-        q.resend_timer = None;
-        q.winding_down = false;
-        self.transport.set_post_stop_settle(false);
-        q.resend_budget = policy::RESEND_LIMIT;
-        if is_moving {
-            q.polish_left = policy::POLISH_STEPS_MS.len();
-            self.arm_polish_timer(q);
-        } else {
-            disarm_polish_timer(q);
-        }
-        let keyframe = force_key_frame || q.intra_requested;
-        q.intra_requested = false;
-        self.submit_frame(q, &image, timestamp_ns, keyframe);
+        self.frames.clear_live_id_if(id);
     }
 
     fn on_sample(&self, stream: &SCStream, sample: &CMSampleBuffer, kind: SCStreamOutputType) {
-        let mut q = lock(&self.q);
+        let mut q = self.frames.state();
         if q.live_feed_id != Some(stream as *const SCStream as usize) {
             return;
         }
@@ -1020,23 +711,14 @@ impl CaptureInner {
             if q.first_paint_pending {
                 q.opening_image = Some(image.clone());
             }
-            self.ingest_frame(&mut q, image, stamp.value, false);
+            self.frames.ingest_frame(&mut q, image, stamp.value, false);
         } else if status_kind == SCFrameStatus::Idle {
-            let first = match &q.opening_image {
-                Some(first) if stamp.value - q.submitted_ns >= 250_000_000 => first.clone(),
-                _ => {
-                    early_row();
-                    return;
-                }
-            };
-            let keyframe = q.intra_requested;
-            q.intra_requested = false;
-            self.submit_frame(&mut q, &first, stamp.value, keyframe);
+            if !self.frames.repush_opening(&mut q, stamp.value) {
+                early_row();
+                return;
+            }
         } else {
-            disarm_polish_timer(&mut q);
-            q.resend_timer = None;
-            q.opening_image = None;
-            q.latest_image = None;
+            q.forget_pictures();
             early_row();
             return;
         }
@@ -1054,20 +736,15 @@ impl CaptureInner {
         let ended_id = stream as *const SCStream as usize;
         let description = error.localizedDescription().to_string();
         let weak = self.weak_self.clone();
-        self.queue.exec_async(move || {
+        self.frames.queue().exec_async(move || {
             let Some(inner) = weak.upgrade() else {
                 return;
             };
             let callback = {
-                let mut q = lock(&inner.q);
-                if q.live_feed_id != Some(ended_id) {
+                let mut q = inner.frames.state();
+                if !inner.frames.feed_failed(&mut q, ended_id) {
                     return;
                 }
-                q.live_feed_id = None;
-                disarm_polish_timer(&mut q);
-                q.resend_timer = None;
-                q.opening_image = None;
-                q.latest_image = None;
                 eprintln!("Screen capture stopped: {description}");
                 lock(&inner.on_feed_stopped).clone()
             };
@@ -1075,14 +752,6 @@ impl CaptureInner {
                 callback();
             }
         });
-    }
-}
-
-impl Drop for CaptureInner {
-    fn drop(&mut self) {
-        let mut q = lock(&self.q);
-        q.polish_timer = None;
-        q.resend_timer = None;
     }
 }
 

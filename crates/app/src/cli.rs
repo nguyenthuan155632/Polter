@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
 
@@ -33,7 +34,10 @@ const HELP_WORDS: [&str; 3] = ["help", "--help", "-h"];
 
 /// Usage and description of each help row; `{app}` stands for the product name.
 const HELP_ROWS: [(&str, &str); 13] = [
+    #[cfg(target_os = "macos")]
     ("", "Open the {app} desktop window"),
+    #[cfg(target_os = "linux")]
+    ("", "Run the {app} host in the foreground"),
     (
         "start [--headless]",
         "Launch host in background and wait until ready",
@@ -637,6 +641,7 @@ impl WakeRequest {
 }
 
 /// Runs `open <flags> <app bundle> <app_args>` and waits for `open` to exit.
+#[cfg(target_os = "macos")]
 fn open_bundle(flags: &[&str], app_args: &[&str]) -> std::io::Result<ExitStatus> {
     Command::new("/usr/bin/open")
         .args(flags)
@@ -741,11 +746,17 @@ impl Cli {
             return self.print_report(&status, false);
         }
         // Start headless and in the background so agents and scripts never steal window focus.
+        #[cfg(target_os = "macos")]
         if let Err(e) = open_bundle(&["-g", "-a"], &["--args", "--headless"]) {
             return self.fail(&format!(
                 "Could not launch {APP_NAME}: {}",
                 crate::main_thread::io_text(&e)
             ));
+        }
+        #[cfg(target_os = "linux")]
+        match crate::linux::launch_in_background() {
+            Ok(how) => self.say(&how),
+            Err(e) => return self.fail(&format!("Could not launch {APP_NAME}: {e}")),
         }
         let mut latest: Option<Object> = None;
         for _ in 0..60 {
@@ -770,10 +781,16 @@ impl Cli {
     }
 
     fn stop_host(&mut self, _args: &[String]) -> i32 {
+        #[cfg(target_os = "macos")]
         let stopped = crate::system::other_running_copies()
             .iter()
             .filter(|copy| copy.terminate())
             .count();
+        #[cfg(target_os = "linux")]
+        let stopped = match crate::linux::stop_running() {
+            Ok(count) => count,
+            Err(e) => return self.fail(&e),
+        };
         if stopped > 0 {
             self.say(&format!("Stopped {APP_NAME}."));
         } else {
@@ -978,7 +995,15 @@ impl Cli {
             }
         }
         if change.flag("rotateToken") || (settings.enabled && settings.token.is_empty()) {
-            settings.token = LanAccess::fresh_token();
+            settings.token = match LanAccess::fresh_token() {
+                Ok(token) => token,
+                Err(e) => {
+                    return self.fail(&format!(
+                        "No access token could be made: {}",
+                        crate::main_thread::io_text(&e)
+                    ))
+                }
+            };
         }
         if let Err(e) = polter_net::settings::write_direct(&settings, &self.settings_path) {
             return self.fail(&crate::main_thread::io_text(&e));
@@ -1017,7 +1042,7 @@ impl Cli {
         }
         let cached = wol::cached_record(&target, &self.settings_path);
         let nics = wol::segments_for(&target, cached.as_ref());
-        let this_mac = crate::system::computer_name().unwrap_or_else(|| "this Mac".to_string());
+        let this_mac = crate::system::computer_name().unwrap_or_else(|| THIS_HOST.to_string());
         if nics.is_empty() {
             // Nothing cached under that name: the target may be a bare MAC address.
             let Some(mac) = wol::canonical_mac(&target) else {
@@ -1074,11 +1099,14 @@ impl Cli {
         }
         let codecs = status.string_array("codecs").unwrap_or_default().join(",");
         self.say(&format!(
-            "Host:     macOS {} ({}), codecs={}",
-            crate::system::os_version_string(),
+            "Host:     {} ({}), codecs={}",
+            host_os(),
             crate::system::arch(),
             if codecs.is_empty() { "none" } else { &codecs }
         ));
+        if let Some(desktop) = status.str("desktop") {
+            self.say(&format!("Desktop:  {desktop}"));
+        }
         self.say(&format!(
             "Status:   {}",
             if actions.is_empty() {
@@ -1135,6 +1163,20 @@ impl Cli {
     }
 }
 
+/// Name of this computer in messages when it has none.
+#[cfg(target_os = "macos")]
+const THIS_HOST: &str = "this Mac";
+#[cfg(target_os = "linux")]
+const THIS_HOST: &str = "this computer";
+
+/// The system and its version for the `Host:` line.
+pub fn host_os() -> String {
+    #[cfg(target_os = "macos")]
+    return format!("macOS {}", crate::system::os_version_string());
+    #[cfg(target_os = "linux")]
+    return crate::system::os_version_string();
+}
+
 /// The integer argument following the first `flag`.
 fn flag_number(flag: &str, args: &[String]) -> Option<i64> {
     let at = args.iter().position(|a| a == flag)?;
@@ -1152,6 +1194,7 @@ pub fn parse_decimal_int(raw: &str) -> Option<i64> {
 
 /// Brings an already running copy to the front (`open -a <app>`) and exits with its status;
 /// returns when no other copy runs.
+#[cfg(target_os = "macos")]
 pub fn raise_running_copy() {
     if crate::system::other_running_copies().is_empty() {
         return;
@@ -1256,9 +1299,15 @@ mod tests {
         let text = help_text();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "Polter - Remote desktop over Tailscale");
+        #[cfg(target_os = "macos")]
         assert_eq!(
             lines[3],
             "  polter                             Open the Polter desktop window"
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            lines[3],
+            "  polter                             Run the Polter host in the foreground"
         );
         assert_eq!(
             lines[4],
@@ -1346,8 +1395,8 @@ mod tests {
         let (mut c, out, _, _) = cli(vec![], temp_settings("emit"));
         assert_eq!(c.print_report(&status, false), 0);
         let host = format!(
-            "Host:     macOS {} ({}), codecs=H265,H264\n",
-            crate::system::os_version_string(),
+            "Host:     {} ({}), codecs=H265,H264\n",
+            host_os(),
             crate::system::arch()
         );
         let expected = String::new()

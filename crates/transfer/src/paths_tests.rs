@@ -1,4 +1,5 @@
 use super::*;
+use std::path::PathBuf;
 
 // Port of testRelativePathAndTransferIdSanitization.
 #[test]
@@ -80,8 +81,11 @@ fn sanitize_filename_cases() {
     assert_eq!(tame_filename("report.pdf"), "report.pdf");
     assert_eq!(tame_filename("a/b/c.txt"), "c.txt");
     assert_eq!(tame_filename("dir%2Fc.txt"), "c.txt");
-    // File URLs hand back the decomposed (NFD) form of the name.
+    // macOS file URLs hand back the decomposed (NFD) form of the name; Linux keeps it.
+    #[cfg(target_os = "macos")]
     assert_eq!(tame_filename("caf%C3%A9.txt"), "cafe\u{301}.txt");
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(tame_filename("caf%C3%A9.txt"), "caf\u{e9}.txt");
     assert_eq!(tame_filename("bad%zz.txt"), "bad%zz.txt");
     assert_eq!(tame_filename("a:b.txt"), "a_b.txt");
     assert_eq!(tame_filename("  spaced  "), "spaced");
@@ -100,7 +104,10 @@ fn last_path_component_follows_file_urls() {
     assert_eq!(file_url_last_path_component("a//b"), "b");
     assert_eq!(file_url_last_path_component("dir/"), "dir");
     assert_eq!(file_url_last_path_component("/"), "/");
+    #[cfg(target_os = "macos")]
     let home = PathBuf::from(objc2_foundation::NSHomeDirectory().to_string());
+    #[cfg(not(target_os = "macos"))]
+    let home = PathBuf::from(std::env::var("HOME").unwrap());
     let home_name = home.file_name().unwrap().to_string_lossy().into_owned();
     assert_eq!(file_url_last_path_component("~"), home_name);
     assert_eq!(file_url_last_path_component("~/x.txt"), "x.txt");
@@ -134,6 +141,7 @@ fn path_extension_follows_file_urls() {
 
 #[test]
 fn canonical_path_drops_private_prefix_and_symlinks() {
+    #[cfg(target_os = "macos")]
     assert_eq!(resolve_canonical_path("/private/tmp"), "/tmp");
     let tmp = scratch_folder();
     let canonical = resolve_canonical_path(&tmp.to_string_lossy());

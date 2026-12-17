@@ -1,11 +1,15 @@
 //! Services that live on the main thread (pasteboard sync, displays) and the hop that runs
-//! work there from the HTTP threads.
+//! work there from the HTTP threads. On Linux, which has no main-thread rule, a
+//! [`ThreadMain`] thread plays that part.
 
-use std::cell::{OnceCell, RefCell};
+#[cfg(target_os = "macos")]
+use std::cell::OnceCell;
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
 
+#[cfg(target_os = "macos")]
 use objc2::MainThreadMarker;
 use polter_json::{Object, Value};
 use polter_platform::{
@@ -266,14 +270,17 @@ pub fn on_main<R: Send + 'static>(
     rx.recv().ok()
 }
 
+#[cfg(target_os = "macos")]
 thread_local! {
     static SERVICES: OnceCell<MainServices> = const { OnceCell::new() };
 }
 
 /// The app's executor: the main dispatch queue and the services installed with
 /// [`DispatchMain::install`].
+#[cfg(target_os = "macos")]
 pub struct DispatchMain;
 
+#[cfg(target_os = "macos")]
 impl DispatchMain {
     /// Installs the services on the main thread; later calls are ignored.
     pub fn install(_mtm: MainThreadMarker, services: MainServices) {
@@ -288,6 +295,7 @@ impl DispatchMain {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl MainExecutor for DispatchMain {
     fn exec(&self, job: MainJob) {
         dispatch2::run_on_main(move |mtm| {

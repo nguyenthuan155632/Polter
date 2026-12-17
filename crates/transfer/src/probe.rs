@@ -6,7 +6,7 @@
 
 use crate::ax::{self, AxElement, AxValue};
 use crate::drag::rect_contains;
-use crate::json::push_string;
+pub use crate::drop_target::{DropTargetResult, DEFAULT_PASTE_SHORTCUT};
 use crate::paths::{is_writable, resolve_canonical_path};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::AnyObject;
@@ -26,8 +26,6 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Shortcut the viewer shows for pasting.
-pub const DEFAULT_PASTE_SHORTCUT: &str = "\u{2318}V";
 /// Lifetime of a cached Finder window folder lookup, in seconds.
 pub const FINDER_MEMO_LIFE: f64 = 2.5;
 /// Most cached Finder window lookups.
@@ -52,63 +50,6 @@ pub const SKIPPED_APPS: [&str; 5] = [
     "com.apple.systemuiserver",
     "com.apple.Spotlight",
 ];
-
-/// What lies under a point: `kind` is `folder`, `desktop`, `app` or `downloads`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DropTargetResult {
-    /// `folder`, `desktop`, `app` or `downloads`.
-    pub kind: String,
-    /// Folder or app name shown to the user.
-    pub label: String,
-    /// Absolute folder path, for `folder`.
-    pub path: Option<String>,
-    /// Paste shortcut shown to the user.
-    pub paste_keys: String,
-}
-
-impl DropTargetResult {
-    /// A result without a path and with the default paste shortcut.
-    pub fn new(kind: &str, label: &str) -> Self {
-        Self {
-            kind: kind.to_string(),
-            label: label.to_string(),
-            path: None,
-            paste_keys: DEFAULT_PASTE_SHORTCUT.to_string(),
-        }
-    }
-
-    /// A result with a path.
-    pub fn with_path(kind: &str, label: &str, path: &str) -> Self {
-        Self {
-            path: Some(path.to_string()),
-            ..Self::new(kind, label)
-        }
-    }
-
-    /// The `/api/drop-target` JSON body: `kind`, `label`, `pasteShortcut` and optional `path`.
-    pub fn to_json(&self) -> String {
-        let mut out = String::from("{\"kind\":");
-        push_string(&mut out, &self.kind);
-        out.push_str(",\"label\":");
-        push_string(&mut out, &self.label);
-        out.push_str(",\"pasteShortcut\":");
-        push_string(&mut out, &self.paste_keys);
-        if let Some(path) = &self.path {
-            out.push_str(",\"path\":");
-            push_string(&mut out, path);
-        }
-        out.push('}');
-        out
-    }
-
-    fn downloads() -> Self {
-        Self::new("downloads", "Downloads")
-    }
-
-    fn desktop() -> Self {
-        Self::new("desktop", "Desktop")
-    }
-}
 
 /// An Accessibility attribute value as the folder parser sees it.
 pub enum AttrValue {

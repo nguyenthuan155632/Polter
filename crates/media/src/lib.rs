@@ -1,25 +1,45 @@
-//! Screen capture (ScreenCaptureKit), cursor shape capture and hardware video encoding
-//! (VideoToolbox) for the macOS host, plus the media engine that runs one capture/encode
-//! pipeline per viewer session on top of a pluggable WebRTC transport.
+//! Screen capture, cursor shape capture and video encoding, plus the media engine that runs one
+//! capture/encode pipeline per viewer session on top of a pluggable WebRTC transport.
+//!
+//! macOS uses ScreenCaptureKit and VideoToolbox. Linux captures X11 (MIT-SHM + DAMAGE) or
+//! wlroots compositors (wlr-screencopy) and encodes H.264 in software; its modules live in
+//! `src/linux/` and are re-exported under the same paths.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![warn(missing_docs)]
 
+#[cfg(target_os = "macos")]
 pub mod capture;
+#[cfg(target_os = "macos")]
 mod cf;
+#[cfg(target_os = "macos")]
 pub mod clock;
+#[cfg(target_os = "macos")]
 pub mod cursor;
+#[cfg(target_os = "macos")]
 pub mod encoder;
 pub mod engine;
 pub mod error;
+mod feed;
 pub mod limits;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
 pub mod pixel;
 pub mod policy;
+mod queue;
+mod sys;
+mod tally;
 pub mod trace;
 pub mod transport;
 
+#[cfg(target_os = "linux")]
+pub use linux::{capture, clock, cursor, encoder, pixel};
+
 pub use capture::{CaptureStream, ScreenFeed};
-pub use cursor::{cursor_digest, cursor_look, sample_cursor};
+pub use cursor::sample_cursor;
+#[cfg(target_os = "macos")]
+pub use cursor::{cursor_digest, cursor_look};
 pub use encoder::{
     hardware_hevc_supported, rtp_timestamp_90khz, supported_codecs, EncodeTally, EncoderReadout,
     VideoEncoder,

@@ -366,10 +366,50 @@ pub fn in_subnet(interfaces: &[LanSegment], subnet: Option<&str>, ip: Option<&st
 
 // Active LAN interface discovery
 
-const SKIPPED_IFACE_PREFIXES: [&str; 17] = [
-    "lo", "utun", "awdl", "llw", "anpi", "bridge", "wg", "zt", "tun", "tap", "gif", "stf", "ipsec",
-    "ppp", "feth", "vmenet", "ap",
+/// Interfaces that are never a physical LAN: macOS names first, then Linux ones (tunnels,
+/// container and VM bridges, overlay networks). The lists do not overlap with real LAN names on
+/// either system, so one list serves both.
+const SKIPPED_IFACE_PREFIXES: [&str; 33] = [
+    "lo",
+    "utun",
+    "awdl",
+    "llw",
+    "anpi",
+    "bridge",
+    "wg",
+    "zt",
+    "tun",
+    "tap",
+    "gif",
+    "stf",
+    "ipsec",
+    "ppp",
+    "feth",
+    "vmenet",
+    "ap",
+    "tailscale",
+    "docker",
+    "br-",
+    "veth",
+    "virbr",
+    "podman",
+    "cni",
+    "flannel",
+    "cali",
+    "cilium",
+    "kube",
+    "dummy",
+    "sit",
+    "ip6tnl",
+    "gre",
+    "vxlan",
 ];
+
+/// Wired or Wi-Fi interface names: `en*` on macOS; `en*` (predictable names), `eth*` and `wl*`
+/// on Linux.
+pub fn is_primary_interface_name(name: &str) -> bool {
+    name.starts_with("en") || name.starts_with("eth") || name.starts_with("wl")
+}
 
 /// Physical-looking IPv4 LAN interfaces with a MAC, best first (`en*` and private ranges first).
 pub fn lan_segments() -> Vec<LanSegment> {
@@ -448,7 +488,11 @@ pub fn active_lan_interfaces_from(entries: &[IfEntry]) -> Vec<LanSegment> {
         seen.push(key);
         let private_range =
             a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168);
-        let rank = (if e.name.starts_with("en") { 0 } else { 2 }) + u32::from(!private_range);
+        let rank = (if is_primary_interface_name(&e.name) {
+            0
+        } else {
+            2
+        }) + u32::from(!private_range);
         ranked.push((
             LanSegment {
                 name: e.name.clone(),

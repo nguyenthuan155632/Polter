@@ -3,10 +3,12 @@ name = "polter-input"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "Remote input: data-channel input decoding, Quartz event injection and the privileged Lock Screen helper"
+description = "Remote input: data-channel input decoding and injection (Quartz events and the Lock Screen helper on macOS, XTEST and wlr virtual input on Linux)"
 
 [dependencies]
 polter-brand = { path = "../brand" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
     "std",
@@ -24,5 +26,14 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "CGEventTypes",
     "CGRemoteOperation",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+polter-desktop = { path = "../desktop" }
+polter-portal = { path = "../portal" }
+libc = "0.2"
+x11rb = { version = "0.13", default-features = false, features = ["xtest", "xkb"] }
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
 
 [workspace]

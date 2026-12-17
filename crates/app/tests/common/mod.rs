@@ -545,9 +545,17 @@ pub fn host_fixture(tag: &str) -> HostFixture {
     let calls = display_calls.clone();
     let main_transfer = transfer.clone();
     let main = ThreadMain::start(move || {
-        let pb = polter_transfer::clipboard::unique_pasteboard();
+        // A private pasteboard on macOS; on Linux the tests run without a desktop, so the
+        // clipboard is simply unavailable.
+        #[cfg(target_os = "macos")]
+        let clipboard = {
+            let pb = polter_transfer::clipboard::unique_pasteboard();
+            ClipboardSync::with_pasteboard(main_transfer, pb)
+        };
+        #[cfg(target_os = "linux")]
+        let clipboard = ClipboardSync::new(main_transfer);
         MainServices {
-            clipboard: ClipboardSync::with_pasteboard(main_transfer, pb),
+            clipboard,
             displays: RefCell::new(Box::new(FakeDisplays {
                 virtual_size: None,
                 calls,
@@ -584,6 +592,7 @@ pub fn host_fixture(tag: &str) -> HostFixture {
                 DropResult::default()
             },
         ),
+        host_report: Arc::new(Object::new),
     };
     let host = Host::new(
         system,

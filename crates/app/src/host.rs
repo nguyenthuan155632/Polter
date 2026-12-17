@@ -142,6 +142,9 @@ pub struct HostSystem {
     pub paste_into: Arc<dyn Fn(f64, f64, u32) -> bool + Send + Sync>,
     /// Native file drop.
     pub drop_files: DropFn,
+    /// Fields `/api/status` adds about this host (on Linux: the desktop, what the host can
+    /// offer, and the screen sharing approval state); empty on macOS.
+    pub host_report: Arc<dyn Fn() -> Object + Send + Sync>,
 }
 
 impl HostSystem {
@@ -164,13 +167,25 @@ impl HostSystem {
             rouse_display: Arc::new(polter_platform::power::rouse_display),
             lan_interfaces: Arc::new(wol::lan_segments),
             gate_addresses: Arc::new(direct::interfaces),
+            #[cfg(target_os = "macos")]
             main_display_id: Arc::new(|| objc2_core_graphics::CGMainDisplayID()),
+            #[cfg(target_os = "linux")]
+            main_display_id: Arc::new(|| {
+                polter_platform::screen_display_ids()
+                    .first()
+                    .copied()
+                    .unwrap_or(0)
+            }),
             probe: Arc::new(move |x, y, d| probe.probe(x, y, d)),
             paste_into: Arc::new(move |x, y, d| paste_probe.paste_at(x, y, d)),
             drop_files: Arc::new(move |files, x, y, d, fallback| {
                 let cancel = polter_transfer::CancelToken::new();
                 drag.perform_drop_with_fallback(files, x, y, d, &cancel, fallback)
             }),
+            #[cfg(target_os = "macos")]
+            host_report: Arc::new(Object::new),
+            #[cfg(target_os = "linux")]
+            host_report: Arc::new(crate::linux::host_report),
         }
     }
 }
@@ -214,6 +229,8 @@ struct InputAdapter(polter_input::PlatformInputSession);
 impl InputSession for InputAdapter {
     fn handle(&mut self, data: &[u8]) {
         self.0.handle(data);
+        #[cfg(target_os = "linux")]
+        crate::linux::note_input_problem(self.0.problem());
     }
     fn release_held(&mut self) {
         self.0.release_held();
@@ -458,7 +475,15 @@ impl Host {
                 next.port = port;
             }
             if renew_token || (next.enabled && next.token.is_empty()) {
-                next.token = LanAccess::fresh_token();
+                next.token = LanAccess::fresh_token().map_err(|e| {
+                    HostError::new(
+                        format!(
+                            "No access token could be made: {}",
+                            crate::main_thread::io_text(&e)
+                        ),
+                        500,
+                    )
+                })?;
             }
             let applier = lock(&self.gate_applier).clone();
             if let Some(apply) = &applier {
@@ -732,7 +757,7 @@ impl Host {
             .collect();
         let mut status = polter_json::object! {
             "name" => self.mac_name(),
-            "platform" => "macos",
+            "platform" => PLATFORM,
             "url" => access.as_ref().map(|a| a.url.clone()),
             "sameDevice" => is_this_mac,
             "networkError" => tailnet_problem,
@@ -757,6 +782,9 @@ impl Host {
         }
         if let Some(error) = self.media.latest_failure() {
             status.insert("lastSessionError", error);
+        }
+        for (key, value) in (self.system.host_report)() {
+            status.insert(key, value);
         }
         Ok(status)
     }
@@ -1161,12 +1189,20 @@ type Endpoint = fn(&Host, &ApiCall) -> HostResult<Object>;
 const SESSIONS_PREFIX: &str = "/api/sessions/";
 const DISPLAYS_PREFIX: &str = "/api/displays/";
 
-/// Refuses a call that did not come from this Mac over loopback.
+/// `platform` of `/api/status`.
+#[cfg(target_os = "macos")]
+const PLATFORM: &str = "macos";
+#[cfg(target_os = "linux")]
+const PLATFORM: &str = "linux";
+
+/// Refuses a call that did not come from this computer over loopback.
 fn local_only(req: &ApiCall) -> HostResult<()> {
     if req.local {
         Ok(())
-    } else {
+    } else if cfg!(target_os = "macos") {
         Err(HostError::new("Only this Mac can do that.", 403))
+    } else {
+        Err(HostError::new("Only this computer can do that.", 403))
     }
 }
 

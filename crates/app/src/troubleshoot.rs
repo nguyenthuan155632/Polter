@@ -44,14 +44,17 @@ fn is_word_char(text: &str, i: usize) -> bool {
         .is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// `macOS <version> (<arch>)`.
+/// `macOS <version> (<arch>)`, or on Linux the distribution and architecture.
 pub fn os_summary() -> String {
     let arch = if cfg!(target_arch = "aarch64") {
         "arm64"
     } else {
         "x86_64"
     };
-    format!("macOS {} ({arch})", crate::system::os_version_string())
+    #[cfg(target_os = "macos")]
+    return format!("macOS {} ({arch})", crate::system::os_version_string());
+    #[cfg(target_os = "linux")]
+    return format!("{} ({arch})", crate::system::os_version_string());
 }
 
 /// Version in prompts: the bundle version, else "1.0.0".
@@ -92,6 +95,7 @@ pub fn compose_brief(
 
 /// True for prerequisite errors with a clear user action (install or log in to Tailscale,
 /// enable HTTPS in the admin console).
+#[cfg(target_os = "macos")]
 pub fn is_tailnet_setup_step(error: &str) -> bool {
     polter_ui::model::is_tailnet_setup_step(error)
 }
@@ -142,6 +146,7 @@ mod tests {
         assert_eq!(redact("x.token=é1,y"), "x.token=<redacted>,y");
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn prerequisite_errors() {
         assert!(is_tailnet_setup_step("Set up Tailscale to continue."));

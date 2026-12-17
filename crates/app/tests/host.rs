@@ -4,14 +4,9 @@
 
 mod common;
 
-use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
-use std::time::Duration;
 
 use common::*;
-use polter_app::backend::{AppBackend, BackendHooks};
-use polter_ui::{HomeModel, Scheduler};
 
 fn wake(f: &HostFixture, body: &str, direct: bool) -> u16 {
     let mut req = host_request("POST", "/api/wake", body);
@@ -82,7 +77,12 @@ fn drop_target_ok_paths_use_the_probe() {
     let json = body_json(&response);
     assert!(["folder", "desktop", "app", "downloads"].contains(&json.str("kind").unwrap()));
     assert!(json.str("label").is_some());
-    assert_eq!(json.str("pasteShortcut"), Some("⌘V"));
+    let paste = if cfg!(target_os = "macos") {
+        "⌘V"
+    } else {
+        "Ctrl+V"
+    };
+    assert_eq!(json.str("pasteShortcut"), Some(paste));
     let post = f.host.handle(host_request(
         "POST",
         "/api/drop-target",
@@ -102,7 +102,12 @@ fn status_reports_host_state_without_tailscale() {
     assert_eq!(response.status, 200);
     let json = body_json(&response);
     assert_eq!(json.str("name"), Some("Test Mac"));
-    assert_eq!(json.str("platform"), Some("macos"));
+    let platform = if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    };
+    assert_eq!(json.str("platform"), Some(platform));
     assert_eq!(
         json.str("networkError"),
         Some("Set up Tailscale to continue.")
@@ -116,6 +121,23 @@ fn status_reports_host_state_without_tailscale() {
     assert_eq!(update.str("state"), Some("idle"));
     let displays = json.array("displays").unwrap();
     assert_eq!(displays.len(), 1);
+}
+
+#[test]
+fn status_never_carries_the_screen_sharing_token() {
+    let f = host_fixture("status-secret");
+    let store = polter_net::settings::SettingsStore::new(f.root.join("settings.json"));
+    store
+        .set_portal_restore_token(Some("portal-secret-0123"))
+        .unwrap();
+    for (local, direct) in [(true, false), (false, false), (false, true)] {
+        let mut req = host_request("GET", "/api/status", "");
+        req.local = local;
+        req.direct = direct;
+        let response = f.host.handle(req);
+        assert_eq!(response.status, 200);
+        assert!(!String::from_utf8_lossy(&response.body).contains("portal-secret"));
+    }
 }
 
 #[test]
@@ -210,124 +232,137 @@ fn unknown_route_is_not_found() {
 
 // MARK: Hub view model with the live backend adapter
 
-struct NoScheduler;
+/// The hub window's view model on the live backend adapter (macOS only: Linux has no window).
+#[cfg(target_os = "macos")]
+mod hub {
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+    use std::time::Duration;
 
-impl Scheduler for NoScheduler {
-    fn after(&self, _delay: Duration, _f: Box<dyn FnOnce()>) {}
-}
+    use super::common::*;
+    use polter_app::backend::{AppBackend, BackendHooks};
+    use polter_ui::{HomeModel, Scheduler};
 
-struct Hub {
-    model: Rc<HomeModel>,
-    sync_calls: Rc<Cell<u32>>,
-    saw_discovering_during_sync: Rc<Cell<bool>>,
-    saw_nil_error_during_sync: Rc<Cell<bool>>,
-    _fixture: HostFixture,
-}
+    struct NoScheduler;
 
-fn hub(tag: &str) -> Hub {
-    let fixture = host_fixture(tag);
-    fixture.host.set_access(None);
-    fixture
-        .host
-        .set_tailnet_problem(Some("Set up Tailscale to continue.".into()));
-    let sync_calls = Rc::new(Cell::new(0));
-    let saw_discovering = Rc::new(Cell::new(false));
-    let saw_nil_error = Rc::new(Cell::new(false));
-    let model_ref: Rc<RefCell<Option<Rc<HomeModel>>>> = Rc::default();
-    let (calls, discovering, nil_error, slot) = (
-        sync_calls.clone(),
-        saw_discovering.clone(),
-        saw_nil_error.clone(),
-        model_ref.clone(),
-    );
-    let hooks = BackendHooks {
-        sync_tailnet: Box::new(move |done| {
-            calls.set(calls.get() + 1);
-            if let Some(model) = slot.borrow().as_ref() {
-                if model.discovering() {
-                    discovering.set(true);
-                }
-                if model.scan_problem().is_none() {
-                    nil_error.set(true);
-                }
-            }
-            done(());
-        }),
-        open_machine: Box::new(|_| {}),
-        machines_changed: Box::new(|_| {}),
-        recent_names: Box::new(HashMap::new),
-    };
-    let backend = Rc::new(AppBackend::new(fixture.host.clone(), hooks, None));
-    let model = HomeModel::with_test_mode(backend, Rc::new(NoScheduler), false);
-    *model_ref.borrow_mut() = Some(model.clone());
-    Hub {
-        model,
-        sync_calls,
-        saw_discovering_during_sync: saw_discovering,
-        saw_nil_error_during_sync: saw_nil_error,
-        _fixture: fixture,
+    impl Scheduler for NoScheduler {
+        fn after(&self, _delay: Duration, _f: Box<dyn FnOnce()>) {}
     }
-}
 
-#[test]
-fn refresh_peers_background_skips_sync_in_direct_only_mode() {
-    let h = hub("hub-direct");
-    h.model.store_gate_on(true);
-    h.model
-        .set_scan_problem(Some("Set up Tailscale to continue.".into()));
-    let changes: Rc<RefCell<Vec<bool>>> = Rc::default();
-    let seen = changes.clone();
-    h.model.set_state_sink(Some(Rc::new(move |state| {
-        seen.borrow_mut().push(state.discovering)
-    })));
-    h.model.rescan_machines(false, true);
-    assert_eq!(h.sync_calls.get(), 0);
-    assert!(!h.model.discovering());
-    assert!(changes.borrow().is_empty());
-    assert_eq!(
-        h.model.scan_problem().as_deref(),
-        Some("Set up Tailscale to continue.")
-    );
-}
+    struct Hub {
+        model: Rc<HomeModel>,
+        sync_calls: Rc<Cell<u32>>,
+        saw_discovering_during_sync: Rc<Cell<bool>>,
+        saw_nil_error_during_sync: Rc<Cell<bool>>,
+        _fixture: HostFixture,
+    }
 
-#[test]
-fn refresh_peers_background_preserves_discovery_error_without_flicker() {
-    let h = hub("hub-background");
-    h.model.store_gate_on(false);
-    h.model
-        .set_scan_problem(Some("Set up Tailscale to continue.".into()));
-    let change_count = Rc::new(Cell::new(0));
-    let saw_discovering = Rc::new(Cell::new(false));
-    let (count, discovering) = (change_count.clone(), saw_discovering.clone());
-    h.model.set_state_sink(Some(Rc::new(move |state| {
-        count.set(count.get() + 1);
-        if state.discovering {
-            discovering.set(true);
+    fn hub(tag: &str) -> Hub {
+        let fixture = host_fixture(tag);
+        fixture.host.set_access(None);
+        fixture
+            .host
+            .set_tailnet_problem(Some("Set up Tailscale to continue.".into()));
+        let sync_calls = Rc::new(Cell::new(0));
+        let saw_discovering = Rc::new(Cell::new(false));
+        let saw_nil_error = Rc::new(Cell::new(false));
+        let model_ref: Rc<RefCell<Option<Rc<HomeModel>>>> = Rc::default();
+        let (calls, discovering, nil_error, slot) = (
+            sync_calls.clone(),
+            saw_discovering.clone(),
+            saw_nil_error.clone(),
+            model_ref.clone(),
+        );
+        let hooks = BackendHooks {
+            sync_tailnet: Box::new(move |done| {
+                calls.set(calls.get() + 1);
+                if let Some(model) = slot.borrow().as_ref() {
+                    if model.discovering() {
+                        discovering.set(true);
+                    }
+                    if model.scan_problem().is_none() {
+                        nil_error.set(true);
+                    }
+                }
+                done(());
+            }),
+            open_machine: Box::new(|_| {}),
+            machines_changed: Box::new(|_| {}),
+            recent_names: Box::new(HashMap::new),
+        };
+        let backend = Rc::new(AppBackend::new(fixture.host.clone(), hooks, None));
+        let model = HomeModel::with_test_mode(backend, Rc::new(NoScheduler), false);
+        *model_ref.borrow_mut() = Some(model.clone());
+        Hub {
+            model,
+            sync_calls,
+            saw_discovering_during_sync: saw_discovering,
+            saw_nil_error_during_sync: saw_nil_error,
+            _fixture: fixture,
         }
-    })));
-    h.model.rescan_machines(false, true);
-    assert_eq!(h.sync_calls.get(), 1);
-    assert!(!saw_discovering.get());
-    assert!(!h.saw_discovering_during_sync.get());
-    assert!(!h.saw_nil_error_during_sync.get());
-    assert!(!h.model.discovering());
-    assert_eq!(
-        h.model.scan_problem().as_deref(),
-        Some("Set up Tailscale to continue.")
-    );
-    assert_eq!(change_count.get(), 0);
-}
+    }
 
-#[test]
-fn refresh_peers_manual_still_syncs_in_direct_only_mode() {
-    let h = hub("hub-manual");
-    h.model.store_gate_on(true);
-    h.model.rescan_machines(false, false);
-    assert_eq!(h.sync_calls.get(), 1);
-    assert!(h.saw_discovering_during_sync.get());
-    assert!(!h.model.discovering());
-    assert_eq!(
-        h.model.scan_problem().as_deref(),
-        Some("Set up Tailscale to continue.")
-    );
+    #[test]
+    fn refresh_peers_background_skips_sync_in_direct_only_mode() {
+        let h = hub("hub-direct");
+        h.model.store_gate_on(true);
+        h.model
+            .set_scan_problem(Some("Set up Tailscale to continue.".into()));
+        let changes: Rc<RefCell<Vec<bool>>> = Rc::default();
+        let seen = changes.clone();
+        h.model.set_state_sink(Some(Rc::new(move |state| {
+            seen.borrow_mut().push(state.discovering)
+        })));
+        h.model.rescan_machines(false, true);
+        assert_eq!(h.sync_calls.get(), 0);
+        assert!(!h.model.discovering());
+        assert!(changes.borrow().is_empty());
+        assert_eq!(
+            h.model.scan_problem().as_deref(),
+            Some("Set up Tailscale to continue.")
+        );
+    }
+
+    #[test]
+    fn refresh_peers_background_preserves_discovery_error_without_flicker() {
+        let h = hub("hub-background");
+        h.model.store_gate_on(false);
+        h.model
+            .set_scan_problem(Some("Set up Tailscale to continue.".into()));
+        let change_count = Rc::new(Cell::new(0));
+        let saw_discovering = Rc::new(Cell::new(false));
+        let (count, discovering) = (change_count.clone(), saw_discovering.clone());
+        h.model.set_state_sink(Some(Rc::new(move |state| {
+            count.set(count.get() + 1);
+            if state.discovering {
+                discovering.set(true);
+            }
+        })));
+        h.model.rescan_machines(false, true);
+        assert_eq!(h.sync_calls.get(), 1);
+        assert!(!saw_discovering.get());
+        assert!(!h.saw_discovering_during_sync.get());
+        assert!(!h.saw_nil_error_during_sync.get());
+        assert!(!h.model.discovering());
+        assert_eq!(
+            h.model.scan_problem().as_deref(),
+            Some("Set up Tailscale to continue.")
+        );
+        assert_eq!(change_count.get(), 0);
+    }
+
+    #[test]
+    fn refresh_peers_manual_still_syncs_in_direct_only_mode() {
+        let h = hub("hub-manual");
+        h.model.store_gate_on(true);
+        h.model.rescan_machines(false, false);
+        assert_eq!(h.sync_calls.get(), 1);
+        assert!(h.saw_discovering_during_sync.get());
+        assert!(!h.model.discovering());
+        assert_eq!(
+            h.model.scan_problem().as_deref(),
+            Some("Set up Tailscale to continue.")
+        );
+    }
 }

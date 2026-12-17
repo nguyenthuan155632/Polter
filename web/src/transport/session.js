@@ -177,6 +177,15 @@ export function createSessionController({
       getTransfer,
       onSwitched: () => yieldToHost(link),
       onDisplaysChanged: onDisplayChange(link),
+      onEncoderFailed() {
+        if (!link.current) return;
+        startup.hostEncoderFailed();
+        retries.cancel(false);
+        const transfer = getTransfer?.();
+        if (transfer && !transfer.hasActionToast?.()) transfer.showToast(t('link.nowH264'), 6000);
+        connect();
+      },
+      onScreenSharing: (state) => followScreenSharing(link, state),
     });
     link.playback = new Playback(video, stream, {
       isCurrent: () => link.current,
@@ -184,7 +193,7 @@ export function createSessionController({
       onMuteChange: refreshSound,
     });
     link.watch = new StartupWatch(link, video, startup, {
-      isPaused: () => paused,
+      isPaused: () => paused || link.awaitingApproval,
       hostCodecList: () => (Array.isArray(getHost()?.codecs) ? getHost().codecs : []),
       codecChoice: () => getPrefs()?.codec,
       onHevcStall() {
@@ -295,6 +304,28 @@ export function createSessionController({
     }
   }
 
+  // The desktop asks at the computer before its screen is shared (Linux portal desktops):
+  // say so instead of reconnecting while nobody has answered yet.
+  function followScreenSharing(link, state) {
+    if (!link.current) return;
+    if (state === 'waiting') {
+      if (link.watch?.confirmed) return;
+      link.awaitingApproval = true;
+      link.watch?.disarm();
+      overlay.showConnection(t('start.approveOnHost'));
+    } else if (state === 'ready') {
+      if (!link.awaitingApproval) return;
+      link.awaitingApproval = false;
+      const name = getHost()?.name;
+      overlay.showConnection(name ? t('start.connectingTo', { name }) : t('start.connecting'));
+      link.watch?.arm();
+    } else if (state === 'failed' || state === 'closed') {
+      link.awaitingApproval = false;
+      stop();
+      overlay.showConnection(t(state === 'failed' ? 'start.sharingRefused' : 'start.sharingStopped'), true);
+    }
+  }
+
   // Adds the receive-only transceivers and sets the tuned local description. Resolves to
   // the codec decision and the HEVC level the decoder confirmed.
   async function describeLocally(link, host, display, prefs) {
@@ -303,7 +334,7 @@ export function createSessionController({
     const decoderCodecs = RTCRtpReceiver.getCapabilities?.('video')?.codecs || [];
     const picture = streamPicture(display);
     const codec = await settleCodec({
-      choice: prefs.codec,
+      choice: startup.codecFor(prefs.codec),
       avoidHevc: startup.avoidHevc,
       hostCodecs: host.codecs,
       receiverCodecs: decoderCodecs,
@@ -369,7 +400,7 @@ export function createSessionController({
       const answer = await hostRequest('/api/offer', 'POST', offerBody({
         sdp: link.pc.localDescription.sdp,
         display,
-        prefs,
+        prefs: { ...prefs, codec: startup.codecFor(prefs.codec) },
         codec: local.codec,
         avoidHevc: startup.avoidHevc,
         hevcLevel: local.hevcLevel,

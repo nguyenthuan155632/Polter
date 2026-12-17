@@ -396,8 +396,14 @@ extern "C" {
     fn setsockopt(fd: i32, level: i32, name: i32, value: *const Linger, len: u32) -> i32;
 }
 
+#[cfg(target_os = "macos")]
 const SOL_SOCKET: i32 = 0xffff;
+#[cfg(target_os = "macos")]
 const SO_LINGER: i32 = 0x0080;
+#[cfg(target_os = "linux")]
+const SOL_SOCKET: i32 = 1;
+#[cfg(target_os = "linux")]
+const SO_LINGER: i32 = 13;
 
 impl Client {
     pub fn connect(port: u16) -> io::Result<Client> {

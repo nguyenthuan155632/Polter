@@ -1,15 +1,11 @@
 //! Transfer id and relative path validation, file name sanitizing and path helpers.
 //!
 //! Path semantics (last component, extension, symlink resolution) follow Foundation's file
-//! URLs, so they are computed with Foundation where its rules are not trivial.
+//! URLs: on macOS they are computed with Foundation, on Linux with the same rules in Rust.
 
-use objc2::rc::autoreleasepool;
-use objc2_foundation::{
-    NSFileManager, NSSearchPathDirectory, NSSearchPathDomainMask, NSString, NSURL, NSUUID,
-};
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Largest clipboard text or HTML accepted or reported, in UTF-8 bytes.
 pub const CLIPBOARD_TEXT_LIMIT: usize = 2 * 1024 * 1024;
@@ -115,53 +111,6 @@ pub fn tame_filename(raw: &str) -> String {
     base.to_string()
 }
 
-/// Last path component of a file URL made from `path`: relative paths resolve against the
-/// working directory and `~` expands to a home directory.
-pub(crate) fn file_url_last_path_component(path: &str) -> String {
-    autoreleasepool(|_| {
-        let full = if path.is_empty() {
-            match std::env::current_dir() {
-                Ok(cwd) => cwd.to_string_lossy().into_owned(),
-                Err(_) => return String::new(),
-            }
-        } else if path.starts_with('~') {
-            NSString::from_str(path)
-                .stringByExpandingTildeInPath()
-                .to_string()
-        } else {
-            path.to_string()
-        };
-        let url = NSURL::fileURLWithPath(&NSString::from_str(&full));
-        url.lastPathComponent()
-            .map(|s| s.to_string())
-            .unwrap_or_default()
-    })
-}
-
-/// Extension of `dir/filename` as a file URL reports it (empty when there is none).
-pub(crate) fn file_url_path_extension(dir: &Path, filename: &str) -> String {
-    autoreleasepool(|_| {
-        let base = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
-        base.URLByAppendingPathComponent(&NSString::from_str(filename))
-            .and_then(|u| u.pathExtension())
-            .map(|s| s.to_string())
-            .unwrap_or_default()
-    })
-}
-
-/// Resolves symlinks and standardizes `path` the way a file URL does (also dropping a
-/// `/private` prefix when the shorter path names the same file).
-pub fn resolve_canonical_path(path: &str) -> String {
-    autoreleasepool(|_| {
-        let url = NSURL::fileURLWithPath(&NSString::from_str(path));
-        url.URLByResolvingSymlinksInPath()
-            .and_then(|u| u.URLByStandardizingPath())
-            .and_then(|u| u.path())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| path.to_string())
-    })
-}
-
 /// File type seen by `lstat`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FileKind {
@@ -199,38 +148,15 @@ pub(crate) fn is_writable(path: &Path) -> bool {
     unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
 }
 
-/// The per-user temporary directory.
-pub fn scratch_folder() -> PathBuf {
-    autoreleasepool(|_| PathBuf::from(objc2_foundation::NSTemporaryDirectory().to_string()))
-}
+#[cfg(target_os = "macos")]
+#[path = "paths_mac.rs"]
+mod os;
+#[cfg(target_os = "linux")]
+#[path = "paths_linux.rs"]
+mod os;
 
-fn user_directory(dir: NSSearchPathDirectory, fallback: &str) -> PathBuf {
-    autoreleasepool(|_| {
-        let urls = NSFileManager::defaultManager()
-            .URLsForDirectory_inDomains(dir, NSSearchPathDomainMask::UserDomainMask);
-        urls.firstObject()
-            .and_then(|u| u.path())
-            .map(|p| PathBuf::from(p.to_string()))
-            .unwrap_or_else(|| {
-                PathBuf::from(objc2_foundation::NSHomeDirectory().to_string()).join(fallback)
-            })
-    })
-}
-
-/// The user's Downloads folder.
-pub fn downloads_folder() -> PathBuf {
-    user_directory(NSSearchPathDirectory::DownloadsDirectory, "Downloads")
-}
-
-/// The user's Desktop folder.
-pub fn desktop_folder() -> PathBuf {
-    user_directory(NSSearchPathDirectory::DesktopDirectory, "Desktop")
-}
-
-/// A new random UUID in upper-case canonical form.
-pub(crate) fn new_uuid_string() -> String {
-    autoreleasepool(|_| NSUUID::new().UUIDString().to_string())
-}
+pub use os::{desktop_folder, downloads_folder, resolve_canonical_path, scratch_folder};
+pub(crate) use os::{file_url_last_path_component, file_url_path_extension, new_uuid_string};
 
 #[cfg(test)]
 #[path = "paths_tests.rs"]

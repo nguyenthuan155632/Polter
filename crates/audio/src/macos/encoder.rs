@@ -15,25 +15,16 @@ use objc2_core_audio_types::{
     AudioStreamPacketDescription,
 };
 
+use crate::framing::{
+    PcmFramer, CHANNELS, OPUS_BPS, OUTPUT_BUFFER_SIZE, PACKET_FRAMES, PACKET_SAMPLES, RATE_HZ,
+};
 use crate::AudioError;
 
-/// PCM frames per Opus packet (20 ms at 48 kHz).
-pub const PACKET_FRAMES: usize = 960;
-/// Interleaved channel count of the PCM input and of the Opus stream.
-pub const CHANNELS: usize = 2;
-/// Sample rate of the PCM input and of the Opus stream, in Hz.
-pub const RATE_HZ: f64 = 48_000.0;
-/// Encoder bit rate requested from the converter, in bits per second.
-pub const OPUS_BPS: u32 = 128_000;
-/// Size of the encoded-packet output buffer, in bytes.
-pub const OUTPUT_BUFFER_SIZE: usize = 1275;
 /// Status the input callback returns once the gathered packet is used up ('nomo').
 pub const INPUT_DRAINED: i32 = i32::from_be_bytes(*b"nomo");
 
 /// `kAudio_ParamError`.
 const PARAM_ERR: i32 = -50;
-/// Interleaved samples in one packet of PCM.
-const PACKET_SAMPLES: usize = PACKET_FRAMES * CHANNELS;
 /// Bytes in one interleaved PCM frame.
 const FRAME_BYTES: usize = CHANNELS * size_of::<i16>();
 
@@ -78,8 +69,7 @@ pub fn opus_output_format() -> AudioStreamBasicDescription {
 /// is pending, then encoded in a single converter call.
 pub struct PacketEncoder {
     converter: AudioConverterRef,
-    /// Interleaved samples waiting for the packet to fill; never grows past one packet.
-    pending: Vec<i16>,
+    framer: PcmFramer,
     packet: Vec<u8>,
 }
 
@@ -116,7 +106,7 @@ impl PacketEncoder {
         };
         Ok(Self {
             converter,
-            pending: Vec::with_capacity(PACKET_SAMPLES),
+            framer: PcmFramer::new(),
             packet: vec![0; OUTPUT_BUFFER_SIZE],
         })
     }
@@ -124,58 +114,55 @@ impl PacketEncoder {
     /// Appends interleaved stereo Int16 PCM and calls `on_packet` for each encoded 960-frame
     /// packet. A trailing sample without its stereo partner is ignored.
     pub fn feed(&mut self, interleaved_int16: &[i16], mut on_packet: impl FnMut(&[u8])) {
-        let whole_frames = interleaved_int16.len() / CHANNELS * CHANNELS;
-        let mut rest = &interleaved_int16[..whole_frames];
-        while !rest.is_empty() {
-            let room = PACKET_SAMPLES - self.pending.len();
-            let (head, tail) = rest.split_at(room.min(rest.len()));
-            self.pending.extend_from_slice(head);
-            rest = tail;
-            if self.pending.len() == PACKET_SAMPLES {
-                if let Some(len) = self.encode_pending() {
-                    on_packet(&self.packet[..len]);
-                }
-                self.pending.clear();
+        let Self {
+            converter,
+            framer,
+            packet,
+        } = self;
+        framer.push(interleaved_int16, |pcm| {
+            if let Some(len) = encode_packet(*converter, pcm, packet) {
+                on_packet(&packet[..len]);
             }
-        }
+        });
     }
+}
 
-    /// Runs the converter over the pending packet of PCM; returns the encoded length, or
-    /// `None` when the converter failed or produced nothing usable.
-    fn encode_pending(&mut self) -> Option<usize> {
-        let mut source = PcmSource {
-            next: self.pending.as_ptr(),
-            frames_unread: PACKET_FRAMES,
-        };
-        let mut packets: u32 = 1;
-        // SAFETY: AudioStreamPacketDescription is plain old data; all-zero is a valid value.
-        let mut description: AudioStreamPacketDescription = unsafe { core::mem::zeroed() };
-        let mut output = AudioBufferList {
-            mNumberBuffers: 1,
-            mBuffers: [AudioBuffer {
-                mNumberChannels: CHANNELS as u32,
-                mDataByteSize: self.packet.len() as u32,
-                mData: self.packet.as_mut_ptr().cast(),
-            }],
-        };
-        // SAFETY: the converter is valid; `source`, `output`, the pending PCM and the packet
-        // buffer all outlive this synchronous call; `supply_pcm` only reads within `source`.
-        let status = unsafe {
-            AudioConverterFillComplexBuffer(
-                self.converter,
-                Some(supply_pcm),
-                ptr::from_mut(&mut source).cast(),
-                NonNull::from(&mut packets),
-                NonNull::from(&mut output),
-                &mut description,
-            )
-        };
-        if !matches!(status, 0 | INPUT_DRAINED) || packets == 0 {
-            return None;
-        }
-        let len = description.mDataByteSize as usize;
-        (1..=self.packet.len()).contains(&len).then_some(len)
+/// Runs the converter over one packet of PCM; returns the encoded length, or `None` when the
+/// converter failed or produced nothing usable.
+fn encode_packet(converter: AudioConverterRef, pcm: &[i16], packet: &mut [u8]) -> Option<usize> {
+    debug_assert_eq!(pcm.len(), PACKET_SAMPLES);
+    let mut source = PcmSource {
+        next: pcm.as_ptr(),
+        frames_unread: PACKET_FRAMES,
+    };
+    let mut packets: u32 = 1;
+    // SAFETY: AudioStreamPacketDescription is plain old data; all-zero is a valid value.
+    let mut description: AudioStreamPacketDescription = unsafe { core::mem::zeroed() };
+    let mut output = AudioBufferList {
+        mNumberBuffers: 1,
+        mBuffers: [AudioBuffer {
+            mNumberChannels: CHANNELS as u32,
+            mDataByteSize: packet.len() as u32,
+            mData: packet.as_mut_ptr().cast(),
+        }],
+    };
+    // SAFETY: the converter is valid; `source`, `output`, the PCM and the packet buffer all
+    // outlive this synchronous call; `supply_pcm` only reads within `source`.
+    let status = unsafe {
+        AudioConverterFillComplexBuffer(
+            converter,
+            Some(supply_pcm),
+            ptr::from_mut(&mut source).cast(),
+            NonNull::from(&mut packets),
+            NonNull::from(&mut output),
+            &mut description,
+        )
+    };
+    if !matches!(status, 0 | INPUT_DRAINED) || packets == 0 {
+        return None;
     }
+    let len = description.mDataByteSize as usize;
+    (1..=packet.len()).contains(&len).then_some(len)
 }
 
 impl Drop for PacketEncoder {

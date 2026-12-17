@@ -16,7 +16,7 @@ use crate::keymap::{
     scroll_amount, FN_VIRTUAL_KEY, VIRTUAL_KEYS,
 };
 use crate::message::{
-    decode_input, InputEvent, JsonInputMessage, MagnifyPhase, PackedInput, PointerAction,
+    decode_input, seq_delta, InputEvent, JsonInputMessage, MagnifyPhase, PackedInput, PointerAction,
 };
 use crate::sys;
 
@@ -107,11 +107,6 @@ fn button_event_type(quartz_button: i64, down: bool) -> CGEventType {
         (_, true) => CGEventType::OtherMouseDown,
         (_, false) => CGEventType::OtherMouseUp,
     }
-}
-
-/// Signed distance between two wrapping sequence numbers.
-pub fn seq_delta(seq: u32, last: u32) -> i32 {
-    seq.wrapping_sub(last) as i32
 }
 
 /// One viewer's input on one display. Coordinates are normalized within the captured image.

@@ -272,6 +272,8 @@ impl RtcSession {
             return Err(engine_init_error());
         }
         link.attach(Arc::downgrade(&inner));
+        #[cfg(target_os = "linux")]
+        inner.watch_encoder_failure();
         inner.in_transfer_pacer.store(true, Ordering::SeqCst);
         TransferPacer::shared().session_started();
         Ok(RtcSession { inner })
@@ -288,6 +290,20 @@ fn engine_init_error() -> MediaError {
 }
 
 impl SessionInner {
+    /// When no backend can encode the negotiated codec any more (an HEVC GPU encoder failed),
+    /// tells the viewer to connect again with H.264.
+    #[cfg(target_os = "linux")]
+    fn watch_encoder_failure(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        self.encoder.set_on_encoder_failure(Some(Arc::new(move || {
+            if let Some(session) = weak.upgrade() {
+                let reason = session.encoder.failure().unwrap_or_default();
+                eprintln!("Video encoder failed: {reason}");
+                session.send_data_channel_text(&encoder_failed_message(&reason));
+            }
+        })));
+    }
+
     fn rtc_handle(&self) -> Option<Arc<Session>> {
         lock(&self.rtc).clone()
     }
@@ -560,12 +576,12 @@ impl SessionInner {
                 (
                     ProfileLevel::HevcMainAuto,
                     resolve_hevc_limits(&stats.video_format_params, options.hevc_level),
-                    "VideoToolbox HEVC",
+                    HEVC_ENCODER_NAME,
                 )
             } else {
                 let profile_text = stats.h264_profile_level.to_lowercase();
                 let (profile, limits) = resolve_h264_profile_and_limits(&profile_text);
-                (profile, limits, "VideoToolbox Low Latency")
+                (profile, limits, H264_ENCODER_NAME)
             };
 
             self.encoder
@@ -786,6 +802,33 @@ impl SessionInner {
     }
 }
 
+/// Encoder names reported until an encoder opens. On Linux the running backend then reports
+/// its own name (openh264, VA-API, NVENC).
+#[cfg(target_os = "macos")]
+const HEVC_ENCODER_NAME: &str = "VideoToolbox HEVC";
+#[cfg(target_os = "macos")]
+const H264_ENCODER_NAME: &str = "VideoToolbox Low Latency";
+#[cfg(not(target_os = "macos"))]
+const HEVC_ENCODER_NAME: &str = "HEVC";
+#[cfg(not(target_os = "macos"))]
+const H264_ENCODER_NAME: &str = "H.264";
+
+/// Control message telling the viewer that the host can no longer encode the negotiated codec
+/// (an HEVC GPU encoder failed and the software encoder only does H.264), so it must connect
+/// again with H.264.
+pub fn encoder_failed_message(reason: &str) -> String {
+    let mut escaped = String::with_capacity(reason.len());
+    for c in reason.chars() {
+        match c {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            c if (c as u32) < 0x20 => escaped.push_str(&format!("\\u{:04x}", c as u32)),
+            c => escaped.push(c),
+        }
+    }
+    format!("{{\"type\":\"encoder-failed\",\"fallback\":\"H264\",\"reason\":\"{escaped}\"}}")
+}
+
 /// Destroys the engine session when this is the last handle (joining its I/O thread);
 /// otherwise the last holder's drop does.
 fn destroy_rtc(rtc: Option<Arc<Session>>) {
@@ -936,5 +979,13 @@ mod tests {
         assert_eq!(bps_u32(25_000_000), 25_000_000);
         assert_eq!(bps_u32(-1), 0);
         assert_eq!(bps_u32(i64::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn encoder_failure_message_is_valid_json_text() {
+        assert_eq!(
+            encoder_failed_message("GPU \"lost\"\n"),
+            "{\"type\":\"encoder-failed\",\"fallback\":\"H264\",\"reason\":\"GPU \\\"lost\\\"\\u000a\"}"
+        );
     }
 }

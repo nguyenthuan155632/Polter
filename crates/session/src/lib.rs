@@ -17,7 +17,8 @@ mod sinks;
 
 pub use backend::{register, BackendConfig, RtcBackend};
 pub use session::{
-    RtcSession, ANSWER_LIMIT, CONNECT_DEADLINE_NS, EVENT_THREAD_NAME_SUFFIX, INBOX_BYTE_LIMIT,
-    INBOX_ITEM_LIMIT, SILENCE_LIMIT_NS, WATCHDOG_PERIOD_NS,
+    encoder_failed_message, RtcSession, ANSWER_LIMIT, CONNECT_DEADLINE_NS,
+    EVENT_THREAD_NAME_SUFFIX, INBOX_BYTE_LIMIT, INBOX_ITEM_LIMIT, SILENCE_LIMIT_NS,
+    WATCHDOG_PERIOD_NS,
 };
 pub use sinks::{RtcAudioSink, RtcVideoSink};

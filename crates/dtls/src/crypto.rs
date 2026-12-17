@@ -3,11 +3,13 @@
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn arc4random_buf(buf: *mut core::ffi::c_void, nbytes: usize);
 }
 
 /// Fills `buf` with cryptographically secure random bytes from the system.
+#[cfg(target_os = "macos")]
 pub(crate) fn random_bytes(buf: &mut [u8]) {
     if buf.is_empty() {
         return;
@@ -15,6 +17,18 @@ pub(crate) fn random_bytes(buf: &mut [u8]) {
     // SAFETY: `buf` is a valid, writable region of exactly `buf.len()` bytes for the duration of
     // the call; arc4random_buf writes exactly that many bytes and cannot fail.
     unsafe { arc4random_buf(buf.as_mut_ptr().cast(), buf.len()) }
+}
+
+/// Fills `buf` with cryptographically secure random bytes from the system.
+///
+/// Keys and nonces from a failed source would be predictable, so when neither `getrandom` nor
+/// `/dev/urandom` delivers, the process stops instead of going on with weak secrets.
+#[cfg(target_os = "linux")]
+pub(crate) fn random_bytes(buf: &mut [u8]) {
+    if !crate::linux::fill_random(buf) {
+        eprintln!("DTLS: the system random source failed; stopping.");
+        std::process::abort();
+    }
 }
 
 /// SHA-256 of `data`.

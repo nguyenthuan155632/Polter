@@ -13,6 +13,8 @@
 
 mod cert;
 mod crypto;
+#[cfg(target_os = "linux")]
+mod linux;
 mod record;
 
 use std::collections::{BTreeMap, VecDeque};

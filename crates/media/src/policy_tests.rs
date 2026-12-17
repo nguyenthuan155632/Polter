@@ -197,3 +197,26 @@ fn capture_timing() {
     assert_eq!(submission_timestamp_ns(10_000_000, 5), 11_000_000);
     assert_eq!(submission_timestamp_ns(0, 50_000_000), 50_000_000);
 }
+
+#[test]
+fn cursor_messages_follow_state() {
+    let (m, sent) = cursor_messages("default", CursorReport::Shape("default"));
+    assert!(m.is_empty());
+    let (m, sent) = cursor_messages(&sent, CursorReport::Shape("text"));
+    assert_eq!(m, vec![cursor_shape_message("text")]);
+    let (m, sent) = cursor_messages(&sent, CursorReport::InVideo);
+    assert_eq!(
+        m,
+        vec!["{\"type\":\"cursor-embedded\",\"embedded\":true}".to_string()]
+    );
+    let (m, sent) = cursor_messages(&sent, CursorReport::InVideo);
+    assert!(m.is_empty());
+    let (m, _) = cursor_messages(&sent, CursorReport::Shape("default"));
+    assert_eq!(
+        m,
+        vec![
+            cursor_embedded_message(false),
+            cursor_shape_message("default")
+        ]
+    );
+}

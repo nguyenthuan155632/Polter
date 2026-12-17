@@ -4,13 +4,16 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
+#[cfg(target_os = "macos")]
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType};
+#[cfg(target_os = "macos")]
 use objc2_core_video::{
     kCVPixelBufferIOSurfacePropertiesKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane,
@@ -551,7 +554,20 @@ impl ToneGenerator {
     }
 }
 
+/// A new BGRX frame with a pattern that moves with `frame_no`.
+#[cfg(target_os = "linux")]
+pub fn synthetic_frame(width: usize, height: usize, frame_no: u64) -> PixelBuffer {
+    let mut bytes = vec![0u8; width * height * 4];
+    for (i, px) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = ((i % width) as u64, (i / width) as u64);
+        let v = ((x + y * 3 + frame_no * 8) & 0xFF) as u8;
+        px.copy_from_slice(&[v, (x ^ y).wrapping_add(frame_no) as u8, 255 - v, 0]);
+    }
+    PixelBuffer::from_bgrx(width, height, width * 4, std::sync::Arc::new(bytes))
+}
+
 /// A new IOSurface-backed NV12 (video range) frame with a pattern that moves with `frame_no`.
+#[cfg(target_os = "macos")]
 pub fn synthetic_frame(width: usize, height: usize, frame_no: u64) -> PixelBuffer {
     // SAFETY: Reading an immutable CoreVideo constant.
     let iosurface_key: &CFString = unsafe { kCVPixelBufferIOSurfacePropertiesKey };

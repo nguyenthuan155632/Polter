@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
+use crate::queue::SerialQueue;
 
 /// Rows buffered before a batch is handed to the writer queue.
 const BATCH_ROWS: usize = 64;
@@ -17,7 +17,7 @@ struct Pending {
 
 /// CSV trace file fed with one row per event.
 pub struct FrameJournal {
-    writer: DispatchRetained<DispatchQueue>,
+    writer: SerialQueue,
     file: Arc<Mutex<Option<File>>>,
     pending: Mutex<Pending>,
 }
@@ -33,7 +33,7 @@ impl FrameJournal {
     pub fn new(directory: &Path, file: &str, columns: &str) -> Option<FrameJournal> {
         let handle = File::create(directory.join(file)).ok()?;
         Some(FrameJournal {
-            writer: DispatchQueue::new("media.frameTrace", DispatchQueueAttr::SERIAL),
+            writer: SerialQueue::new("media.frameTrace"),
             file: Arc::new(Mutex::new(Some(handle))),
             pending: Mutex::new(Pending {
                 text: format!("{columns}\n"),

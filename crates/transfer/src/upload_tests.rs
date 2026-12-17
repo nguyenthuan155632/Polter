@@ -313,7 +313,10 @@ fn validate_folder_destination_requires_live_probe() {
     let s = |p: &Path| p.to_string_lossy().into_owned();
 
     let transfer = PlatformTransfer::new();
+    #[cfg(target_os = "macos")]
     let home = objc2_foundation::NSHomeDirectory().to_string();
+    #[cfg(not(target_os = "macos"))]
+    let home = std::env::var("HOME").unwrap();
     assert_eq!(
         transfer.check_folder_dest(&home, false).unwrap_err().status,
         403

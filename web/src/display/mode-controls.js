@@ -93,6 +93,7 @@ export function mountMacModeControls(container, id, onChange, initialHost) {
   const virtualButton = root.querySelector('[data-virtual]');
   const modeRoute = `${displayRoute(id)}/mode`;
 
+  const hostIsMac = (initialHost?.platform ?? 'macos') === 'macos';
   let display;
   let virtualExists = false;
   let pickedFactor;
@@ -137,7 +138,8 @@ export function mountMacModeControls(container, id, onChange, initialHost) {
   }
 
   function draw() {
-    factorHint.hidden = [1, 2].includes(window.devicePixelRatio);
+    // The note explains macOS scaling; other hosts scale differently.
+    factorHint.hidden = [1, 2].includes(window.devicePixelRatio) || !hostIsMac;
     drawFactorButtons();
     if (!display) return;
     const physical = !display.isVirtual;
@@ -151,7 +153,8 @@ export function mountMacModeControls(container, id, onChange, initialHost) {
       virtualButton.hidden = true;
     } else {
       panel.captionMatch(wanted, showsMode(wanted));
-      matchButton.title = t(physical ? 'modes.matchMonitorHint' : 'modes.matchVirtualHint');
+      const monitorHint = hostIsMac ? 'modes.matchMonitorHint' : 'modes.matchMonitorHintPc';
+      matchButton.title = t(physical ? monitorHint : 'modes.matchVirtualHint');
       virtualButton.hidden = !(physical && virtualOffered);
     }
     restoreButton.hidden = !display.canRestore;

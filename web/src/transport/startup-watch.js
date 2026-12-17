@@ -16,6 +16,8 @@ export class StartupLedger {
   recoveries = 0;
   /** Automatic codec choice stays on H.264 because HEVC arrived but did not decode. */
   avoidHevc = false;
+  /** The host said it cannot encode HEVC any more: every codec choice becomes H.264. */
+  hostLacksHevc = false;
   stalls = createHevcStallCounter();
 
   clearFailures() {
@@ -25,7 +27,19 @@ export class StartupLedger {
 
   allowHevc() {
     this.avoidHevc = false;
+    this.hostLacksHevc = false;
     this.stalls.reset();
+  }
+
+  /** The host's encoder failed on HEVC; H.264 from now on, even when chosen explicitly. */
+  hostEncoderFailed() {
+    this.hostLacksHevc = true;
+    this.fallBackToH264();
+  }
+
+  /** The codec preference to ask for: `choice`, unless the host lost HEVC. */
+  codecFor(choice) {
+    return this.hostLacksHevc && choice !== 'auto' ? 'H264' : choice;
   }
 
   fallBackToH264() {
@@ -76,6 +90,11 @@ export class StartupWatch {
       hostUpdate.updating ||
       this.#hooks.isPaused()
     );
+  }
+
+  /** Whether the first picture arrived. */
+  get confirmed() {
+    return this.#confirmed;
   }
 
   arm() {

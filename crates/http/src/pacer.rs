@@ -144,16 +144,44 @@ pub struct TransferPacer {
     state: Mutex<State>,
 }
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn clock_gettime_nsec_np(clock_id: u32) -> u64;
 }
 
+#[cfg(target_os = "macos")]
 const CLOCK_UPTIME_RAW: u32 = 8;
 
 /// Monotonic uptime in nanoseconds, excluding sleep (the clock of `DispatchTime.now()`).
+#[cfg(target_os = "macos")]
 pub fn uptime_ns() -> u64 {
     // SAFETY: clock_gettime_nsec_np takes a clock id by value and touches no memory.
     unsafe { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct Timespec {
+    secs: i64,
+    nanos: i64,
+}
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn clock_gettime(clock_id: i32, tp: *mut Timespec) -> i32;
+}
+
+/// Monotonic uptime in nanoseconds, excluding suspend (`CLOCK_MONOTONIC`).
+#[cfg(target_os = "linux")]
+pub fn uptime_ns() -> u64 {
+    const CLOCK_MONOTONIC: i32 = 1;
+    let mut ts = Timespec { secs: 0, nanos: 0 };
+    // SAFETY: `ts` is a valid, writable timespec (64-bit fields on x86_64 and aarch64) for the
+    // duration of the call; CLOCK_MONOTONIC always exists, so the call cannot fail.
+    unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) };
+    (ts.secs as u64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(ts.nanos as u64)
 }
 
 impl Default for TransferPacer {

@@ -25,11 +25,53 @@ pub const TAILNET_PORT: u16 = polter_brand::DEFAULT_PORT;
 pub const RETRY_PAUSE: Duration = Duration::from_secs(2);
 
 /// Where the Tailscale CLI is looked for, in order.
+#[cfg(target_os = "macos")]
 pub const CLI_LOCATIONS: [&str; 3] = [
     "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
     "/opt/homebrew/bin/tailscale",
     "/usr/local/bin/tailscale",
 ];
+
+/// Where the Tailscale CLI is looked for after the `PATH` (distribution packages, the static
+/// tarball, snap and NixOS).
+#[cfg(target_os = "linux")]
+pub const CLI_LOCATIONS: [&str; 5] = [
+    "/usr/bin/tailscale",
+    "/usr/local/bin/tailscale",
+    "/usr/sbin/tailscale",
+    "/snap/bin/tailscale",
+    "/run/current-system/sw/bin/tailscale",
+];
+
+/// What this device is called in messages.
+#[cfg(target_os = "macos")]
+const THIS_DEVICE: &str = "This Mac";
+#[cfg(target_os = "linux")]
+const THIS_DEVICE: &str = "This computer";
+
+/// CLI candidates in search order: [`CLI_LOCATIONS`]; on Linux the `tailscale` in each absolute
+/// `PATH` folder comes first, because a service or shell may have it elsewhere.
+pub fn cli_candidates() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    #[cfg(target_os = "linux")]
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if dir.is_absolute() {
+                out.push(dir.join("tailscale").to_string_lossy().into_owned());
+            }
+        }
+    }
+    for c in CLI_LOCATIONS {
+        out.push(c.to_owned());
+    }
+    let mut seen: Vec<String> = Vec::new();
+    out.retain(|c| {
+        let fresh = !seen.contains(c);
+        seen.push(c.clone());
+        fresh
+    });
+    out
+}
 
 /// A connected tailnet host: its HTTPS URL, tailnet addresses and peers.
 #[derive(Debug, Clone, PartialEq)]
@@ -190,7 +232,7 @@ pub fn looks_temporary(error: &Error) -> bool {
 
 /// Resolves the CLI, validates status and makes sure the private Serve route exists.
 pub fn connect() -> Result<TailnetAccess, Error> {
-    configure_with_cli(&locate_cli(&CLI_LOCATIONS)?)
+    configure_with_cli(&executable()?)
 }
 
 /// Runs `connect`; when already connected and it fails transiently, sleeps `patience` and tries once more.
@@ -223,7 +265,9 @@ pub fn locate_cli(candidates: &[&str]) -> Result<String, Error> {
 }
 
 fn executable() -> Result<String, Error> {
-    locate_cli(&CLI_LOCATIONS)
+    let candidates = cli_candidates();
+    let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+    locate_cli(&refs)
 }
 
 fn status(cli: &str) -> Result<State, Error> {
@@ -246,12 +290,20 @@ pub struct Link {
     pub viewer: Node,
 }
 
+/// Message of the error for a viewer that is this device itself.
+#[cfg(target_os = "macos")]
+pub fn own_device_message() -> String {
+    format!("This is your own Mac. Choose another desktop from the {APP_NAME} menu.")
+}
+
+/// Message of the error for a viewer that is this device itself.
+#[cfg(target_os = "linux")]
+pub fn own_device_message() -> String {
+    "This is your own computer. Open the viewer from another device.".to_owned()
+}
+
 fn own_mac_error() -> Error {
-    PlatformError::new(
-        format!("This is your own Mac. Choose another desktop from the {APP_NAME} menu."),
-        409,
-    )
-    .into()
+    PlatformError::new(own_device_message(), 409).into()
 }
 
 fn ipv4_first(ips: &[String]) -> Vec<String> {
@@ -296,7 +348,11 @@ pub fn link_with_cli(cli: &str, client_ip: Option<&str>) -> Result<Link, Error> 
     let own = state.self_node.as_ref();
     let ips = match own.and_then(|n| n.ips.as_ref()) {
         Some(ips) if !ips.is_empty() => ips.clone(),
-        _ => return Err(TailnetFault::new("This Mac has no Tailscale address yet.").into()),
+        _ => {
+            return Err(
+                TailnetFault::new(format!("{THIS_DEVICE} has no Tailscale address yet.")).into(),
+            )
+        }
     };
     let Some(client_ip) = client_ip.filter(|ip| !ips.iter().any(|a| a == ip)) else {
         return Err(own_mac_error());
@@ -466,6 +522,10 @@ fn run(executable: &str, arguments: &[&str]) -> Result<Vec<u8>, Error> {
         let mut detail = output.stderr;
         detail.extend_from_slice(&output.stdout);
         let message = String::from_utf8_lossy(&detail).trim().to_owned();
+        #[cfg(target_os = "linux")]
+        if is_operator_denial(&message) {
+            return Err(TailnetFault::new(operator_message(&message)).into());
+        }
         let message = if message.is_empty() {
             format!("Tailscale exited with code {code}.")
         } else {
@@ -474,6 +534,31 @@ fn run(executable: &str, arguments: &[&str]) -> Result<Vec<u8>, Error> {
         return Err(TailnetFault::with_transient(message, true).into());
     }
     Ok(output.stdout)
+}
+
+/// True when tailscaled refused a request because the calling user is neither root nor the
+/// operator (`tailscale serve` prints "Access denied: serve config denied").
+#[cfg(target_os = "linux")]
+pub fn is_operator_denial(cli_output: &str) -> bool {
+    let lower = cli_output.to_ascii_lowercase();
+    lower.contains("access denied") || lower.contains("--operator")
+}
+
+/// What to do about an operator denial; not transient, since retrying cannot help.
+#[cfg(target_os = "linux")]
+pub fn operator_message(cli_output: &str) -> String {
+    let user = std::env::var("USER")
+        .ok()
+        .filter(|u| {
+            !u.is_empty()
+                && u.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        })
+        .unwrap_or_else(|| "$USER".to_owned());
+    let first = cli_output.lines().next().unwrap_or("").trim();
+    format!(
+        "Tailscale refused to set up {APP_NAME}'s HTTPS route ({first}). Allow this user to manage Tailscale once with: sudo tailscale set --operator={user} then start {APP_NAME} again."
+    )
 }
 
 /// `Process.terminationStatus`: the exit code, or the signal number when killed by a signal.

@@ -3,9 +3,9 @@ name = "polter-media"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "Screen capture, cursor shape capture and hardware video encoding for the macOS host"
+description = "Screen capture, cursor shape capture and video encoding for the host"
 
-[dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
 dispatch2 = "0.3.1"
 objc2 = "0.6.5"
@@ -17,6 +17,19 @@ objc2-core-video = "0.3.2"
 objc2-foundation = "0.3.2"
 objc2-screen-capture-kit = "0.3.2"
 objc2-video-toolbox = "0.3.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+polter-desktop = { path = "../desktop" }
+polter-portal = { path = "../portal" }
+libc = "0.2"
+x11rb = { version = "0.13", default-features = false, features = ["shm", "damage", "xfixes", "randr"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+polter-desktop = { path = "../desktop" }
+
 [workspace]
 
 [[test]]

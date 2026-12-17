@@ -254,6 +254,44 @@ pub fn cursor_shape_message(shape: &str) -> String {
     format!("{{\"type\":\"cursor-shape\",\"cursor\":\"{shape}\"}}")
 }
 
+/// What the viewer should do about the host cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorReport {
+    /// Show the local cursor with this CSS cursor name.
+    Shape(&'static str),
+    /// The video carries the cursor already: hide the local cursor.
+    InVideo,
+}
+
+/// Cursor state recorded once "the video carries the cursor" was sent.
+const CURSOR_IN_VIDEO: &str = "@video";
+
+/// `{"type":"cursor-embedded","embedded":…}`.
+pub fn cursor_embedded_message(embedded: bool) -> String {
+    format!("{{\"type\":\"cursor-embedded\",\"embedded\":{embedded}}}")
+}
+
+/// Messages that move the viewer from the last sent cursor state `sent` to `report`, and the
+/// new state to remember. The initial state is `"default"`.
+pub fn cursor_messages(sent: &str, report: CursorReport) -> (Vec<String>, String) {
+    match report {
+        CursorReport::InVideo if sent == CURSOR_IN_VIDEO => (Vec::new(), sent.to_string()),
+        CursorReport::InVideo => (
+            vec![cursor_embedded_message(true)],
+            CURSOR_IN_VIDEO.to_string(),
+        ),
+        CursorReport::Shape(shape) if shape == sent => (Vec::new(), sent.to_string()),
+        CursorReport::Shape(shape) => {
+            let mut messages = Vec::new();
+            if sent == CURSOR_IN_VIDEO {
+                messages.push(cursor_embedded_message(false));
+            }
+            messages.push(cursor_shape_message(shape));
+            (messages, shape.to_string())
+        }
+    }
+}
+
 /// `kCGDisplayBeginConfigurationFlag`.
 pub const DISPLAY_BEGIN_CONFIGURATION: u32 = 1 << 0;
 /// Add, remove, enabled, disabled, mirror and unmirror display change flags.

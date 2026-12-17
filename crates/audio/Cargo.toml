@@ -3,9 +3,9 @@ name = "polter-audio"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
-description = "System audio capture and AudioToolbox Opus encoding"
+description = "System audio capture and Opus encoding (AudioToolbox on macOS, libopus and PulseAudio on Linux)"
 
-[dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["std", "AudioConverter", "objc2-core-audio-types"] }
 objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
@@ -15,5 +15,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "SCShareableContent", "SCStream", "block2", "objc2-core-media", "dispatch2"] }
 block2 = { version = "0.6", default-features = false, features = ["std"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [workspace]

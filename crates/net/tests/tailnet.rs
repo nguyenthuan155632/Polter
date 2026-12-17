@@ -362,6 +362,8 @@ fn link_orders_ipv4_first_and_rejects_own_address() {
 
     let err = link_with_cli(&cli, Some("100.64.0.1")).unwrap_err();
     assert_eq!(err.status(), Some(409));
+    assert_eq!(err.message(), tailnet::own_device_message());
+    #[cfg(target_os = "macos")]
     assert_eq!(
         err.message(),
         format!("This is your own Mac. Choose another desktop from the {APP_NAME} menu.")
@@ -444,4 +446,52 @@ fn connection_path_caches_for_five_seconds() {
         Some("relay:fra")
     );
     assert_eq!(calls.get(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn connect_finds_cli_on_path_and_sets_up_serve() {
+    let dir = TempDir::new("path-cli");
+    let (cli, log) = fake_cli(&dir, "{}");
+    let old = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = vec![dir.0.clone()];
+    dirs.extend(std::env::split_paths(&old));
+    std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+    assert_eq!(tailnet::cli_candidates()[0], cli);
+    assert!(tailnet::cli_candidates()
+        .iter()
+        .any(|c| c == "/usr/bin/tailscale"));
+    let access = tailnet::connect().unwrap();
+    assert_eq!(access.url, "https://mac.tail12345.ts.net:7443");
+    let calls = fs::read_to_string(log).unwrap();
+    assert_eq!(
+        calls,
+        format!("--version\nserve --bg --https={TAILNET_PORT} {LOOPBACK_URL}\n")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn serve_denied_for_non_operator_gives_clear_lasting_error() {
+    let dir = TempDir::new("operator");
+    fs::write(dir.path("status.json"), STATUS).unwrap();
+    // Text and exit code of tailscale 1.7x+ for a user that is neither root nor the operator.
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = status ]; then cat '{status}'; exit 0; fi\n\
+         if [ \"$1\" = serve ] && [ \"$2\" = status ]; then echo '{{}}'; exit 0; fi\n\
+         echo 'Access denied: serve config denied' >&2\n\
+         echo '' >&2\n\
+         echo \"Use 'sudo tailscale serve --bg --https=7443 http://127.0.0.1:17581'.\" >&2\n\
+         echo \"To not require root, use 'sudo tailscale set --operator=$USER' once.\" >&2\n\
+         exit 1\n",
+        status = dir.path("status.json").display(),
+    );
+    let cli = dir.script("tailscale", &script);
+    let err = configure_with_cli(&cli).unwrap_err();
+    assert!(!err.is_temporary(), "{err:?}");
+    let msg = err.message();
+    assert!(msg.contains("sudo tailscale set --operator="), "{msg}");
+    assert!(msg.contains("Access denied: serve config denied"), "{msg}");
+    assert!(!msg.contains('\n'), "{msg}");
 }

@@ -1,7 +1,12 @@
 //! Key code tables and the pure coordinate, button, wheel and modifier mappings.
 
+#[cfg(target_os = "macos")]
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect};
-use objc2_core_graphics::{CGEventFlags, CGKeyCode};
+#[cfg(target_os = "macos")]
+use objc2_core_graphics::CGEventFlags;
+
+/// A virtual hardware key code of HIToolbox (`CGKeyCode`).
+pub type CGKeyCode = u16;
 
 /// DOM physical key codes mapped to the virtual hardware key codes of HIToolbox (`Events.h`).
 pub const VIRTUAL_KEYS: &[(&str, CGKeyCode)] = &[
@@ -158,6 +163,7 @@ pub fn quartz_button(dom_button: i64) -> Option<i64> {
     }
 }
 
+#[cfg(target_os = "macos")]
 /// Event flags for the wire modifier bits (1 Shift, 2 Control, 4 Option, 8 Command, 16 Caps Lock).
 pub fn flags_from_bits(bits: i64) -> CGEventFlags {
     let mut flags = CGEventFlags::empty();
@@ -184,6 +190,7 @@ pub fn scroll_amount(web_delta: f64) -> i32 {
     (-web_delta.round()).clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
 }
 
+#[cfg(target_os = "macos")]
 /// `CGRectIsEmpty`: a null rectangle or one with zero width or height.
 pub fn rect_is_empty(rect: CGRect) -> bool {
     rect.origin.x.is_infinite()
@@ -192,14 +199,17 @@ pub fn rect_is_empty(rect: CGRect) -> bool {
         || rect.size.height == 0.0
 }
 
+#[cfg(target_os = "macos")]
 fn low_x(rect: CGRect) -> CGFloat {
     rect.origin.x + rect.size.width.min(0.0)
 }
 
+#[cfg(target_os = "macos")]
 fn low_y(rect: CGRect) -> CGFloat {
     rect.origin.y + rect.size.height.min(0.0)
 }
 
+#[cfg(target_os = "macos")]
 /// Global point (top-left origin) for a normalized position clamped to the display bounds.
 pub fn point_in_bounds(bounds: CGRect, x: f64, y: f64) -> Option<CGPoint> {
     if rect_is_empty(bounds) {
@@ -221,6 +231,7 @@ pub fn normalized(raw: u16) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use objc2_core_foundation::CGSize;
 
     #[test]
@@ -262,6 +273,7 @@ mod tests {
         assert_eq!(quartz_button(-1), None);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn modifier_bits_ignore_high_bits() {
         assert_eq!(flags_from_bits(0), CGEventFlags::empty());
@@ -292,6 +304,7 @@ mod tests {
         assert_eq!(scroll_amount(-1e12), i32::MAX);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn coordinate_mapping() {
         let bounds = CGRect::new(CGPoint::new(100.0, 200.0), CGSize::new(1001.0, 501.0));

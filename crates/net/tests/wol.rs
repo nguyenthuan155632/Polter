@@ -544,3 +544,40 @@ fn active_lan_interfaces_from_entries() {
     );
     assert_eq!(got[0].broadcast, "192.168.1.255");
 }
+
+/// Real interfaces and a real broadcast: the packet sent for a MAC arrives on a socket bound to
+/// the discard port. Needs permission to bind port 9 (containers allow it by default).
+#[cfg(target_os = "linux")]
+#[test]
+fn magic_packet_reaches_a_socket_on_the_lan() {
+    use std::net::{Ipv4Addr, UdpSocket};
+    use std::time::Duration;
+
+    let segments = lan_segments();
+    for s in &segments {
+        let sys = std::fs::read_to_string(format!("/sys/class/net/{}/address", s.name)).unwrap();
+        assert_eq!(s.mac, sys.trim().to_ascii_uppercase(), "{s:?}");
+        assert!(subnet_holds(&s.ip, &s.subnet), "{s:?}");
+    }
+    let receiver = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, DISCARD_PORT)) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("skipped: cannot bind port {DISCARD_PORT}: {e}");
+            return;
+        }
+        Err(e) => panic!("bind: {e}"),
+    };
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    send_wake_frame("0A:1B:2C:3D:4E:5F", None, Some(&segments)).unwrap();
+    let mut buf = [0u8; 200];
+    let (n, from) = receiver.recv_from(&mut buf).unwrap();
+    assert_eq!(n, WAKE_FRAME_LEN);
+    assert_eq!(&buf[..n], &wake_frame("0a:1b:2c:3d:4e:5f").unwrap()[..]);
+    eprintln!(
+        "wake packet from {from} via {} segment(s): {:?}",
+        segments.len(),
+        segments
+    );
+}

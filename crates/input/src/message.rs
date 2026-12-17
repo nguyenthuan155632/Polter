@@ -360,6 +360,11 @@ fn json_message_from_value(message: &Value) -> Option<JsonInputMessage> {
     }
 }
 
+/// Signed distance between two wrapping sequence numbers.
+pub fn seq_delta(seq: u32, last: u32) -> i32 {
+    seq.wrapping_sub(last) as i32
+}
+
 /// What a data-channel message is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DataChannelMessage {

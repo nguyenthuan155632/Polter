@@ -15,7 +15,7 @@ use objc2_screen_capture_kit::{
     SCStreamOutputType, SCWindow,
 };
 
-use crate::convert::PcmExtractor;
+use super::convert::PcmExtractor;
 
 /// Label of the serial queue that receives audio sample buffers.
 pub const QUEUE_LABEL: &str = "system-audio-capture";

@@ -1,4 +1,5 @@
 //! Checks against the real displays of this Mac. None of them changes a display mode.
+#![cfg(target_os = "macos")]
 
 use std::time::{Duration, Instant};
 

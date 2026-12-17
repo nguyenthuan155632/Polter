@@ -6,6 +6,7 @@ use polter_json::{Object, Value};
 
 use crate::ffi::{self, IfEntry, IfSockAddr};
 use crate::support::stable_sorted;
+use crate::wol::is_primary_interface_name;
 
 /// Settings of direct mode, stored under `directNetwork` in the settings file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,15 +54,12 @@ impl LanAccess {
         })
     }
 
-    /// 32 lowercase hex characters from 16 random bytes (zeros if the random source fails).
-    pub fn fresh_token() -> String {
+    /// 32 lowercase hex characters from 16 random bytes. Fails when the system's random source
+    /// cannot be read: a predictable token would let anyone on the network in.
+    pub fn fresh_token() -> std::io::Result<String> {
         let mut bytes = [0u8; 16];
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(&mut bytes).is_err() {
-                bytes = [0u8; 16];
-            }
-        }
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        token_text(&bytes)
     }
 
     /// Byte comparison whose time does not depend on where the inputs differ; empty never matches.
@@ -77,6 +75,16 @@ impl LanAccess {
         }
         diff == 0
     }
+}
+
+/// Lowercase hex of random bytes; refuses all zeros, which only a broken source gives.
+fn token_text(bytes: &[u8]) -> std::io::Result<String> {
+    if bytes.iter().all(|b| *b == 0) {
+        return Err(std::io::Error::other(
+            "The system's random source returned no randomness.",
+        ));
+    }
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 impl From<&LanAccess> for Value {
@@ -217,9 +225,9 @@ fn classify(ip: &str, interface_name: &str) -> String {
         if parts[0] == 100 && (64..=127).contains(&parts[1]) {
             return "VPN".to_owned();
         }
-        if interface_name.starts_with("utun")
-            || interface_name.starts_with("wg")
-            || interface_name.starts_with("zt")
+        if ["utun", "wg", "zt", "tailscale", "tun"]
+            .iter()
+            .any(|p| interface_name.starts_with(p))
         {
             return "VPN".to_owned();
         }
@@ -227,7 +235,7 @@ fn classify(ip: &str, interface_name: &str) -> String {
             return "LAN".to_owned();
         }
         if parts[0] == 10 || (parts[0] == 172 && (16..=31).contains(&parts[1])) {
-            return if interface_name.starts_with("en") {
+            return if is_primary_interface_name(interface_name) {
                 "LAN"
             } else {
                 "Private"
@@ -239,7 +247,7 @@ fn classify(ip: &str, interface_name: &str) -> String {
 }
 
 fn interface_order(item: &LanEndpoint) -> i32 {
-    if item.label.starts_with("LAN") && item.name.starts_with("en") {
+    if item.label.starts_with("LAN") && is_primary_interface_name(&item.name) {
         return 0;
     }
     if item.label.starts_with("LAN") {
@@ -252,4 +260,15 @@ fn interface_order(item: &LanEndpoint) -> i32 {
         return 3;
     }
     4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::token_text;
+
+    #[test]
+    fn all_zero_bytes_never_become_a_token() {
+        assert!(token_text(&[0u8; 16]).is_err());
+        assert_eq!(token_text(&[0xab, 0x01]).ok().as_deref(), Some("ab01"));
+    }
 }
