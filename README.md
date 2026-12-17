@@ -256,5 +256,3 @@ which is what keeps the binary small.
 ## License
 
 Polter is distributed under the [GNU Affero General Public License v3.0](LICENSE).
-
-Polter is a Rust port of TailRemote by Lewis Orton, licensed under AGPL-3.0, with modifications.
