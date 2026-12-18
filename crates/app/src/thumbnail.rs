@@ -152,24 +152,25 @@ impl Thumbnails {
     }
 }
 
-/// The camera of this computer, where window stills can be taken.
-#[cfg(target_os = "macos")]
+/// The camera of this computer, where window stills can be taken: ScreenCaptureKit on macOS
+/// 14 and later, the X server in an X11 session.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn live() -> Option<Arc<dyn StillCamera>> {
-    polter_media::still::stills_supported().then(|| Arc::new(MacCamera) as Arc<dyn StillCamera>)
+    polter_media::still::stills_supported().then(|| Arc::new(SystemCamera) as Arc<dyn StillCamera>)
 }
 
 /// The camera of this computer, where window stills can be taken.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn live() -> Option<Arc<dyn StillCamera>> {
     None
 }
 
-/// ScreenCaptureKit stills (macOS 14 and later).
-#[cfg(target_os = "macos")]
-struct MacCamera;
+/// Stills from `polter_media`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+struct SystemCamera;
 
-#[cfg(target_os = "macos")]
-impl StillCamera for MacCamera {
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl StillCamera for SystemCamera {
     fn capture(&self, window: u32, width: u32) -> Result<Vec<u8>, StillError> {
         polter_media::still::window_still(window, width).map_err(|error| match error {
             polter_media::MediaError::WindowNotFound => StillError::Gone,

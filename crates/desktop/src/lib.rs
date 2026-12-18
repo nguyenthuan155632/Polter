@@ -198,6 +198,16 @@ pub fn outputs_of(desktop: &Desktop) -> Result<Vec<Output>, String> {
     Ok(list)
 }
 
+/// The X11 outputs of screen `screen_num` over a connection the caller already has open, with
+/// the same ids as [`outputs`] gives on X11.
+#[cfg(target_os = "linux")]
+pub fn x11_outputs_on(
+    conn: &impl x11rb::connection::Connection,
+    screen_num: usize,
+) -> Result<Vec<Output>, String> {
+    x11::outputs_on(conn, screen_num)
+}
+
 /// Stable, non-zero identifier for a connector name (32-bit FNV-1a).
 pub fn output_id(name: &str) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;

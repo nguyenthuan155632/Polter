@@ -28,12 +28,12 @@ pub(crate) struct SourceOptions {
 
 /// What a running backend reports. Called on the backend's thread.
 pub(crate) trait SourceEvents: Send + Sync {
-    /// A new picture of the whole output, in BGRX at its pixel size (a texture on Windows),
+    /// A new picture of the whole output (or window), in BGRX at its pixel size (a texture on Windows),
     /// taken at `timestamp_ns` (`CLOCK_MONOTONIC`; the performance counter on Windows).
     fn frame(&self, image: PixelBuffer, timestamp_ns: i64);
     /// The viewer's cursor should change.
     fn cursor(&self, report: CursorReport);
-    /// The output now has this pixel size; the next frames have it.
+    /// The output (or window) now has this pixel size; the next frames have it.
     fn resized(&self, width: usize, height: usize);
     /// The backend stopped for good (output gone, display server gone, protocol error). No
     /// event follows.
@@ -67,6 +67,24 @@ pub(crate) fn start_source(
         #[cfg(target_os = "windows")]
         Desktop::Windows => crate::windows::source::start(output, options, events),
         Desktop::Unsupported(why) => Err(MediaError::Message(why.clone())),
+    }
+}
+
+/// Starts the backend of `desktop` on one window: X11 only (an X11 client window id); every
+/// other desktop answers [`MediaError::WindowNotFound`].
+pub(crate) fn start_window_source(
+    desktop: &Desktop,
+    window: u32,
+    options: SourceOptions,
+    events: Arc<dyn SourceEvents>,
+) -> Result<Box<dyn CaptureSource>, MediaError> {
+    match desktop {
+        #[cfg(target_os = "linux")]
+        Desktop::X11 => super::x11::start_window(None, window, options, events),
+        _ => {
+            let _ = (window, options, events);
+            Err(MediaError::WindowNotFound)
+        }
     }
 }
 

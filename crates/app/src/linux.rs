@@ -977,6 +977,9 @@ pub fn run(args: Vec<String>) -> i32 {
     #[cfg(target_os = "linux")]
     polter_portal::shared().cancel_open();
     host.media().close_all();
+    // A shared window fitted to a phone gets its own size back now, not after the grace a
+    // viewer has to come back (none on Windows, which shares no windows).
+    host.restore_windows();
     #[cfg(target_os = "linux")]
     if *desktop == Desktop::Portal {
         polter_portal::shared().close();

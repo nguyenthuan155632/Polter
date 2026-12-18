@@ -2,7 +2,8 @@
 //! viewer's screen and restoring it afterwards, and aiming input at it.
 //!
 //! The system calls sit behind [`WindowSystem`]; the rules (fit, restore, when a press may go
-//! out) are plain code over it. Only macOS has a live system; elsewhere the feature is absent.
+//! out) are plain code over it. macOS and Linux under X11 (an EWMH window manager, in
+//! `window_x11.rs`) have a live system; elsewhere the feature is absent.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -39,6 +40,12 @@ const MOVES_KEPT: usize = 64;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Two windows belong to the same app: the same owner, when it is known (0 is unknown, as for
+/// an X11 window without `_NET_WM_PID`).
+fn same_app(a: i32, b: i32) -> bool {
+    a != 0 && a == b
 }
 
 /// A rectangle in global points (top-left origin).
@@ -135,6 +142,11 @@ pub trait WindowSystem: Send + Sync {
     fn window(&self, id: u32) -> Option<WindowInfo>;
     /// Area of a display that windows may use (no menu bar or Dock), in global points.
     fn visible_area(&self, display: u32) -> Option<Rect>;
+    /// Area the window's own frame may take when it is fitted: its display's visible area,
+    /// less whatever the system draws around the frame (an X11 title bar and borders).
+    fn fit_area(&self, window: &WindowInfo) -> Option<Rect> {
+        self.visible_area(window.display)
+    }
     /// Bounds of a display in global points.
     fn display_bounds(&self, display: u32) -> Option<Rect>;
     /// Windows can be moved, resized and raised (Accessibility is granted).
@@ -203,7 +215,7 @@ pub fn successor(
     let placed = spaces.filter(|spaces| !spaces.is_empty());
     for candidate in system.list() {
         let frame = candidate.frame;
-        let in_place = candidate.pid == window.pid
+        let in_place = same_app(candidate.pid, window.pid)
             && candidate.id != window.id
             && candidate.on_screen
             && (frame.x - old.x).abs() <= TAB_SIDE_SLOP
@@ -558,7 +570,7 @@ impl WindowShares {
     }
 
     fn fit(&self, window: WindowInfo, fit: Option<(f64, f64)>) -> WindowReport {
-        let visible = fit.and_then(|_| self.system.visible_area(window.display));
+        let visible = fit.and_then(|_| self.system.fit_area(&window));
         let usable = visible.map(|area| (area.width, area.height));
         let unchanged = |window: WindowInfo| WindowReport {
             width: window.frame.width,
@@ -726,7 +738,7 @@ impl WindowAim {
             return false;
         }
         front == window.id
-            || (pid == window.pid
+            || (same_app(pid, window.pid)
                 && (window.frame.contains(&frame)
                     || (window.frame.intersects(&frame)
                         && frame.width * frame.height < window.frame.width * window.frame.height)))
@@ -798,6 +810,26 @@ impl polter_input::WindowTarget for WindowAim {
     }
 }
 
+/// On X11 the frame is the client window's area in root pixels, the space of the outputs the
+/// input session maps onto. Windows has the trait (its input shares the Linux session) but no
+/// window system, so no aim is ever made there.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl polter_input::WindowTarget for WindowAim {
+    fn frame(&mut self, fresh: bool) -> Option<polter_input::WindowFrame> {
+        let frame = self.window(fresh)?.frame;
+        Some(polter_input::WindowFrame {
+            x: frame.x,
+            y: frame.y,
+            width: frame.width,
+            height: frame.height,
+        })
+    }
+
+    fn bring_forward(&mut self) -> bool {
+        WindowAim::bring_forward(self)
+    }
+}
+
 /// The live window system of this computer, when it has one.
 #[cfg(target_os = "macos")]
 pub fn live() -> Option<Arc<dyn WindowSystem>> {
@@ -805,8 +837,24 @@ pub fn live() -> Option<Arc<dyn WindowSystem>> {
     Some(LIVE.get_or_init(|| Arc::new(mac::MacWindows)).clone())
 }
 
+/// The live window system of this computer, when it has one: an X11 session whose window
+/// manager keeps the EWMH client list. Wayland and portal sessions have none.
+#[cfg(target_os = "linux")]
+pub fn live() -> Option<Arc<dyn WindowSystem>> {
+    static LIVE: std::sync::OnceLock<Arc<dyn WindowSystem>> = std::sync::OnceLock::new();
+    if let Some(live) = LIVE.get() {
+        return Some(live.clone());
+    }
+    if polter_desktop::detect() != polter_desktop::Desktop::X11 {
+        return None;
+    }
+    // Not kept when it fails: a window manager started after the host is found next time.
+    let system = crate::window_x11::X11Windows::connect(None)?;
+    Some(LIVE.get_or_init(|| Arc::new(system)).clone())
+}
+
 /// The live window system of this computer, when it has one.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn live() -> Option<Arc<dyn WindowSystem>> {
     None
 }
@@ -1132,6 +1180,8 @@ mod tests {
         app_windows: Mutex<Option<Vec<u32>>>,
         /// Windows showing a tab bar.
         tabbed: Mutex<Vec<u32>>,
+        /// What the system draws around a window's frame: left, top, right, bottom.
+        decoration: Option<(f64, f64, f64, f64)>,
     }
 
     impl FakeWindows {
@@ -1240,6 +1290,18 @@ mod tests {
         }
         fn visible_area(&self, _display: u32) -> Option<Rect> {
             self.visible
+        }
+        fn fit_area(&self, window: &WindowInfo) -> Option<Rect> {
+            let area = self.visible_area(window.display)?;
+            let Some((left, top, right, bottom)) = self.decoration else {
+                return Some(area);
+            };
+            Some(Rect::new(
+                area.x + left,
+                area.y + top,
+                area.width - left - right,
+                area.height - top - bottom,
+            ))
         }
         fn display_bounds(&self, _display: u32) -> Option<Rect> {
             Some(Rect::new(0.0, 0.0, 1512.0, 982.0))
@@ -1638,6 +1700,49 @@ mod tests {
         shares.release(7);
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(system.frame(7), terminal().frame);
+    }
+
+    #[test]
+    fn a_decorated_window_is_fitted_inside_the_area_with_its_title_bar() {
+        let mut fake = FakeWindows::with(terminal());
+        fake.decoration = Some((1.0, 24.0, 1.0, 1.0));
+        let system = Arc::new(fake);
+        let shares = WindowShares::new(system.clone(), Duration::from_millis(30));
+        let report = shares.share(7, Some((630.0, 1318.0))).unwrap();
+        // 920 points of visible height, less the title bar and the bottom border.
+        assert_eq!(report.usable, Some((1510.0, 895.0)));
+        assert_eq!(report.height, 895.0);
+        let frame = system.frame(7);
+        assert_eq!(
+            frame.y,
+            25.0 + 24.0,
+            "the title bar stays below the visible top"
+        );
+        shares.release(7);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(system.frame(7), terminal().frame);
+    }
+
+    #[test]
+    fn windows_of_unknown_owners_are_never_one_app() {
+        // Two X11 windows without `_NET_WM_PID` in the same place: not tabs of one app.
+        let mut shown = tab(11, true);
+        shown.pid = 0;
+        let mut left = tab(10, false);
+        left.pid = 0;
+        let system = FakeWindows::with(left.clone());
+        lock(&system.windows).push(shown);
+        assert_eq!(moved_to(follow(&system, 10, None)), None);
+        system.close(10);
+        assert_eq!(follow(&system, 10, Some(&left)), Follow::Gone);
+        // Nor is an unknown owner's window in front taken for a sheet of ours.
+        let mut ours = terminal();
+        ours.pid = 0;
+        let system = Arc::new(FakeWindows::with(ours));
+        *lock(&system.front) = Some((8, 0, Rect::new(500.0, 120.0, 400.0, 200.0)));
+        let mut aim = WindowAim::new(system.clone(), 7);
+        assert!(!aim.bring_forward());
+        assert_eq!(system.raises.load(Ordering::SeqCst), 1);
     }
 
     #[test]

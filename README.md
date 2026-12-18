@@ -101,9 +101,10 @@ To go back, pick a display in the same panel. If the window is closed, Polter sh
 display again.
 
 Good to know:
-- Window sharing needs a Mac as the host.
+- Window sharing needs a Mac as the host, or Linux in an X11 session (not Wayland).
 - The switcher lists windows that are open on the current desktop, not minimised ones.
-- Fitting needs the Accessibility permission, and does not work on a window in full screen.
+- Fitting needs the Accessibility permission on a Mac, and does not work on a window in full
+  screen.
 - It limits what you see, not what you can do: shortcuts such as Cmd+Tab still reach the Mac.
 
 ## Requirements
@@ -195,6 +196,8 @@ The hardware encoders are not yet tested on real hardware.
 
 **Limits on Linux:**
 - No virtual displays. Changing the resolution works on X11 only.
+- Sharing one window, and the window switcher, need an X11 session; on Wayland the viewer
+  shows whole displays only.
 - Dropped files go to Downloads, not into the folder or app under the pointer.
 - On GNOME and KDE, text with characters the keyboard layout lacks (Vietnamese, for example) is
   pasted: Ctrl+Shift+V, then Ctrl+V if the app ignores it. The clipboard is put back afterwards.

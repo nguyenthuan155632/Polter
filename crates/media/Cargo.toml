@@ -22,7 +22,7 @@ objc2-video-toolbox = "0.3.2"
 polter-desktop = { path = "../desktop" }
 polter-portal = { path = "../portal" }
 libc = "0.2"
-x11rb = { version = "0.13", default-features = false, features = ["shm", "damage", "xfixes", "randr"] }
+x11rb = { version = "0.13", default-features = false, features = ["shm", "damage", "xfixes", "randr", "composite"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }

@@ -15,7 +15,7 @@ mod wayland;
 mod x11;
 
 pub use keys::evdev_code;
-pub use session::PlatformInputSession;
+pub use session::{PlatformInputSession, WindowFrame, WindowTarget};
 
 use crate::service::DaemonServiceError;
 

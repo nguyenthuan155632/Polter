@@ -235,7 +235,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct AppEngineHooks;
 
 /// Input of one session, and the window it is aimed at.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct InputAdapter(polter_input::PlatformInputSession, Option<u32>);
 
 impl InputSession for InputAdapter {
@@ -249,7 +248,6 @@ impl InputSession for InputAdapter {
     }
     fn set_source(&mut self, source: CaptureSource) {
         self.0.set_display(source.display_id());
-        #[cfg(target_os = "macos")]
         if self.1 != source.window_id() {
             let aim = source
                 .window_id()
@@ -264,7 +262,6 @@ impl InputSession for InputAdapter {
     }
     fn follow_window(&mut self, source: CaptureSource) {
         self.0.set_display(source.display_id());
-        #[cfg(target_os = "macos")]
         if let Some((id, system)) = source.window_id().zip(crate::window::live()) {
             if self.1 != Some(id) {
                 let aim = crate::window::WindowAim::new(system, id);
@@ -1037,9 +1034,15 @@ impl Host {
             if let Some(key) = key {
                 row.insert("displayId", key);
             }
-            let app_id = app_ids
-                .entry(window.pid)
-                .or_insert_with(|| system.app_id(&window));
+            // One process is one app; an unknown owner (pid 0, an X11 window without
+            // `_NET_WM_PID`) is asked about each window on its own.
+            let app_id = match window.pid {
+                0 => system.app_id(&window),
+                pid => app_ids
+                    .entry(pid)
+                    .or_insert_with(|| system.app_id(&window))
+                    .clone(),
+            };
             if let Some(app_id) = app_id {
                 row.insert("appId", app_id.as_str());
             }

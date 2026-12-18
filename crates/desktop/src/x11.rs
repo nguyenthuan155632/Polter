@@ -40,6 +40,11 @@ pub(crate) fn detect() -> Desktop {
 pub(crate) fn outputs() -> Result<Vec<Output>, String> {
     let (conn, screen_num) =
         x11rb::connect(None).map_err(|e| format!("Cannot connect to the X server: {e}"))?;
+    outputs_on(&conn, screen_num)
+}
+
+/// The outputs of screen `screen_num` of an open connection.
+pub(crate) fn outputs_on(conn: &impl Connection, screen_num: usize) -> Result<Vec<Output>, String> {
     let screen = conn
         .setup()
         .roots
@@ -57,7 +62,7 @@ pub(crate) fn outputs() -> Result<Vec<Output>, String> {
         refresh_mhz: 0,
         primary: true,
     };
-    match randr_outputs(&conn, screen.root) {
+    match randr_outputs(conn, screen.root) {
         Ok(list) if !list.is_empty() => Ok(list),
         // No RandR 1.3 or no active CRTC: the root window is the only screen.
         _ => Ok(vec![whole]),

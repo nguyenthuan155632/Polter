@@ -66,5 +66,5 @@ pub use sys::{rouse_display, secure_typing_active, uptime_seconds};
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use linux::{
     evdev_code, rouse_display, run_daemon, secure_typing_active, uptime_seconds,
-    PlatformInputSession, PrivilegedDaemonService,
+    PlatformInputSession, PrivilegedDaemonService, WindowFrame, WindowTarget,
 };

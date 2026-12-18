@@ -578,6 +578,32 @@ pub fn host_fixture_stills(
     stills: Option<Arc<dyn polter_app::thumbnail::StillCamera>>,
     screen_recording: bool,
 ) -> HostFixture {
+    let fake = |calls| -> Box<dyn Displays> {
+        Box::new(FakeDisplays {
+            virtual_size: None,
+            calls,
+        })
+    };
+    host_fixture_on(
+        tag,
+        windows,
+        stills,
+        screen_recording,
+        fake,
+        Arc::new(UnavailableBackend::new()),
+    )
+}
+
+/// [`host_fixture_stills`] with the displays `displays` makes (on the stand-in main thread,
+/// given the log of display calls) and media sessions from `backend`.
+pub fn host_fixture_on(
+    tag: &str,
+    windows: Option<Arc<dyn polter_app::window::WindowSystem>>,
+    stills: Option<Arc<dyn polter_app::thumbnail::StillCamera>>,
+    screen_recording: bool,
+    displays: impl FnOnce(Arc<Mutex<Vec<String>>>) -> Box<dyn Displays> + Send + 'static,
+    backend: Arc<dyn polter_media::MediaTransportBackend>,
+) -> HostFixture {
     let root = temp_dir(tag);
     let clipboard_dir = root.join("clipboard");
     let transfer = PlatformTransfer::with_clipboard_dir(clipboard_dir);
@@ -596,10 +622,7 @@ pub fn host_fixture_stills(
         let clipboard = ClipboardSync::new(main_transfer);
         MainServices {
             clipboard,
-            displays: RefCell::new(Box::new(FakeDisplays {
-                virtual_size: None,
-                calls,
-            })),
+            displays: RefCell::new(displays(calls)),
         }
     });
     let probes: Arc<Mutex<Vec<(f64, f64, u32)>>> = Arc::default();
@@ -640,7 +663,7 @@ pub fn host_fixture_stills(
         system,
         main,
         transfer,
-        Arc::new(UnavailableBackend::new()),
+        backend,
         Arc::new(polter_app::host::AppEngineHooks),
     );
     HostFixture {

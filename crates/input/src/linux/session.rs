@@ -1,5 +1,5 @@
-//! One viewer's input on one output, injected through the desktop's [`Injector`]. Shared by
-//! Linux and Windows.
+//! One viewer's input on one output or one window, injected through the desktop's
+//! [`Injector`]. Shared by Linux and Windows.
 
 use std::time::{Duration, Instant};
 
@@ -24,12 +24,41 @@ const LINES_PER_NOTCH: f64 = 3.0;
 /// Magnification that makes one zoom step (Control and a wheel notch).
 const MAGNIFY_PER_STEP: f64 = 0.1;
 
-/// One viewer's input on one display. Coordinates are normalized within the captured output.
+/// A window's place in global pixels, top-left origin.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowFrame {
+    /// Left edge.
+    pub x: f64,
+    /// Top edge.
+    pub y: f64,
+    /// Width.
+    pub width: f64,
+    /// Height.
+    pub height: f64,
+}
+
+/// The one window a session's input is aimed at while the session shares a window.
+pub trait WindowTarget: Send {
+    /// The window's frame in global pixels (on X11 the client window's area in root window
+    /// coordinates); `fresh` reads it again instead of using a recent reading. `None` when the
+    /// window is gone.
+    fn frame(&mut self, fresh: bool) -> Option<WindowFrame>;
+    /// Makes sure the window receives the next press or key, bringing it forward when it is
+    /// not; false when it cannot be brought forward.
+    fn bring_forward(&mut self) -> bool;
+}
+
+/// One viewer's input on one display or window. Coordinates are normalized within the
+/// captured output or window.
 pub struct PlatformInputSession {
     session_id: String,
     display: u32,
+    window: Option<Box<dyn WindowTarget>>,
     outputs: Vec<Output>,
     outputs_read: Option<Instant>,
+    /// Tests fix the output list instead of reading the desktop's.
+    #[cfg(test)]
+    outputs_fixed: bool,
     injector: Option<SharedInjector>,
     problem: Option<String>,
     /// `problem` says that the system withholds input (Windows), and clears when it no longer
@@ -51,8 +80,11 @@ impl PlatformInputSession {
         Self {
             session_id: new_session_id(),
             display,
+            window: None,
             outputs: Vec::new(),
             outputs_read: None,
+            #[cfg(test)]
+            outputs_fixed: false,
             injector: None,
             problem: None,
             withheld: false,
@@ -96,6 +128,20 @@ impl PlatformInputSession {
         self.display = display;
         self.pointer_spot = None;
         self.outputs_read = None;
+    }
+
+    /// Aims input at one window (positions within its frame, presses only once it is in front)
+    /// or, with `None`, back at the display; releases anything held first.
+    pub fn set_window(&mut self, window: Option<Box<dyn WindowTarget>>) {
+        self.release_held();
+        self.window = window;
+        self.pointer_spot = None;
+    }
+
+    /// Aims input at the window that took the shared window's place (a tab), keeping held keys
+    /// and buttons: a shortcut that switched tabs may still be held.
+    pub fn follow_window(&mut self, window: Box<dyn WindowTarget>) {
+        self.window = Some(window);
     }
 
     /// Releases every key and button this session holds.
@@ -189,6 +235,10 @@ impl PlatformInputSession {
     }
 
     fn refresh_outputs(&mut self) {
+        #[cfg(test)]
+        if self.outputs_fixed {
+            return;
+        }
         let fresh = self
             .outputs_read
             .is_some_and(|at| at.elapsed() < OUTPUTS_LIFETIME);
@@ -214,8 +264,14 @@ impl PlatformInputSession {
             })
     }
 
-    /// Logical point inside the output for a normalized position, clamped to the output.
-    fn point(&mut self, x: f64, y: f64) -> Option<(usize, f64, f64)> {
+    /// Output and logical point inside it for a normalized position: within the shared
+    /// window's frame (read again when `fresh`), else within the session's output.
+    fn point(&mut self, x: f64, y: f64, fresh: bool) -> Option<(usize, f64, f64)> {
+        if let Some(window) = self.window.as_mut() {
+            let frame = window.frame(fresh)?;
+            self.refresh_outputs();
+            return window_spot(&self.outputs, frame, x, y);
+        }
         let index = self.output_index()?;
         let output = &self.outputs[index];
         if output.width == 0 || output.height == 0 || !x.is_finite() || !y.is_finite() {
@@ -224,6 +280,13 @@ impl PlatformInputSession {
         let px = x.clamp(0.0, 1.0) * (f64::from(output.width) - 1.0).max(0.0);
         let py = y.clamp(0.0, 1.0) * (f64::from(output.height) - 1.0).max(0.0);
         Some((index, px, py))
+    }
+
+    /// Whether a press or key may go out: always on a display; on a window once it is in front.
+    fn may_press(&mut self) -> bool {
+        self.window
+            .as_mut()
+            .is_none_or(|window| window.bring_forward())
     }
 
     fn move_to(&mut self, spot: (usize, f64, f64)) {
@@ -252,7 +315,37 @@ impl PlatformInputSession {
         true
     }
 
-    fn press(&mut self, button: Button, down: bool, mut spot: (usize, f64, f64), modifiers: i64) {
+    /// Presses or releases a button at `spot`; a release without a spot (the shared window is
+    /// gone) goes out where the pointer is.
+    fn press(
+        &mut self,
+        button: Button,
+        down: bool,
+        spot: Option<(usize, f64, f64)>,
+        modifiers: i64,
+    ) {
+        if let Some(spot) = spot {
+            self.press_at(button, down, spot);
+        }
+        if down {
+            if !self.pressed_buttons.contains(&button) {
+                self.pressed_buttons.push(button);
+            }
+        } else {
+            self.pressed_buttons.retain(|&b| b != button);
+        }
+        let borrowed = if down {
+            self.borrow_modifiers(modifiers)
+        } else {
+            Vec::new()
+        };
+        self.with_injector(|inj| inj.button(button, down));
+        self.return_modifiers(borrowed);
+    }
+
+    /// Moves the pointer to where a press or release lands, keeping multi-clicks and taps on
+    /// one spot.
+    fn press_at(&mut self, button: Button, down: bool, mut spot: (usize, f64, f64)) {
         if down {
             let now = Instant::now();
             if let Some((last, at, x, y)) = self.last_press {
@@ -273,20 +366,6 @@ impl PlatformInputSession {
         if self.pointer_spot != Some(spot) {
             self.move_to(spot);
         }
-        if down {
-            if !self.pressed_buttons.contains(&button) {
-                self.pressed_buttons.push(button);
-            }
-        } else {
-            self.pressed_buttons.retain(|&b| b != button);
-        }
-        let borrowed = if down {
-            self.borrow_modifiers(modifiers)
-        } else {
-            Vec::new()
-        };
-        self.with_injector(|inj| inj.button(button, down));
-        self.return_modifiers(borrowed);
     }
 
     /// Presses the modifiers the viewer reports but this session does not hold, so a click or
@@ -352,14 +431,22 @@ impl PlatformInputSession {
                 modifiers,
                 ..
             } => {
-                let Some(spot) = self.point(x, y) else {
+                if action == PointerAction::Down && !self.may_press() {
                     return;
-                };
+                }
+                let spot = self.point(x, y, action != PointerAction::Move);
+                if spot.is_none() && action != PointerAction::Up {
+                    return;
+                }
                 if !self.accept_seq(seq, action == PointerAction::Move) {
                     return;
                 }
                 match action {
-                    PointerAction::Move => self.move_to(spot),
+                    PointerAction::Move => {
+                        if let Some(spot) = spot {
+                            self.move_to(spot);
+                        }
+                    }
                     PointerAction::Down | PointerAction::Up => {
                         let Some(button) = button.and_then(Button::from_dom) else {
                             return;
@@ -375,7 +462,7 @@ impl PlatformInputSession {
                 amount,
                 phase,
             } => {
-                let Some(spot) = self.point(x, y) else {
+                let Some(spot) = self.point(x, y, false) else {
                     return;
                 };
                 match phase {
@@ -407,7 +494,7 @@ impl PlatformInputSession {
                 dy,
                 modifiers,
             } => {
-                let Some(spot) = self.point(x, y) else {
+                let Some(spot) = self.point(x, y, false) else {
                     return;
                 };
                 if !dx.is_finite() || !dy.is_finite() {
@@ -425,7 +512,7 @@ impl PlatformInputSession {
                 ..
             } => self.emit_key(&code, down, modifiers),
             JsonInputMessage::Text { text } => {
-                if !text.is_empty() {
+                if !text.is_empty() && self.may_press() {
                     self.with_injector(|inj| inj.text(&text));
                 }
             }
@@ -438,7 +525,7 @@ impl PlatformInputSession {
                 if !self.accept_seq(seq, true) {
                     return;
                 }
-                if let Some(spot) = self.point(normalized(x), normalized(y)) {
+                if let Some(spot) = self.point(normalized(x), normalized(y), false) {
                     self.move_to(spot);
                 }
             }
@@ -451,12 +538,16 @@ impl PlatformInputSession {
                 seq,
             } => {
                 self.accept_seq(seq, false);
-                let Some(spot) = self.point(normalized(x), normalized(y)) else {
-                    return;
-                };
                 let Some(button) = Button::from_dom(i64::from(button)) else {
                     return;
                 };
+                if down && !self.may_press() {
+                    return;
+                }
+                let spot = self.point(normalized(x), normalized(y), true);
+                if spot.is_none() && down {
+                    return;
+                }
                 self.press(button, down, spot, i64::from(modifiers));
             }
             PackedInput::Wheel {
@@ -469,7 +560,7 @@ impl PlatformInputSession {
                 dy,
             } => {
                 if has_position {
-                    let Some(spot) = self.point(normalized(x), normalized(y)) else {
+                    let Some(spot) = self.point(normalized(x), normalized(y), false) else {
                         return;
                     };
                     if self.pointer_spot != Some(spot) {
@@ -503,6 +594,9 @@ impl PlatformInputSession {
         let Some(key) = evdev_code(code) else {
             return;
         };
+        if down && !self.may_press() {
+            return;
+        }
         let is_modifier = keys::modifier_bit(key).is_some();
         if down {
             if !self.keys_pressed.contains(&key) {
@@ -520,6 +614,57 @@ impl PlatformInputSession {
         self.with_injector(|inj| inj.key(key, down));
         self.return_modifiers(borrowed);
     }
+}
+
+/// Output and logical point inside it for a normalized position within a window's frame. The
+/// frame is in the desktop's global coordinates, the space of the outputs' origins, where an
+/// offset from an output's origin counts its pixels (on X11 a pixel is a logical point). A
+/// position off every output goes to the nearest one, clamped to its edge.
+fn window_spot(
+    outputs: &[Output],
+    frame: WindowFrame,
+    x: f64,
+    y: f64,
+) -> Option<(usize, f64, f64)> {
+    let finite = [x, y, frame.x, frame.y, frame.width, frame.height];
+    if finite.iter().any(|v| !v.is_finite()) || frame.width <= 0.0 || frame.height <= 0.0 {
+        return None;
+    }
+    let gx = frame.x + x.clamp(0.0, 1.0) * (frame.width - 1.0).max(0.0);
+    let gy = frame.y + y.clamp(0.0, 1.0) * (frame.height - 1.0).max(0.0);
+    // How far a coordinate lies outside an output's span along one axis.
+    let outside = |v: f64, start: i32, pixels: u32| -> f64 {
+        let start = f64::from(start);
+        let end = start + f64::from(pixels) - 1.0;
+        (start - v).max(v - end).max(0.0)
+    };
+    let index = outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.pixel_width > 0 && o.pixel_height > 0 && o.width > 0 && o.height > 0)
+        .map(|(i, o)| {
+            let dx = outside(gx, o.x, o.pixel_width);
+            let dy = outside(gy, o.y, o.pixel_height);
+            (i, dx.hypot(dy))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))?
+        .0;
+    let output = &outputs[index];
+    // A pixel offset from the output's origin as a logical coordinate, the inverse of what the
+    // backends do with a logical point.
+    let along = |v: f64, start: i32, pixels: u32, logical: u32| -> f64 {
+        let last_pixel = f64::from(pixels.saturating_sub(1));
+        let offset = (v - f64::from(start)).clamp(0.0, last_pixel);
+        if last_pixel == 0.0 {
+            return 0.0;
+        }
+        offset / last_pixel * f64::from(logical.saturating_sub(1))
+    };
+    Some((
+        index,
+        along(gx, output.x, output.pixel_width, output.width),
+        along(gy, output.y, output.pixel_height, output.height),
+    ))
 }
 
 impl Drop for PlatformInputSession {
@@ -557,6 +702,341 @@ fn new_session_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use super::super::backend::Injector;
+
+    /// What the fake injector was asked to do; moves are in desktop coordinates, as X11 has
+    /// them (output origin plus the logical point).
+    #[derive(Clone, Debug, PartialEq)]
+    enum Call {
+        Move(f64, f64),
+        Button(Button, bool),
+        Scroll,
+        Key(u32, bool),
+        Text(String),
+    }
+
+    type Log = Arc<Mutex<Vec<Call>>>;
+
+    struct FakeInjector(Log);
+
+    impl Injector for FakeInjector {
+        fn move_pointer(
+            &mut self,
+            output: &Output,
+            _all: &[Output],
+            x: f64,
+            y: f64,
+        ) -> Result<(), String> {
+            let call = Call::Move(f64::from(output.x) + x, f64::from(output.y) + y);
+            self.0.lock().unwrap().push(call);
+            Ok(())
+        }
+        fn button(&mut self, button: Button, down: bool) -> Result<(), String> {
+            self.0.lock().unwrap().push(Call::Button(button, down));
+            Ok(())
+        }
+        fn scroll(&mut self, _scroll: Scroll) -> Result<(), String> {
+            self.0.lock().unwrap().push(Call::Scroll);
+            Ok(())
+        }
+        fn key(&mut self, evdev: u32, down: bool) -> Result<(), String> {
+            self.0.lock().unwrap().push(Call::Key(evdev, down));
+            Ok(())
+        }
+        fn text(&mut self, text: &str) -> Result<(), String> {
+            self.0.lock().unwrap().push(Call::Text(text.into()));
+            Ok(())
+        }
+        fn release_all(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn output(id: u32, x: i32, y: i32, width: u32, height: u32, scale: u32) -> Output {
+        Output {
+            id,
+            name: format!("OUT-{id}"),
+            x,
+            y,
+            width,
+            height,
+            pixel_width: width * scale,
+            pixel_height: height * scale,
+            refresh_mhz: 60_000,
+            primary: id == 1,
+        }
+    }
+
+    /// Two outputs side by side: 1920 x 1080 at the origin and 2560 x 1440 to its right.
+    fn session() -> (PlatformInputSession, Log) {
+        let log: Log = Arc::default();
+        let mut s = PlatformInputSession::new(1);
+        s.outputs = vec![
+            output(1, 0, 0, 1920, 1080, 1),
+            output(2, 1920, 0, 2560, 1440, 1),
+        ];
+        s.outputs_fixed = true;
+        let injector: Box<dyn Injector> = Box::new(FakeInjector(log.clone()));
+        s.injector = Some(Arc::new(Mutex::new(injector)));
+        (s, log)
+    }
+
+    fn take(log: &Log) -> Vec<Call> {
+        std::mem::take(&mut *log.lock().unwrap())
+    }
+
+    /// A shared window whose frame and focus a test controls; records how it was asked.
+    #[derive(Clone, Default)]
+    struct FakeWindow {
+        state: Arc<Mutex<FakeWindowState>>,
+    }
+
+    #[derive(Default)]
+    struct FakeWindowState {
+        frame: Option<WindowFrame>,
+        cached: Option<WindowFrame>,
+        can_focus: bool,
+        fresh_reads: usize,
+        focus_asks: usize,
+    }
+
+    impl WindowTarget for FakeWindow {
+        fn frame(&mut self, fresh: bool) -> Option<WindowFrame> {
+            let mut state = self.state.lock().unwrap();
+            if fresh || state.cached.is_none() {
+                state.fresh_reads += 1;
+                state.cached = state.frame;
+            }
+            state.cached
+        }
+
+        fn bring_forward(&mut self) -> bool {
+            let mut state = self.state.lock().unwrap();
+            state.focus_asks += 1;
+            state.can_focus
+        }
+    }
+
+    impl FakeWindow {
+        fn at(frame: WindowFrame, can_focus: bool) -> Self {
+            let window = Self::default();
+            {
+                let mut state = window.state.lock().unwrap();
+                state.frame = Some(frame);
+                state.can_focus = can_focus;
+            }
+            window
+        }
+    }
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> WindowFrame {
+        WindowFrame {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn mouse_move(x: u16, y: u16, seq: u32) -> InputEvent {
+        InputEvent::Binary(PackedInput::MouseMove {
+            modifiers: 0,
+            x,
+            y,
+            seq,
+        })
+    }
+
+    fn mouse_button(down: bool, x: u16, y: u16, seq: u32) -> InputEvent {
+        InputEvent::Binary(PackedInput::MouseButton {
+            down,
+            modifiers: 0,
+            button: 0,
+            x,
+            y,
+            seq,
+        })
+    }
+
+    fn key(down: bool, code: &str) -> InputEvent {
+        InputEvent::Binary(PackedInput::Key {
+            down,
+            modifiers: 0,
+            auto_repeat: false,
+            code: code.into(),
+        })
+    }
+
+    fn json(text: &str) -> InputEvent {
+        InputEvent::Json(crate::message::decode_json_input(text.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn window_input_maps_into_the_window_and_presses_use_a_fresh_frame() {
+        let (mut s, log) = session();
+        // On the second output.
+        let window = FakeWindow::at(rect(2000.0, 100.0, 401.0, 301.0), true);
+        s.set_window(Some(Box::new(window.clone())));
+        s.handle_event(mouse_move(0xFFFF, 0xFFFF, 1));
+        assert_eq!(take(&log), vec![Call::Move(2400.0, 400.0)]);
+
+        // The window moved to the first output: moves may use the recent frame, a press reads
+        // it again.
+        window.state.lock().unwrap().frame = Some(rect(100.0, 200.0, 401.0, 301.0));
+        s.handle_event(mouse_move(0, 0, 2));
+        assert_eq!(take(&log), vec![Call::Move(2000.0, 100.0)]);
+        s.handle_event(mouse_button(true, 0, 0, 3));
+        assert_eq!(
+            take(&log),
+            vec![Call::Move(100.0, 200.0), Call::Button(Button::Left, true)]
+        );
+        // JSON positions map the same way.
+        s.handle_event(json(
+            r#"{"type":"pointer","action":"move","x":0.5,"y":0.5}"#,
+        ));
+        assert_eq!(take(&log), vec![Call::Move(300.0, 350.0)]);
+        let state = window.state.lock().unwrap();
+        assert_eq!(state.fresh_reads, 2);
+        assert_eq!(state.focus_asks, 1);
+    }
+
+    #[test]
+    fn presses_keys_and_text_are_dropped_when_the_window_cannot_come_forward() {
+        let (mut s, log) = session();
+        let window = FakeWindow::at(rect(0.0, 0.0, 101.0, 101.0), false);
+        s.set_window(Some(Box::new(window.clone())));
+        s.handle_event(mouse_button(true, 0x8000, 0x8000, 1));
+        s.handle_event(key(true, "KeyA"));
+        s.handle_event(json(
+            r#"{"type":"pointer","action":"down","x":0.5,"y":0.5,"button":0}"#,
+        ));
+        s.handle_event(json(r#"{"type":"text","text":"x"}"#));
+        assert!(take(&log).is_empty());
+        assert_eq!(window.state.lock().unwrap().focus_asks, 4);
+        assert!(s.keys_pressed.is_empty() && s.pressed_buttons.is_empty());
+
+        // Releases always go out, moves and wheel do not need focus.
+        s.handle_event(mouse_button(false, 0xFFFF, 0xFFFF, 2));
+        s.handle_event(key(false, "KeyA"));
+        s.handle_event(mouse_move(0, 0, 3));
+        s.handle_event(InputEvent::Binary(PackedInput::Wheel {
+            modifiers: 0,
+            pixel_units: true,
+            has_position: true,
+            x: 0xFFFF,
+            y: 0xFFFF,
+            dx: 0.0,
+            dy: 3.0,
+        }));
+        let a = evdev_code("KeyA").unwrap();
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Move(100.0, 100.0),
+                Call::Button(Button::Left, false),
+                Call::Key(a, false),
+                Call::Move(0.0, 0.0),
+                Call::Move(100.0, 100.0),
+                Call::Scroll,
+            ]
+        );
+        assert_eq!(window.state.lock().unwrap().focus_asks, 4);
+    }
+
+    #[test]
+    fn a_release_still_goes_out_when_the_window_is_gone() {
+        let (mut s, log) = session();
+        let window = FakeWindow::at(rect(10.0, 20.0, 101.0, 101.0), true);
+        s.set_window(Some(Box::new(window.clone())));
+        s.handle_event(mouse_button(true, 0, 0, 1));
+        window.state.lock().unwrap().frame = None;
+        // Gone: the release goes out where the pointer is.
+        s.handle_event(mouse_button(false, 0xFFFF, 0xFFFF, 2));
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Move(10.0, 20.0),
+                Call::Button(Button::Left, true),
+                Call::Button(Button::Left, false),
+            ]
+        );
+        assert!(s.pressed_buttons.is_empty());
+        s.handle_event(json(
+            r#"{"type":"pointer","action":"down","x":0.5,"y":0.5,"button":0}"#,
+        ));
+        s.handle_event(json(
+            r#"{"type":"pointer","action":"up","x":0.5,"y":0.5,"button":0}"#,
+        ));
+        assert_eq!(take(&log), vec![Call::Button(Button::Left, false)]);
+    }
+
+    #[test]
+    fn following_a_tab_keeps_what_is_held_and_set_window_releases_it() {
+        let (mut s, log) = session();
+        let old_tab = FakeWindow::at(rect(0.0, 39.0, 421.0, 880.0), true);
+        s.set_window(Some(Box::new(old_tab)));
+        // Control held, then Tab switches the tab; the next tab takes the input.
+        let control = evdev_code("ControlLeft").unwrap();
+        let t = evdev_code("KeyT").unwrap();
+        s.handle_event(key(true, "ControlLeft"));
+        let new_tab = FakeWindow::at(rect(0.0, 39.0, 421.0, 880.0), true);
+        take(&log);
+        s.follow_window(Box::new(new_tab.clone()));
+        assert!(take(&log).is_empty(), "nothing is released by following");
+        s.handle_event(key(true, "KeyT"));
+        s.handle_event(key(false, "KeyT"));
+        assert_eq!(take(&log), vec![Call::Key(t, true), Call::Key(t, false)]);
+        assert_eq!(new_tab.state.lock().unwrap().focus_asks, 1);
+
+        // Aiming at another window, or back at the display, lets go of what is held.
+        s.set_window(None);
+        assert_eq!(take(&log), vec![Call::Key(control, false)]);
+        s.handle_event(mouse_move(0xFFFF, 0, 4));
+        assert_eq!(take(&log), vec![Call::Move(1919.0, 0.0)]);
+    }
+
+    #[test]
+    fn window_positions_land_on_the_output_under_them() {
+        let outputs = [
+            output(1, 0, 0, 1920, 1080, 1),
+            output(2, 1920, 0, 2560, 1440, 1),
+            // 3840 x 2160 pixels at 200 %, below the first output (Windows places outputs
+            // in pixels and sizes them in logical points).
+            output(3, 0, 1440, 1920, 1080, 2),
+        ];
+        let frame = rect(1800.0, 50.0, 241.0, 101.0);
+        assert_eq!(
+            window_spot(&outputs, frame, 0.0, 0.0),
+            Some((0, 1800.0, 50.0))
+        );
+        assert_eq!(
+            window_spot(&outputs, frame, 1.0, 1.0),
+            Some((1, 120.0, 150.0))
+        );
+        // Off every output: the nearest one, clamped to its edge.
+        assert_eq!(
+            window_spot(&outputs, rect(-300.0, -40.0, 101.0, 101.0), 0.0, 0.0),
+            Some((0, 0.0, 0.0))
+        );
+        assert_eq!(
+            window_spot(&outputs, rect(4000.0, 1300.0, 1001.0, 101.0), 1.0, 1.0),
+            Some((1, 2559.0, 1400.0))
+        );
+        // Pixels of a scaled output become logical points.
+        let (index, x, y) =
+            window_spot(&outputs, rect(0.0, 1440.0, 3840.0, 2160.0), 1.0, 1.0).unwrap();
+        assert_eq!(index, 2);
+        assert!((x - 1919.0).abs() < 1e-9 && (y - 1079.0).abs() < 1e-9);
+        // Nothing to map onto.
+        assert_eq!(
+            window_spot(&outputs, rect(0.0, 0.0, 0.0, 10.0), 0.5, 0.5),
+            None
+        );
+        assert_eq!(window_spot(&outputs, frame, f64::NAN, 0.5), None);
+        assert_eq!(window_spot(&[], frame, 0.5, 0.5), None);
+    }
 
     #[test]
     fn line_deltas_become_notches_with_remainder() {

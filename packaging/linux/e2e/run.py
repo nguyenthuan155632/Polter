@@ -373,6 +373,9 @@ def main():
     host("pkill -f 'cat > /tmp/e2e/term.txt'; pkill xterm; pkill foot", check=False)
     time.sleep(1)
 
+    if mode == "x11":
+        share_one_window(b, origin, token)
+
     # Reconnect after the network drops.
     before = b.js("__e2e.frames()")
     sh("docker", "network", "disconnect", NET, BROWSER)
@@ -396,6 +399,74 @@ def main():
     if soak:
         run_soak(b, soak)
     return finish(mode)
+
+
+def api(path, out="print(body.decode())"):
+    """GET of the host's own API on its loopback port, as a program on the host would ask."""
+    script = (f"import urllib.request;body=urllib.request.urlopen('http://127.0.0.1:17581{path}').read();{out}")
+    return host(f'python3 -c "{script}"', check=False)
+
+
+def share_one_window(b, origin, token):
+    """Window sharing (X11 only): an xterm of the first palette colour is shared alone through
+    the viewer's window address, takes clicks and keys while the witness had the focus, and the
+    whole display comes back once it is closed."""
+    title = "polter-e2e-window"
+    host(f"rm -f /tmp/e2e/window.txt; nohup xterm -T {title} -bg '#e61e1e' -fg '#e61e1e' "
+         "-geometry 60x16+200+150 -e sh -c 'cat > /tmp/e2e/window.txt' >/tmp/e2e/window.log 2>&1 &")
+
+    def listed():
+        try:
+            rows = json.loads(api("/api/windows") or "{}").get("windows", [])
+        except ValueError:
+            return None
+        return next((r for r in rows if r.get("title") == title), None)
+
+    row = wait(listed, 20)
+    record("window listed", bool(row), f"{row['app']} {row['width']}x{row['height']} on {row['displayId']}"
+           if row else api("/api/windows")[:200])
+    if not row:
+        return
+    magic = api(f"/api/windows/{row['id']}/thumbnail?width=200", "print(body[:3].hex())").strip()
+    record("window still", magic == "ffd8ff", f"starts with {magic}")
+
+    # The witness takes the focus back: the first click has to bring the xterm forward.
+    host("xdotool search --name '^polter-e2e$' windowactivate", check=False)
+    b("open", f"{origin}/display/{row['displayId']}/window/{row['id']}?token={token}")
+    time.sleep(2)
+    b.js(HELPERS)
+    want = (row["width"] & ~1, row["height"] & ~1)
+
+    def at_size(size):
+        r = b.js("__e2e.rect()")
+        return r if r and (r["vw"], r["vh"]) == size else None
+
+    shown = wait(lambda: at_size(want), 30, 0.5)
+    last = b.js("__e2e.rect()")
+    record("one window shared at its size", bool(shown),
+           f"video {last and (last['vw'], last['vh'])}, window {want}")
+    if not shown:
+        b("shot", "/tmp/window-fail.png")
+        return
+    colour = nearest(b.js("__e2e.pixel(0.5, 0.5)"))
+    record("the picture is the window", colour == 0, f"centre colour {colour}")
+
+    x, y = b.js("__e2e.at(0.5, 0.5)")
+    b("mouse", "mousePressed", x, y, "left", 1)
+    b("mouse", "mouseReleased", x, y, "left", 1)
+    time.sleep(0.5)
+    for code, k in (("KeyO", "o"), ("KeyK", "k"), ("Enter", "Enter")):
+        b("key", "keyDown", code, k, 0)
+        b("key", "keyUp", code, k, 0)
+    typed = wait(lambda: host("cat /tmp/e2e/window.txt 2>/dev/null", check=False) == "ok\n" and True, 10)
+    active = host("xdotool getactivewindow getwindowname", check=False).strip()
+    record("click and keys go to the shared window", bool(typed),
+           f"typed {host('cat /tmp/e2e/window.txt 2>/dev/null', check=False)!r}, active {active!r}")
+
+    host("pkill -f 'cat > /tmp/e2e/window.txt'", check=False)
+    back = wait(lambda: (b.js("__e2e.rect()") or {}).get("vw", 0) > want[0] and b.js("__e2e.rect()"), 30, 0.5)
+    record("whole display again once the window closed", bool(back),
+           f"video {back and (back['vw'], back['vh'])}")
 
 
 def compare(png_data_url):

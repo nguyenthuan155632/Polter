@@ -694,6 +694,7 @@ dependencies = [
  "polter-transfer",
  "polter-ui",
  "polter-win-system",
+ "x11rb",
 ]
 
 [[package]]

@@ -4,6 +4,9 @@
 //! the newest picture when the pipeline is behind, and hands them to the shared frame queue.
 //! Linux scales the BGRX picture here; a Windows picture is usually a Direct3D texture, which
 //! only takes the new size and is scaled by the encoder's video processor.
+//!
+//! On X11 one window can be captured instead of an output: its own area at its own size, which
+//! follows the window's resizes. Wayland sessions and Windows refuse windows.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -12,7 +15,9 @@ use polter_desktop::{Desktop, Output};
 
 #[cfg(target_os = "linux")]
 use super::convert::{scale, BufferPool};
-use super::source::{start_source, CaptureSource, SourceEvents, SourceOptions};
+use super::source::{
+    start_source, start_window_source, CaptureSource, SourceEvents, SourceOptions,
+};
 use crate::clock::monotonic_host_ns;
 use crate::cursor::note_shape;
 use crate::error::MediaError;
@@ -33,10 +38,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 static NEXT_STREAM_ID: AtomicUsize = AtomicUsize::new(1);
 
+/// What a stream reads.
+#[derive(Debug, Clone)]
+enum StreamArea {
+    /// A whole output.
+    Display(Output),
+    /// One window (an X11 client window id).
+    Window(u32),
+}
+
 struct StreamCore {
     id: usize,
     desktop: Desktop,
-    output: Output,
+    area: StreamArea,
     options: Mutex<SourceOptions>,
     source: Mutex<Option<Box<dyn CaptureSource>>>,
     events: Arc<dyn SourceEvents>,
@@ -54,12 +68,13 @@ impl CaptureStream {
             return Ok(());
         }
         let options = *lock(&self.0.options);
-        *source = Some(start_source(
-            &self.0.desktop,
-            &self.0.output,
-            options,
-            Arc::clone(&self.0.events),
-        )?);
+        let events = Arc::clone(&self.0.events);
+        *source = Some(match &self.0.area {
+            StreamArea::Display(output) => start_source(&self.0.desktop, output, options, events)?,
+            StreamArea::Window(window) => {
+                start_window_source(&self.0.desktop, *window, options, events)?
+            }
+        });
         Ok(())
     }
 
@@ -98,7 +113,9 @@ struct MainState {
     limits: Option<CaptureLimits>,
     size_limit: Option<(i64, i64)>,
     show_cursor: bool,
-    display_id: u32,
+    source: Target,
+    /// Pixel size of the captured window when the stream was last pointed at it.
+    window_pixels: Option<(i64, i64)>,
 }
 
 struct CaptureInner {
@@ -175,7 +192,8 @@ impl ScreenFeed {
                 limits: None,
                 size_limit: None,
                 show_cursor: false,
-                display_id: 0,
+                source: Target::Display(0),
+                window_pixels: None,
             }),
             pending: Mutex::new(None),
             #[cfg(target_os = "linux")]
@@ -208,14 +226,17 @@ impl ScreenFeed {
         lock(&self.inner.main).stream.clone()
     }
 
-    /// Display being captured.
+    /// Display being captured (the fallback display while capturing a window).
     pub fn display_id(&self) -> u32 {
-        lock(&self.inner.main).display_id
+        lock(&self.inner.main).source.display_id()
     }
 
-    /// Windows are not captured here.
+    /// Size in points of the captured window when the stream was last pointed at it (on X11 a
+    /// point is a pixel).
     pub fn window_size(&self) -> Option<(f64, f64)> {
-        None
+        lock(&self.inner.main)
+            .window_pixels
+            .map(|(w, h)| (w as f64, h as f64))
     }
 
     /// What the viewer should do about the cursor, as the running backend last reported.
@@ -270,9 +291,8 @@ impl ScreenFeed {
             .accept_frame(image, timestamp_ns, force_key_frame);
     }
 
-    /// Creates (but does not start) a stream for the display of `target` at `fps`, sized for
-    /// `limits` and `size_limit`. `cancel` aborts after the output lookup. Windows cannot be
-    /// captured here.
+    /// Creates (but does not start) a stream for `target` at `fps`, sized for `limits` and
+    /// `size_limit`. `cancel` aborts after the lookup. Windows are captured on X11 only.
     pub fn prepare(
         &self,
         target: Target,
@@ -282,9 +302,6 @@ impl ScreenFeed {
         show_cursor: bool,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), MediaError> {
-        let Target::Display(display_id) = target else {
-            return Err(MediaError::WindowNotFound);
-        };
         let inner = &self.inner;
         lock(&inner.main).fps = fps;
         inner.frames.set_rate(fps);
@@ -293,19 +310,17 @@ impl ScreenFeed {
             main.limits = Some(limits);
             main.size_limit = size_limit;
             main.show_cursor = show_cursor;
-            main.display_id = display_id;
+            main.source = target;
         }
-        let (desktop, output) = find_output(display_id)?;
+        let found = resolve(target)?;
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
             return Err(MediaError::Cancelled);
         }
-        let stream = inner.make_stream(desktop, output.clone(), fps, show_cursor);
+        let stream = inner.make_stream(found.desktop, found.area, fps, show_cursor);
         inner.frames.set_live_id(Some(stream.0.id));
         let mut main = lock(&inner.main);
-        main.panel_pixels = (
-            i64::from(output.pixel_width),
-            i64::from(output.pixel_height),
-        );
+        main.panel_pixels = found.pixels;
+        main.window_pixels = found.window_pixels;
         main.stream = Some(stream);
         Ok(())
     }
@@ -322,22 +337,52 @@ impl ScreenFeed {
         self.prepare(target, fps, limits, size_limit, show_cursor, None)
     }
 
-    /// Nothing to do: the backends follow size changes of their output themselves.
+    /// Re-reads the size of the captured window. The backends follow size changes of their
+    /// output or window themselves; this only refreshes [`Self::window_size`]. A window that is
+    /// gone is left to the window watch.
     pub fn reload_geometry(&self) -> Result<(), MediaError> {
+        let source = lock(&self.inner.main).source;
+        if source.window_id().is_none() {
+            return Ok(());
+        }
+        let found = match resolve(source) {
+            Ok(found) => found,
+            Err(MediaError::WindowNotFound) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let mut main = lock(&self.inner.main);
+        if main.source == source {
+            main.panel_pixels = found.pixels;
+            main.window_pixels = found.window_pixels;
+        }
         Ok(())
     }
 
-    /// Moves the running stream to another display, optionally changing rate and cursor;
-    /// keeps the previous stream when the new one cannot start.
+    /// Moves the running stream to another display or window, optionally changing rate and
+    /// cursor; keeps the previous stream when the new one cannot start.
     pub fn switch_source(
         &self,
         next: Target,
         fps: Option<i64>,
         show_cursor: Option<bool>,
     ) -> Result<(), MediaError> {
-        let Target::Display(next_screen_id) = next else {
-            return Err(MediaError::WindowNotFound);
-        };
+        self.switch_to(next, fps, show_cursor, None)
+    }
+
+    /// Moves the running stream to the window that took the shared window's place, seen at
+    /// host time `detected_ms`: the new window's stream starts before the old one stops, and
+    /// no key frame is forced when the picture size stays.
+    pub fn follow_window(&self, next: Target, detected_ms: f64) -> Result<(), MediaError> {
+        self.switch_to(next, None, None, Some(detected_ms))
+    }
+
+    fn switch_to(
+        &self,
+        next: Target,
+        fps: Option<i64>,
+        show_cursor: Option<bool>,
+        follow: Option<f64>,
+    ) -> Result<(), MediaError> {
         let (old, cur_fps, cur_cursor) = {
             let main = lock(&self.inner.main);
             match &main.stream {
@@ -345,39 +390,75 @@ impl ScreenFeed {
                 None => return Err(MediaError::CaptureNotActive),
             }
         };
-        let (desktop, output) = find_output(next_screen_id).map_err(|e| match e {
+        let found = resolve(next).map_err(|e| match e {
             MediaError::DisplayUnavailable => MediaError::DisplayNotFound,
             other => other,
         })?;
+        let queried_ms = FrameJournal::host_ms();
         let fps = fps.unwrap_or(cur_fps);
         let show_cursor = show_cursor.unwrap_or(cur_cursor);
         let fresh = self
             .inner
-            .make_stream(desktop, output.clone(), fps, show_cursor);
-        if old.is_running() {
-            fresh.begin_feed()?;
-        }
-        self.inner.frames.reset_for_switch(fps, true);
-        lock(&self.inner.pending).take();
-        self.inner.frames.set_live_id(Some(fresh.0.id));
-        {
+            .make_stream(found.desktop, found.area, fps, show_cursor);
+        // The new stream is the live one before it starts, so its first picture is kept: a
+        // window that does not change sends no second one.
+        let (previous, key_frame) = {
             let mut main = lock(&self.inner.main);
-            main.display_id = next_screen_id;
+            let fit = |pixels: (i64, i64)| match main.limits {
+                Some(limits) => fit_pixels(pixels.0, pixels.1, fps, limits, main.size_limit),
+                None => pixels,
+            };
+            let key_frame =
+                switch_needs_key_frame(follow.is_some(), fit(main.panel_pixels), fit(found.pixels));
+            let previous = (
+                main.source,
+                main.fps,
+                main.show_cursor,
+                main.panel_pixels,
+                main.window_pixels,
+            );
+            main.source = next;
             main.fps = fps;
             main.show_cursor = show_cursor;
-            main.panel_pixels = (
-                i64::from(output.pixel_width),
-                i64::from(output.pixel_height),
-            );
-            main.stream = Some(fresh);
+            main.panel_pixels = found.pixels;
+            main.window_pixels = found.window_pixels;
+            main.stream = Some(fresh.clone());
+            (previous, key_frame)
+        };
+        self.inner.frames.set_live_id(Some(fresh.0.id));
+        self.inner.frames.reset_for_switch(fps, key_frame);
+        lock(&self.inner.pending).take();
+        let started = if old.is_running() {
+            fresh.begin_feed()
+        } else {
+            Ok(())
+        };
+        if let (Some(detected_ms), Some(trace)) = (follow, self.trace()) {
+            // move,detected,window found,stream started,flags: k(ey frame)/-, x when it failed.
+            trace.append(&format!(
+                "move,{detected_ms:.3},{queried_ms:.3},{:.3},{}{}",
+                FrameJournal::host_ms(),
+                if key_frame { 'k' } else { '-' },
+                if started.is_ok() { "" } else { "x" },
+            ));
+        }
+        if let Err(error) = started {
+            let (source, fps, show_cursor, panel_pixels, window_pixels) = previous;
+            {
+                let mut main = lock(&self.inner.main);
+                main.source = source;
+                main.fps = fps;
+                main.show_cursor = show_cursor;
+                main.panel_pixels = panel_pixels;
+                main.window_pixels = window_pixels;
+                main.stream = Some(old.clone());
+            }
+            self.inner.frames.set_live_id(Some(old.0.id));
+            self.inner.frames.reset_for_switch(fps, true);
+            return Err(error);
         }
         let _ = old.end_feed();
         Ok(())
-    }
-
-    /// Windows are not shared here: following one is refused like switching to one.
-    pub fn follow_window(&self, next: Target, _detected_ms: f64) -> Result<(), MediaError> {
-        self.switch_source(next, None, None)
     }
 
     /// Changes the frame rate and/or cursor drawing of the running stream.
@@ -407,6 +488,50 @@ impl ScreenFeed {
     }
 }
 
+/// Whether a switch needs a key frame: always for a source the viewer picked; for a window that
+/// took the shared window's place only when the picture size changes.
+fn switch_needs_key_frame(follow: bool, before: (i64, i64), after: (i64, i64)) -> bool {
+    !follow || before != after
+}
+
+/// A source looked up: where to read it and how large it is.
+struct Found {
+    desktop: Desktop,
+    area: StreamArea,
+    pixels: (i64, i64),
+    window_pixels: Option<(i64, i64)>,
+}
+
+/// Looks `target` up: [`MediaError::DisplayUnavailable`] for a missing display,
+/// [`MediaError::WindowNotFound`] for a missing window and for any window outside X11.
+fn resolve(target: Target) -> Result<Found, MediaError> {
+    match target {
+        Target::Display(display_id) => {
+            let (desktop, output) = find_output(display_id)?;
+            let pixels = (
+                i64::from(output.pixel_width),
+                i64::from(output.pixel_height),
+            );
+            Ok(Found {
+                desktop,
+                area: StreamArea::Display(output),
+                pixels,
+                window_pixels: None,
+            })
+        }
+        Target::Window { window, .. } => {
+            let (desktop, width, height) = find_window(window)?;
+            let pixels = (i64::from(width), i64::from(height));
+            Ok(Found {
+                desktop,
+                area: StreamArea::Window(window),
+                pixels,
+                window_pixels: Some(pixels),
+            })
+        }
+    }
+}
+
 /// The detected desktop and the output with `display_id`.
 fn find_output(display_id: u32) -> Result<(Desktop, Output), MediaError> {
     let desktop = polter_desktop::detect();
@@ -421,11 +546,29 @@ fn find_output(display_id: u32) -> Result<(Desktop, Output), MediaError> {
     Ok((desktop, output))
 }
 
+/// The X11 desktop and the pixel size of client window `window`.
+#[cfg(target_os = "linux")]
+fn find_window(window: u32) -> Result<(Desktop, u32, u32), MediaError> {
+    let desktop = polter_desktop::detect();
+    if desktop != Desktop::X11 {
+        return Err(MediaError::WindowNotFound);
+    }
+    let (width, height) =
+        super::x11::window_size(None, window)?.ok_or(MediaError::WindowNotFound)?;
+    Ok((desktop, width, height))
+}
+
+/// Windows are not captured on Windows.
+#[cfg(not(target_os = "linux"))]
+fn find_window(_window: u32) -> Result<(Desktop, u32, u32), MediaError> {
+    Err(MediaError::WindowNotFound)
+}
+
 impl CaptureInner {
     fn make_stream(
         &self,
         desktop: Desktop,
-        output: Output,
+        area: StreamArea,
         fps: i64,
         show_cursor: bool,
     ) -> CaptureStream {
@@ -433,7 +576,7 @@ impl CaptureInner {
         CaptureStream(Arc::new(StreamCore {
             id,
             desktop,
-            output,
+            area,
             options: Mutex::new(SourceOptions { fps, show_cursor }),
             source: Mutex::new(None),
             events: Arc::new(StreamEvents {

@@ -41,6 +41,7 @@ polter-audio = { path = "../audio" }
 polter-desktop = { path = "../desktop" }
 polter-portal = { path = "../portal" }
 libc = "0.2"
+x11rb = { version = "0.13", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 polter-audio = { path = "../audio" }
