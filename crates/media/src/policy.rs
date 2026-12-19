@@ -16,6 +16,9 @@ pub fn is_uhd(width: i64, height: i64) -> bool {
     width * height > 2560 * 1440
 }
 
+/// Percentage of the target given to live frames by [`effective_bitrate_bps`].
+pub const LIVE_SHARE_PERCENT: i64 = 80;
+
 /// Average bitrate written to the encoder for a requested rate, before the 300 kbps floor.
 ///
 /// Fixed rates pass through; settle refinements of non-key frames get a resolution floor capped
@@ -27,6 +30,28 @@ pub fn effective_bitrate_bps(
     is_intra: bool,
     pixels: i64,
     upper_bps: i64,
+) -> i64 {
+    live_share_bitrate_bps(
+        bps,
+        is_pinned,
+        is_polish,
+        is_intra,
+        pixels,
+        upper_bps,
+        LIVE_SHARE_PERCENT,
+    )
+}
+
+/// [`effective_bitrate_bps`] with live frames given `live_share_percent` (clamped to 50..=100)
+/// of the target.
+pub fn live_share_bitrate_bps(
+    bps: i64,
+    is_pinned: bool,
+    is_polish: bool,
+    is_intra: bool,
+    pixels: i64,
+    upper_bps: i64,
+    live_share_percent: i64,
 ) -> i64 {
     if is_pinned {
         bps
@@ -42,7 +67,7 @@ pub fn effective_bitrate_bps(
     } else if is_polish {
         bps
     } else {
-        ((bps as f64) * 0.80) as i64
+        bps * live_share_percent.clamp(50, 100) / 100
     }
 }
 

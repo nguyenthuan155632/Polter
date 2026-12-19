@@ -44,6 +44,7 @@ mod sys;
 mod tally;
 pub mod trace;
 pub mod transport;
+pub mod tuning;
 mod win_profile;
 #[cfg(target_os = "windows")]
 mod windows;
@@ -82,3 +83,4 @@ pub use transport::{
     MediaTransportRegistry, MediaTransportSession, MediaTransportSessionSnapshot, StatsMap, Value,
     VideoCodec, VideoFrame, VideoFrameSink,
 };
+pub use tuning::{ContentPriority, EncoderTuning, SpeedPreference};

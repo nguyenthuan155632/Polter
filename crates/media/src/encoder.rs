@@ -27,6 +27,7 @@ use crate::pixel::PixelBuffer;
 use crate::policy;
 pub use crate::tally::{EncodeTally, EncoderReadout};
 use crate::transport::{Callback, VideoCodec, VideoFrame, VideoFrameSink};
+use crate::tuning::{ContentPriority, EncoderTuning, SpeedPreference};
 
 extern "C-unwind" {
     fn CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
@@ -186,9 +187,17 @@ struct PacketizeState {
     flat_copy: Vec<u8>,
 }
 
+/// Content priority asked for and whether the live session has it yet.
+struct PriorityState {
+    wanted: ContentPriority,
+    pending: bool,
+}
+
 struct EncoderInner {
     weak_self: Weak<EncoderInner>,
     allow_software_encoder: bool,
+    tuning: EncoderTuning,
+    priority: Mutex<PriorityState>,
     encode: Mutex<EncodeState>,
     intra_gate: Mutex<KeyFrameState>,
     bitrate: Mutex<BitrateState>,
@@ -224,9 +233,24 @@ impl VideoEncoder {
         sink: Option<Arc<dyn VideoFrameSink>>,
         allow_software_encoder: bool,
     ) -> VideoEncoder {
+        VideoEncoder::with_tuning(sink, allow_software_encoder, EncoderTuning::default())
+    }
+
+    /// Like [`VideoEncoder::new`] with explicit quality settings (the encode bench compares
+    /// them).
+    pub fn with_tuning(
+        sink: Option<Arc<dyn VideoFrameSink>>,
+        allow_software_encoder: bool,
+        tuning: EncoderTuning,
+    ) -> VideoEncoder {
         let inner = Arc::new_cyclic(|weak| EncoderInner {
             weak_self: weak.clone(),
             allow_software_encoder,
+            tuning,
+            priority: Mutex::new(PriorityState {
+                wanted: ContentPriority::default(),
+                pending: false,
+            }),
             encode: Mutex::new(EncodeState {
                 is_shut: false,
                 compressor: None,
@@ -275,6 +299,20 @@ impl VideoEncoder {
         b.fixed_benchmark_bitrate_bps = fixed_bps;
         b.target_bitrate_bps = initial_bps;
         b.queued_bps = None;
+    }
+
+    /// Chooses between readable text and smooth motion; takes effect on the next frame.
+    pub fn set_content_priority(&self, priority: ContentPriority) {
+        let mut p = lock(&self.inner.priority);
+        if p.wanted != priority {
+            p.wanted = priority;
+            p.pending = true;
+        }
+    }
+
+    /// Quality settings of this encoder.
+    pub fn tuning(&self) -> EncoderTuning {
+        self.inner.tuning
     }
 
     /// Sets the encoder name reported in stats.
@@ -447,8 +485,15 @@ impl EncoderInner {
         } else {
             0
         };
-        let effective =
-            policy::effective_bitrate_bps(bps, is_pinned, is_polish, is_intra, pixels, upper_bps);
+        let effective = policy::live_share_bitrate_bps(
+            bps,
+            is_pinned,
+            is_polish,
+            is_intra,
+            pixels,
+            upper_bps,
+            self.tuning.live_share_percent,
+        );
         let clamped = policy::MIN_BITRATE_BPS.max(effective);
         // SAFETY: Reading an immutable VideoToolbox key constant.
         let key = unsafe { kVTCompressionPropertyKey_AverageBitRate };
@@ -522,7 +567,7 @@ impl EncoderInner {
             kCMVideoCodecType_H264
         };
         let is_uhd = policy::is_uhd(i64::from(width), i64::from(height));
-        let want_ll_rate_control = !state.hevc;
+        let want_ll_rate_control = !state.hevc || self.tuning.hevc_low_latency;
         // SAFETY: Reading immutable VideoToolbox / CoreVideo key constants.
         let (require_hw, low_latency_key, format_key, iosurface_key) = unsafe {
             (
@@ -642,6 +687,15 @@ impl EncoderInner {
         );
 
         let reorder_depth = if state.hevc && is_uhd { 1 } else { 0 };
+        let speed_first = match self.tuning.speed {
+            SpeedPreference::Speed => true,
+            SpeedPreference::Quality | SpeedPreference::Adaptive => false,
+        };
+        let max_qp = {
+            let mut p = lock(&self.priority);
+            p.pending = false;
+            self.tuning.max_frame_qp(p.wanted)
+        };
         // SAFETY: Reading immutable VideoToolbox constants.
         unsafe {
             let tuning_props: [(&CFString, &CFType); 3] = [
@@ -651,11 +705,11 @@ impl EncoderInner {
                 ),
                 (
                     kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
-                    yes,
+                    cf_flag(speed_first),
                 ),
                 (
                     kVTCompressionPropertyKey_MaxAllowedFrameQP,
-                    &CFNumber::new_i64(51),
+                    &CFNumber::new_i64(max_qp),
                 ),
             ];
             for (key, value) in tuning_props {
@@ -803,6 +857,15 @@ impl EncoderInner {
                 pixel_area,
                 decision.ll_mode,
             );
+        }
+        let qp_change = {
+            let mut p = lock(&self.priority);
+            std::mem::take(&mut p.pending).then(|| self.tuning.max_frame_qp(p.wanted))
+        };
+        if let Some(max_qp) = qp_change {
+            // SAFETY: Reading an immutable VideoToolbox key constant.
+            let key = unsafe { kVTCompressionPropertyKey_MaxAllowedFrameQP };
+            set_property(&session.0, key, &CFNumber::new_i64(max_qp));
         }
         if let Some(fps) = decision.fps_hint_change {
             // SAFETY: Reading an immutable VideoToolbox key constant.
