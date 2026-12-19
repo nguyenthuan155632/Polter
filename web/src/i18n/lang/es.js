@@ -37,6 +37,7 @@ export default {
   },
   pad: {
     more: 'Mostrar u ocultar los botones',
+    refresh: 'Actualizar la imagen',
     group: 'Ratón en pantalla',
     left: 'Botón izquierdo: toca para hacer clic, mantén para arrastrar',
     middle: 'Botón central: toca para hacer clic, mantén para arrastrar',

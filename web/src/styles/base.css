@@ -288,6 +288,6 @@ body.plain-glass *::after {
   backdrop-filter: none !important;
 }
 
-body.plain-glass :is(#pad-keyboard-button, #pad-windows-button, #pad-touch-button, #pad-more-button) {
+body.plain-glass :is(#pad-keyboard-button, #pad-windows-button, #pad-touch-button, #pad-refresh-button, #pad-more-button) {
   background: rgb(var(--c-panel) / 0.62);
 }

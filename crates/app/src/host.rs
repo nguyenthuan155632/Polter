@@ -1268,6 +1268,13 @@ impl Host {
                 let window = match current.window_id() {
                     // The session's window, or an earlier tab of it: refit what it shows now.
                     Some(now) if now == id || now == asked => {
+                        // A viewer that refreshes its picture wants the window in front
+                        // again, as when it was first shared.
+                        if body.opt_bool("raise")? == Some(true) {
+                            if let Some(window) = shares.current(now) {
+                                shares.system().raise(&window);
+                            }
+                        }
                         let report = self.take_window(now, read_fit(&body), true)?;
                         let now = self
                             .media

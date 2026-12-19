@@ -37,6 +37,7 @@ export default {
   },
   pad: {
     more: '顯示或隱藏按鈕',
+    refresh: '重新整理畫面',
     group: '螢幕滑鼠',
     left: '左鍵：輕點按一下，按住拖曳',
     middle: '中鍵：輕點按一下，按住拖曳',

@@ -322,6 +322,7 @@ parts.refreshTouchMode = installTouchControls({
   getDisplay: viewed('display'),
   selectWindow: picker.selectWindow,
   selectDisplay: picker.selectDisplay,
+  refreshView: picker.refreshView,
 }).refreshTouchMode;
 
 window.addEventListener('popstate', picker.load);

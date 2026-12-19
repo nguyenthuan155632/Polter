@@ -157,10 +157,11 @@ export function createDisplayPicker({ view, device, labels, parts }) {
       !(prefs.audio && !link.audio);
   }
 
-  // Asks the host to show the current display (or window) in `link`, one switch at a time.
+  // Asks the host to show the current display (or window) in `link`, one switch at a time;
+  // `extra` fields go with the request.
   // Resolves to false when the switch failed and a new session is needed, true otherwise
   // (switched, fell back from a vanished window, or overtaken by a newer choice).
-  async function switchInPlace(link, ticket) {
+  async function switchInPlace(link, ticket, extra = {}) {
     const overtaken = () => !view.ticketHolds(ticket) || live.session !== link;
     let asked = {};
     try {
@@ -182,6 +183,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
         maxBitrateMbps,
         updateBitrate: true,
         showCursor: touchUi && view.prefs.touch === 'touch',
+        ...extra,
       });
       link.switching = request.catch(() => {});
       let answer;
@@ -270,6 +272,20 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     const display = view.host?.displays?.find((item) => item.id === shared.displayId) || view.display;
     if (!display) return Promise.resolve();
     return select(display, true, view.newTicket(), false, shared);
+  }
+
+  /**
+   * Shows the current choice afresh: the host fits the shared window again, brings it to the
+   * front and sends a key frame, or sends a key frame of the whole display. A session that
+   * cannot be switched in place is replaced by a new one.
+   */
+  async function refreshView() {
+    if (!view.display) return;
+    const ticket = view.newTicket();
+    const link = live.session;
+    view.sentFit = null;
+    if (canSwitchInPlace(link, view.prefs?.codec) && (await switchInPlace(link, ticket, { raise: true }))) return;
+    if (view.ticketHolds(ticket)) parts.transport.connect();
   }
 
   // Nothing is refitted while the host shows the whole display for its lock screen.
@@ -502,6 +518,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     select,
     selectDisplay,
     selectWindow,
+    refreshView,
     watchDisplays,
     followWindow,
     windowTextChanged,

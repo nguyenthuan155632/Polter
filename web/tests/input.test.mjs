@@ -762,9 +762,11 @@ test('the mouse switch hides only the mouse pad and keeps the pointer', async ()
   const { installTouchControls } = await import('../src/ui/touch-controls/index.js');
   const element = () => {
     const attributes = new Map();
+    const classes = new Set();
     return {
       hidden: true,
       dataset: {},
+      classList: { add: (name) => classes.add(name), remove: (name) => classes.delete(name), contains: (name) => classes.has(name) },
       style: { setProperty() {} },
       setAttribute: (name, value) => attributes.set(name, value),
       getAttribute: (name) => attributes.get(name),
@@ -772,14 +774,16 @@ test('the mouse switch hides only the mouse pad and keeps the pointer', async ()
       querySelectorAll: () => [],
     };
   };
-  const ids = ['mouse-pad', 'pad-keyboard-button', 'pad-touch-button', 'pad-more-button', 'mouse-button', 'key-strip', 'text-sink', 'keyboard-button'];
+  const ids = ['mouse-pad', 'pad-keyboard-button', 'pad-touch-button', 'pad-refresh-button', 'pad-more-button', 'mouse-button', 'key-strip', 'text-sink', 'keyboard-button'];
   const byId = Object.fromEntries(ids.map((id) => [id, element()]));
   globalThis.window = { innerWidth: 390, innerHeight: 844, addEventListener() {}, removeEventListener() {} };
   globalThis.document = { getElementById: (id) => byId[id] ?? null };
 
   const prefs = { touch: 'trackpad' };
   const pointer = [];
+  const refreshes = [];
   const { refreshTouchMode } = installTouchControls({
+    refreshView: () => new Promise((done) => refreshes.push(done)),
     touchUi: true,
     viewport: {},
     input: {
@@ -833,13 +837,27 @@ test('the mouse switch hides only the mouse pad and keeps the pointer', async ()
   assert.equal(prefs.touch, 'trackpad');
   assert.deepEqual(shown(), [true, true]);
 
+  // The refresh button asks once, turns until the answer, and is ready again after it.
+  const refresh = byId['pad-refresh-button'];
+  assert.equal(refresh.hidden, false);
+  refresh.onclick({ stopPropagation() {} });
+  refresh.onclick({ stopPropagation() {} });
+  assert.equal(refreshes.length, 1);
+  assert.equal(refresh.classList.contains('busy'), true);
+  refreshes[0]();
+  await new Promise((done) => setTimeout(done));
+  assert.equal(refresh.classList.contains('busy'), false);
+  refresh.onclick({ stopPropagation() {} });
+  assert.equal(refreshes.length, 2);
+  refreshes[1]();
+
   // The fold button puts the other corner buttons away and brings them back; it stays.
   const fold = byId['pad-more-button'];
   assert.equal(fold.hidden, false);
   assert.equal(fold.getAttribute('aria-expanded'), 'true');
   fold.onclick({ stopPropagation() {} });
   assert.equal(prefs.corner, false);
-  assert.deepEqual([shown()[1], !touchSwitch.hidden, !fold.hidden], [false, false, true]);
+  assert.deepEqual([shown()[1], !touchSwitch.hidden, !refresh.hidden, !fold.hidden], [false, false, false, true]);
   assert.equal(fold.getAttribute('aria-expanded'), 'false');
   assert.equal(shown()[0], true);
   fold.onclick({ stopPropagation() {} });

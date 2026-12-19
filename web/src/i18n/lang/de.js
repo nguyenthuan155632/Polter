@@ -37,6 +37,7 @@ export default {
   },
   pad: {
     more: 'Tasten ein- oder ausblenden',
+    refresh: 'Bild neu laden',
     group: 'Bildschirmmaus',
     left: 'Linke Taste: tippen zum Klicken, halten zum Ziehen',
     middle: 'Mittlere Taste: tippen zum Klicken, halten zum Ziehen',

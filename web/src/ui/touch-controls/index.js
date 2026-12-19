@@ -1,6 +1,6 @@
 // Controls for touch screens: the on-screen mouse with its switch, the keyboard button, the
-// window switcher and the trackpad/direct switch in the bottom right corner with the button
-// that folds them away, and the keyboard with its special-key strip.
+// window switcher, the trackpad/direct switch and the refresh button in the bottom right
+// corner with the button that folds them away, and the keyboard with its special-key strip.
 import { byId } from '../../core/dom.js';
 import { t } from '../../i18n/translate.js';
 import { mountKeyStrip } from './key-strip.js';
@@ -11,18 +11,23 @@ class TouchControls {
   pad = byId('mouse-pad');
   padKeyboard = byId('pad-keyboard-button');
   padTouch = byId('pad-touch-button');
+  padRefresh = byId('pad-refresh-button');
   padMore = byId('pad-more-button');
   pointerSwitch = byId('mouse-button');
   strip = byId('key-strip');
 
-  constructor({ touchUi, input, getPrefs, save, closePanel, windowStack }) {
-    Object.assign(this, { touchUi, input, getPrefs, save, closePanel, windowStack });
+  constructor({ touchUi, input, getPrefs, save, closePanel, windowStack, refreshView }) {
+    Object.assign(this, { touchUi, input, getPrefs, save, closePanel, windowStack, refreshView });
   }
 
-  /** The keyboard button, the touch switch and, on hosts that share windows, the window switcher. */
+  /**
+   * The keyboard button, the touch switch, the refresh button and, on hosts that share
+   * windows, the window switcher.
+   */
   #showSideButtons(shown) {
     if (this.padKeyboard) this.padKeyboard.hidden = !shown;
     if (this.padTouch) this.padTouch.hidden = !shown;
+    if (this.padRefresh) this.padRefresh.hidden = !(shown && this.refreshView);
     this.windowStack?.refresh(shown);
   }
 
@@ -93,6 +98,21 @@ class TouchControls {
     this.refresh();
   }
 
+  /**
+   * The refresh button: asks the host to show the shared window (or the display) afresh. One
+   * request at a time; the arrow turns until the host has answered.
+   */
+  async refreshPicture() {
+    const button = this.padRefresh;
+    if (!this.refreshView || button?.classList.contains('busy')) return;
+    button?.classList.add('busy');
+    try {
+      await this.refreshView();
+    } finally {
+      button?.classList.remove('busy');
+    }
+  }
+
   toggleKeyboard() {
     this.closePanel();
     const { input } = this;
@@ -130,6 +150,13 @@ export function installTouchControls(deps) {
     controls.padTouch.onclick = (event) => {
       event.stopPropagation();
       controls.flipTouchMode();
+    };
+  }
+  if (controls.padRefresh) {
+    controls.padRefresh.onclick = (event) => {
+      event.stopPropagation();
+      windowStack?.close();
+      controls.refreshPicture();
     };
   }
   if (controls.padMore) {
