@@ -111,7 +111,9 @@ impl Default for EncoderTuning {
             // Constant motion then produced 91% of the target with its busiest half second
             // under the target at 2 Mbps and more.
             live_share_percent: 90,
-            ..EncoderTuning::legacy()
+            // Plain sessions (when low-latency rate control is unavailable) favour quality up
+            // to 2560x1440 at 30 fps, where encoding still fits the frame interval.
+            speed: SpeedPreference::Adaptive,
         }
     }
 }
