@@ -152,6 +152,10 @@ export default {
     sharp: '선명하게',
     large: '큰 글자',
     textNote: '선명하게는 글자가 작아집니다. 앱에서 키우세요(터미널에서는 Cmd +).',
+    room: '추가 공간',
+    roomOn: '가상 디스플레이',
+    roomOff: '끔',
+    roomNote: '선명하게에서 Mac 화면보다 큰 창은 공유하는 동안 가상 디스플레이로 옮겨져 1:1로 보입니다. 공유가 끝나면 돌아옵니다.',
   },
   stream: {
     picture: '화면',

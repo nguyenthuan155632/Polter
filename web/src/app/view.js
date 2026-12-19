@@ -4,7 +4,7 @@ import { frameRateChoices, streamProfile, touchFrameRateLimit } from '../display
 import { measureWindowFit } from '../display/resolution.js';
 import { inNativeShell } from './native-shell.js';
 import { readStoredPrefs, resolvePrefs, storePrefs } from './preferences.js';
-import { readUsable, readWindowText, scaleFit, sharpFactor, storeUsable, windowFields } from './window-share.js';
+import { readUsable, readWindowRoom, readWindowText, scaleFit, sharpFactor, storeUsable, windowFields } from './window-share.js';
 
 /**
  * A display's current mode in the units of the host's mode API: physical pixels on
@@ -43,6 +43,8 @@ export function createView(stage, { touchUi }) {
     screenHz: 60,
     /** How a shared window is sized on a touch screen: 'sharp' or 'large' (see window-share.js). */
     windowText: readWindowText(),
+    /** A window shared in Sharp may go to a virtual display on the host (see window-share.js). */
+    windowRoom: readWindowRoom(),
     /** Points a window can take on the current display, as the host last reported, or null. */
     usable: null,
     /** Highest frame rate after the decoder fell behind, for the rest of the page's life. */
@@ -73,6 +75,11 @@ export function createView(stage, { touchUi }) {
       view.window = next || null;
     },
 
+    /** Whether the host is asked to give the shared window room on a virtual display. */
+    roomAsked() {
+      return touchUi && view.windowText === 'sharp' && view.windowRoom && view.host?.windowRoom === true;
+    },
+
     /**
      * The size a shared window should take on this touch screen (null on desktops): the stage
      * with the keyboard closed, in points, made larger by the Sharp factor when chosen. The
@@ -83,7 +90,8 @@ export function createView(stage, { touchUi }) {
       const fit = measureWindowFit(stage, view.closedStage(), { edgeToEdge: inNativeShell() });
       if (!fit || view.windowText !== 'sharp') return fit;
       const density = globalThis.window?.devicePixelRatio;
-      return scaleFit(fit, sharpFactor({ base: fit, density, display: view.display, usable: view.usable }));
+      const room = view.roomAsked();
+      return scaleFit(fit, sharpFactor({ base: fit, density, display: view.display, usable: view.usable, room }));
     },
 
     /**
@@ -110,7 +118,7 @@ export function createView(stage, { touchUi }) {
       if (!view.window) return {};
       const fit = view.windowFit();
       if (fit) view.sentFit = fit;
-      return windowFields(view.window.id, fit);
+      return windowFields(view.window.id, fit, view.roomAsked());
     },
 
     clear() {

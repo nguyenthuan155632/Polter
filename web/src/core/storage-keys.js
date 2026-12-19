@@ -6,6 +6,9 @@ export const displayPrefsKey = (displayId) => 'polter.display.' + displayId;
 /** localStorage: 'sharp' or 'large', how a shared window is sized on this touch screen. */
 export const WINDOW_TEXT_KEY = 'polter.windowText';
 
+/** localStorage: '1' when a shared window may go to a virtual display on the host for room (Sharp only). */
+export const WINDOW_ROOM_KEY = 'polter.windowRoom';
+
 /** localStorage: JSON { width, height }, the points a window can take on a display, by display id. */
 export const usableSizeKey = (displayId) => 'polter.usable.' + displayId;
 

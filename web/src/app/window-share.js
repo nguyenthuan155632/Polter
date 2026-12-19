@@ -1,7 +1,7 @@
 // Sharing one host window instead of a whole display: its address, the fields that ask the
 // host for it, the host's description of it, and when a touch screen should ask the host to
 // fit it again.
-import { LAST_WINDOW_KEY, usableSizeKey, WINDOW_TEXT_KEY } from '../core/storage-keys.js';
+import { LAST_WINDOW_KEY, usableSizeKey, WINDOW_ROOM_KEY, WINDOW_TEXT_KEY } from '../core/storage-keys.js';
 
 /** A rotation or other change of the page's size is acted on once it has been quiet this long. */
 export const REFIT_DELAY_MS = 400;
@@ -41,8 +41,10 @@ export function cleanLabel(text) {
 const positive = (value) => (Number.isFinite(value) && value > 0 ? Math.round(value) : 0);
 
 /**
- * A window record from a host answer ({ id, app, title, width, height, resized, usable } or a row
- * of GET /api/windows), with checked fields; null without a string id.
+ * A window record from a host answer ({ id, app, title, width, height, resized, usable,
+ * virtualDisplay, room } or a row of GET /api/windows), with checked fields; null without a
+ * string id. `virtualDisplay` is true while the host keeps the window on a virtual display
+ * for room, `room` the points it may take there.
  */
 export function readWindow(raw) {
   if (typeof raw?.id !== 'string' || !raw.id) return null;
@@ -59,6 +61,11 @@ export function readWindow(raw) {
   if (typeof raw.resized === 'boolean') record.resized = raw.resized;
   const usable = { width: positive(raw.usable?.width), height: positive(raw.usable?.height) };
   if (usable.width && usable.height) record.usable = usable;
+  if (typeof raw.virtualDisplay === 'boolean') record.virtualDisplay = raw.virtualDisplay;
+  const room = { width: positive(raw.room?.width), height: positive(raw.room?.height) };
+  if (room.width && room.height) record.room = room;
+  // Back on its own display: an earlier room is no longer true (see succeed()).
+  else if (record.virtualDisplay === false) record.room = undefined;
   return record;
 }
 
@@ -87,10 +94,16 @@ export function succeed(shared, next, moved = false) {
 export const readWindowList = (answer) =>
   (Array.isArray(answer?.windows) ? answer.windows : []).map(readWindow).filter(Boolean);
 
-/** Request fields for sharing `windowId` (none without one); `fit` only when measured. */
-export function windowFields(windowId, fit) {
+/**
+ * Request fields for sharing `windowId` (none without one); `fit` only when measured, and
+ * `windowRoom` with it when the window may go to a virtual display for room (`room`).
+ */
+export function windowFields(windowId, fit, room = false) {
   if (!windowId) return {};
-  return fit ? { windowId, windowFit: { width: fit.width, height: fit.height } } : { windowId };
+  if (!fit) return { windowId };
+  const fields = { windowId, windowFit: { width: fit.width, height: fit.height } };
+  if (room) fields.windowRoom = true;
+  return fields;
 }
 
 /**
@@ -152,6 +165,25 @@ export function storeWindowText(choice) {
   } catch {}
 }
 
+/**
+ * Whether this viewer lets a window shared in Sharp go to a virtual display on the host when
+ * the host's own screen is too small for it (off unless chosen: it moves the window off the
+ * screen of whoever sits at the host while shared).
+ */
+export function readWindowRoom() {
+  try {
+    return globalThis.localStorage?.getItem(WINDOW_ROOM_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function storeWindowRoom(on) {
+  try {
+    globalThis.localStorage?.setItem(WINDOW_ROOM_KEY, on ? '1' : '0');
+  } catch {}
+}
+
 /** The usable size ({ width, height } in points) last reported for display `displayId`, or null. */
 export function readUsable(displayId) {
   try {
@@ -173,16 +205,18 @@ export function storeUsable(displayId, usable) {
  * device pixels per host pixel (devicePixelRatio over the host's pixels per point, read from
  * the display), never below 1, and no more than lets `base`, the screen's room with the
  * keyboard closed, fit into `usable` (the host's usable area, or else the display) whole, so
- * the window keeps the screen's shape. 1 when a size is unknown.
+ * the window keeps the screen's shape. 1 when a size is unknown. With `room` (the host may
+ * put the window on a virtual display) the display does not limit it: the host does.
  *
  * `base` is the room with the keyboard closed, which the window keeps while it is open.
  */
-export function sharpFactor({ base, density, display, usable }) {
+export function sharpFactor({ base, density, display, usable, room = false }) {
   const hostScale = display?.width > 0 && display?.pixelWidth > 0 ? display.pixelWidth / display.width : 0;
   if (!(hostScale > 0) || !(density > 0) || !(base?.width > 0 && base?.height > 0)) return 1;
-  const room = usable?.width > 0 && usable?.height > 0 ? usable : display;
-  const across = room.width > 0 ? room.width / base.width : Infinity;
-  const down = room.height > 0 ? room.height / base.height : Infinity;
+  if (room) return Math.max(1, density / hostScale);
+  const limit = usable?.width > 0 && usable?.height > 0 ? usable : display;
+  const across = limit.width > 0 ? limit.width / base.width : Infinity;
+  const down = limit.height > 0 ? limit.height / base.height : Infinity;
   return Math.max(1, Math.min(density / hostScale, across, down));
 }
 

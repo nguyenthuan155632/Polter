@@ -152,6 +152,10 @@ export default {
     sharp: 'Scharf',
     large: 'Große Schrift',
     textNote: 'Scharf macht Text kleiner. Vergrößere ihn in der App (Cmd + im Terminal).',
+    room: 'Mehr Platz',
+    roomOn: 'Virtueller Bildschirm',
+    roomOff: 'Aus',
+    roomNote: 'Mit Scharf wandert ein Fenster, das für den Mac-Bildschirm zu hoch ist, beim Teilen auf einen virtuellen Bildschirm und bleibt so 1:1. Danach kommt es zurück.',
   },
   stream: {
     picture: 'Bild',

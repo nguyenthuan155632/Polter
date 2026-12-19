@@ -152,6 +152,10 @@ export default {
     sharp: 'Sharp',
     large: 'Large text',
     textNote: 'Sharp makes text smaller. Enlarge it in the app (Cmd + in a terminal).',
+    room: 'Extra room',
+    roomOn: 'Virtual display',
+    roomOff: 'Off',
+    roomNote: 'With Sharp, a window too tall for the Mac’s screen moves to a virtual display while shared, so it stays 1:1. It comes back when sharing ends.',
   },
   stream: {
     picture: 'Picture',

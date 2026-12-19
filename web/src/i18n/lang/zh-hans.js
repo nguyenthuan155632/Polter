@@ -152,6 +152,10 @@ export default {
     sharp: '清晰',
     large: '大字',
     textNote: '清晰模式下文字会变小，可在应用中放大（终端中按 Cmd +）。',
+    room: '额外空间',
+    roomOn: '虚拟显示器',
+    roomOff: '关',
+    roomNote: '清晰模式下，比 Mac 屏幕还高的窗口在共享时会移到虚拟显示器上，保持 1:1。共享结束后会移回。',
   },
   stream: {
     picture: '画面',

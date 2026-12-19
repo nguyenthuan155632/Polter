@@ -91,6 +91,17 @@ export function mountDisplayPanel(popover, deps) {
       (picked) => deps.setWindowText(picked),
     );
     box.append(choice.row, make('p', t('windows.textNote'), 'sub'));
+    // Only where the host can make a virtual display for it.
+    const room = deps.getWindowRoom?.();
+    if (typeof room === 'boolean') {
+      const roomChoice = choiceRow(
+        t('windows.room'),
+        [['on', t('windows.roomOn')], ['off', t('windows.roomOff')]],
+        room ? 'on' : 'off',
+        (picked) => deps.setWindowRoom(picked === 'on'),
+      );
+      box.append(roomChoice.row, make('p', t('windows.roomNote'), 'sub'));
+    }
     return box;
   }
 

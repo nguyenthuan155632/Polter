@@ -8,7 +8,7 @@ import { createPrivacyScreen } from './app/privacy-screen.js';
 import { createWakeLock } from './app/wake-lock.js';
 import { createToolbarLabels } from './app/toolbar-labels.js';
 import { createView } from './app/view.js';
-import { sameChoice, storeWindowText } from './app/window-share.js';
+import { sameChoice, storeWindowRoom, storeWindowText } from './app/window-share.js';
 import { byId } from './core/dom.js';
 import { hostRequest } from './core/http.js';
 import { actualSizeRatio, createDesktopViewport } from './display/desktop-viewport.js';
@@ -266,6 +266,13 @@ const panels = installPopovers({
   selectWindow: picker.selectWindow,
   refreshTouchMode: () => parts.refreshTouchMode?.(),
   getWindowText: () => view.windowText,
+  getWindowRoom: () => (view.host?.windowRoom === true ? view.windowRoom : null),
+  setWindowRoom: (on) => {
+    if (on === view.windowRoom) return;
+    view.windowRoom = on;
+    storeWindowRoom(on);
+    picker.windowTextChanged();
+  },
   setWindowText: (choice) => {
     if (choice === view.windowText) return;
     view.windowText = choice;

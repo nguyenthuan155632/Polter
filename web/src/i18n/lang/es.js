@@ -152,6 +152,10 @@ export default {
     sharp: 'Nítido',
     large: 'Texto grande',
     textNote: 'Nítido hace el texto más pequeño. Amplíalo en la app (Cmd + en un terminal).',
+    room: 'Más espacio',
+    roomOn: 'Pantalla virtual',
+    roomOff: 'No',
+    roomNote: 'Con Nítido, una ventana demasiado alta para la pantalla del Mac pasa a una pantalla virtual mientras se comparte, así se ve 1:1. Vuelve al terminar.',
   },
   stream: {
     picture: 'Imagen',

@@ -291,21 +291,28 @@ const GHOSTTY = { id: '77', app: 'Ghostty', title: '~/work', width: 1200, height
  * A picker with a fake transport whose connect() follows the session controller: it asks for
  * the view's window fields in POST /api/offer and reports the answer or a 404 back.
  */
-function pickerHarness({ status, windows = [GHOSTTY], touchUi = true, windowText = 'large', usable = null }) {
+function pickerHarness({ status, windows = [GHOSTTY], touchUi = true, windowText = 'large', usable = null, windowRoom = false }) {
   // The tests before Sharp existed describe Large text, today's sizing; Sharp has its own.
   localStorage.setItem('polter.windowText', windowText);
+  localStorage.setItem('polter.windowRoom', windowRoom ? '1' : '0');
   const open = new Map(windows.map((item) => [item.id, item]));
   const toasts = [];
   const connects = [];
   const switches = [];
   const offers = [];
   let session = 0;
-  // The host shrinks a fit larger than `usable` into it, keeping its shape, and reports it.
-  const describe = (id, fit) => {
+  // The host shrinks a fit larger than `usable` into it, keeping its shape, and reports it;
+  // asked for room (and offering it), it puts the window whole on a virtual display.
+  const describe = (id, fit, room = false) => {
     const item = open.get(id);
+    if (fit && room && status.windowRoom === true) {
+      const size = { width: fit.width, height: fit.height };
+      return { id, app: item.app, title: item.title, ...size, resized: true, usable, virtualDisplay: true, room: { width: 2000, height: 1904 } };
+    }
     const shrink = fit && usable ? Math.min(1, usable.width / fit.width, usable.height / fit.height) : 1;
     const size = fit ? { width: Math.floor(fit.width * shrink), height: Math.floor(fit.height * shrink) } : item;
     const report = { id, app: item.app, title: item.title, width: size.width, height: size.height, resized: Boolean(fit) };
+    if (status.windowRoom === true) report.virtualDisplay = false;
     return fit && usable ? { ...report, usable } : report;
   };
   routes = {
@@ -314,12 +321,12 @@ function pickerHarness({ status, windows = [GHOSTTY], touchUi = true, windowText
     'POST /api/offer'(body) {
       offers.push(body);
       if (body.windowId && !open.has(body.windowId)) return [404, { error: 'That window is no longer open.' }];
-      return [200, { sessionID: `s${++session}`, sdp: 'v=0', ...(body.windowId ? { window: describe(body.windowId, body.windowFit) } : null) }];
+      return [200, { sessionID: `s${++session}`, sdp: 'v=0', ...(body.windowId ? { window: describe(body.windowId, body.windowFit, body.windowRoom) } : null) }];
     },
     'POST /api/sessions/s1/display'(body) {
       switches.push(body);
       if (body.windowId && !open.has(body.windowId)) return [404, { error: 'That window is no longer open.' }];
-      return [200, body.windowId ? { window: describe(body.windowId, body.windowFit) } : {}];
+      return [200, body.windowId ? { window: describe(body.windowId, body.windowFit, body.windowRoom) } : {}];
     },
   };
   routes['POST /api/sessions/s2/display'] = routes['POST /api/sessions/s1/display'];
@@ -1418,11 +1425,12 @@ pageTest('the choice is saved for this viewer, Sharp by default', () => {
   assert.equal(createView(stage, { touchUi: true }).windowText, 'sharp');
 });
 
-async function sharpOnPhone(context, { density = 3, usable = null } = {}) {
+async function sharpOnPhone(context, { density = 3, usable = null, windowRoom = false, hostRoom = false, windowText = 'sharp' } = {}) {
   resetPage();
   stageBox = { ...PHONE_STAGE };
   window.devicePixelRatio = density;
-  const page = pickerHarness({ status: macStatus({ displays: [MAC] }), windowText: 'sharp', usable });
+  const status = macStatus({ displays: [MAC], ...(hostRoom ? { windowRoom: true } : null) });
+  const page = pickerHarness({ status, windowText, usable, windowRoom });
   await page.picker.load();
   await page.picker.selectWindow(share.readWindow(GHOSTTY));
   await settle();
@@ -1741,4 +1749,60 @@ pageTest('the app is told by its bundle id when the host gives one', async () =>
     displayId: '1',
   });
   assert.deepEqual(share.readRememberedWindow(), { id: '77', app: 'Ghostty', appId: 'com.mitchellh.ghostty', displayId: '1' });
+});
+
+pageTest('extra room: off by default, asked only in Sharp, from a host that offers it', () => {
+  assert.equal(share.readWindowRoom(), false);
+  share.storeWindowRoom(true);
+  assert.equal(share.readWindowRoom(), true);
+  assert.equal(createView(stage, { touchUi: true }).windowRoom, true);
+  share.storeWindowRoom(false);
+  assert.equal(share.readWindowRoom(), false);
+  assert.deepEqual(share.windowFields('42', { width: 630, height: 1318 }, true), {
+    windowId: '42',
+    windowFit: { width: 630, height: 1318 },
+    windowRoom: true,
+  });
+  assert.deepEqual(share.windowFields('42', null, true), { windowId: '42' }, 'never without a fit');
+  assert.deepEqual(share.windowFields('42', { width: 630, height: 1318 }), { windowId: '42', windowFit: { width: 630, height: 1318 } });
+  // With room the display does not hold the factor back: the host does.
+  const base = { width: 420, height: 879 };
+  assert.equal(share.sharpFactor({ base, density: 3, display: MAC, usable: { width: 1800, height: 1132 }, room: true }), 1.5);
+  assert.equal(share.sharpFactor({ base, density: 1, display: MAC, room: true }), 1, 'never below 1x');
+  const record = share.readWindow({ id: '7', virtualDisplay: true, room: { width: 2000, height: 1904 } });
+  assert.equal(record.virtualDisplay, true);
+  assert.deepEqual(record.room, { width: 2000, height: 1904 });
+  assert.equal(share.readWindow({ id: '7', virtualDisplay: 'yes', room: { width: 0 } }).virtualDisplay, undefined);
+  assert.equal(share.readWindow({ id: '7', room: { width: 0, height: 5 } }).room, undefined);
+});
+
+pageTest('Sharp with extra room asks the whole 1:1 size and keeps it on the virtual display', async (context) => {
+  const usable = { width: 1800, height: 1132 };
+  const page = await sharpOnPhone(context, { usable, windowRoom: true, hostRoom: true });
+  const asked = page.switches.at(-1);
+  assert.deepEqual(asked.windowFit, { width: 630, height: 1318 }, 'the full 1.5x, taller than the display');
+  assert.equal(asked.windowRoom, true);
+  assert.equal(page.switches.length, 1, 'no second resize');
+  assert.equal(page.view.window.virtualDisplay, true);
+  assert.deepEqual([page.view.window.width, page.view.window.height], [630, 1318]);
+  assert.equal(page.view.usable, null, 'the area of the display it left is not taken in');
+  // Turned off: the same window is fitted on the Mac's own display again.
+  page.view.windowRoom = false;
+  page.picker.windowTextChanged();
+  await flush();
+  const back = page.switches.at(-1);
+  assert.equal(back.windowRoom, undefined);
+  assert.deepEqual(back.windowFit, { width: 558, height: 1169 }, 'held to the display again');
+  assert.equal(page.view.window.virtualDisplay, false);
+  assert.equal(page.view.window.room, undefined);
+  assert.deepEqual(page.view.usable, usable, 'and to the usable area the host reports');
+});
+
+pageTest('extra room is not asked from a host without it, nor with Large text', async (context) => {
+  const old = await sharpOnPhone(context, { windowRoom: true, hostRoom: false });
+  assert.equal(old.switches.at(-1).windowRoom, undefined);
+  assert.deepEqual(old.switches.at(-1).windowFit, { width: 558, height: 1169 }, 'limited by the display as before');
+  context.mock.timers.reset();
+  const large = await sharpOnPhone(context, { windowRoom: true, hostRoom: true, windowText: 'large' });
+  assert.equal(large.switches.at(-1).windowRoom, undefined);
 });

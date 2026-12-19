@@ -152,6 +152,10 @@ export default {
     sharp: 'Net',
     large: 'Grand texte',
     textNote: 'Net rend le texte plus petit. Agrandissez-le dans l’app (Cmd + dans un terminal).',
+    room: 'Plus de place',
+    roomOn: 'Écran virtuel',
+    roomOff: 'Non',
+    roomNote: 'Avec Net, une fenêtre trop haute pour l’écran du Mac passe sur un écran virtuel pendant le partage et reste ainsi en 1:1. Elle revient ensuite.',
   },
   stream: {
     picture: 'Image',

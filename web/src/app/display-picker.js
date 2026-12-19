@@ -224,8 +224,9 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     follow(shown);
     // The host's usable area may change the Sharp factor. The host has already shrunk a fit
     // that was too large, keeping its shape, so a refit follows only when the size really
-    // differs from the one asked (see fitWorthSending).
-    if (view.rememberUsable(shown.usable) && live.session) refit();
+    // differs from the one asked (see fitWorthSending). A window on a virtual display is not
+    // held to its display's area.
+    if (!shown.virtualDisplay && view.rememberUsable(shown.usable) && live.session) refit();
   }
 
   // Makes `next` the shared window's current state (see succeed()); a new id replaces the
@@ -316,7 +317,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
   }
   if (touchUi) watchWindowFit({ wanted: fitIsStale, refit });
 
-  /** The window text choice changed: refit the shared window in the running session. */
+  /** The window text or room choice changed: refit the shared window in the running session. */
   function windowTextChanged() {
     if (view.window && live.session) refit();
   }
