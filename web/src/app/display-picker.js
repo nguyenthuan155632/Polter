@@ -222,6 +222,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
       return;
     }
     follow(shown);
+    parts.tabStrip?.answer(answer);
     // The host's usable area may change the Sharp factor. The host has already shrunk a fit
     // that was too large, keeping its shape, so a refit follows only when the size really
     // differs from the one asked (see fitWorthSending). A window on a virtual display is not

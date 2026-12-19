@@ -69,6 +69,11 @@ export default {
     shown: 'Shown',
     failed: 'Could not list the windows: {error}',
   },
+  tabs: {
+    label: 'Terminal tabs',
+    untitled: 'Tab {n}',
+    failed: 'That tab could not be shown.',
+  },
   start: {
     connecting: 'Reaching your desktop…',
     tagline: 'Your desktop, wherever you are.',

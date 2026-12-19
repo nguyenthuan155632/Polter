@@ -69,6 +69,11 @@ export default {
     shown: 'Exibida',
     failed: 'Não foi possível listar as janelas: {error}',
   },
+  tabs: {
+    label: 'Abas do terminal',
+    untitled: 'Aba {n}',
+    failed: 'Não foi possível mostrar essa aba.',
+  },
   start: {
     connecting: 'Conectando à sua área de trabalho…',
     tagline: 'Sua área de trabalho, onde você estiver.',

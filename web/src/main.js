@@ -26,6 +26,7 @@ import { live } from './transport/session-store.js';
 import { createOverlay } from './ui/overlay.js';
 import { installPopovers } from './ui/panels/index.js';
 import { attachFullscreenButton, attachToolbarAutoHide, createToolbarVisibility } from './ui/toolbar.js';
+import { mountTabStrip } from './ui/tab-strip.js';
 import { installTouchControls } from './ui/touch-controls/index.js';
 
 startLanguageTracking();
@@ -158,7 +159,18 @@ const transport = createSessionController({
   scheduleHide: bar.scheduleHide,
   onFirstFrame: bar.noteFirstFrame,
   onDisplayChange: picker.watchDisplays,
-  onWindowChange: picker.followWindow,
+  // The tab strip hears of its terminal's tabs, and looks again after each window change.
+  onWindowChange: (link) => {
+    const follow = picker.followWindow(link);
+    return (message) => {
+      if (message.state === 'tabs') {
+        if (live.session === link) parts.tabStrip?.receive(message);
+        return;
+      }
+      follow(message);
+      parts.tabStrip?.refresh();
+    };
+  },
   getWindowFields: view.windowFields,
   onWindowAnswer: picker.adoptWindowAnswer,
   onWindowGone: picker.windowGone,
@@ -315,7 +327,20 @@ const photos = attachPhotoPicker(createPhotoSender({
 }));
 byId('photo-button').onclick = () => photos.open();
 
-parts.refreshTouchMode = installTouchControls({
+// The tabs of a shared terminal window, in the top right corner.
+const keyStrip = byId('key-strip');
+const tabStrip = mountTabStrip({
+  parent: byId('app-shell'),
+  getWindow: viewed('window'),
+  isLocked: () => Boolean(view.windowLocked),
+  keyboardOpen: () => Boolean(keyStrip && !keyStrip.hidden),
+  getSession: liveSession,
+  showToast: toast,
+});
+parts.tabStrip = tabStrip;
+if (keyStrip) new MutationObserver(tabStrip.refresh).observe(keyStrip, { attributes: true, attributeFilter: ['hidden'] });
+
+const refreshTouchControls = installTouchControls({
   touchUi,
   viewport,
   input,
@@ -331,6 +356,11 @@ parts.refreshTouchMode = installTouchControls({
   selectDisplay: picker.selectDisplay,
   refreshView: picker.refreshView,
 }).refreshTouchMode;
+// Called whenever what is shown changes: the tab strip follows.
+parts.refreshTouchMode = () => {
+  refreshTouchControls();
+  tabStrip.refresh();
+};
 
 window.addEventListener('popstate', picker.load);
 window.addEventListener('pagehide', () => {
@@ -346,5 +376,6 @@ onLanguageChange(() => {
   if (view.prefs) parts.sound.refresh();
   fullscreen.refreshLabel();
   if (panel.open) panels.closePanel();
+  tabStrip.refresh();
 });
 picker.load();

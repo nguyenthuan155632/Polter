@@ -1,0 +1,81 @@
+/*
+ * The tab strip of a shared terminal window: chips in the top right corner, beside the dock's
+ * handle (it stays clear of the handle in the middle) and below the dock while the dock is out.
+ * The chips look like the corner buttons: blurred, dimmed, with a thin light outline. The strip
+ * is only as wide as its chips, so the picture around it keeps its touches; it scrolls sideways
+ * under the finger when the chips do not fit.
+ */
+#tab-strip {
+  --strip-edge: max(12px, env(safe-area-inset-right));
+  position: absolute;
+  z-index: 2;
+  top: max(8px, env(safe-area-inset-top));
+  right: var(--strip-edge);
+  display: flex;
+  gap: 6px;
+  width: max-content;
+  max-width: calc(50% - 54px - var(--strip-edge));
+  padding: 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  touch-action: pan-x;
+  -webkit-overflow-scrolling: touch;
+  transition: top 0.28s var(--glide), opacity 0.16s ease;
+}
+
+#tab-strip::-webkit-scrollbar {
+  display: none;
+}
+
+#tab-strip[hidden] {
+  display: none;
+}
+
+/* While the dock is out it spans the top on a phone: the strip moves below it. */
+#control-bar:not(.collapsed) ~ #tab-strip {
+  top: calc(max(16px, env(safe-area-inset-top)) + 60px);
+  max-width: calc(100% - 2 * var(--strip-edge));
+}
+
+.tab-chip {
+  flex: none;
+  max-width: 200px;
+  height: 32px;
+  padding: 0 12px;
+  overflow: hidden;
+  border: 1px solid rgb(var(--c-paper) / 0.62);
+  border-radius: var(--pill);
+  color: rgb(var(--c-paper) / 0.92);
+  background: rgb(var(--c-panel) / 0.3);
+  -webkit-backdrop-filter: var(--frost-12);
+  backdrop-filter: var(--frost-12);
+  box-shadow: 0 0 0 1px rgb(var(--c-shade) / 0.35), 0 2px 6px rgb(var(--c-shade) / 0.35);
+  font: 500 12.5px/30px var(--face-ui);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  touch-action: pan-x;
+  transition: background-color var(--quick), border-color var(--quick);
+}
+
+.tab-chip[aria-selected='true'] {
+  border-color: rgb(var(--c-violet) / 0.9);
+  color: rgb(var(--c-paper));
+  background: rgb(var(--c-violet) / 0.42);
+}
+
+.tab-chip:is(:hover, :focus-visible) {
+  border-color: rgb(var(--c-violet) / 0.8);
+}
+
+.tab-chip:active {
+  transform: translateY(1px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #tab-strip {
+    transition: none;
+  }
+}

@@ -69,6 +69,11 @@ export default {
     shown: '표시 중',
     failed: '창 목록을 가져오지 못했습니다: {error}',
   },
+  tabs: {
+    label: '터미널 탭',
+    untitled: '탭 {n}',
+    failed: '그 탭을 표시할 수 없습니다.',
+  },
   start: {
     connecting: '데스크탑에 연결하는 중…',
     tagline: '어디에 있든 내 데스크탑 그대로.',

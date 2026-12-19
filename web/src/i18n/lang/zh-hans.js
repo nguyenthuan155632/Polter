@@ -69,6 +69,11 @@ export default {
     shown: '正在显示',
     failed: '无法列出窗口：{error}',
   },
+  tabs: {
+    label: '终端标签页',
+    untitled: '标签页 {n}',
+    failed: '无法显示该标签页。',
+  },
   start: {
     connecting: '正在连接你的桌面…',
     tagline: '无论身在何处，桌面随时可用。',

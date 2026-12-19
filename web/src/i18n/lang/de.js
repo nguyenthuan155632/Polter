@@ -69,6 +69,11 @@ export default {
     shown: 'Angezeigt',
     failed: 'Fenster konnten nicht aufgelistet werden: {error}',
   },
+  tabs: {
+    label: 'Terminal-Tabs',
+    untitled: 'Tab {n}',
+    failed: 'Dieser Tab konnte nicht angezeigt werden.',
+  },
   start: {
     connecting: 'Verbindung zu deinem Desktop wird aufgebaut…',
     tagline: 'Dein Desktop, wo immer du bist.',

@@ -69,6 +69,11 @@ export default {
     shown: 'En pantalla',
     failed: 'No se pudieron listar las ventanas: {error}',
   },
+  tabs: {
+    label: 'Pestañas del terminal',
+    untitled: 'Pestaña {n}',
+    failed: 'No se pudo mostrar esa pestaña.',
+  },
   start: {
     connecting: 'Conectando con tu escritorio…',
     tagline: 'Tu escritorio, estés donde estés.',

@@ -69,6 +69,11 @@ export default {
     shown: 'Affichée',
     failed: 'Impossible de lister les fenêtres : {error}',
   },
+  tabs: {
+    label: 'Onglets du terminal',
+    untitled: 'Onglet {n}',
+    failed: 'Impossible d’afficher cet onglet.',
+  },
   start: {
     connecting: 'Connexion à votre bureau…',
     tagline: 'Votre bureau, où que vous soyez.',

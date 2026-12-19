@@ -69,6 +69,11 @@ export default {
     shown: '顯示中',
     failed: '無法列出視窗：{error}',
   },
+  tabs: {
+    label: '終端機分頁',
+    untitled: '分頁 {n}',
+    failed: '無法顯示該分頁。',
+  },
   start: {
     connecting: '正在連線到你的桌面…',
     tagline: '無論身在何處，桌面隨時可用。',

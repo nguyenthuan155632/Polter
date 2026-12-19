@@ -69,6 +69,11 @@ export default {
     shown: '表示中',
     failed: 'ウィンドウを一覧表示できませんでした：{error}',
   },
+  tabs: {
+    label: 'ターミナルのタブ',
+    untitled: 'タブ {n}',
+    failed: 'そのタブを表示できませんでした。',
+  },
   start: {
     connecting: 'デスクトップに接続しています…',
     tagline: 'どこにいても、いつものデスクトップを。',
