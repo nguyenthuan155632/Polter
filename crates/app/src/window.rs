@@ -1276,6 +1276,8 @@ mod mac {
 
     /// Seconds each Accessibility call may wait for the window's app.
     const AX_LIMIT_SECS: f32 = 0.5;
+    /// Set on an app by assistive tools; while it is on, some apps refuse a size set from outside.
+    const AX_ENHANCED_UI: &str = "AXEnhancedUserInterface";
 
     pub(super) struct MacWindows;
 
@@ -1441,14 +1443,34 @@ mod mac {
 
         fn set_frame(&self, window: &WindowInfo, frame: Rect) -> Option<Rect> {
             let element = ax_window(window)?;
+            // An app told that an assistive tool drives it (Chrome, after any such tool asked)
+            // animates its windows and turns a size set from outside down: the mark is taken
+            // off while the window is placed, then put back.
+            let app = AxElement::application(window.pid, AX_LIMIT_SECS);
+            let assisted = app
+                .as_ref()
+                .filter(|app| app.bool_attribute(AX_ENHANCED_UI) == Some(true));
+            if let Some(app) = assisted {
+                app.set_bool(AX_ENHANCED_UI, false);
+            }
             let origin = CGPoint::new(frame.x, frame.y);
+            let wanted = CGSize::new(frame.width, frame.height);
             // Move first so the new size fits where it lands, and again in case the size
             // pushed the window back.
             element.set_position(origin);
-            let sized = element.set_size(CGSize::new(frame.width, frame.height));
+            let mut sized = element.set_size(wanted);
+            if !sized {
+                sized = element.set_size(wanted);
+            }
             element.set_position(origin);
-            let (origin, size) = element.frame()?;
-            if !sized && (size.width - window.frame.width).abs() < 1.0 {
+            let placed = element.frame();
+            if let Some(app) = assisted {
+                app.set_bool(AX_ENHANCED_UI, true);
+            }
+            let (origin, size) = placed?;
+            let same = (size.width - window.frame.width).abs() < 1.0
+                && (size.height - window.frame.height).abs() < 1.0;
+            if !sized && same {
                 return None;
             }
             Some(Rect::new(origin.x, origin.y, size.width, size.height))
