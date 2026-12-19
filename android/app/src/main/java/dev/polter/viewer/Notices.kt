@@ -13,6 +13,7 @@ object Notices {
     private const val JOBS_CHANNEL = "jobs"
     const val SESSION_ID = 1
     private const val JOB_ID = 2
+    private const val BRIEF_MS = 8000L
 
     fun createChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java)
@@ -40,8 +41,11 @@ object Notices {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    /** The page's own message (already in the viewer's language) as a heads-up notification. */
-    fun jobDone(context: Context, text: String) {
+    /**
+     * The page's own message (already in the viewer's language) as a heads-up notification.
+     * `brief` when the viewer is on screen: the notification then goes away by itself.
+     */
+    fun jobDone(context: Context, text: String, brief: Boolean = false) {
         val manager = context.getSystemService(NotificationManager::class.java)
         if (!manager.areNotificationsEnabled()) return
         val notice = Notification.Builder(context, JOBS_CHANNEL)
@@ -52,6 +56,7 @@ object Notices {
             .setCategory(Notification.CATEGORY_STATUS)
             .setContentIntent(openViewer(context))
             .setAutoCancel(true)
+            .apply { if (brief) setTimeoutAfter(BRIEF_MS) }
             .build()
         manager.notify(JOB_ID, notice)
     }

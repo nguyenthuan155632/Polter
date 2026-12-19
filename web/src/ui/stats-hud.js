@@ -1,7 +1,7 @@
 // Once-a-second stream sampling: the stats badge text, the network colour of the reveal
 // handle, the relay marker, the Data Saver suggestion on a congested link, and the alert when
 // a long job on the host has finished.
-import { notifyJobDone, tellShellWorking, watchedInBackground } from '../app/native-shell.js';
+import { inNativeShell, notifyJobDone, tellShellWorking, watchedInBackground } from '../app/native-shell.js';
 import { nativeVideoLine } from '../app/native-video.js';
 import { byId } from '../core/dom.js';
 import { hostRequest } from '../core/http.js';
@@ -204,10 +204,14 @@ export class StatsHud {
     }
     const { trigger } = this.#quiet.sample({ frames, bytes, userActive: Boolean(this.#userActive?.()) });
     if (!trigger) return;
+    // The Android app tells it with a notification of its own, on screen or not.
+    if (inNativeShell()) {
+      notifyJobDone(t('notice.jobDone'));
+      return;
+    }
     try {
       navigator.vibrate?.(DONE_BUZZ_MS);
     } catch {}
-    notifyJobDone(t('notice.jobDone'));
     const transfer = this.#getTransfer?.();
     if (transfer && !transfer.hasActionToast?.()) transfer.showToast(t('notice.jobDone'), DONE_TOAST_MS);
   }

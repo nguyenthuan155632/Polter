@@ -405,7 +405,7 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
     override fun onWorking(on: Boolean) = halo.setWorking(on && sessionLive)
 
     override fun onJobDone(text: String) {
-        if (!visible && text.isNotBlank()) Notices.jobDone(this, text)
+        if (text.isNotBlank()) Notices.jobDone(this, text, brief = visible)
     }
 
     override fun onKeyboardMode(mode: KeyboardMode) {
