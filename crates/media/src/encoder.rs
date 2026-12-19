@@ -29,6 +29,7 @@ use crate::clock::uptime_ns;
 use crate::colour::{hevc_sps_format, CaptureFormat, ColourFormat};
 use crate::limits::{H264Level, H264Profile, ProfileLevel};
 use crate::pixel::PixelBuffer;
+use crate::slice_qp::SliceQpReader;
 use crate::policy;
 pub use crate::tally::{EncodeTally, EncoderReadout};
 use crate::transport::{Callback, VideoCodec, VideoFrame, VideoFrameSink};
@@ -282,6 +283,8 @@ struct EncoderInner {
     bitrate: Mutex<BitrateState>,
     packetize: Mutex<PacketizeState>,
     stats: Mutex<EncodeTally>,
+    /// Reads the slice QP of each frame against the parameter sets of the last key frame.
+    slice_qp: Mutex<SliceQpReader>,
 }
 
 /// Hardware video encoder feeding a [`VideoFrameSink`]; cheap to clone, thread-safe.
@@ -362,6 +365,7 @@ impl VideoEncoder {
                 flat_copy: Vec::new(),
             }),
             stats: Mutex::new(EncodeTally::default()),
+            slice_qp: Mutex::new(SliceQpReader::new()),
         });
         VideoEncoder { inner }
     }
@@ -1121,7 +1125,12 @@ impl EncoderInner {
                 sps = h264_parameter_set(&format, 0);
                 pps = h264_parameter_set(&format, 1);
             }
+            let mut reader = lock(&self.slice_qp);
+            for set in [sps, pps].into_iter().flatten() {
+                reader.parameter_set(hevc_sample, set);
+            }
         }
+        let mut frame_qp = None;
 
         let mut piece_len: usize = 0;
         let mut combined_len: usize = 0;
@@ -1175,6 +1184,8 @@ impl EncoderInner {
                     match data {
                         None => false,
                         Some(data) => {
+                            frame_qp =
+                                lock(&self.slice_qp).frame_length_prefixed(hevc_sample, data);
                             let frame = VideoFrame {
                                 codec: if hevc_sample {
                                     VideoCodec::H265
@@ -1216,6 +1227,9 @@ impl EncoderInner {
             stats.prev_stamp_ns = instant_ns;
             stats.encode_ns_sum = stats.encode_ns_sum.wrapping_add(encode_cost_ns);
             stats.frames_encoded += 1;
+            if let Some(qp) = frame_qp {
+                stats.note_qp(qp);
+            }
         }
     }
 }

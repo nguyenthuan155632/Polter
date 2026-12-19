@@ -33,7 +33,14 @@ pub struct EncodeTally {
     pub colour: ColourFormat,
     /// What the encoded stream holds, once known (encoders that do not report it leave `None`).
     pub stream_format: Option<StreamFormat>,
+    /// Slice QP of the last frame whose QP could be read from the bitstream.
+    pub last_qp: Option<i32>,
+    /// Running mean of the slice QP over recent frames, in 1/256 QP steps.
+    pub qp_mean_256: Option<i32>,
 }
+
+/// Weight of a new frame's QP in the running mean: 1/`QP_MEAN_FRAMES`.
+const QP_MEAN_FRAMES: i32 = 8;
 
 impl Default for EncodeTally {
     fn default() -> EncodeTally {
@@ -47,6 +54,8 @@ impl Default for EncodeTally {
             encoder_label: DEFAULT_LABEL.to_string(),
             colour: ColourFormat::Standard,
             stream_format: None,
+            last_qp: None,
+            qp_mean_256: None,
         }
     }
 }
@@ -72,9 +81,24 @@ pub struct EncoderReadout {
     pub colour: &'static str,
     /// Bit depth, chroma and range of the encoded stream, when the encoder reports them.
     pub colour_format: Option<String>,
+    /// Slice QP of the last frame read (the QP the picture on screen was coded at), when the
+    /// encoder's bitstream can be read.
+    pub last_qp: Option<i32>,
+    /// Running mean of the slice QP over about the last eight frames.
+    pub qp_mean: Option<f64>,
 }
 
 impl EncodeTally {
+    /// Counts the slice QP of a frame just sent.
+    pub fn note_qp(&mut self, qp: i32) {
+        self.last_qp = Some(qp);
+        let sample = qp * 256;
+        self.qp_mean_256 = Some(match self.qp_mean_256 {
+            None => sample,
+            Some(mean) => mean + (sample - mean) / QP_MEAN_FRAMES,
+        });
+    }
+
     /// Average rate and encode time derived from the counters.
     pub fn snapshot(&self) -> EncoderReadout {
         let span_sec = if self.prev_stamp_ns > self.first_stamp_ns {
@@ -103,6 +127,32 @@ impl EncodeTally {
             name: self.encoder_label.clone(),
             colour: self.colour.name(),
             colour_format: self.stream_format.map(|f| f.describe()),
+            last_qp: self.last_qp,
+            qp_mean: self.qp_mean_256.map(|m| f64::from(m) / 256.0),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_last_qp_and_a_running_mean() {
+        let mut tally = EncodeTally::default();
+        assert_eq!(tally.snapshot().last_qp, None);
+        assert_eq!(tally.snapshot().qp_mean, None);
+        tally.note_qp(30);
+        assert_eq!(tally.snapshot().qp_mean, Some(30.0));
+        for _ in 0..40 {
+            tally.note_qp(22);
+        }
+        let readout = tally.snapshot();
+        assert_eq!(readout.last_qp, Some(22));
+        let mean = readout.qp_mean.unwrap();
+        assert!((22.0..22.2).contains(&mean), "{mean}");
+        tally.note_qp(40);
+        let mean = tally.snapshot().qp_mean.unwrap();
+        assert!((24.0..24.5).contains(&mean), "{mean}");
     }
 }

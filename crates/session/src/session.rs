@@ -784,6 +784,14 @@ impl SessionInner {
         put("framesEncoded", Value::Int(enc.frames));
         put("totalEncodeTime", Value::Double(enc.total_encode_sec));
         put("avgEncodeMs", Value::Double(enc.avg_encode_ms));
+        // The QP read from the encoded bitstream: browsers that report no QP of their own
+        // (Safari, Firefox, the Android app's native video, most H.265 decoders) show this one.
+        if let Some(qp) = enc.last_qp {
+            put("encodeQp", Value::Int(i64::from(qp)));
+        }
+        if let Some(mean) = enc.qp_mean {
+            put("encodeQpMean", Value::Double(mean));
+        }
         put("qualityLimitationReason", Value::Str("none".to_string()));
         if include_extended {
             let int = |v: u64| Value::Int(i64::try_from(v).unwrap_or(i64::MAX));

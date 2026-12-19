@@ -517,7 +517,7 @@ fn sequential_and_concurrent_lifecycle() {
     h2.session.close();
 }
 
-/// Stats report the average and total encode time.
+/// Stats report the average and total encode time and the QP read from the bitstream.
 #[test]
 fn stats_report_encode_times() {
     let b = backend();
@@ -531,6 +531,10 @@ fn stats_report_encode_times() {
     assert!(avg > 0.0 && avg < 250.0, "avgEncodeMs {avg}");
     assert!(double_stat(&stats, "totalEncodeTime") > 0.0);
     assert!(double_stat(&stats, "framesPerSecond") > 0.0);
+    let qp = int_stat(&stats, "encodeQp");
+    assert!((0..=51).contains(&qp), "encodeQp {qp}");
+    let mean = double_stat(&stats, "encodeQpMean");
+    assert!((0.0..=51.0).contains(&mean), "encodeQpMean {mean}");
     assert!(!stats.contains_key("framesSent"));
     h.session.close();
 }
