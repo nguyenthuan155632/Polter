@@ -15,6 +15,9 @@ pub struct BackendConfig {
     /// Allow the software VideoToolbox encoder when no hardware encoder can be created
     /// (the app's "allow software encoder" switch, `"1"` in its environment).
     pub allow_software_encoder: bool,
+    /// Offer forward error correction (ULPFEC in RED) for video to viewers whose offer
+    /// carries it (the app's `POLTER_VIDEO_FEC` switch, `"1"` in its environment).
+    pub video_fec: bool,
 }
 
 /// Backend creating [`RtcSession`]s.
@@ -45,6 +48,7 @@ impl MediaTransportBackend for RtcBackend {
 
     fn make_session(&self) -> Result<Arc<dyn MediaTransportSession>, MediaError> {
         let session = RtcSession::new(self.system_audio, self.config.allow_software_encoder)?;
+        session.set_video_fec(self.config.video_fec);
         Ok(Arc::new(session))
     }
 }

@@ -279,6 +279,14 @@ impl RtcSession {
         Ok(RtcSession { inner })
     }
 
+    /// Offers forward error correction for video to the next viewer whose offer carries it;
+    /// call before the offer is handled.
+    pub fn set_video_fec(&self, enabled: bool) {
+        if let Some(rtc) = self.inner.rtc_handle() {
+            rtc.set_video_fec(enabled);
+        }
+    }
+
     /// Bound local UDP port of the engine session (0 once closed).
     pub fn local_port(&self) -> u16 {
         self.inner.rtc_handle().map_or(0, |rtc| rtc.near_port())
@@ -331,8 +339,22 @@ impl SessionInner {
     }
 
     fn forward_rate_target(&self, bps: i64) {
+        let bps = self.encoder_share(bps);
         if self.encoder.enqueue_target_bitrate(bps) {
             TransferPacer::shared().note_congestion();
+        }
+    }
+
+    /// The part of the estimate left for the encoder once forward error correction took its
+    /// share of the video bytes (all of it without FEC).
+    fn encoder_share(&self, bps: i64) -> i64 {
+        let share = self
+            .rtc_handle()
+            .map_or(0.0, |rtc| rtc.video_fec_overhead());
+        if share > 0.0 {
+            (bps as f64 * (1.0 - share.min(0.5))) as i64
+        } else {
+            bps
         }
     }
 
