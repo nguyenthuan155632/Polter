@@ -40,8 +40,7 @@ const inForeground = () => document.visibilityState === 'visible';
 
 /**
  * Creates the session controller. The live session is kept in live.session.
- * onDisplayChange(session) returns the handler for 'display-configuration-changed' and
- * onWindowChange(session) the one for the host's 'window' messages. getWindowFields() gives
+ * onWindowChange(session) returns the handler for the host's 'window' messages. getWindowFields() gives
  * the offer fields of the shared window; the host's answer about it goes to
  * onWindowAnswer(windowId, window), and onWindowGone(windowId) runs when the host no longer
  * has the window that was asked for. onDecoderBehind(session) runs when this device's decoder
@@ -56,7 +55,6 @@ export function createSessionController({
   refreshSound,
   scheduleHide,
   onFirstFrame,
-  onDisplayChange,
   onWindowChange,
   getWindowFields,
   onWindowAnswer,
@@ -196,7 +194,6 @@ export function createSessionController({
       overlay,
       getTransfer,
       onSwitched: () => yieldToHost(link),
-      onDisplaysChanged: onDisplayChange(link),
       onEncoderFailed() {
         if (!link.current) return;
         startup.hostEncoderFailed();

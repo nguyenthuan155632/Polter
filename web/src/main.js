@@ -158,7 +158,6 @@ const transport = createSessionController({
   refreshSound: parts.sound.refresh,
   scheduleHide: bar.scheduleHide,
   onFirstFrame: bar.noteFirstFrame,
-  onDisplayChange: picker.watchDisplays,
   // The tab strip hears of its terminal's tabs, and looks again after each window change.
   onWindowChange: (link) => {
     const follow = picker.followWindow(link);

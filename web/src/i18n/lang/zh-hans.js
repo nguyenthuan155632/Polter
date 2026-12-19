@@ -192,7 +192,6 @@ export default {
     off: '关',
     on: '开',
     sendCad: '发送 Ctrl+Alt+Del',
-    cadNeedsUnlock: '请在 Windows 主机的 Polter 中开启“远程解锁”，才能发送 Ctrl+Alt+Del。',
     advanced: '高级与诊断',
     codec: '编码',
     codecAuto: '自动',

@@ -197,24 +197,8 @@ impl Value {
         }
     }
 
-    /// Mutable elements, if the value is an array.
-    pub fn as_array_mut(&mut self) -> Option<&mut Vec<Value>> {
-        match self {
-            Value::Array(a) => Some(a),
-            _ => None,
-        }
-    }
-
     /// The object, if the value is an object.
     pub fn as_object(&self) -> Option<&Object> {
-        match self {
-            Value::Object(o) => Some(o),
-            _ => None,
-        }
-    }
-
-    /// The mutable object, if the value is an object.
-    pub fn as_object_mut(&mut self) -> Option<&mut Object> {
         match self {
             Value::Object(o) => Some(o),
             _ => None,

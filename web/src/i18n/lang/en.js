@@ -192,7 +192,6 @@ export default {
     off: 'Off',
     on: 'On',
     sendCad: 'Send Ctrl+Alt+Del',
-    cadNeedsUnlock: 'Turn on Remote Unlock in Polter on the Windows host to send Ctrl+Alt+Del.',
     advanced: 'Advanced and diagnostics',
     codec: 'Codec',
     codecAuto: 'Automatic',

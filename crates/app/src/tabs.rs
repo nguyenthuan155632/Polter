@@ -283,11 +283,6 @@ impl TabWatch {
         })
     }
 
-    /// The sources.
-    pub fn terminals(&self) -> &Terminals {
-        &self.terminals
-    }
-
     /// Session `session` shares a window now: its tabs are read at once and then watched
     /// until it ends or shows a whole display.
     pub fn watch(&self, session: &str) {

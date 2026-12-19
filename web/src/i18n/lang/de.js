@@ -192,7 +192,6 @@ export default {
     off: 'Aus',
     on: 'Ein',
     sendCad: 'Strg+Alt+Entf senden',
-    cadNeedsUnlock: 'Schalte in Polter auf dem Windows-Host „Fernentsperrung“ ein, um Strg+Alt+Entf zu senden.',
     advanced: 'Erweitert und Diagnose',
     codec: 'Codec',
     codecAuto: 'Automatisch',

@@ -43,18 +43,6 @@ pub struct PeerHost {
     pub seen_at: Option<i64>,
 }
 
-impl PeerHost {
-    /// First LAN interface.
-    pub fn main_segment(&self) -> Option<&LanSegment> {
-        self.lan.first()
-    }
-
-    /// True if any LAN interface is known.
-    pub fn has_lan(&self) -> bool {
-        !self.lan.is_empty()
-    }
-}
-
 /// The peer is currently viewing this host, so this host must not view it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerIsViewing;

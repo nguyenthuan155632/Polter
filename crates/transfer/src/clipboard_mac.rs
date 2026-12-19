@@ -70,18 +70,6 @@ impl ClipboardSync {
         }
     }
 
-    /// The pasteboard in use.
-    pub fn pasteboard(&self) -> Retained<NSPasteboard> {
-        self.inner.pasteboard.borrow().clone()
-    }
-
-    /// Replaces the pasteboard (e.g. a private one in tests) and adopts its change count.
-    pub fn set_pasteboard(&self, pb: Retained<NSPasteboard>) {
-        let count = pb.changeCount();
-        *self.inner.pasteboard.borrow_mut() = pb;
-        self.inner.seen_revision.set(count);
-    }
-
     /// Sets the handler that receives clipboard event JSON.
     pub fn set_on_clipboard_event(&self, callback: Option<ClipboardCallback>) {
         *self.inner.announce_change.borrow_mut() = callback;

@@ -293,24 +293,9 @@ impl VideoEncoder {
         self.shared().arm_key_frame();
     }
 
-    /// Requests a key frame after the encoder dropped a forced one.
-    pub fn intra_after_skip(&self) {
-        self.shared().intra_after_skip();
-    }
-
-    /// Clears the dropped-key-frame counter.
-    pub fn reset_skip_run(&self) {
-        lock(&self.shared().intra_gate).intra_skip_run = 0;
-    }
-
     /// Sets the callback fired when the encoder drops a frame.
     pub fn set_on_frame_dropped(&self, callback: Option<Callback>) {
         lock(&self.shared().intra_gate).skip_listener = callback;
-    }
-
-    /// Fires the frame-dropped callback.
-    pub fn report_skip(&self) {
-        self.shared().report_skip();
     }
 
     /// Sets the callback fired when no backend can encode the negotiated codec (for example

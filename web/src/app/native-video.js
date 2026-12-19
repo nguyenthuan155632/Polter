@@ -18,7 +18,7 @@
 //   (rendered and toScreenMs come from the screen's own confirmation; where a phone gives none,
 //   released and toReleaseMs, the hand-over to the screen, stand in)
 //   clock {id, sent, at}
-import { createTapWorker, peerConfigFor, tapMethod, tapReceiver } from '../transport/encoded-tap.js';
+import { createTapWorker, tapMethod, tapReceiver } from '../transport/encoded-tap.js';
 import { CODEC, HEADER_SIZE } from '../transport/video-frame-header.js';
 import { nativeShell } from './native-shell.js';
 
@@ -303,9 +303,6 @@ export function createNativeVideo({ shell, env = globalThis, method = tapMethod(
      */
     possible: () => Boolean(shell.present) && method !== 'none',
 
-    /** Extra RTCPeerConnection configuration for a tap way. */
-    peerConfig: peerConfigFor,
-
     /**
      * Taps a receiver of `link` (made for `link.tapMode`). `askKeyframe()` asks the host for a
      * key frame. The newest link tapped is the one whose frames go to the app.
@@ -380,7 +377,6 @@ const nativeVideo = createNativeVideo({ shell: nativeShell });
 
 export const tapModeForNewLink = nativeVideo.tapModeForNewLink;
 export const nativeVideoPossible = nativeVideo.possible;
-export const nativePeerConfig = nativeVideo.peerConfig;
 export const attachNativeVideo = nativeVideo.attach;
 export const detachNativeVideo = nativeVideo.detach;
 export const startNativeVideo = nativeVideo.start;

@@ -16,8 +16,6 @@ use crate::error::{decode_object, Error, PlatformError, TailnetFault};
 
 /// Port of the local HTTP listener that Tailscale Serve proxies to.
 pub const LOOPBACK_PORT: u16 = 17581;
-/// `127.0.0.1:<LOOPBACK_PORT>`.
-pub const LOOPBACK_AUTHORITY: &str = "127.0.0.1:17581";
 /// `http://127.0.0.1:<LOOPBACK_PORT>`, the Serve proxy target.
 pub const LOOPBACK_URL: &str = "http://127.0.0.1:17581";
 /// HTTPS port served on the tailnet.
