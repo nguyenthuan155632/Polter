@@ -258,8 +258,8 @@ struct ViewerPhase {
 
 /// What the size ladder of a session needs from the engine.
 #[cfg_attr(
-    not(target_os = "macos"),
-    allow(dead_code, reason = "only the macOS capture resizes in place")
+    not(any(target_os = "macos", target_os = "linux")),
+    allow(dead_code, reason = "Windows does not run the size ladder")
 )]
 struct LadderLink {
     /// The ladder's watch is running.
@@ -291,7 +291,7 @@ const RESTART_RETRY_DELAYS_MS: [u64; 4] = [0, 350, 750, 1500];
 /// Interval of the cursor shape poll.
 const CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(75);
 /// Interval of the size ladder's look at the bitrate and the motion.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const LADDER_INTERVAL: Duration = Duration::from_millis(500);
 /// Delay before restarting capture after a display change.
 const CAPTURE_RESTART_DELAY: Duration = Duration::from_millis(300);
@@ -885,7 +885,7 @@ impl LiveViewer {
                 st.feed_running
             };
             session.watch_cursor();
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             session.watch_ladder();
             if feed_running {
                 session.capture.request_keyframe();
@@ -1016,7 +1016,7 @@ impl LiveViewer {
 
     /// Starts the size ladder: twice a second it looks at the encoder's target bitrate and the
     /// motion and moves the capture to the step the ladder picks. Off with a fixed bitrate.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn watch_ladder(&self) {
         if self.ladder.fixed_rate || self.ladder.started.swap(true, Ordering::SeqCst) {
             return;
@@ -1084,6 +1084,22 @@ impl LiveViewer {
                 });
             }
         });
+    }
+
+    /// Adds the size ladder's step and scale and the content priority to `stats`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn add_ladder_stats(&self, stats: &mut StatsMap) {
+        let step = self.capture.size_step();
+        stats.insert("captureStep".into(), Value::Int(step as i64));
+        stats.insert(
+            "captureScale".into(),
+            Value::Double(crate::ladder::step_scale(step)),
+        );
+        let priority = *lock(&self.ladder.priority);
+        stats.insert(
+            "contentPriority".into(),
+            Value::Str(priority.name().to_string()),
+        );
     }
 }
 
@@ -1848,20 +1864,8 @@ impl StreamHub {
                 }
             }
         }
-        #[cfg(target_os = "macos")]
-        {
-            let step = session.capture.size_step();
-            result.insert("captureStep".into(), Value::Int(step as i64));
-            result.insert(
-                "captureScale".into(),
-                Value::Double(crate::ladder::step_scale(step)),
-            );
-            let priority = *lock(&session.ladder.priority);
-            result.insert(
-                "contentPriority".into(),
-                Value::Str(priority.name().to_string()),
-            );
-        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        session.add_ladder_stats(&mut result);
         if detailed {
             result.insert("hostMonoMs".into(), Value::Double(FrameJournal::host_ms()));
             result.insert("hostWallMs".into(), Value::Double(crate::clock::wall_ms()));
@@ -2277,6 +2281,31 @@ mod tests {
                 "set Some(1)".to_string(),
                 "follow Some(2)".to_string()
             ]
+        );
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn stats_carry_the_size_step_and_the_content_priority() {
+        let rig = rig();
+        let mut stats = StatsMap::new();
+        rig.viewer.add_ladder_stats(&mut stats);
+        assert_eq!(stats.get("captureStep"), Some(&Value::Int(0)));
+        assert_eq!(stats.get("captureScale"), Some(&Value::Double(1.0)));
+        assert_eq!(
+            stats.get("contentPriority"),
+            Some(&Value::Str("text".into()))
+        );
+
+        // Without a stream the step is kept for the next one and reported at once.
+        rig.viewer.capture.set_size_step(1).unwrap();
+        *lock(&rig.viewer.ladder.priority) = ContentPriority::Motion;
+        rig.viewer.add_ladder_stats(&mut stats);
+        assert_eq!(stats.get("captureStep"), Some(&Value::Int(1)));
+        assert_eq!(stats.get("captureScale"), Some(&Value::Double(0.75)));
+        assert_eq!(
+            stats.get("contentPriority"),
+            Some(&Value::Str("motion".into()))
         );
     }
 

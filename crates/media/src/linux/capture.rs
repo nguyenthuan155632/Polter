@@ -21,7 +21,8 @@ use super::source::{
 use crate::clock::monotonic_host_ns;
 use crate::cursor::note_shape;
 use crate::error::MediaError;
-use crate::feed::{FrameQueue, OPENING_REPUSH_NS};
+use crate::feed::{ContentPace, FrameQueue, OPENING_REPUSH_NS};
+use crate::ladder::{self, LadderCodec};
 use crate::limits::{fit_pixels, CaptureLimits};
 use crate::pixel::PixelBuffer;
 use crate::policy::CursorReport;
@@ -118,6 +119,25 @@ struct MainState {
     source: Target,
     /// Pixel size of the captured window when the stream was last pointed at it.
     window_pixels: Option<(i64, i64)>,
+    /// Size ladder step applied to the fitted size (0 is the full fit).
+    size_step: usize,
+}
+
+/// What the size ladder reads from the capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LadderView {
+    /// The full capture size: the source fitted to the codec level and the viewer's limit.
+    pub full: (i64, i64),
+    /// Capture frame rate.
+    pub fps: i64,
+    /// Negotiated codec family.
+    pub codec: LadderCodec,
+    /// Size ladder step in force.
+    pub step: usize,
+    /// Captured pictures with new content so far.
+    pub pictures: u64,
+    /// Host time of the latest picture with new content; 0 before the first.
+    pub latest_picture_ns: i64,
 }
 
 struct CaptureInner {
@@ -125,6 +145,9 @@ struct CaptureInner {
     frames: Arc<FrameQueue>,
     main: Mutex<MainState>,
     pending: Mutex<Option<(PixelBuffer, i64)>>,
+    /// The latest backend picture before scaling, with its stream, kept while a ladder step
+    /// shrinks the picture: a still screen sends no new one, so a step change sends this again.
+    unscaled: Mutex<Option<(usize, PixelBuffer)>>,
     #[cfg(target_os = "linux")]
     scaler: Mutex<BufferPool>,
     opening_timer: Mutex<Option<QueueTimer>>,
@@ -197,8 +220,10 @@ impl ScreenFeed {
                 show_cursor: false,
                 source: Target::Display(0),
                 window_pixels: None,
+                size_step: 0,
             }),
             pending: Mutex::new(None),
+            unscaled: Mutex::new(None),
             #[cfg(target_os = "linux")]
             scaler: Mutex::new(BufferPool::default()),
             opening_timer: Mutex::new(None),
@@ -259,6 +284,7 @@ impl ScreenFeed {
 
     /// Drops buffered frames and pending re-pushes.
     pub fn stop(&self) {
+        lock(&self.inner.unscaled).take();
         lock(&self.inner.pending).take();
         lock(&self.inner.opening_timer).take();
         self.inner.frames.stop();
@@ -268,11 +294,13 @@ impl ScreenFeed {
     pub fn unhook_feed(&self) -> Option<CaptureStream> {
         let current = lock(&self.inner.main).stream.take();
         self.inner.frames.set_live_id(None);
+        lock(&self.inner.unscaled).take();
         current
     }
 
     /// Resets frame state before a new stream starts; the next frame is a key frame.
     pub fn clear_frame_state(&self) {
+        lock(&self.inner.unscaled).take();
         lock(&self.inner.pending).take();
         self.inner.frames.clear_frame_state();
     }
@@ -422,7 +450,10 @@ impl ScreenFeed {
         let (previous, key_frame) = {
             let mut main = lock(&self.inner.main);
             let fit = |pixels: (i64, i64)| match main.limits {
-                Some(limits) => fit_pixels(pixels.0, pixels.1, fps, limits, main.size_limit),
+                Some(limits) => ladder::scaled_size(
+                    fit_pixels(pixels.0, pixels.1, fps, limits, main.size_limit),
+                    main.size_step,
+                ),
                 None => pixels,
             };
             let key_frame =
@@ -478,6 +509,41 @@ impl ScreenFeed {
         Ok(())
     }
 
+    /// What the size ladder needs; `None` before the codec limits are known.
+    pub fn ladder_view(&self) -> Option<LadderView> {
+        let main = lock(&self.inner.main);
+        let limits = main.limits?;
+        let ContentPace {
+            pictures,
+            latest_ns,
+        } = self.inner.frames.content_pace();
+        Some(LadderView {
+            full: full_fit(&main, limits),
+            fps: main.fps,
+            codec: LadderCodec::from_limits(limits),
+            step: main.size_step,
+            pictures,
+            latest_picture_ns: latest_ns,
+        })
+    }
+
+    /// Size ladder step in force (0 is the full fit).
+    pub fn size_step(&self) -> usize {
+        lock(&self.inner.main).size_step
+    }
+
+    /// Moves the stream to size ladder `step` of the fitted size. Pictures are scaled to it
+    /// from now on (the encoder starts over at the new size with a key frame); the latest
+    /// picture is sent again at the new size, since a still screen sends no new one. Without a
+    /// stream the step applies to the next one.
+    pub fn set_size_step(&self, step: usize) -> Result<(), MediaError> {
+        let previous = std::mem::replace(&mut lock(&self.inner.main).size_step, step);
+        if previous != step {
+            self.inner.deliver_again(previous);
+        }
+        Ok(())
+    }
+
     /// Changes the frame rate and/or cursor drawing of the running stream.
     pub fn update(&self, fps: Option<i64>, show_cursor: Option<bool>) -> Result<(), MediaError> {
         let stream = {
@@ -503,6 +569,17 @@ impl ScreenFeed {
         }
         Ok(())
     }
+}
+
+/// The source's size fitted to the codec level at the capture rate and the viewer's limit.
+fn full_fit(main: &MainState, limits: CaptureLimits) -> (i64, i64) {
+    fit_pixels(
+        main.panel_pixels.0,
+        main.panel_pixels.1,
+        main.fps,
+        limits,
+        main.size_limit,
+    )
 }
 
 /// Whether a switch needs a key frame: always for a source the viewer picked; for a window that
@@ -604,25 +681,69 @@ impl CaptureInner {
         }))
     }
 
-    /// Takes a backend picture: scales it to the negotiated size and leaves it for the capture
-    /// queue. A picture still waiting there is replaced, so a slow encoder or transport skips
+    /// Takes a backend picture: scales it to the negotiated size at the size ladder's step and
+    /// leaves it for the capture queue. A picture still waiting there is replaced, so a slow encoder or transport skips
     /// pictures instead of falling behind.
     fn deliver(&self, stream_id: usize, image: PixelBuffer, timestamp_ns: i64) {
-        let target = {
+        let mut unscaled = lock(&self.unscaled);
+        self.deliver_from(&mut unscaled, stream_id, image, timestamp_ns);
+    }
+
+    /// Sends the latest picture again when the size ladder's step changed from `previous` and
+    /// that changes its size. Only a picture a step shrank is kept for this.
+    fn deliver_again(&self, previous: usize) {
+        let mut unscaled = lock(&self.unscaled);
+        let Some((stream_id, image)) = unscaled.clone() else {
+            return;
+        };
+        let resized = {
             let main = lock(&self.main);
-            if main.stream.as_ref().is_none_or(|s| s.0.id != stream_id) {
-                return;
-            }
-            main.limits.map(|limits| {
-                fit_pixels(
+            main.limits.is_some_and(|limits| {
+                let fit = fit_pixels(
                     image.width() as i64,
                     image.height() as i64,
                     main.fps,
                     limits,
                     main.size_limit,
-                )
+                );
+                ladder::scaled_size(fit, previous) != ladder::scaled_size(fit, main.size_step)
             })
         };
+        if resized {
+            self.deliver_from(&mut unscaled, stream_id, image, monotonic_host_ns());
+        }
+    }
+
+    /// [`Self::deliver`] with the kept unscaled picture locked, so a picture sent again never
+    /// overtakes a newer one.
+    fn deliver_from(
+        &self,
+        unscaled: &mut Option<(usize, PixelBuffer)>,
+        stream_id: usize,
+        image: PixelBuffer,
+        timestamp_ns: i64,
+    ) {
+        let (target, step) = {
+            let main = lock(&self.main);
+            if main.stream.as_ref().is_none_or(|s| s.0.id != stream_id) {
+                *unscaled = None;
+                return;
+            }
+            let target = main.limits.map(|limits| {
+                ladder::scaled_size(
+                    fit_pixels(
+                        image.width() as i64,
+                        image.height() as i64,
+                        main.fps,
+                        limits,
+                        main.size_limit,
+                    ),
+                    main.size_step,
+                )
+            });
+            (target, main.size_step)
+        };
+        *unscaled = (step > 0 && target.is_some()).then(|| (stream_id, image.clone()));
         let image = match target {
             Some((w, h)) if (w as usize, h as usize) != (image.width(), image.height()) => {
                 self.resize(&image, w.max(1) as usize, h.max(1) as usize)
@@ -737,5 +858,195 @@ impl Drop for CaptureInner {
         if let Some(stream) = lock(&self.main).stream.take() {
             let _ = stream.end_feed();
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::transport::{
+        DataCallback, LabelCallback, MediaTransportAnswerResult, MediaTransportOfferOptions,
+        MediaTransportSessionSnapshot, StatsMap,
+    };
+
+    /// A transport that only keeps the size of each picture pushed to it.
+    #[derive(Default)]
+    struct SizeLog(Mutex<Vec<(usize, usize)>>);
+
+    impl MediaTransportSession for SizeLog {
+        fn has_audio(&self) -> bool {
+            false
+        }
+        fn set_on_connected(&self, _callback: Option<Callback>) {}
+        fn set_on_disconnected(&self, _callback: Option<Callback>) {}
+        fn set_on_data_channel_open(&self, _callback: Option<LabelCallback>) {}
+        fn set_on_data_channel_message(&self, _callback: Option<DataCallback>) {}
+        fn set_on_frame_dropped(&self, _callback: Option<Callback>) {}
+        fn set_on_keyframe_request(&self, _callback: Option<Callback>) {}
+        fn negotiate_offer(
+            &self,
+            _options: &MediaTransportOfferOptions,
+            _on_negotiated: &mut dyn FnMut(CaptureLimits) -> Result<(), MediaError>,
+        ) -> Result<MediaTransportAnswerResult, MediaError> {
+            Err(MediaError::SessionClosed)
+        }
+        fn renegotiate_audio(&self, _offer_sdp: &str) -> Result<Option<String>, MediaError> {
+            Ok(None)
+        }
+        fn update_stream(&self, _max: Option<i64>, _update: bool, _fps: Option<i64>) -> bool {
+            true
+        }
+        fn send_data_channel_text(&self, _text: &str) -> bool {
+            true
+        }
+        fn snapshot(&self) -> MediaTransportSessionSnapshot {
+            unreachable!()
+        }
+        fn stats(&self, _include_extended: bool) -> StatsMap {
+            StatsMap::new()
+        }
+        fn close(&self) {}
+        fn push_video_frame(&self, buffer: &PixelBuffer, _timestamp_ns: i64, _key: bool) {
+            lock(&self.0).push((buffer.width(), buffer.height()));
+        }
+        fn push_audio_pcm(&self, _interleaved_i16: &[i16], _host_time: u64) {}
+    }
+
+    impl SizeLog {
+        /// Waits until a picture of `size` was pushed after the first `seen` ones.
+        fn wait_for(&self, seen: usize, size: (usize, usize)) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if lock(&self.0).iter().skip(seen).any(|s| *s == size) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        }
+
+        fn count(&self) -> usize {
+            lock(&self.0).len()
+        }
+    }
+
+    /// Limits that never shrink the test pictures.
+    const LIMITS: CaptureLimits = CaptureLimits {
+        block_edge: 16,
+        frame_budget: 1 << 20,
+        rate_budget: 1 << 30,
+    };
+
+    /// A capture of a `size` source with a live (not started) stream, and what it pushed.
+    fn feed_of(size: (i64, i64), size_limit: Option<(i64, i64)>) -> (ScreenFeed, Arc<SizeLog>) {
+        let log = Arc::new(SizeLog::default());
+        let feed = ScreenFeed::new(log.clone());
+        let stream = feed
+            .inner
+            .make_stream(Desktop::X11, StreamArea::Window(1), 60, false);
+        feed.inner.frames.set_live_id(Some(stream.0.id));
+        let mut main = lock(&feed.inner.main);
+        main.limits = Some(LIMITS);
+        main.size_limit = size_limit;
+        main.panel_pixels = size;
+        main.stream = Some(stream);
+        drop(main);
+        (feed, log)
+    }
+
+    /// Hands `feed` a backend picture of `size` from its live stream.
+    fn picture(feed: &ScreenFeed, size: (usize, usize)) {
+        let id = feed.stream().unwrap().0.id;
+        let bytes = Arc::new(vec![0x40; size.0 * size.1 * 4]);
+        let image = PixelBuffer::from_bgrx(size.0, size.1, size.0 * 4, bytes);
+        feed.inner.deliver(id, image, monotonic_host_ns());
+    }
+
+    #[test]
+    fn a_step_shrinks_the_pictures_and_the_full_size_comes_back_on_a_still_screen() {
+        let (feed, log) = feed_of((1920, 1080), None);
+        picture(&feed, (1920, 1080));
+        assert!(log.wait_for(0, (1920, 1080)));
+        assert!(
+            lock(&feed.inner.unscaled).is_none(),
+            "nothing kept at full size"
+        );
+
+        feed.set_size_step(1).unwrap();
+        assert_eq!(feed.size_step(), 1);
+        picture(&feed, (1920, 1080));
+        assert!(log.wait_for(0, (1440, 810)));
+
+        // A deeper step resends the latest picture smaller.
+        let seen = log.count();
+        feed.set_size_step(3).unwrap();
+        assert!(log.wait_for(seen, (960, 540)));
+
+        // The screen stays still: the latest picture comes back at the full size.
+        let seen = log.count();
+        feed.set_size_step(0).unwrap();
+        assert!(log.wait_for(seen, (1920, 1080)));
+        assert!(lock(&feed.inner.unscaled).is_none());
+
+        let view = feed.ladder_view().unwrap();
+        assert_eq!(view.full, (1920, 1080));
+        assert_eq!(view.step, 0);
+        assert_eq!(view.fps, 60);
+        assert!(view.pictures >= 4);
+        assert!(view.latest_picture_ns > 0);
+    }
+
+    #[test]
+    fn the_step_applies_on_top_of_the_viewer_limit() {
+        let (feed, log) = feed_of((1920, 1080), Some((1280, 720)));
+        assert_eq!(feed.ladder_view().unwrap().full, (1280, 720));
+        feed.set_size_step(1).unwrap();
+        picture(&feed, (1920, 1080));
+        assert!(log.wait_for(0, (960, 540)));
+        // Never below the floor: a deeper step keeps the deepest allowed size.
+        feed.set_size_step(4).unwrap();
+        picture(&feed, (1920, 1080));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(lock(&log.0).iter().all(|s| *s == (960, 540)));
+    }
+
+    #[test]
+    fn a_step_set_before_the_stream_applies_to_it() {
+        let log = Arc::new(SizeLog::default());
+        let feed = ScreenFeed::new(log.clone());
+        assert!(
+            feed.ladder_view().is_none(),
+            "no view before the codec limits"
+        );
+        feed.set_size_step(2).unwrap();
+        assert_eq!(feed.size_step(), 2);
+        let stream = feed
+            .inner
+            .make_stream(Desktop::X11, StreamArea::Window(1), 60, false);
+        feed.inner.frames.set_live_id(Some(stream.0.id));
+        {
+            let mut main = lock(&feed.inner.main);
+            main.limits = Some(LIMITS);
+            main.panel_pixels = (2560, 1440);
+            main.stream = Some(stream);
+        }
+        assert_eq!(feed.ladder_view().unwrap().step, 2);
+        picture(&feed, (2560, 1440));
+        assert!(log.wait_for(0, (1696, 954)));
+    }
+
+    #[test]
+    fn a_kept_picture_of_an_old_stream_is_not_sent_again() {
+        let (feed, log) = feed_of((1920, 1080), None);
+        feed.set_size_step(1).unwrap();
+        picture(&feed, (1920, 1080));
+        assert!(log.wait_for(0, (1440, 810)));
+        feed.unhook_feed();
+        let seen = log.count();
+        feed.set_size_step(0).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(log.count(), seen);
     }
 }
