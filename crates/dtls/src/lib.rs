@@ -642,11 +642,6 @@ impl Dtls {
         &self.near_digest
     }
 
-    /// DER encoding of the local certificate.
-    pub fn certificate_der(&self) -> &[u8] {
-        &self.cert_der
-    }
-
     /// Starts a handshake as server (passive) or client (active), pinning the peer certificate
     /// to `pinned_digest` (case-insensitive, at most 95 characters are kept).
     pub fn start(&mut self, as_server: bool, pinned_digest: &str) -> Result<(), DtlsError> {

@@ -260,7 +260,6 @@ pageTest('window messages on the control channel reach their handler', async () 
     overlay: {},
     getTransfer: () => ({ handleRemoteMessage: (message) => seen.push(['transfer', message.type]) }),
     onSwitched() {},
-    onDisplaysChanged() {},
     onWindow: (message) => seen.push(['window', message.state, message.width]),
   });
   await route({ data: JSON.stringify({ type: 'window', state: 'resized', width: 800, height: 600 }) });

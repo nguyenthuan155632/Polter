@@ -289,11 +289,6 @@ impl RtcSession {
             rtc.set_video_fec(enabled);
         }
     }
-
-    /// Bound local UDP port of the engine session (0 once closed).
-    pub fn local_port(&self) -> u16 {
-        self.inner.rtc_handle().map_or(0, |rtc| rtc.near_port())
-    }
 }
 
 fn engine_init_error() -> MediaError {

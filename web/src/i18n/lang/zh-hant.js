@@ -192,7 +192,6 @@ export default {
     off: '關',
     on: '開',
     sendCad: '傳送 Ctrl+Alt+Del',
-    cadNeedsUnlock: '請在 Windows 主機的 Polter 中開啟「遠端解鎖」，才能傳送 Ctrl+Alt+Del。',
     advanced: '進階與診斷',
     codec: '編碼',
     codecAuto: '自動',

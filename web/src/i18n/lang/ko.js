@@ -192,7 +192,6 @@ export default {
     off: '끔',
     on: '켬',
     sendCad: 'Ctrl+Alt+Del 보내기',
-    cadNeedsUnlock: 'Ctrl+Alt+Del을 보내려면 Windows 호스트의 Polter에서 원격 잠금 해제를 켜세요.',
     advanced: '고급 및 진단',
     codec: '코덱',
     codecAuto: '자동',

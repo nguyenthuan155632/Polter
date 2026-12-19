@@ -142,14 +142,6 @@ export function watchWindowFit({ target = globalThis.window, wanted, refit }) {
   };
 }
 
-/**
- * How a shared window is sized on a touch screen: 'sharp' (default) gives the window as many
- * points as make one picture pixel one screen pixel, so its text is smaller but crisp;
- * 'large' fits it to the screen in points, so its text is as large as on the host but the
- * picture is enlarged.
- */
-export const WINDOW_TEXT_CHOICES = ['sharp', 'large'];
-
 /** The stored window text choice of this viewer ('sharp' unless 'large' was chosen). */
 export function readWindowText() {
   try {

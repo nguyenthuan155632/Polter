@@ -58,22 +58,9 @@ impl Weight {
 pub const REQUIRED: NSLayoutPriority = 1000.0;
 /// Default low layout priority.
 pub const PRIORITY_LOW: NSLayoutPriority = 250.0;
-/// Default high layout priority.
-pub const DEFAULT_HIGH: NSLayoutPriority = 750.0;
-
 /// Appearance and theme helpers.
 pub mod skin {
     use super::*;
-
-    /// Color of success states (mint).
-    pub fn success_green() -> Retained<NSColor> {
-        palette::mint()
-    }
-
-    /// Light-mode window background.
-    pub fn light_window_bg() -> Retained<NSColor> {
-        palette::rgb(0xf6f5ff)
-    }
 
     /// True when `appearance` best matches Dark Aqua.
     pub fn uses_dark(appearance: &objc2_app_kit::NSAppearance) -> bool {
@@ -1179,16 +1166,6 @@ impl MachineRow {
         };
         this.update(machine, row_state, &lang);
         this
-    }
-
-    /// Connect / Show button.
-    pub fn open_button(&self) -> &ActionButton {
-        &self.open_button
-    }
-
-    /// Wake button.
-    pub fn rouse_button(&self) -> &ActionButton {
-        &self.rouse_button
     }
 
     /// Refreshes the row for new peer data.

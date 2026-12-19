@@ -11,9 +11,9 @@ use objc2::{define_class, msg_send, sel, AllocAnyThread, DefinedClass, MainThrea
 use objc2_app_kit::{
     NSAccessibilityButtonRole, NSAppearanceCustomization, NSBezierPath, NSColor, NSControl,
     NSControlSize, NSCursor, NSEvent, NSEventMask, NSEventType, NSImageScaling, NSImageView,
-    NSLayoutAttribute, NSLayoutConstraint, NSLayoutConstraintOrientation, NSLineCapStyle,
-    NSProgressIndicator, NSProgressIndicatorStyle, NSResponder, NSStackView, NSStringDrawing,
-    NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView,
+    NSLayoutAttribute, NSLayoutConstraint, NSLayoutConstraintOrientation, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSResponder, NSStackView, NSStringDrawing, NSTextField,
+    NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView,
 };
 use objc2_core_foundation::{CGPoint, CGSize};
 use objc2_foundation::{
@@ -178,11 +178,6 @@ impl PaintedView {
         Self::new(mtm, NSRect::ZERO, false, false, false, style)
     }
 
-    /// Current style.
-    pub fn style(&self) -> Style {
-        self.ivars().style.borrow().clone()
-    }
-
     /// Changes the style and redraws.
     pub fn set_style(&self, style: Style) {
         *self.ivars().style.borrow_mut() = style;
@@ -271,8 +266,6 @@ pub enum DrawContent {
         /// Connection goes through a relay.
         via_derp: bool,
     },
-    /// Circular progress ring, 0...1.
-    ProgressRing(f64),
 }
 
 /// Instance variables of [`CanvasView`].
@@ -300,29 +293,6 @@ define_class!(
                         let r = NSRect::new(NSPoint::new(rect.0, rect.1), NSSize::new(rect.2, rect.3));
                         NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, 1.0, 1.0).fill();
                     }
-                }
-                DrawContent::ProgressRing(progress) => {
-                    let b = self.bounds();
-                    let center = NSPoint::new(b.origin.x + b.size.width / 2.0, b.origin.y + b.size.height / 2.0);
-                    let radius = 6.5;
-                    let track = NSBezierPath::bezierPath();
-                    track.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle(center, radius, 0.0, 360.0);
-                    track.setLineWidth(2.0);
-                    palette::hairline().setStroke();
-                    track.stroke();
-                    let clamped = progress.clamp(0.04, 1.0);
-                    let arc = NSBezierPath::bezierPath();
-                    arc.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise(
-                        center,
-                        radius,
-                        90.0,
-                        90.0 - clamped * 360.0,
-                        true,
-                    );
-                    arc.setLineWidth(2.0);
-                    arc.setLineCapStyle(NSLineCapStyle::Round);
-                    palette::accent().setStroke();
-                    arc.stroke();
                 }
             }
         }
@@ -371,12 +341,6 @@ pub enum Tone {
     Accent,
     /// Secondary label color.
     Muted,
-    /// Amber.
-    Warning,
-    /// Stronger amber background.
-    WarningStrong,
-    /// Mint.
-    Success,
 }
 
 impl Tone {
@@ -385,8 +349,6 @@ impl Tone {
         match self {
             Tone::Accent => palette::accent(),
             Tone::Muted => palette::secondary(),
-            Tone::Warning | Tone::WarningStrong => palette::amber(),
-            Tone::Success => palette::mint(),
         }
     }
 
@@ -395,8 +357,6 @@ impl Tone {
         match self {
             Tone::Accent => 0.12,
             Tone::Muted => 0.12,
-            Tone::Warning | Tone::Success => 0.13,
-            Tone::WarningStrong => 0.18,
         }
     }
 
@@ -405,8 +365,6 @@ impl Tone {
         match self {
             Tone::Accent => 0.16,
             Tone::Muted => 0.12,
-            Tone::Warning | Tone::Success => 0.16,
-            Tone::WarningStrong => 0.22,
         }
     }
 }
@@ -751,11 +709,6 @@ impl TapControl {
         *self.ivars().click_action.borrow_mut() = handler;
     }
 
-    /// Current click handler.
-    pub fn click_action(&self) -> Option<Rc<dyn Fn()>> {
-        self.ivars().click_action.borrow().clone()
-    }
-
     /// Sets the accessibility role.
     pub fn set_accessibility_role(&self, role: &NSString) {
         *self.ivars().role.borrow_mut() = Some(role.copy());
@@ -764,11 +717,6 @@ impl TapControl {
     /// Sets the accessibility label (falls back to the tooltip when empty).
     pub fn set_accessibility_label_text(&self, label: Option<&str>) {
         *self.ivars().label.borrow_mut() = label.map(str::to_string);
-    }
-
-    /// Custom accessibility label.
-    pub fn accessibility_label_text(&self) -> Option<String> {
-        self.ivars().label.borrow().clone()
     }
 
     /// Sets the integer accessibility value.
@@ -1193,13 +1141,6 @@ impl ActionButton {
         self.control.set_click_action(handler);
     }
 
-    /// Current variant.
-    pub fn variant(&self) -> Variant {
-        self.parts()
-            .map(|p| p.variant.get())
-            .unwrap_or(Variant::Secondary)
-    }
-
     /// Changes the variant and redraws when it differs.
     pub fn set_variant(&self, variant: Variant) {
         if let Some(p) = self.parts() {
@@ -1229,11 +1170,6 @@ impl ActionButton {
         self.control.apply_look();
     }
 
-    /// Loading state.
-    pub fn shows_spinner(&self) -> bool {
-        self.parts().map(|p| p.shows_spinner.get()).unwrap_or(false)
-    }
-
     /// Enables or disables the button.
     pub fn set_enabled(&self, enabled: bool) {
         self.control.setEnabled(enabled);
@@ -1242,13 +1178,6 @@ impl ActionButton {
     /// Shows or hides the button.
     pub fn set_hidden(&self, hidden: bool) {
         self.control.setHidden(hidden);
-    }
-
-    /// Current title.
-    pub fn title(&self) -> String {
-        self.parts()
-            .map(|p| p.title_text.stringValue().to_string())
-            .unwrap_or_default()
     }
 
     /// Makes the minimum width fit the widest of `titles` (with optional icons) and returns it.

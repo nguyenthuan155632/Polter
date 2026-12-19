@@ -192,7 +192,6 @@ export default {
     off: 'Non',
     on: 'Oui',
     sendCad: 'Envoyer Ctrl+Alt+Suppr',
-    cadNeedsUnlock: 'Activez le déverrouillage à distance dans Polter sur l’hôte Windows pour envoyer Ctrl+Alt+Suppr.',
     advanced: 'Avancé et diagnostic',
     codec: 'Codec',
     codecAuto: 'Automatique',

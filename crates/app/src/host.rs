@@ -504,11 +504,6 @@ impl Host {
         &self.main
     }
 
-    /// The transfer service.
-    pub fn transfer(&self) -> &PlatformTransfer {
-        &self.transfer
-    }
-
     /// Puts every window fitted for a viewer back as it was (the host is quitting).
     pub fn restore_windows(&self) {
         if let Some(shares) = &self.windows {

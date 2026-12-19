@@ -53,11 +53,6 @@ thread_local! {
 }
 
 impl FloatingAlert {
-    /// Number of alerts currently shown.
-    pub fn open_alerts() -> usize {
-        ACTIVE.with(|a| a.borrow().len())
-    }
-
     /// Error alert with "OK" and "Copy for AI"; the latter calls `prompt_copier(context, failure_text, status)`.
     #[allow(clippy::too_many_arguments)]
     pub fn show_failure(

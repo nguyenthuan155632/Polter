@@ -65,7 +65,12 @@ export async function findRememberedWindow({ remembered, displays, listWindows, 
 // The display id in a '/display/<id>' address; null on any other address.
 function routedDisplayId() {
   const [, section, id = ''] = location.pathname.split('/');
-  return section === 'display' ? decodeURIComponent(id) : null;
+  if (section !== 'display') return null;
+  try {
+    return decodeURIComponent(id);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -76,7 +81,6 @@ function routedDisplayId() {
 export function createDisplayPicker({ view, device, labels, parts }) {
   const { touchUi, phoneUi } = device;
   const notify = (text) => parts.transfer?.showToast(text, NOTICE_MS);
-  const sharesWindows = () => view.host?.windowSharing === true;
 
   function reportFailure(context, failure) {
     parts.overlay.showConnection(t('start.failed'), true, { context, error: failure.message || String(failure) });
@@ -453,36 +457,6 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     }
   }
 
-  /**
-   * Returns the handler for the host's 'display-configuration-changed' message on `link`:
-   * re-reads the status and stays on the current display, or moves to the first choice when
-   * that display is gone.
-   */
-  function watchDisplays(link) {
-    return async () => {
-      if (live.session !== link) return;
-      const ticket = view.latestTicket();
-      const overtaken = () => live.session !== link || !view.ticketHolds(ticket);
-      try {
-        const status = await hostRequest('/api/status');
-        if (overtaken()) return;
-        view.host = status;
-        const current = view.display && status.displays.find((display) => display.id === view.display.id);
-        const next = current || firstChoice(status.displays);
-        if (!next) {
-          clearView();
-          showNothingToView(status);
-          return;
-        }
-        if (!current) history.replaceState(null, '', displayPath(next));
-        const keep = current && sharesWindows() ? view.window : null;
-        await select(next, false, view.newTicket(), false, keep);
-      } catch (failure) {
-        if (!overtaken()) reportFailure('Display refresh', failure);
-      }
-    };
-  }
-
   /** The offer after repeated startup failures: H.264 with Data Saver, in a new session. */
   function useLighterStream() {
     const { display, prefs } = view;
@@ -521,7 +495,6 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     selectDisplay,
     selectWindow,
     refreshView,
-    watchDisplays,
     followWindow,
     windowTextChanged,
     adoptWindowAnswer,
