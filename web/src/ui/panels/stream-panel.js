@@ -217,7 +217,8 @@ export function mountStreamPanel(popover, deps) {
       fold.append(colour.row, make('p', t('stream.colourNote'), 'sub'));
     }
     // Blur over a moving picture is redrawn with every frame; turning it off tells its cost.
-    const frost = choiceRow(
+    // Not offered where the Android app draws the picture itself: the page has nothing to blur.
+    const frost = nativeVideoPossible() ? null : choiceRow(
       t('stream.frost'),
       [['off', t('stream.off')], ['on', t('stream.on')]],
       prefs.frost === false ? 'off' : 'on',
@@ -227,7 +228,7 @@ export function mountStreamPanel(popover, deps) {
         applyFrost(getPrefs());
       },
     );
-    fold.append(frost.row);
+    if (frost) fold.append(frost.row);
     const readings = new MediaReadings({
       fold,
       codecMenu: codec.select,

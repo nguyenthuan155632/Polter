@@ -280,14 +280,18 @@ body.native-video #remote-video {
   pointer-events: none;
 }
 
-/* Blur switched off (Stream, Advanced): controls over the picture get a denser backing instead. */
-body.plain-glass *,
-body.plain-glass *::before,
-body.plain-glass *::after {
+/*
+ * Blur switched off (Stream, Advanced), or the Android app drawing the picture itself, below
+ * the page, where there is nothing for the page to blur: controls over the picture get a
+ * denser backing instead.
+ */
+body:is(.plain-glass, .native-video) *,
+body:is(.plain-glass, .native-video) *::before,
+body:is(.plain-glass, .native-video) *::after {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
 
-body.plain-glass :is(#pad-keyboard-button, #pad-windows-button, #pad-touch-button, #pad-refresh-button, #pad-more-button) {
+body:is(.plain-glass, .native-video) :is(#pad-keyboard-button, #pad-windows-button, #pad-touch-button, #pad-refresh-button, #pad-more-button) {
   background: rgb(var(--c-panel) / 0.62);
 }
