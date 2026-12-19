@@ -161,6 +161,7 @@ export default {
     roomOn: 'Écran virtuel',
     roomOff: 'Non',
     roomNote: 'Avec Net, une fenêtre trop haute pour l’écran du Mac passe sur un écran virtuel pendant le partage et reste ainsi en 1:1. Elle revient ensuite.',
+    roomSaver: 'Inutilisé quand l’économiseur de données est activé : son image plus petite rendrait floue la fenêtre agrandie.',
   },
   stream: {
     picture: 'Image',

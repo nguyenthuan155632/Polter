@@ -75,8 +75,12 @@ export function createView(stage, { touchUi }) {
       view.window = next || null;
     },
 
-    /** Whether the host is asked to give the shared window room on a virtual display. */
+    /**
+     * Whether the host is asked to give the shared window room on a virtual display. Never in
+     * Data Saver, whose smaller picture and bitrate would only blur the larger window.
+     */
     roomAsked() {
+      if (view.prefs?.dataSaver) return false;
       return touchUi && view.windowText === 'sharp' && view.windowRoom && view.host?.windowRoom === true;
     },
 

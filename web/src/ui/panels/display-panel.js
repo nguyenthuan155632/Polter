@@ -100,7 +100,8 @@ export function mountDisplayPanel(popover, deps) {
         room ? 'on' : 'off',
         (picked) => deps.setWindowRoom(picked === 'on'),
       );
-      box.append(roomChoice.row, make('p', t('windows.roomNote'), 'sub'));
+      const saver = deps.getPrefs?.()?.dataSaver === true;
+      box.append(roomChoice.row, make('p', t(saver ? 'windows.roomSaver' : 'windows.roomNote'), 'sub'));
     }
     return box;
   }

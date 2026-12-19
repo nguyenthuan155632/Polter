@@ -161,6 +161,7 @@ export default {
     roomOn: 'Virtueller Bildschirm',
     roomOff: 'Aus',
     roomNote: 'Mit Scharf wandert ein Fenster, das für den Mac-Bildschirm zu hoch ist, beim Teilen auf einen virtuellen Bildschirm und bleibt so 1:1. Danach kommt es zurück.',
+    roomSaver: 'Im Datensparmodus nicht genutzt: Sein kleineres Bild würde das größere Fenster unscharf machen.',
   },
   stream: {
     picture: 'Bild',

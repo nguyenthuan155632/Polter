@@ -161,6 +161,7 @@ export default {
     roomOn: 'Virtual display',
     roomOff: 'Off',
     roomNote: 'With Sharp, a window too tall for the Mac’s screen moves to a virtual display while shared, so it stays 1:1. It comes back when sharing ends.',
+    roomSaver: 'Not used while Data Saver is on: its smaller picture would blur the larger window.',
   },
   stream: {
     picture: 'Picture',

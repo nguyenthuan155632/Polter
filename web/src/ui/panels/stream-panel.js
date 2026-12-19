@@ -73,6 +73,7 @@ export function mountStreamPanel(popover, deps) {
     refreshBadges();
     showSaver?.(prefs.dataSaver);
     retuneStream({ fps, updateBitrate: true, maxBitrateMbps });
+    deps.dataSaverChanged?.();
   }
 
   // Sharp text or smooth motion: the running session's encoder switches on its next frame.

@@ -161,6 +161,7 @@ export default {
     roomOn: '虛擬顯示器',
     roomOff: '關',
     roomNote: '清晰模式下，比 Mac 螢幕還高的視窗在分享時會移到虛擬顯示器上，維持 1:1。分享結束後會移回。',
+    roomSaver: '開啟省流量模式時不使用：較小的畫面會讓放大的視窗變模糊。',
   },
   stream: {
     picture: '畫面',

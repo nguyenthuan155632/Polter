@@ -19,7 +19,7 @@ import { onLanguageChange, startLanguageTracking, t } from './i18n/translate.js'
 import { createInputController } from './input/controller.js';
 import { createTransferHub } from './transfer/index.js';
 import { attachPhotoPicker, createPhotoSender } from './transfer/photo-send.js';
-import { desktopLimit, normalizeCodecName } from './transport/local-offer.js';
+import { desktopLimit, normalizeCodecName, touchLimit } from './transport/local-offer.js';
 import { rememberRtcStats, sampleRtcStats } from './transport/rtc-stats.js';
 import { createSessionController } from './transport/session.js';
 import { live } from './transport/session-store.js';
@@ -271,6 +271,15 @@ const panels = installPopovers({
   getSession: liveSession,
   save: view.save,
   streamProfile: view.profile,
+  // Data Saver has its own largest picture, and no extra room for a shared window: the
+  // running session is told the new limit, and the window is fitted again.
+  dataSaverChanged: () => {
+    const link = live.session;
+    if (!touchUi || !link?.id || !view.display) return;
+    const limit = touchLimit(view.display, view.prefs?.dataSaver);
+    hostRequest(`/api/sessions/${encodeURIComponent(link.id)}/stream`, 'POST', limit).catch(() => {});
+    picker.windowTextChanged();
+  },
   getFpsCeiling: () => view.fpsCeiling,
   normalizeCodecName,
   selectDisplay: picker.selectDisplay,

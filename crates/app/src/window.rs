@@ -811,6 +811,10 @@ impl WindowShares {
             let share = shares.entry(window.id).or_default();
             share.fit = Some(fit);
             share.room_wanted = room;
+            // Turning the choice off forgets an earlier failure, so turning it on tries again.
+            if !room {
+                share.room_refused = false;
+            }
             share.home = Some(home);
             share.saved.map_or(before, |saved| saved.original)
         };
@@ -829,7 +833,15 @@ impl WindowShares {
                 false => Rect::new(area.x, area.y, 0.0, 0.0),
             };
             let target = fit_frame(fit, area, from);
-            if let Some(after) = self.system.set_frame(&window, target) {
+            if let Some(mut after) = self.system.set_frame(&window, target) {
+                // A window that crosses to the room is still held to its old display's size
+                // by the system; once it is there, the size is asked for again.
+                let short = after.width + 1.0 < target.width || after.height + 1.0 < target.height;
+                if short {
+                    if let Some(again) = self.system.set_frame(&window, target) {
+                        after = again;
+                    }
+                }
                 let there = self
                     .system
                     .window(window.id)
