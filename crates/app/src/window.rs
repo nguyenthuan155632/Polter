@@ -519,6 +519,10 @@ impl WindowShares {
             share.users += 1;
             share.generation += 1;
         }
+        // The window is brought forward at once: a wheel or a pointer move goes to whatever
+        // is under the pointer, so a window left behind another would not scroll until a
+        // press raised it.
+        self.system.raise(&window);
         Some(self.fit(window, fit))
     }
 
@@ -1790,6 +1794,18 @@ mod tests {
         assert_eq!(read_window_id(Some(&polter_json::Value::from(9))), Some(9));
         assert_eq!(read_window_id(Some(&"x".into())), None);
         assert_eq!(read_window_id(None), None);
+    }
+
+    #[test]
+    fn a_window_is_brought_forward_when_it_is_shared_but_not_when_refitted() {
+        let system = Arc::new(FakeWindows::with(terminal()));
+        let shares = WindowShares::new(system.clone(), Duration::from_millis(30));
+        assert!(shares.share(99, None).is_none());
+        assert!(lock(&system.raised).is_empty(), "a closed window raises nothing");
+        shares.share(7, Some((844.0, 390.0))).unwrap();
+        assert_eq!(*lock(&system.raised), vec![7]);
+        shares.refit(7, Some((390.0, 844.0))).unwrap();
+        assert_eq!(*lock(&system.raised), vec![7]);
     }
 
     #[test]
