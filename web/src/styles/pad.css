@@ -186,6 +186,45 @@
   touch-action: manipulation;
 }
 
+/*
+ * Folding: the buttons above the keyboard button slide down into it and fade, and come back
+ * the same way, each from as far as it sits above it.
+ */
+body.touch-layout :is(#pad-windows-button, #pad-touch-button, #pad-refresh-button, #pad-smaller-button, #pad-larger-button) {
+  transition: opacity 0.18s ease, transform 0.24s var(--glide), visibility 0s;
+}
+
+body.touch-layout :is(#pad-windows-button, #pad-touch-button, #pad-refresh-button, #pad-smaller-button, #pad-larger-button)[hidden] {
+  display: grid !important;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(var(--fold-drop, 56px)) scale(0.6);
+  transition: opacity 0.18s ease, transform 0.24s var(--glide), visibility 0s linear 0.24s;
+}
+
+#pad-touch-button {
+  --fold-drop: 112px;
+}
+
+#pad-refresh-button {
+  --fold-drop: 168px;
+}
+
+#pad-smaller-button {
+  --fold-drop: 224px;
+}
+
+#pad-larger-button {
+  --fold-drop: 280px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.touch-layout :is(#pad-windows-button, #pad-touch-button, #pad-refresh-button, #pad-smaller-button, #pad-larger-button) {
+    transition: none !important;
+  }
+}
+
 #pad-refresh-button.busy .icon {
   animation: pad-refresh-turn 0.7s linear infinite;
 }
