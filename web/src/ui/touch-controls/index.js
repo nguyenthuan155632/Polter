@@ -25,11 +25,10 @@ class TouchControls {
   }
 
   /**
-   * The keyboard button, the touch switch, the refresh button and, on hosts that share
-   * windows, the window switcher.
+   * The buttons that fold away: the touch switch, the refresh button, the text size buttons
+   * and, on hosts that share windows, the window switcher.
    */
   #showSideButtons(shown) {
-    if (this.padKeyboard) this.padKeyboard.hidden = !shown;
     if (this.padTouch) this.padTouch.hidden = !shown;
     if (this.padRefresh) this.padRefresh.hidden = !(shown && this.refreshView);
     if (this.padSmaller) this.padSmaller.hidden = !shown;
@@ -39,7 +38,8 @@ class TouchControls {
 
   /**
    * While the keyboard is put away, the corner buttons show unless they were folded away
-   * (the button that folds them always shows), and the mouse pad shows in trackpad mode
+   * (the button that folds them and the keyboard button, the one used most, always show),
+   * and the mouse pad shows in trackpad mode
    * unless it was turned off. Direct mode has no pointer to click
    * with, so no pad either.
    */
@@ -47,6 +47,7 @@ class TouchControls {
     if (!this.touchUi) {
       this.pad.hidden = true;
       this.#showSideButtons(false);
+      if (this.padKeyboard) this.padKeyboard.hidden = true;
       if (this.padMore) this.padMore.hidden = true;
       return;
     }
@@ -58,6 +59,7 @@ class TouchControls {
     this.pad.hidden = !(trackpad && padWanted && keyboardAway);
     const unfolded = settings.corner !== false;
     this.#showSideButtons(keyboardAway && unfolded);
+    if (this.padKeyboard) this.padKeyboard.hidden = !keyboardAway;
     if (this.padMore) {
       this.padMore.hidden = !keyboardAway;
       this.padMore.setAttribute('aria-expanded', String(unfolded));

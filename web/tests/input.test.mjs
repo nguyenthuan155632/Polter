@@ -887,13 +887,14 @@ test('the mouse switch hides only the mouse pad and keeps the pointer', async ()
   assert.equal(refreshes.length, 2);
   refreshes[1]();
 
-  // The fold button puts the other corner buttons away and brings them back; it stays.
+  // The fold button puts the other corner buttons away and brings them back; it stays, and
+  // so does the keyboard button.
   const fold = byId['pad-more-button'];
   assert.equal(fold.hidden, false);
   assert.equal(fold.getAttribute('aria-expanded'), 'true');
   fold.onclick({ stopPropagation() {} });
   assert.equal(prefs.corner, false);
-  assert.deepEqual([shown()[1], !touchSwitch.hidden, !refresh.hidden, !fold.hidden], [false, false, false, true]);
+  assert.deepEqual([shown()[1], !touchSwitch.hidden, !refresh.hidden, !fold.hidden], [true, false, false, true]);
   assert.equal(fold.getAttribute('aria-expanded'), 'false');
   assert.equal(shown()[0], true);
   fold.onclick({ stopPropagation() {} });
