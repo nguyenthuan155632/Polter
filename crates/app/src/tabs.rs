@@ -458,6 +458,8 @@ pub fn read_tab_ref(body: &Object) -> Option<TabRef> {
 /// iTerm2, Ghostty) and its radio buttons.
 #[cfg(target_os = "macos")]
 mod mac {
+    use std::time::{Duration, Instant};
+
     use polter_transfer::ax::{self, AxElement};
 
     use super::{pick, Tab, TabList, TabRef, TabSource};
@@ -469,6 +471,9 @@ mod mac {
     const SEARCH_DEPTH: usize = 3;
     /// Most elements looked at in that search.
     const SEARCH_BUDGET: usize = 80;
+    /// Longest a whole read may take, however many calls it needs: a terminal that does not
+    /// answer gives no tabs rather than holding up a request or the watch.
+    const READ_LIMIT: Duration = Duration::from_secs(1);
 
     pub(super) struct AxTabs;
 
@@ -495,14 +500,14 @@ mod mac {
     }
 
     /// The first tab group under `window`, breadth first, within the depth and budget.
-    fn tab_group(window: &AxElement) -> Option<AxElement> {
+    fn tab_group(window: &AxElement, started: Instant) -> Option<AxElement> {
         let mut level = vec![window.retained()];
         let mut budget = SEARCH_BUDGET;
         for _ in 0..SEARCH_DEPTH {
             let mut next = Vec::new();
             for element in &level {
                 for child in element.elements_attribute(ax::K_AX_CHILDREN) {
-                    if budget == 0 {
+                    if budget == 0 || started.elapsed() > READ_LIMIT {
                         return None;
                     }
                     budget -= 1;
@@ -536,12 +541,15 @@ mod mac {
         if !ax::is_process_trusted() {
             return None;
         }
-        let group = tab_group(&window_element(window)?)?;
+        let started = Instant::now();
+        let group = tab_group(&window_element(window)?, started)?;
         let buttons = buttons(&group);
-        let tabs = buttons
-            .iter()
-            .enumerate()
-            .map(|(at, button)| Tab {
+        let mut tabs = Vec::with_capacity(buttons.len());
+        for (at, button) in buttons.iter().enumerate() {
+            if started.elapsed() > READ_LIMIT {
+                return None;
+            }
+            tabs.push(Tab {
                 id: at.to_string(),
                 title: button
                     .string_attribute(ax::K_AX_TITLE)
@@ -549,8 +557,8 @@ mod mac {
                     .or_else(|| button.string_attribute(ax::K_AX_DESCRIPTION))
                     .unwrap_or_default(),
                 selected: button.number_attribute(ax::K_AX_VALUE) == Some(1),
-            })
-            .collect();
+            });
+        }
         Some((TabList { tabs }, buttons))
     }
 
