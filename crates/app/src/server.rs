@@ -636,6 +636,18 @@ impl Inner {
         if request.method != "GET" && request.method != "HEAD" {
             return error("That HTTP method is not allowed here.", 405);
         }
+        if request.path == web::HUB_PATH {
+            // The hub shows the share links and their token: this computer only.
+            if !caller.local {
+                return error("Not found.", 404);
+            }
+            return Response::with_type(
+                200,
+                web::HTML_TYPE,
+                web::HUB_PAGE.as_bytes().to_vec(),
+                &[("Cache-Control", "no-store")],
+            );
+        }
         let Some(asset) = web::viewer_asset(&request.path) else {
             return error("Not found.", 404);
         };
