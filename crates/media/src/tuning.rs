@@ -108,6 +108,9 @@ impl Default for EncoderTuning {
             // Caps of 36 and 40 dropped so many frames that stale pictures cost more than
             // sharper ones gained; 44 only drops frames the bitrate cannot carry.
             text_max_qp: Some(44),
+            // Constant motion then produced 91% of the target with its busiest half second
+            // under the target at 2 Mbps and more.
+            live_share_percent: 90,
             ..EncoderTuning::legacy()
         }
     }
