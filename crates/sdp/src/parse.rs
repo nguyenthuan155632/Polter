@@ -24,6 +24,8 @@ const TWCC_URI: &[u8] =
 struct PtEntry {
     names_h264: bool,
     names_h265: bool,
+    names_red: bool,
+    names_ulpfec: bool,
     is_repair: bool,
     pt: u8,
     repair_apt: i32,
@@ -44,6 +46,8 @@ impl PtEntry {
         PtEntry {
             names_h264: false,
             names_h265: false,
+            names_red: false,
+            names_ulpfec: false,
             is_repair: false,
             pt: 0,
             repair_apt,
@@ -520,6 +524,12 @@ pub fn parse_offer_preferring(
                         } else if eq_ci(codec, b"rtx/90000") {
                             e.is_repair = true;
                             e.pt = pt as u8;
+                        } else if eq_ci(codec, b"red/90000") {
+                            e.names_red = true;
+                            e.pt = pt as u8;
+                        } else if eq_ci(codec, b"ulpfec/90000") {
+                            e.names_ulpfec = true;
+                            e.pt = pt as u8;
                         }
                     }
                 }
@@ -620,6 +630,20 @@ pub fn parse_offer_preferring(
         .position(|e| e.is_repair && e.repair_apt == chosen_payload_type as i32)
     {
         out.repair_payload_type = pt as u8;
+    }
+
+    // RED and ULPFEC (lowest offered of each) and the RTX payload type repairing RED.
+    if let Some(red) = payload_type_table.iter().position(|e| e.names_red) {
+        out.red_payload_type = red as u8;
+        if let Some(pt) = payload_type_table
+            .iter()
+            .position(|e| e.is_repair && e.repair_apt == red as i32)
+        {
+            out.red_repair_payload_type = pt as u8;
+        }
+    }
+    if let Some(fec) = payload_type_table.iter().position(|e| e.names_ulpfec) {
+        out.ulpfec_payload_type = fec as u8;
     }
 
     if out.video_media_id.is_empty() {

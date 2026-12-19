@@ -163,6 +163,12 @@ pub struct SdpOffer {
     pub h264_payload_type: u8,
     /// RTX payload type for `video_payload_type`, 0 if not offered.
     pub repair_payload_type: u8,
+    /// RED (RFC 2198) payload type of the video m-section, 0 if not offered.
+    pub red_payload_type: u8,
+    /// ULPFEC (RFC 5109) payload type of the video m-section, 0 if not offered.
+    pub ulpfec_payload_type: u8,
+    /// RTX payload type whose `apt` is `red_payload_type`, 0 if not offered.
+    pub red_repair_payload_type: u8,
     /// Lower-cased H.264 profile-level-id ("42e01f" if not offered).
     pub h264_profile_level: Vec<u8>,
     /// H.264 packetization-mode of the selected payload type.
@@ -249,4 +255,38 @@ pub struct SdpAnswerParams<'a> {
     pub near_port: u16,
     /// Local host addresses; the first is the connection address, empty entries are skipped.
     pub host_addresses: &'a [&'a str],
+    /// Answer RED and ULPFEC forward error correction when the offer allows it (see
+    /// [`SdpAnswerParams::negotiates_fec`]).
+    pub with_fec: bool,
+}
+
+impl SdpAnswerParams<'_> {
+    /// True when the answer carries RED + ULPFEC: `with_fec` is set, the offer has distinct
+    /// `red` and `ulpfec` payload types, and RTX is answered with an RTX type for RED and
+    /// generic NACK. Lost FEC packets must be repairable: a receiver without picture ids
+    /// (H.264, H.265) holds every later frame until the gap in sequence numbers is filled.
+    pub fn negotiates_fec(&self) -> bool {
+        let o = self.offer;
+        let media_pt = if o.video_payload_type != 0 {
+            o.video_payload_type
+        } else {
+            o.h264_payload_type
+        };
+        let types = [
+            media_pt,
+            o.repair_payload_type,
+            o.red_payload_type,
+            o.ulpfec_payload_type,
+            o.red_repair_payload_type,
+        ];
+        let distinct = types
+            .iter()
+            .enumerate()
+            .all(|(i, a)| types[i + 1..].iter().all(|b| a != b));
+        self.with_fec
+            && self.repair_source_id != 0
+            && o.feedback_nack
+            && distinct
+            && types.iter().all(|&pt| (1..=127).contains(&pt))
+    }
 }

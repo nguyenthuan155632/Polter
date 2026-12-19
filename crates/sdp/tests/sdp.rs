@@ -279,6 +279,7 @@ fn base_params(offer: &SdpOffer) -> SdpAnswerParams<'_> {
         answer_version: 0,
         near_port: 40123,
         host_addresses: HOST_IPS,
+        with_fec: false,
     }
 }
 
@@ -806,4 +807,190 @@ fn bundle_list_overflow_fails() {
         write_answer(&bundle_params(&offer), 8192),
         Err(SdpError::BufferTooSmall)
     );
+}
+
+/// Video section as libwebrtc offers it: H.264 with RTX, then RED, RTX for RED and ULPFEC.
+const FEC_OFFER: &str = "v=0\r\n\
+o=- 5555 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+m=video 9 UDP/TLS/RTP/SAVPF 102 103 116 117 118\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:fecuf\r\n\
+a=ice-pwd:fecpassword1234567890123\r\n\
+a=fingerprint:sha-256 AA:BB:CC\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n\
+a=recvonly\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:102 H264/90000\r\n\
+a=rtcp-fb:102 goog-remb\r\n\
+a=rtcp-fb:102 transport-cc\r\n\
+a=rtcp-fb:102 ccm fir\r\n\
+a=rtcp-fb:102 nack\r\n\
+a=rtcp-fb:102 nack pli\r\n\
+a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n\
+a=rtpmap:103 rtx/90000\r\n\
+a=fmtp:103 apt=102\r\n\
+a=rtpmap:116 red/90000\r\n\
+a=rtpmap:117 rtx/90000\r\n\
+a=fmtp:117 apt=116\r\n\
+a=rtpmap:118 ulpfec/90000\r\n";
+
+/// `FEC_OFFER` without its RED, RTX-for-RED and ULPFEC lines.
+fn without_fec_lines(offer: &str) -> String {
+    offer
+        .replace(" 116 117 118", "")
+        .split("\r\n")
+        .filter(|l| !l.contains(":116 ") && !l.contains(":117 ") && !l.contains(":118 "))
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
+fn fec_params(offer: &SdpOffer) -> SdpAnswerParams<'_> {
+    let mut ap = base_params(offer);
+    ap.video_source_id = 0x1111_2222;
+    ap.repair_source_id = 0x3333_4444;
+    ap
+}
+
+#[test]
+fn red_ulpfec_and_their_rtx_are_parsed() {
+    let offer = parse(FEC_OFFER);
+    assert_eq!(offer.video_payload_type, 102);
+    assert_eq!(offer.repair_payload_type, 103);
+    assert_eq!(offer.red_payload_type, 116);
+    assert_eq!(offer.red_repair_payload_type, 117);
+    assert_eq!(offer.ulpfec_payload_type, 118);
+
+    // Firefox lists ulpfec before red and the RTX type for RED last.
+    let firefox = FEC_OFFER.replace("a=rtpmap:116 red/90000\r\n", "").replace(
+        "a=rtpmap:118 ulpfec/90000\r\n",
+        "a=rtpmap:118 ulpfec/90000\r\na=rtpmap:116 RED/90000\r\n",
+    );
+    let offer = parse(&firefox);
+    assert_eq!(
+        (
+            offer.red_payload_type,
+            offer.red_repair_payload_type,
+            offer.ulpfec_payload_type
+        ),
+        (116, 117, 118)
+    );
+
+    // Neither offered: all zero.
+    let plain = parse(&without_fec_lines(FEC_OFFER));
+    assert_eq!(
+        (
+            plain.red_payload_type,
+            plain.red_repair_payload_type,
+            plain.ulpfec_payload_type
+        ),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn fec_answer_only_when_enabled_and_complete() {
+    let offer = parse(FEC_OFFER);
+    let mut ap = fec_params(&offer);
+
+    // Switched off: byte for byte the answer to the same offer without RED and ULPFEC.
+    assert!(!ap.negotiates_fec());
+    let off = answer(&ap);
+    let plain_offer = parse(&without_fec_lines(FEC_OFFER));
+    assert_eq!(off, answer(&fec_params(&plain_offer)));
+    assert!(!off.contains("red/90000") && !off.contains("ulpfec/90000"));
+    assert_eq!(off.as_bytes(), include_bytes!("golden/fec_off.sdp"));
+
+    ap.with_fec = true;
+    assert!(ap.negotiates_fec());
+    let on = answer(&ap);
+    assert!(on.contains("m=video 40123 UDP/TLS/RTP/SAVPF 102 103 116 117 118\r\n"));
+    assert!(on.contains(
+        "a=fmtp:103 apt=102\r\n\
+         a=rtpmap:116 red/90000\r\n\
+         a=rtpmap:117 rtx/90000\r\n\
+         a=fmtp:117 apt=116\r\n\
+         a=rtpmap:118 ulpfec/90000\r\n\
+         a=ssrc-group:FID 286335522 858997828\r\n"
+    ));
+    assert!(!on.contains("a=rtcp-fb:116") && !on.contains("a=rtcp-fb:118"));
+    assert_eq!(on.as_bytes(), include_bytes!("golden/fec_on.sdp"));
+
+    // Everything else in the answer is unchanged.
+    let stripped: String = on
+        .replace(" 116 117 118", "")
+        .split("\r\n")
+        .filter(|l| !l.contains(":116 ") && !l.contains(":117 ") && !l.contains(":118 "))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    assert_eq!(stripped, off);
+}
+
+#[test]
+fn fec_needs_every_payload_type_and_rtx() {
+    let cases: [(&str, &str); 4] = [
+        ("a=rtpmap:116 red/90000\r\n", ""),
+        ("a=rtpmap:118 ulpfec/90000\r\n", ""),
+        ("a=fmtp:117 apt=116\r\n", ""),
+        ("a=rtcp-fb:102 nack\r\n", ""),
+    ];
+    for (line, with) in cases {
+        let offer = parse(&FEC_OFFER.replace(line, with));
+        let mut ap = fec_params(&offer);
+        ap.with_fec = true;
+        assert!(!ap.negotiates_fec(), "FEC answered without {line:?}");
+        let a = answer(&ap);
+        assert!(!a.contains("red/90000") && !a.contains("ulpfec/90000"));
+    }
+
+    // Without an RTX stream (no repair SSRC) a lost FEC packet could never be repaired.
+    let offer = parse(FEC_OFFER);
+    let mut ap = fec_params(&offer);
+    ap.with_fec = true;
+    ap.repair_source_id = 0;
+    assert!(!ap.negotiates_fec());
+    assert!(!answer(&ap).contains("red/90000"));
+
+    // A RED type colliding with the codec is refused.
+    let offer =
+        parse(&FEC_OFFER.replace("a=rtpmap:116 red/90000\r\n", "a=rtpmap:103 red/90000\r\n"));
+    let mut ap = fec_params(&offer);
+    ap.with_fec = true;
+    assert!(!ap.negotiates_fec());
+}
+
+#[test]
+fn existing_golden_answers_ignore_the_fec_switch() {
+    // None of these offers carries RED/ULPFEC: switching FEC on changes nothing.
+    for (offer, pref, golden) in [
+        (
+            SAMPLE_OFFER,
+            "H264",
+            &include_bytes!("golden/sample.sdp")[..],
+        ),
+        (
+            HEVC_OFFER,
+            "H265",
+            &include_bytes!("golden/hevc_rtx.sdp")[..],
+        ),
+        (
+            WILDCARD_DONL_OFFER,
+            "H265",
+            &include_bytes!("golden/wildcard_donl.sdp")[..],
+        ),
+    ] {
+        let offer = parse_ex(offer, pref);
+        let mut ap = base_params(&offer);
+        if golden != include_bytes!("golden/sample.sdp") {
+            ap.video_source_id = 0x1111_2222;
+            ap.repair_source_id = 0x3333_4444;
+        }
+        ap.with_fec = true;
+        assert!(!ap.negotiates_fec());
+        assert_eq!(answer(&ap).as_bytes(), golden);
+    }
 }

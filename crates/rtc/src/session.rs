@@ -610,6 +610,7 @@ impl Session {
             answer_version: api.answer_version,
             near_port: inner.near_port,
             host_addresses,
+            with_fec: false,
         };
         let answer = write_answer(&ap, answer_limit).map_err(|_| RtcError::AnswerFailed)?;
 
@@ -716,6 +717,7 @@ impl Session {
             answer_version: api.answer_version,
             near_port: inner.near_port,
             host_addresses,
+            with_fec: false,
         };
         let answer = write_answer(&ap, answer_limit).map_err(|_| RtcError::AnswerFailed)?;
 

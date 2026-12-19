@@ -149,6 +149,7 @@ pub fn write_answer(
         9
     };
     let use_repair = offer.repair_payload_type > 0 && params.repair_source_id != 0;
+    let use_fec = use_repair && params.negotiates_fec();
     let audio_idx = offer
         .audio_section_index
         .filter(|&i| i < offer.msections.len());
@@ -257,6 +258,14 @@ pub fn write_answer(
             if use_repair {
                 o.s(b" ").n(offer.repair_payload_type);
             }
+            if use_fec {
+                o.s(b" ")
+                    .n(offer.red_payload_type)
+                    .s(b" ")
+                    .n(offer.red_repair_payload_type)
+                    .s(b" ")
+                    .n(offer.ulpfec_payload_type);
+            }
             o.s(b"\r\nc=IN ")
                 .s(addr_type)
                 .s(b" ")
@@ -314,7 +323,21 @@ pub fn write_answer(
                     .n(offer.repair_payload_type)
                     .s(b" apt=")
                     .n(vpt)
-                    .s(b"\r\na=ssrc-group:FID ")
+                    .s(b"\r\n");
+                if use_fec {
+                    o.s(b"a=rtpmap:")
+                        .n(offer.red_payload_type)
+                        .s(b" red/90000\r\na=rtpmap:")
+                        .n(offer.red_repair_payload_type)
+                        .s(b" rtx/90000\r\na=fmtp:")
+                        .n(offer.red_repair_payload_type)
+                        .s(b" apt=")
+                        .n(offer.red_payload_type)
+                        .s(b"\r\na=rtpmap:")
+                        .n(offer.ulpfec_payload_type)
+                        .s(b" ulpfec/90000\r\n");
+                }
+                o.s(b"a=ssrc-group:FID ")
                     .n(vssrc)
                     .s(b" ")
                     .n(rssrc)
