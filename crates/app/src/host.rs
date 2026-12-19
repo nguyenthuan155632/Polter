@@ -20,7 +20,9 @@ use crate::main_thread::{display_row_json, on_main, MainExecutor};
 use crate::privacy::{Blackout, PrivacyScreen};
 use crate::server::{json_response, ApiCall};
 use crate::thumbnail::{StillCamera, StillError, Thumbnails};
-use crate::window::{read_fit, read_window_id, WindowReport, WindowShares, WindowSystem};
+use crate::window::{
+    read_fit, read_room, read_window_id, RoomDisplays, WindowReport, WindowShares, WindowSystem,
+};
 
 /// Frame rates a viewer may ask for.
 pub const FRAME_RATE_CHOICES: [i64; 4] = [30, 60, 90, 120];
@@ -240,6 +242,47 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The engine's services from the app.
 pub struct AppEngineHooks;
 
+/// The virtual displays of the main-thread display service, for giving a shared window room.
+struct MainRoom {
+    main: Arc<dyn MainExecutor>,
+}
+
+impl RoomDisplays for MainRoom {
+    fn user_display(&self) -> Option<u32> {
+        on_main(&*self.main, |s| s.displays.borrow().virtual_id()).flatten()
+    }
+
+    fn room_display(&self) -> Option<u32> {
+        on_main(&*self.main, |s| s.displays.borrow().room_id()).flatten()
+    }
+
+    fn ensure_room(&self, side: u32, hidpi: bool) -> Result<u32, String> {
+        on_main(&*self.main, move |s| {
+            s.displays
+                .borrow_mut()
+                .ensure_room(i64::from(side), hidpi)
+                .map_err(|e| e.message().to_string())
+        })
+        .unwrap_or_else(|| Err("Main thread unavailable.".to_string()))
+    }
+
+    fn remove_room(&self) {
+        on_main(&*self.main, |s| s.displays.borrow_mut().drop_room());
+    }
+
+    fn largest_side(&self, hidpi: bool) -> u32 {
+        #[cfg(target_os = "macos")]
+        let pixels = polter_platform::LARGEST_PIXELS;
+        #[cfg(not(target_os = "macos"))]
+        let pixels = 0;
+        if hidpi {
+            pixels / 2
+        } else {
+            pixels
+        }
+    }
+}
+
 /// Input of one session, and the window it is aimed at.
 struct InputAdapter(polter_input::PlatformInputSession, Option<u32>);
 
@@ -356,10 +399,13 @@ impl Host {
                 activity_reason: format!("{} remote session", polter_brand::APP_NAME),
             },
         );
+        // Room on a virtual display is a macOS feature.
+        let room = cfg!(target_os = "macos")
+            .then(|| Arc::new(MainRoom { main: main.clone() }) as Arc<dyn RoomDisplays>);
         let windows = system
             .windows
             .clone()
-            .map(|windows| WindowShares::new(windows, crate::window::RESTORE_GRACE));
+            .map(|windows| WindowShares::with_room(windows, crate::window::RESTORE_GRACE, room));
         if let Some(shares) = &windows {
             let released = shares.clone();
             media.set_on_window_released(Some(Arc::new(move |window| released.release(window))));
@@ -476,17 +522,20 @@ impl Host {
 
     /// Starts sharing window `id` for a session (or, with `refit`, fits the window the session
     /// shares already); 404 when it is not open.
+    /// `room` lets the window go to a virtual display when it needs more room than its own
+    /// display has.
     fn take_window(
         &self,
         id: u32,
         fit: Option<(f64, f64)>,
+        room: bool,
         refit: bool,
     ) -> HostResult<WindowReport> {
         let shares = self.window_shares()?;
         let report = if refit {
-            shares.refit(id, fit)
+            shares.refit_with(id, fit, room)
         } else {
-            shares.share(id, fit)
+            shares.share_with(id, fit, room)
         };
         report.ok_or_else(window_gone)
     }
@@ -944,6 +993,7 @@ impl Host {
             "codecs" => Value::Array(codecs),
             "colours" => Value::Array(colours),
             "windowSharing" => self.windows.is_some(),
+            "windowRoom" => self.windows.as_ref().is_some_and(|w| w.offers_room()),
             "privacyScreen" => self.privacy.is_some(),
             "localSettings" => req.local,
             "update" => update_payload(&self.system.version),
@@ -1173,7 +1223,7 @@ impl Host {
         // Fitted only once the viewer is known to be allowed in; from here the engine
         // releases the window whatever happens.
         let shared = match window {
-            Some(id) => Some(self.take_window(id, read_fit(&o), false)?),
+            Some(id) => Some(self.take_window(id, read_fit(&o), read_room(&o), false)?),
             None => None,
         };
         request.window_id = shared.as_ref().map(|shared| shared.window.id);
@@ -1275,7 +1325,8 @@ impl Host {
                                 shares.system().raise(&window);
                             }
                         }
-                        let report = self.take_window(now, read_fit(&body), true)?;
+                        let report =
+                            self.take_window(now, read_fit(&body), read_room(&body), true)?;
                         let now = self
                             .media
                             .follow_window(session)
@@ -1285,7 +1336,8 @@ impl Host {
                         now
                     }
                     _ => {
-                        let report = self.take_window(id, read_fit(&body), false)?;
+                        let report =
+                            self.take_window(id, read_fit(&body), read_room(&body), false)?;
                         let id = report.window.id;
                         shared = Some(report);
                         id
