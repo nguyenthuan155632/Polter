@@ -91,9 +91,28 @@ export function* textChunks(text) {
   if (from < text.length) yield text.slice(from);
 }
 
+// Signs that make shortcuts, by the key that carries them on a US keyboard. A sign from a
+// key's upper row stands for its key (Command with + is Command with =, as apps expect).
+const SIGN_KEYS = {
+  '=': 'Equal', '+': 'Equal', '-': 'Minus', '_': 'Minus', ',': 'Comma', '.': 'Period', '/': 'Slash',
+  ';': 'Semicolon', "'": 'Quote', '[': 'BracketLeft', ']': 'BracketRight', '\\': 'Backslash',
+  '`': 'Backquote', ' ': 'Space',
+};
+
+/**
+ * The key code a single typed character stands for in a shortcut (a letter, a digit or one
+ * of the signs above), or null for anything else, which is typed as text.
+ */
+export function shortcutCode(character) {
+  const typed = String(character ?? '');
+  if (/^[a-z]$/i.test(typed)) return `Key${typed.toUpperCase()}`;
+  if (/^\d$/.test(typed)) return `Digit${typed}`;
+  return Object.hasOwn(SIGN_KEYS, typed) ? SIGN_KEYS[typed] : null;
+}
+
 /**
  * Wires the text sink. Plain text goes out as { type: 'text' } messages through `queue`. A
- * single letter or digit typed while sticky modifiers are latched in `keys` becomes a key tap
+ * single letter, digit or sign typed while sticky modifiers are latched in `keys` becomes a key tap
  * instead, which is how shortcuts such as Cmd+C work from the on-screen keyboard.
  * Answers { open(), close(), isOpen(), cancel() }.
  */
@@ -151,10 +170,10 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
     if (keys.sticky.size) keys.releaseSticky();
   }
 
-  // A letter or digit typed with sticky modifiers latched: tapped as a key so the host sees
-  // the shortcut. Paste first syncs the clipboard; copy and cut are announced.
+  // A letter, digit or sign typed with sticky modifiers latched: tapped as a key so the host
+  // sees the shortcut. Paste first syncs the clipboard; copy and cut are announced.
   function typeShortcut(character) {
-    const code = /[a-z]/i.test(character) ? `Key${character.toUpperCase()}` : `Digit${character}`;
+    const code = shortcutCode(character);
     const flags = keys.flagsWith();
     const clipboardChord = isClipboardChord(flags);
     if (clipboardChord && beforePaste && code === 'KeyV') {
@@ -186,7 +205,7 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
     const content = textSink.value;
     const hasSentinel = content.startsWith(SENTINEL);
     const typed = hasSentinel ? content.slice(SENTINEL.length) : content;
-    if (!composing && !mirrored && keys.sticky.size && /^[a-z\d]$/i.test(typed)) {
+    if (!composing && !mirrored && keys.sticky.size && shortcutCode(typed)) {
       typeShortcut(typed);
       emptyField();
       return;
