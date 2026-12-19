@@ -828,9 +828,32 @@ impl ScreenFeed {
     /// in place (the encoder starts over at the new size with a key frame). Without a stream
     /// the step applies to the next one. Restores the previous step on failure.
     pub fn set_size_step(&self, step: usize) -> Result<(), MediaError> {
+        self.refit_with(
+            |main| std::mem::replace(&mut main.size_step, step),
+            |main, previous| main.size_step = previous,
+        )
+    }
+
+    /// Changes the largest capture size the viewer can show, resizing the running stream in
+    /// place when the fitted size changes; the size ladder's step keeps applying on top. Without
+    /// a stream the limit applies to the next one. Restores the previous limit on failure.
+    pub fn set_size_limit(&self, size_limit: Option<(i64, i64)>) -> Result<(), MediaError> {
+        self.refit_with(
+            |main| std::mem::replace(&mut main.size_limit, size_limit),
+            |main, previous| main.size_limit = previous,
+        )
+    }
+
+    /// Applies `change` to the capture settings and refits the running stream; a stream whose
+    /// size stays is left alone. On failure `undo` gets back what `change` returned.
+    fn refit_with<T>(
+        &self,
+        change: impl FnOnce(&mut MainState) -> T,
+        undo: impl FnOnce(&mut MainState, T),
+    ) -> Result<(), MediaError> {
         let (stream, config, previous) = {
             let mut main = lock(&self.inner.main);
-            let previous = std::mem::replace(&mut main.size_step, step);
+            let previous = change(&mut main);
             match (&main.stream, &main.config) {
                 (Some(stream), Some(config)) => (stream.clone(), config.clone(), previous),
                 _ => return Ok(()),
@@ -847,7 +870,7 @@ impl ScreenFeed {
         let result = stream.apply_config(&config);
         if result.is_err() {
             let mut main = lock(&self.inner.main);
-            main.size_step = previous;
+            undo(&mut main, previous);
             adopt_fit(&main, &config);
         }
         result

@@ -6,8 +6,11 @@ import { markPixelExact, onDevicePixel, wholeScale } from './pixel-scale.js';
 /** Margin that centres `size` inside `room`; none when the content overflows. */
 const centringMargin = (room, size) => Math.max(0, (room - size) / 2);
 
-/** getHostScale() returns the host's backing scale (pixels per point), or 0 when unknown. */
-export function createDesktopViewport(stage, video, extent, getHostScale) {
+/**
+ * getHostScale() returns the host's backing scale (pixels per point), or 0 when unknown.
+ * onLayout() runs after each layout: the stage, the video, the density or the mode changed.
+ */
+export function createDesktopViewport(stage, video, extent, getHostScale, onLayout) {
   const picture = { width: 0, height: 0, marginX: 0, marginY: 0 };
   let mode = 'fit';
   let stageBox;
@@ -44,6 +47,7 @@ export function createDesktopViewport(stage, video, extent, getHostScale) {
     picture.marginY = margin(stageBox.height, picture.height, stageBox.top);
     video.style.transform = `translate(${picture.marginX}px,${picture.marginY}px)`;
     markPixelExact(video, scale);
+    onLayout?.();
   }
 
   stage.classList.add('desk-mode');

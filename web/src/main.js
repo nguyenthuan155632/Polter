@@ -12,13 +12,14 @@ import { sameChoice, storeWindowText } from './app/window-share.js';
 import { byId } from './core/dom.js';
 import { hostRequest } from './core/http.js';
 import { createDesktopViewport } from './display/desktop-viewport.js';
+import { createLimitKeeper, wantedLimit } from './display/stage-limit.js';
 import { lowerFrameRate, measureViewerRefreshRate } from './display/refresh-rate.js';
 import { createTouchViewport } from './display/touch-viewport.js';
 import { onLanguageChange, startLanguageTracking, t } from './i18n/translate.js';
 import { createInputController } from './input/controller.js';
 import { createTransferHub } from './transfer/index.js';
 import { attachPhotoPicker, createPhotoSender } from './transfer/photo-send.js';
-import { normalizeCodecName } from './transport/local-offer.js';
+import { desktopLimit, normalizeCodecName } from './transport/local-offer.js';
 import { rememberRtcStats, sampleRtcStats } from './transport/rtc-stats.js';
 import { createSessionController } from './transport/session.js';
 import { live } from './transport/session-store.js';
@@ -87,6 +88,28 @@ function stepDownFrameRate(link) {
   hostRequest(`/api/sessions/${encodeURIComponent(link.id)}/stream`, 'POST', { fps }).catch(() => {});
 }
 
+// A desktop viewer showing a whole display fitted to the stage asks for a picture no larger
+// than the stage; see stage-limit.js.
+const limitKeeper = touchUi ? null : createLimitKeeper({
+  read() {
+    const full = desktopLimit();
+    const limit = wantedLimit({
+      touchUi,
+      windowShared: Boolean(view.window),
+      mode: parts.viewport?.viewMode,
+      stage: { width: stage.clientWidth, height: stage.clientHeight },
+      density: window.devicePixelRatio,
+      full,
+    });
+    return limit && { limit, source: view.window ? null : view.display, full };
+  },
+  send(limit) {
+    const link = live.session;
+    if (!link?.id) return Promise.reject(new Error('no session'));
+    return hostRequest(`/api/sessions/${encodeURIComponent(link.id)}/stream`, 'POST', limit);
+  },
+});
+
 parts.sound = createAudioToggle({ video, getPrefs: viewed('prefs'), save: view.save });
 const fullscreen = attachFullscreenButton({ refreshBadges: labels.badges });
 const bar = createToolbarVisibility({ toolbar, panel });
@@ -141,6 +164,7 @@ const transport = createSessionController({
   onWindowGone: picker.windowGone,
   onDecoderBehind: stepDownFrameRate,
   onSessionStart: (id) => {
+    limitKeeper?.start(desktopLimit());
     privacy.sessionStarted(id);
     wakeLock.sync();
   },
@@ -168,7 +192,7 @@ function pixelsPerPoint() {
 }
 const viewport = touchUi
   ? createTouchViewport(stage, video)
-  : createDesktopViewport(stage, video, byId('scroll-extent'), pixelsPerPoint);
+  : createDesktopViewport(stage, video, byId('scroll-extent'), pixelsPerPoint, () => limitKeeper?.poke());
 parts.viewport = viewport;
 // Inside the Android app the picture may be drawn by the app, under the page, at this place.
 startNativeVideo({ getFrame: () => viewport.frame });

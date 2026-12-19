@@ -1139,10 +1139,7 @@ impl Host {
         request.hevc_level = o
             .opt_int("hevcLevel")?
             .filter(|level| CaptureLimits::hevc_level(*level).is_some());
-        request.max_capture_size = match (o.opt_int("maxWidth")?, o.opt_int("maxHeight")?) {
-            (Some(w), Some(h)) if w > 0 && h > 0 => Some((w.max(320), h.max(320))),
-            _ => None,
-        };
+        request.max_capture_size = read_size_limit(&o)?;
         request.trace = o.opt_bool("trace")? == Some(true);
         request.take_over = o.opt_bool("switchDirection")? == Some(true) && !req.direct;
         let window = match o.contains_key("windowId") {
@@ -1229,6 +1226,10 @@ impl Host {
                 body.opt_bool("showCursor")?,
             ))
         };
+        let size_limit = match action {
+            "stream" => read_size_limit(&body)?,
+            _ => None,
+        };
         let mut shared = None;
         let screen = match action {
             "audio" => {
@@ -1295,6 +1296,11 @@ impl Host {
         };
         if !alive {
             return Err(closed());
+        }
+        if let Some(size_limit) = size_limit {
+            if !self.media.set_size_limit(session, size_limit)? {
+                return Err(closed());
+            }
         }
         let mut reply = Object::new();
         if let Some(shared) = shared {
@@ -1581,6 +1587,15 @@ fn require_frame_rate(fps: Option<i64>) -> HostResult<()> {
     }
 }
 
+/// The largest capture size the viewer can show, from `maxWidth` and `maxHeight` in device
+/// pixels: both positive, each at least 320. Missing or not positive: no limit.
+fn read_size_limit(o: &Object) -> HostResult<Option<(i64, i64)>> {
+    Ok(match (o.opt_int("maxWidth")?, o.opt_int("maxHeight")?) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Some((w.max(320), h.max(320))),
+        _ => None,
+    })
+}
+
 /// Parses a floating-point number: a decimal or `nan` / `inf` / `infinity` with an optional sign; no spaces.
 pub fn parse_double(raw: &str) -> Option<f64> {
     if raw.is_empty() || raw.trim() != raw {
@@ -1606,5 +1621,23 @@ mod tests {
         for fps in [0, 24, 59, 240] {
             assert!(require_frame_rate(Some(fps)).is_err());
         }
+    }
+
+    #[test]
+    fn the_size_limit_needs_both_sides_and_is_at_least_320() {
+        let read = |body: &str| read_size_limit(&decode(body.as_bytes()).unwrap());
+        assert_eq!(
+            read(r#"{"maxWidth":2560,"maxHeight":1440}"#).unwrap(),
+            Some((2560, 1440))
+        );
+        assert_eq!(
+            read(r#"{"maxWidth":200,"maxHeight":1000}"#).unwrap(),
+            Some((320, 1000))
+        );
+        assert_eq!(read(r#"{"maxWidth":1280}"#).unwrap(), None);
+        assert_eq!(read(r#"{"maxWidth":0,"maxHeight":720}"#).unwrap(), None);
+        assert_eq!(read(r#"{"maxWidth":-4,"maxHeight":-4}"#).unwrap(), None);
+        assert_eq!(read(r#"{"fps":60}"#).unwrap(), None);
+        assert!(read(r#"{"maxWidth":"wide","maxHeight":720}"#).is_err());
     }
 }

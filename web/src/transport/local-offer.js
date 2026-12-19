@@ -196,16 +196,22 @@ export function touchLimit(display, dataSaver = false) {
   return wide ? { maxWidth: long, maxHeight: short } : { maxWidth: short, maxHeight: long };
 }
 
-// Largest picture this viewer can show: see touchLimit() on touch devices, otherwise the
-// screen in device pixels rounded down to even numbers (left out when the screen size is
-// unknown or tiny).
-function viewerLimit(touchUi, display, dataSaver) {
-  if (touchUi) return touchLimit(display, dataSaver);
-  const scale = window.devicePixelRatio || 1;
-  const [width, height] = [screen?.width, screen?.height]
+/**
+ * Largest picture a desktop viewer can show: the screen in device pixels rounded down to even
+ * numbers; null when the screen size is unknown or tiny.
+ */
+export function desktopLimit() {
+  const scale = globalThis.window?.devicePixelRatio || 1;
+  const [width, height] = [globalThis.screen?.width, globalThis.screen?.height]
     .map((side) => Math.floor(Math.round((side || 0) * scale) / 2) * 2);
   const usable = Number.isFinite(width) && Number.isFinite(height) && width >= 320 && height >= 320;
   return usable ? { maxWidth: width, maxHeight: height } : null;
+}
+
+// Largest picture this viewer can show: see touchLimit() on touch devices, desktopLimit()
+// otherwise.
+function viewerLimit(touchUi, display, dataSaver) {
+  return touchUi ? touchLimit(display, dataSaver) : desktopLimit();
 }
 
 /**

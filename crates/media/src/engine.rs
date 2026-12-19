@@ -1663,6 +1663,30 @@ impl StreamHub {
             .update_stream(max_bitrate_mbps, update_bitrate, fps))
     }
 
+    /// Changes the largest capture size a session's viewer can show; false when the session is
+    /// gone or not ready. On macOS the running stream is refitted in place when its size
+    /// changes; elsewhere the limit applies from the next prepared stream.
+    pub fn set_size_limit(
+        &self,
+        session_id: &str,
+        size_limit: (i64, i64),
+    ) -> Result<bool, MediaError> {
+        let Some(session) = self.inner.session(session_id) else {
+            return Ok(false);
+        };
+        session.switch_in_turn(|| {
+            if !self.inner.is_current(session_id, &session) {
+                return Ok(false);
+            }
+            session.await_warmup()?;
+            if !self.inner.is_current(session_id, &session) {
+                return Ok(false);
+            }
+            session.capture.set_size_limit(Some(size_limit))?;
+            Ok(true)
+        })
+    }
+
     /// Moves a session to another display or window (starting a stream if none runs) and
     /// applies the stream settings; false when the session is gone or not ready. The session's
     /// own window again only takes the new settings and fallback display: the window watch

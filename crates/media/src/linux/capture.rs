@@ -112,6 +112,8 @@ struct MainState {
     fps: i64,
     limits: Option<CaptureLimits>,
     size_limit: Option<(i64, i64)>,
+    /// A size limit the viewer asked for since, taken by the next prepared stream.
+    next_size_limit: Option<Option<(i64, i64)>>,
     show_cursor: bool,
     source: Target,
     /// Pixel size of the captured window when the stream was last pointed at it.
@@ -191,6 +193,7 @@ impl ScreenFeed {
                 fps: 60,
                 limits: None,
                 size_limit: None,
+                next_size_limit: None,
                 show_cursor: false,
                 source: Target::Display(0),
                 window_pixels: None,
@@ -314,6 +317,7 @@ impl ScreenFeed {
             let mut main = lock(&inner.main);
             main.limits = Some(limits);
             main.size_limit = size_limit;
+            main.next_size_limit = None;
             main.show_cursor = show_cursor;
             main.source = target;
         }
@@ -337,9 +341,17 @@ impl ScreenFeed {
             let Some(limits) = main.limits else {
                 return Err(MediaError::CaptureNotConfigured);
             };
-            (main.fps, limits, main.size_limit, main.show_cursor)
+            let size_limit = main.next_size_limit.unwrap_or(main.size_limit);
+            (main.fps, limits, size_limit, main.show_cursor)
         };
         self.prepare(target, fps, limits, size_limit, show_cursor, None)
+    }
+
+    /// Records the largest capture size the viewer can show. The running stream keeps its
+    /// size; the limit applies from the next prepared stream.
+    pub fn set_size_limit(&self, size_limit: Option<(i64, i64)>) -> Result<(), MediaError> {
+        lock(&self.inner.main).next_size_limit = Some(size_limit);
+        Ok(())
     }
 
     /// Re-reads the size of the captured window. The backends follow size changes of their
