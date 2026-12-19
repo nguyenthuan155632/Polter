@@ -27,7 +27,8 @@ const VT_HEVC_PPS: &str = "4401c072f05b24";
 const X264_SPS: &str = "6764001eacd940a02ff970110000030001000003003c0f162d96";
 const X264_PPS: &str = "68e938f2c8b0";
 /// x265 with B-frames, weighted prediction and three slices per frame.
-const X265_SPS: &str = "42010101600000030090000003000003003fa00502016965959a4932bc05a020000003002000000303c1";
+const X265_SPS: &str =
+    "42010101600000030090000003000003003fa00502016965959a4932bc05a020000003002000000303c1";
 const X265_PPS: &str = "4401c172b64240";
 
 /// Slice headers (the first 40 bytes of the slice) and their QP as ffmpeg's `trace_headers`
@@ -36,18 +37,36 @@ const X265_PPS: &str = "4401c172b64240";
 fn reads_real_h264_slices() {
     let vt = reader(false, &[VT_AVC_SPS, VT_AVC_PPS]);
     let cases = [
-        ("25b800400093ffd287a6ec7fe0a8b2e7d1fda4d14896d8e3dca8139dea0611160007476e8c495309", 28),
-        ("21e002001256758aff0099426b5c3a8c3d64645b949a863788f9d134201c53ae56529eb3629be83e", 31),
-        ("21e0c806410affcf1edb5cc71e448d42d4950e37d6fd75eebb53cbeff7da53dcc7c5eb15b1fc968a", 16),
+        (
+            "25b800400093ffd287a6ec7fe0a8b2e7d1fda4d14896d8e3dca8139dea0611160007476e8c495309",
+            28,
+        ),
+        (
+            "21e002001256758aff0099426b5c3a8c3d64645b949a863788f9d134201c53ae56529eb3629be83e",
+            31,
+        ),
+        (
+            "21e0c806410affcf1edb5cc71e448d42d4950e37d6fd75eebb53cbeff7da53dcc7c5eb15b1fc968a",
+            16,
+        ),
     ];
     for (slice, qp) in cases {
         assert_eq!(vt.slice(false, &hex(slice)), Some(qp), "{slice}");
     }
     let x264 = reader(false, &[X264_SPS, X264_PPS]);
     let cases = [
-        ("658884017fd4576d7dda781513696a55bdaef8c8e59abd5409be08500608da0db08ce29d31d10e4a", 24),
-        ("4101e27905e215ff0f37287d78e4a2f95febcdc40096f1337bdc5fe2c031f86c788fd7cfcdb054b0", 13),
-        ("4100f09e4178857f02edfffd7a7f2ab373e007c971648778f83a7497cdb4007b8263d985b2199e0e", 13),
+        (
+            "658884017fd4576d7dda781513696a55bdaef8c8e59abd5409be08500608da0db08ce29d31d10e4a",
+            24,
+        ),
+        (
+            "4101e27905e215ff0f37287d78e4a2f95febcdc40096f1337bdc5fe2c031f86c788fd7cfcdb054b0",
+            13,
+        ),
+        (
+            "4100f09e4178857f02edfffd7a7f2ab373e007c971648778f83a7497cdb4007b8263d985b2199e0e",
+            13,
+        ),
     ];
     for (slice, qp) in cases {
         assert_eq!(x264.slice(false, &hex(slice)), Some(qp), "{slice}");
@@ -58,19 +77,40 @@ fn reads_real_h264_slices() {
 fn reads_real_hevc_slices() {
     let vt = reader(true, &[VT_HEVC_SPS, VT_HEVC_PPS]);
     let cases = [
-        ("2801af258221c115034e14b072c0e4030824b83ac0c886221a2832a0db08880e90464bed35d98d53", 28),
-        ("0201d0018620ab044241005028300a060480c060701808040b01009965a4e0b578690da48fc890c0", 31),
-        ("0201d0640dea03018815b04424883d1fc8cd63f31930cc592b95cb4702d960be5a2df348840158e8", 16),
+        (
+            "2801af258221c115034e14b072c0e4030824b83ac0c886221a2832a0db08880e90464bed35d98d53",
+            28,
+        ),
+        (
+            "0201d0018620ab044241005028300a060480c060701808040b01009965a4e0b578690da48fc890c0",
+            31,
+        ),
+        (
+            "0201d0640dea03018815b04424883d1fc8cd63f31930cc592b95cb4702d960be5a2df348840158e8",
+            16,
+        ),
     ];
     for (slice, qp) in cases {
         assert_eq!(vt.slice(true, &hex(slice)), Some(qp), "{slice}");
     }
     let x265 = reader(true, &[X265_SPS, X265_PPS]);
     let cases = [
-        ("2801af0821793e63fb4d7681acf150b27f90cb9a615311ab52b4288c4802f267288a42823315f4ca", 34),
-        ("0001548092fe04306144223e2c925586e8000027b6de394d77970002c2a7afd1f44d02cf2ef6ed2e", 36),
-        ("0001688092fe043061442e12c02c925b116e63b63d8ac76633eae28f491a3d83558a8d4f551c2680", 36),
-        ("0201d029dd7d443061042f25c060e1a63412dc06d25107e5a381f50d8c8a3552a2bf8a5c43f2429a", 34),
+        (
+            "2801af0821793e63fb4d7681acf150b27f90cb9a615311ab52b4288c4802f267288a42823315f4ca",
+            34,
+        ),
+        (
+            "0001548092fe04306144223e2c925586e8000027b6de394d77970002c2a7afd1f44d02cf2ef6ed2e",
+            36,
+        ),
+        (
+            "0001688092fe043061442e12c02c925b116e63b63d8ac76633eae28f491a3d83558a8d4f551c2680",
+            36,
+        ),
+        (
+            "0201d029dd7d443061042f25c060e1a63412dc06d25107e5a381f50d8c8a3552a2bf8a5c43f2429a",
+            34,
+        ),
     ];
     for (slice, qp) in cases {
         assert_eq!(x265.slice(true, &hex(slice)), Some(qp), "{slice}");
@@ -116,7 +156,8 @@ fn takes_in_band_parameter_sets() {
 
 #[test]
 fn reads_nothing_without_parameter_sets_or_against_the_wrong_codec() {
-    let slice = hex("21e002001256758aff0099426b5c3a8c3d64645b949a863788f9d134201c53ae56529eb3629be83e");
+    let slice =
+        hex("21e002001256758aff0099426b5c3a8c3d64645b949a863788f9d134201c53ae56529eb3629be83e");
     assert_eq!(SliceQpReader::new().slice(false, &slice), None);
     let only_sps = reader(false, &[VT_AVC_SPS]);
     assert_eq!(only_sps.slice(false, &slice), None);
@@ -127,7 +168,8 @@ fn reads_nothing_without_parameter_sets_or_against_the_wrong_codec() {
 #[test]
 fn an_unreadable_parameter_set_drops_the_one_in_force() {
     let mut vt = reader(false, &[VT_AVC_SPS, VT_AVC_PPS]);
-    let slice = hex("21e002001256758aff0099426b5c3a8c3d64645b949a863788f9d134201c53ae56529eb3629be83e");
+    let slice =
+        hex("21e002001256758aff0099426b5c3a8c3d64645b949a863788f9d134201c53ae56529eb3629be83e");
     assert_eq!(vt.slice(false, &slice), Some(31));
     vt.parameter_set(false, &hex("28"));
     assert_eq!(vt.slice(false, &slice), None);
@@ -263,7 +305,11 @@ fn splits_annex_b_streams() {
     let stream = hex("0000000167aa0000000168bb000001650102000000");
     assert_eq!(
         annex_b_units(&stream),
-        [&[0x67, 0xaa][..], &[0x68, 0xbb][..], &[0x65, 0x01, 0x02][..]]
+        [
+            &[0x67, 0xaa][..],
+            &[0x68, 0xbb][..],
+            &[0x65, 0x01, 0x02][..]
+        ]
     );
     assert!(annex_b_units(&[]).is_empty());
 }

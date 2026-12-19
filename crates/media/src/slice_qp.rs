@@ -395,7 +395,10 @@ fn avc_slice_qp(nal: &[u8], sps: &AvcSps, pps: &AvcPps) -> Option<i32> {
     if b {
         r.skip(1)?; // direct_spatial_mv_pred_flag
     }
-    let mut active = [pps.num_ref_idx_default[0] + 1, pps.num_ref_idx_default[1] + 1];
+    let mut active = [
+        pps.num_ref_idx_default[0] + 1,
+        pps.num_ref_idx_default[1] + 1,
+    ];
     if (p || b) && r.flag()? {
         active[0] = r.ue_max(MAX_REF_IDX - 1)? + 1;
         if b {
@@ -580,7 +583,11 @@ fn parse_hevc_sps(nal: &[u8]) -> Option<HevcSps> {
     r.ue_max(8)?; // bit_depth_chroma_minus8
     let log2_max_poc_lsb = 4 + r.ue_max(12)?;
     let all_sub_layers = r.flag()?;
-    let first = if all_sub_layers { 0 } else { max_sub_layers_minus1 };
+    let first = if all_sub_layers {
+        0
+    } else {
+        max_sub_layers_minus1
+    };
     for _ in first..=max_sub_layers_minus1 {
         r.ue()?;
         r.ue()?;
@@ -700,7 +707,7 @@ fn parse_hevc_pps(nal: &[u8]) -> Option<HevcPps> {
     r.skip(1)?; // slice_segment_header_extension_present_flag
     if r.flag()? {
         r.skip(1)?; // pps_range_extension_flag
-        // Multi-layer, 3D and screen content extensions change the slice header.
+                    // Multi-layer, 3D and screen content extensions change the slice header.
         if r.bits(3)? != 0 {
             return None;
         }
@@ -798,7 +805,11 @@ fn hevc_slice_qp(nal: &[u8], sps: &HevcSps, pps: &HevcPps) -> Option<i32> {
             let own = r.ue_max(MAX_DELTA_POCS)?;
             for i in 0..from_sps + own {
                 if i < from_sps {
-                    let idx = if lt_sps > 1 { r.bits(ceil_log2(lt_sps))? } else { 0 };
+                    let idx = if lt_sps > 1 {
+                        r.bits(ceil_log2(lt_sps))?
+                    } else {
+                        0
+                    };
                     total_curr += u32::from(*sps.lt_used_sps.get(idx as usize)?);
                 } else {
                     r.skip(sps.log2_max_poc_lsb)?;
@@ -820,7 +831,10 @@ fn hevc_slice_qp(nal: &[u8], sps: &HevcSps, pps: &HevcPps) -> Option<i32> {
         }
     }
     if p || b {
-        let mut active = [pps.num_ref_idx_default[0] + 1, pps.num_ref_idx_default[1] + 1];
+        let mut active = [
+            pps.num_ref_idx_default[0] + 1,
+            pps.num_ref_idx_default[1] + 1,
+        ];
         if r.flag()? {
             active[0] = r.ue_max(14)? + 1;
             if b {
