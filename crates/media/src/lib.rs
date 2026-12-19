@@ -63,11 +63,9 @@ pub use colour::{grant_colour, hevc_sps_format, CaptureFormat, ColourFormat, Str
 pub use cursor::sample_cursor;
 #[cfg(target_os = "macos")]
 pub use cursor::{cursor_digest, cursor_look};
-#[cfg(target_os = "macos")]
-pub use encoder::supported_colour_formats;
 pub use encoder::{
-    hardware_hevc_supported, rtp_timestamp_90khz, supported_codecs, EncodeTally, EncoderReadout,
-    VideoEncoder,
+    hardware_hevc_supported, rtp_timestamp_90khz, supported_codecs, supported_colour_formats,
+    EncodeTally, EncoderReadout, VideoEncoder,
 };
 pub use engine::{
     AnswerRequest, EngineConfig, EngineHooks, InputSession, ScreenCoverProbe, StreamHub,

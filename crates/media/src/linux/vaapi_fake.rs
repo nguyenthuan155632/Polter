@@ -47,7 +47,8 @@ static char cfg_vendor[256] = "Intel iHD driver for Intel(R) Gen Graphics - fake
 static int cfg_profiles[16] = {7, 6, 13, 17}; static int cfg_nprofiles = 4;
 static int cfg_eps[4] = {8, 6}; static int cfg_neps = 2;
 static uint32_t cfg_rc = 2 | 4 | 16, cfg_packed = 1 | 2 | 4 | 8, cfg_maxw = 4096, cfg_maxh = 4096;
-static int cfg_vpp = 1, cfg_derive = 1, cfg_emit_ps = 0, cfg_vpp_fails = 0;
+static int cfg_vpp = 1, cfg_derive = 1, cfg_emit_ps = 0, cfg_vpp_fails = 0, cfg_full = 0;
+static uint8_t last_rc[4 + SZ_RC];
 static uint32_t cfg_features = NOT_SUPPORTED, cfg_blocks = NOT_SUPPORTED, cfg_pred = NOT_SUPPORTED;
 static char fail_fn[64]; static int fail_nth; static char hang_fn[64]; static volatile int hang_release;
 static int calls_seen[64]; static char call_names[64][48]; static int ncall_names;
@@ -109,6 +110,7 @@ void fake_va_reset(const char *spec) {
   cfg_profiles[0] = 7; cfg_profiles[1] = 6; cfg_profiles[2] = 13; cfg_profiles[3] = 17; cfg_nprofiles = 4;
   cfg_eps[0] = 8; cfg_eps[1] = 6; cfg_neps = 2; cfg_rc = 2 | 4 | 16; cfg_packed = 1 | 2 | 4 | 8;
   cfg_maxw = 4096; cfg_maxh = 4096; cfg_vpp = 1; cfg_derive = 1; cfg_emit_ps = 0; cfg_vpp_fails = 0;
+  cfg_full = 0; memset(last_rc, 0, sizeof last_rc);
   cfg_features = cfg_blocks = cfg_pred = NOT_SUPPORTED;
   char buf[1024]; snprintf(buf, sizeof buf, "%s", spec ? spec : "");
   for (char *save = NULL, *tok = strtok_r(buf, ";", &save); tok; tok = strtok_r(NULL, ";", &save)) {
@@ -124,6 +126,7 @@ void fake_va_reset(const char *spec) {
     else if (!strcmp(k, "derive")) cfg_derive = atoi(v);
     else if (!strcmp(k, "emit_ps")) cfg_emit_ps = atoi(v);
     else if (!strcmp(k, "vpp_fails")) cfg_vpp_fails = atoi(v);
+    else if (!strcmp(k, "full")) cfg_full = atoi(v);
     else if (!strcmp(k, "features")) cfg_features = strtoul(v, 0, 0);
     else if (!strcmp(k, "blocks")) cfg_blocks = strtoul(v, 0, 0);
     else if (!strcmp(k, "pred")) cfg_pred = strtoul(v, 0, 0);
@@ -135,6 +138,7 @@ void fake_va_hang(const char *fn) { snprintf(hang_fn, sizeof hang_fn, "%s", fn);
 void fake_va_release_hang(void) { hang_release = 1; }
 const char *fake_va_log(void) { return logbuf; }
 const char *fake_va_errors(void) { return errbuf; }
+const uint8_t *fake_va_last_rc(void) { return last_rc; }
 int fake_va_live(void) {
   int n = displays_alive;
   for (int i = 1; i < MAXOBJ; i++) if (objs[i].alive) n++;
@@ -302,6 +306,7 @@ VAStatus vaCreateBuffer(void *dpy, uint32_t ctx, int type, unsigned size, unsign
     else if (want != size) err("vaCreateBuffer: type %d size %u, header size %zu", type, size, want);
   }
   if ((type == 41) != (profile == -1)) err("vaCreateBuffer: type %d on a %s context", type, profile == -1 ? "video processing" : "encode");
+  if (type == 27 && data && size == 4 + SZ_RC && rd32(data, 0) == 1) memcpy(last_rc, data, size);
   uint32_t o = new_obj(K_BUFFER, di); objs[o].context = ctx; objs[o].type = type; objs[o].size = size;
   objs[o].data = calloc(1, size ? size : 1); if (data) memcpy(objs[o].data, data, size);
   *id = o; END(OK);
@@ -443,7 +448,7 @@ static void check_vpp(void) {
     void *region; memcpy(&region, b->data + OFF_PIPE_REGION, sizeof region);
     if (!region) err("pipeline without a source region");
     if (rd32(b->data, OFF_PIPE_OUT_STD) != 2) err("pipeline output is not BT.709");
-    if (b->data[OFF_PIPE_OUT_RANGE] != 1) err("pipeline output is not limited range");
+    if (b->data[OFF_PIPE_OUT_RANGE] != (cfg_full ? 2 : 1)) err("pipeline output range is %d", b->data[OFF_PIPE_OUT_RANGE]);
   }
 }
 VAStatus vaEndPicture(void *dpy, uint32_t ctx) {
@@ -707,6 +712,18 @@ impl FakeVa {
         unsafe { self.lib.function::<FnCount>("fake_va_live").unwrap()() }
     }
 
+    /// The last rate-control parameters the backend sent.
+    fn last_rate_control(&self) -> VAMisc<VAEncMiscParameterRateControl> {
+        // SAFETY: the stand-in keeps a copy of exactly this struct, as this code sent it.
+        unsafe {
+            let f = self
+                .lib
+                .function::<unsafe extern "C" fn() -> *const u8>("fake_va_last_rc")
+                .unwrap();
+            std::ptr::read_unaligned(f().cast())
+        }
+    }
+
     /// A system with this library as libva and libva-drm and `nodes` stand-in render nodes.
     fn system(&self, nodes: usize) -> VaSystem {
         let dir = self.path.parent().unwrap().join("dri");
@@ -734,6 +751,8 @@ fn params(codec: Codec, profile: ProfileLevel, width: u32, height: u32) -> OpenP
         fps: 30,
         bitrate_bps: 4_000_000,
         profile,
+        full_range: false,
+        max_qp: None,
     }
 }
 
@@ -1132,6 +1151,43 @@ fn video_processor_failure_falls_back_to_cpu_upload() {
     assert_eq!(units.len(), 3);
     drop(enc);
     assert_eq!(fake.live(), 0);
+}
+
+#[test]
+fn full_range_and_qp_cap() {
+    let (_g, fake) = FakeVa::get();
+    for spec in ["full=1", "full=1;vpp=0"] {
+        fake.reset(spec);
+        let mut p = params(Codec::H264, high(), 640, 480);
+        p.full_range = true;
+        p.max_qp = Some(44);
+        let mut enc = VaEncoder::open(&fake.system(1), &p).unwrap();
+        assert!(enc.full_range());
+        let f = frame(640, 480);
+        let mut units = Vec::new();
+        let mut encode = |enc: &mut VaEncoder, idr: bool| {
+            let mut unit = EncodedUnit::default();
+            assert!(enc.encode(&f, idr, &mut unit).unwrap());
+            units.push(unit);
+        };
+        encode(&mut enc, true);
+        assert_eq!(fake.last_rate_control().param.max_qp, 44, "{spec}");
+        enc.set_max_qp(None).unwrap();
+        encode(&mut enc, false);
+        assert_eq!(fake.last_rate_control().param.max_qp, 0, "{spec}");
+        enc.set_max_qp(Some(30)).unwrap();
+        encode(&mut enc, false);
+        assert_eq!(fake.last_rate_control().param.max_qp, 30, "{spec}");
+        drop(enc);
+        assert_eq!(fake.errors(), "", "{spec}");
+        assert_eq!(fake.live(), 0);
+        let path = write_stream("va_full.h264", &units);
+        if let Some(trace) = trace_headers(&path, "h264") {
+            assert_eq!(traced(&trace, "video_full_range_flag"), Some(1), "{trace}");
+            assert_eq!(traced(&trace, "matrix_coefficients"), Some(1));
+        }
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Fails every call of a full session in turn: the backend must return an error (or carry on

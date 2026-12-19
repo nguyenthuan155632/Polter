@@ -100,16 +100,18 @@ pub(crate) struct AvcStream {
     pub coded_width: u32,
     pub coded_height: u32,
     pub fps: u32,
+    /// Full range (0-255) instead of video range.
+    pub full_range: bool,
 }
 
 /// log2 of MaxFrameNum and MaxPicOrderCntLsb (8 bits each).
 pub(crate) const LOG2_MAX_FRAME_NUM: u32 = 8;
 pub(crate) const LOG2_MAX_POC_LSB: u32 = 8;
 
-fn colour_vui(w: &mut BitWriter) {
+fn colour_vui(w: &mut BitWriter, full_range: bool) {
     w.flag(true); // video_signal_type_present_flag
     w.u(3, 5); // video_format: unspecified
-    w.flag(false); // video_full_range_flag: limited
+    w.flag(full_range); // video_full_range_flag
     w.flag(true); // colour_description_present_flag
     w.u(8, 1); // colour_primaries: BT.709
     w.u(8, 1); // transfer_characteristics: BT.709
@@ -165,7 +167,7 @@ pub(crate) fn avc_parameter_sets(s: &AvcStream) -> Vec<u8> {
     w.flag(true); // vui_parameters_present_flag
     w.flag(false); // aspect_ratio_info_present_flag
     w.flag(false); // overscan_info_present_flag
-    colour_vui(&mut w);
+    colour_vui(&mut w, s.full_range);
     w.flag(true); // timing_info_present_flag
     w.u(32, 1); // num_units_in_tick
     w.u(32, s.fps.max(1) * 2); // time_scale
@@ -318,6 +320,8 @@ pub(crate) struct HevcStream {
     pub coded_height: u32,
     pub fps: u32,
     pub tools: HevcTools,
+    /// Full range (0-255) instead of video range.
+    pub full_range: bool,
 }
 
 fn hevc_profile_tier_level(w: &mut BitWriter, level_idc: u8) {
@@ -411,7 +415,7 @@ pub(crate) fn hevc_parameter_sets(s: &HevcStream) -> Vec<u8> {
     w.flag(true); // vui_parameters_present_flag
     w.flag(false); // aspect_ratio_info_present_flag
     w.flag(false); // overscan_info_present_flag
-    colour_vui(&mut w);
+    colour_vui(&mut w, s.full_range);
     w.flag(false); // neutral_chroma_indication_flag
     w.flag(false); // field_seq_flag
     w.flag(false); // frame_field_info_present_flag

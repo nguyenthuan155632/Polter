@@ -280,7 +280,8 @@ pub(crate) fn hevc_level_idc(width: u32, height: u32, fps: u32) -> u8 {
         .unwrap_or(186)
 }
 
-/// Converts a BGRX frame to NV12, BT.709 limited range (the colour the encoders signal).
+/// Converts a BGRX frame to NV12, BT.709 limited range or full range (the colour the encoders
+/// signal).
 ///
 /// The picture is `width` x `height` (even); a frame of another size is scaled to it (nearest
 /// pixel). Rows and columns past the picture up to `pad_width` x `pad_height` repeat the edge so
@@ -296,6 +297,7 @@ pub(crate) fn bgrx_to_nv12(
     luma_pitch: usize,
     chroma: &mut [u8],
     chroma_pitch: usize,
+    full_range: bool,
 ) -> Result<(), String> {
     let (src_w, src_h, stride) = (frame.width(), frame.height(), frame.stride());
     let src = frame.bytes();
@@ -328,12 +330,12 @@ pub(crate) fn bgrx_to_nv12(
         for x in (0..pad_width).step_by(2) {
             let (c0, c1) = (cols[x], cols[x + 1]);
             let p = [pixel(r0, c0), pixel(r0, c1), pixel(r1, c0), pixel(r1, c1)];
-            l0[x] = luma_of(p[0]);
-            l0[x + 1] = luma_of(p[1]);
-            l1[x] = luma_of(p[2]);
-            l1[x + 1] = luma_of(p[3]);
+            l0[x] = luma_of(p[0], full_range);
+            l0[x + 1] = luma_of(p[1], full_range);
+            l1[x] = luma_of(p[2], full_range);
+            l1[x + 1] = luma_of(p[3], full_range);
             let sum = |i: usize| p.iter().map(|q| i32::from(q[i])).sum::<i32>();
-            let (u, v) = chroma_of(sum(0), sum(1), sum(2));
+            let (u, v) = chroma_of(sum(0), sum(1), sum(2), full_range);
             uv[x] = u;
             uv[x + 1] = v;
         }
@@ -341,15 +343,22 @@ pub(crate) fn bgrx_to_nv12(
     Ok(())
 }
 
-/// Limited-range BT.709 luma of a B, G, R pixel; the same fixed-point weights as the software
-/// encoder's converter, so every backend produces the same picture.
-fn luma_of(p: [u8; 3]) -> u8 {
-    super::backend::luma(p[0], p[1], p[2])
+/// BT.709 luma of a B, G, R pixel; the same fixed-point weights as the software encoder's
+/// converter, so every backend produces the same picture.
+fn luma_of(p: [u8; 3], full_range: bool) -> u8 {
+    if full_range {
+        super::backend::luma_full(p[0], p[1], p[2])
+    } else {
+        super::backend::luma(p[0], p[1], p[2])
+    }
 }
 
-/// Limited-range BT.709 Cb and Cr from the channel sums of a 2x2 block (same weights as the
-/// software encoder's converter).
-fn chroma_of(b4: i32, g4: i32, r4: i32) -> (u8, u8) {
+/// BT.709 Cb and Cr from the channel sums of a 2x2 block (same weights as the software
+/// encoder's converter).
+fn chroma_of(b4: i32, g4: i32, r4: i32, full_range: bool) -> (u8, u8) {
+    if full_range {
+        return super::backend::chroma_full(b4, g4, r4);
+    }
     let u = ((-6_596 * r4 - 22_189 * g4 + 28_785 * b4 + (1 << 17)) >> 18) + 128;
     let v = ((28_785 * r4 - 26_145 * g4 - 2_640 * b4 + (1 << 17)) >> 18) + 128;
     (u.clamp(0, 255) as u8, v.clamp(0, 255) as u8)
@@ -510,8 +519,28 @@ mod tests {
             let frame = PixelBuffer::from_bgrx(2, 2, 8, Arc::new(bytes));
             let mut luma = [0u8; 4];
             let mut chroma = [0u8; 2];
-            bgrx_to_nv12(&frame, 2, 2, 2, 2, &mut luma, 2, &mut chroma, 2).unwrap();
+            bgrx_to_nv12(&frame, 2, 2, 2, 2, &mut luma, 2, &mut chroma, 2, false).unwrap();
             assert_eq!(luma, [y; 4]);
+            assert_eq!(chroma, [u, v], "{bgrx:?}");
+        }
+    }
+
+    #[test]
+    fn nv12_colours_are_bt709_full_range() {
+        // White, black, red, green, blue 2x2 blocks.
+        for (bgrx, y, u, v) in [
+            ([255u8, 255, 255, 0], 255u8, 128u8, 128u8),
+            ([0, 0, 0, 0], 0, 128, 128),
+            ([0, 0, 255, 0], 54, 99, 255),
+            ([0, 255, 0, 0], 182, 30, 12),
+            ([255, 0, 0, 0], 18, 255, 116),
+        ] {
+            let bytes: Vec<u8> = bgrx.iter().cycle().take(16).copied().collect();
+            let frame = PixelBuffer::from_bgrx(2, 2, 8, Arc::new(bytes));
+            let mut luma = [0u8; 4];
+            let mut chroma = [0u8; 2];
+            bgrx_to_nv12(&frame, 2, 2, 2, 2, &mut luma, 2, &mut chroma, 2, true).unwrap();
+            assert_eq!(luma, [y; 4], "{bgrx:?}");
             assert_eq!(chroma, [u, v], "{bgrx:?}");
         }
     }
@@ -523,14 +552,26 @@ mod tests {
         let frame = PixelBuffer::from_bgrx(4, 2, 16, Arc::new(bytes));
         let mut luma = vec![0u8; 8 * 6];
         let mut chroma = vec![0u8; 8 * 3];
-        bgrx_to_nv12(&frame, 4, 2, 8, 6, &mut luma, 8, &mut chroma, 8).unwrap();
+        bgrx_to_nv12(&frame, 4, 2, 8, 6, &mut luma, 8, &mut chroma, 8, false).unwrap();
         assert!(luma[..8].iter().all(|v| *v == 16));
         assert!(luma[8..].iter().all(|v| *v == 235));
         // Scaled down to 2x2 from 4x2.
         let mut small = vec![0u8; 4];
-        bgrx_to_nv12(&frame, 2, 2, 2, 2, &mut small, 2, &mut chroma, 2).unwrap();
+        bgrx_to_nv12(&frame, 2, 2, 2, 2, &mut small, 2, &mut chroma, 2, false).unwrap();
         assert_eq!(small, [16, 16, 235, 235]);
-        assert!(bgrx_to_nv12(&frame, 4, 2, 8, 6, &mut luma[..10], 8, &mut chroma, 8).is_err());
+        assert!(bgrx_to_nv12(
+            &frame,
+            4,
+            2,
+            8,
+            6,
+            &mut luma[..10],
+            8,
+            &mut chroma,
+            8,
+            false
+        )
+        .is_err());
     }
 
     #[test]

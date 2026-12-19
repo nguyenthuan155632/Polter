@@ -16,11 +16,14 @@ use super::backend::{
     NO_ENCODER,
 };
 use crate::clock::uptime_ns;
+use crate::colour::ColourFormat;
 use crate::limits::{H264Level, H264Profile, ProfileLevel};
 use crate::pixel::PixelBuffer;
 use crate::policy;
+use crate::slice_qp::{annex_b_units, SliceQpReader};
 pub use crate::tally::{EncodeTally, EncoderReadout};
 use crate::transport::{Callback, VideoCodec, VideoFrame, VideoFrameSink};
+use crate::tuning::{ContentPriority, EncoderTuning, UNCAPPED_QP};
 
 /// An encode call running longer than this counts as hung: the backend is abandoned.
 const HUNG_AFTER: Duration = Duration::from_secs(3);
@@ -76,6 +79,17 @@ fn probe_all() -> (bool, bool) {
         })
 }
 
+/// The colour formats beyond the standard one this host encodes: full range on Linux, where
+/// the software and VA-API encoders convert and signal it themselves (NVENC keeps the standard
+/// format). None on Windows.
+pub fn supported_colour_formats() -> Vec<ColourFormat> {
+    if cfg!(target_os = "linux") && !supported_codecs().is_empty() {
+        vec![ColourFormat::FullRange]
+    } else {
+        Vec::new()
+    }
+}
+
 /// 90 kHz RTP timestamp of a presentation time in nanoseconds.
 pub fn rtp_timestamp_90khz(pts_ns: i64) -> u32 {
     policy::rtp_timestamp_90khz_from_ns(pts_ns)
@@ -86,6 +100,7 @@ struct EncodeConfig {
     hevc: bool,
     goal_fps: i64,
     profile_tier: ProfileLevel,
+    colour: ColourFormat,
     in_wind_down: bool,
     fallback_label: String,
 }
@@ -139,6 +154,9 @@ struct Shared {
     /// Backend kinds in preference order (tests substitute their own).
     backends: fn() -> Vec<BackendKind>,
     failure: Mutex<Failure>,
+    /// Readable text or smooth motion, chosen by the viewer.
+    priority: Mutex<ContentPriority>,
+    tuning: EncoderTuning,
 }
 
 /// Owner handle: dropping the last `VideoEncoder` clone retires the worker thread.
@@ -178,6 +196,7 @@ impl VideoEncoder {
                 hevc: false,
                 goal_fps: 30,
                 profile_tier: ProfileLevel::H264(H264Profile::High, H264Level::L5_0),
+                colour: ColourFormat::Standard,
                 in_wind_down: false,
                 fallback_label: EncodeTally::default().encoder_label,
             }),
@@ -202,6 +221,8 @@ impl VideoEncoder {
                 message: None,
                 listener: None,
             }),
+            priority: Mutex::new(ContentPriority::default()),
+            tuning: EncoderTuning::default(),
         });
         VideoEncoder {
             owner: Arc::new(Owner { shared }),
@@ -218,6 +239,17 @@ impl VideoEncoder {
         config.hevc = hevc;
         config.goal_fps = fps.max(1);
         config.profile_tier = profile_tier;
+    }
+
+    /// Applies the colour format granted to the session; backends opened afterwards use it
+    /// (falling back to [`ColourFormat::Standard`] when the backend cannot produce it).
+    pub fn configure_colour(&self, colour: ColourFormat) {
+        lock(&self.shared().config).colour = colour;
+    }
+
+    /// Chooses between readable text and smooth motion; takes effect on the next frame.
+    pub fn set_content_priority(&self, priority: ContentPriority) {
+        *lock(&self.shared().priority) = priority;
     }
 
     /// Applies the negotiated bitrate cap, fixed benchmark rate and initial target.
@@ -463,6 +495,9 @@ struct Session {
     profile: ProfileLevel,
     fps_in_force: i64,
     polish_in_force: bool,
+    /// QP cap the backend was given last (`None`: uncapped).
+    qp_in_force: Option<u32>,
+    colour: ColourFormat,
     last_key: Instant,
 }
 
@@ -484,6 +519,8 @@ struct Worker {
     split: Packetized,
     /// Parameter sets of the last key frame, for a key frame that comes without them.
     last_sets: (Vec<u8>, Vec<u8>, Vec<u8>),
+    /// Reads the slice QP of each frame of the open session.
+    qp_reader: SliceQpReader,
 }
 
 impl Worker {
@@ -495,6 +532,7 @@ impl Worker {
             out: EncodedUnit::default(),
             split: Packetized::default(),
             last_sets: Default::default(),
+            qp_reader: SliceQpReader::new(),
         }
     }
 
@@ -540,13 +578,20 @@ impl Worker {
             )
         };
         let fps = config.goal_fps.clamp(1, 240);
+        let opening_qp = max_qp(
+            self.shared
+                .tuning
+                .max_frame_qp(*lock(&self.shared.priority)),
+        );
         let params = OpenParams {
             width,
             height,
             codec,
             fps: fps as u32,
-            bitrate_bps: effective_bps(bps, pinned, false, false, 0, 0),
+            bitrate_bps: self.effective_bps(bps, pinned, false, false, 0, 0),
             profile: config.profile_tier,
+            full_range: config.colour == ColourFormat::FullRange,
+            max_qp: opening_qp,
         };
         let excluded = lock(&self.shared.excluded).clone();
         let mut reasons = Vec::new();
@@ -556,12 +601,20 @@ impl Worker {
             }
             match open_kind(&kind, &params) {
                 Ok(backend) => {
+                    let colour = if backend.full_range() {
+                        ColourFormat::FullRange
+                    } else {
+                        ColourFormat::Standard
+                    };
                     {
                         let mut stats = lock(&self.shared.stats);
                         stats.width = i64::from(width);
                         stats.height = i64::from(height);
                         stats.encoder_label = backend.name().to_string();
+                        stats.colour = colour;
+                        stats.stream_format = Some(colour.stream_format());
                     }
+                    self.qp_reader = SliceQpReader::new();
                     lock(&self.shared.mailbox).backend_kind = Some(kind.name);
                     self.session = Some(Session {
                         backend,
@@ -572,6 +625,8 @@ impl Worker {
                         profile: config.profile_tier,
                         fps_in_force: fps,
                         polish_in_force: false,
+                        qp_in_force: opening_qp,
+                        colour: config.colour,
                         last_key: Instant::now(),
                     });
                     self.shared.set_failure(None);
@@ -605,6 +660,7 @@ impl Worker {
                 hevc: c.hevc,
                 goal_fps: c.goal_fps,
                 profile_tier: c.profile_tier,
+                colour: c.colour,
                 in_wind_down: c.in_wind_down,
                 fallback_label: String::new(),
             }
@@ -628,8 +684,8 @@ impl Worker {
         // A backend that fails is replaced by the next one; each kind is tried at most once.
         for _ in 0..=(self.shared.backends)().len() {
             let reopen = self.session.as_ref().is_none_or(|s| {
-                (s.width, s.height, s.codec, s.profile)
-                    != (width, height, codec, config.profile_tier)
+                (s.width, s.height, s.codec, s.profile, s.colour)
+                    != (width, height, codec, config.profile_tier, config.colour)
             });
             if reopen {
                 self.session = None;
@@ -690,15 +746,26 @@ impl Worker {
         } else {
             0
         };
+        let tuning = self.shared.tuning;
+        let key_frame_paced = key_frame_dropped || (key_frame && tuning.pace_key_frames);
         let (expected_fps, polish_on) = policy::expected_frame_rate(
             polish_mode,
             key_frame,
             config.in_wind_down,
-            key_frame_dropped,
+            key_frame_paced,
             encode_rate,
             rate_bps,
             is_uhd,
         );
+        let priority = *lock(&self.shared.priority);
+        let qp_cap = max_qp(tuning.frame_qp_cap(priority, key_frame && key_frame_dropped));
+        if qp_cap != session.qp_in_force {
+            session
+                .backend
+                .set_max_qp(qp_cap)
+                .map_err(|e| e.to_string())?;
+            session.qp_in_force = qp_cap;
+        }
         let mut queued = lock(&self.shared.bitrate).queued_bps.take();
         if expected_fps != session.fps_in_force || polish_on != session.polish_in_force {
             queued.get_or_insert(target_bps);
@@ -718,7 +785,15 @@ impl Worker {
                 0
             };
             let pixels = i64::from(session.width) * i64::from(session.height);
-            let effective = effective_bps(bps, pinned, polish_on, key_frame, pixels, upper);
+            let effective = live_bps(
+                bps,
+                pinned,
+                polish_on,
+                key_frame,
+                pixels,
+                upper,
+                tuning.live_share_percent,
+            );
             session
                 .backend
                 .set_bitrate(effective)
@@ -743,6 +818,7 @@ impl Worker {
         }
         let hevc = session.backend.codec() == Codec::Hevc;
         split_access_unit(&self.out.data, hevc, &mut self.split);
+        let qp = frame_qp(&mut self.qp_reader, hevc, &self.out.data);
         let is_keyframe = self.out.key_frame || self.split.has_idr;
         if is_keyframe {
             session.last_key = Instant::now();
@@ -757,11 +833,25 @@ impl Worker {
                 }
             }
         }
-        self.deliver(job, hevc, is_keyframe);
+        self.deliver(job, hevc, is_keyframe, qp);
         Ok(())
     }
 
-    fn deliver(&mut self, job: &Job, hevc: bool, is_keyframe: bool) {
+    /// Bitrate written to the backend for a requested rate, with the tuning's live share.
+    fn effective_bps(
+        &self,
+        bps: i64,
+        pinned: bool,
+        polish: bool,
+        key_frame: bool,
+        pixels: i64,
+        upper: i64,
+    ) -> u32 {
+        let share = self.shared.tuning.live_share_percent;
+        live_bps(bps, pinned, polish, key_frame, pixels, upper, share)
+    }
+
+    fn deliver(&mut self, job: &Job, hevc: bool, is_keyframe: bool, qp: Option<i32>) {
         if self.split.avcc.is_empty() {
             return;
         }
@@ -812,6 +902,9 @@ impl Worker {
             .encode_ns_sum
             .wrapping_add(now.saturating_sub(job.submitted_ns));
         stats.frames_encoded += 1;
+        if let Some(qp) = qp {
+            stats.note_qp(qp);
+        }
     }
 }
 
@@ -826,19 +919,55 @@ fn open_kind(kind: &BackendKind, params: &OpenParams) -> Result<Box<dyn EncoderB
     (kind.open)(params).map_err(|e| e.to_string())
 }
 
-/// Bitrate written to the backend, as macOS writes it to VideoToolbox.
-fn effective_bps(
+/// Bitrate written to the backend, as macOS writes it to VideoToolbox: live frames get
+/// `live_share_percent` of the target.
+fn live_bps(
     bps: i64,
     pinned: bool,
     polish: bool,
     key_frame: bool,
     pixels: i64,
     upper: i64,
+    live_share_percent: i64,
 ) -> u32 {
-    let effective = policy::effective_bitrate_bps(bps, pinned, polish, key_frame, pixels, upper);
+    let effective = policy::live_share_bitrate_bps(
+        bps,
+        pinned,
+        polish,
+        key_frame,
+        pixels,
+        upper,
+        live_share_percent,
+    );
     policy::MIN_BITRATE_BPS
         .max(effective)
         .min(i64::from(u32::MAX)) as u32
+}
+
+/// The cap given to a backend for a frame QP cap of the tuning: `None` when uncapped.
+fn max_qp(cap: i64) -> Option<u32> {
+    (cap < UNCAPPED_QP).then(|| cap.clamp(1, UNCAPPED_QP) as u32)
+}
+
+/// The slice QP of the first slice of an Annex B access unit; its parameter sets are taken in
+/// first, and the reader keeps them for the frames that come without.
+fn frame_qp(reader: &mut SliceQpReader, hevc: bool, annexb: &[u8]) -> Option<i32> {
+    for nal in annex_b_units(annexb) {
+        let Some(&first) = nal.first() else {
+            continue;
+        };
+        let kind = if hevc {
+            (first >> 1) & 0x3f
+        } else {
+            first & 0x1f
+        };
+        match (hevc, kind) {
+            (false, 7 | 8) | (true, 33 | 34) => reader.parameter_set(hevc, nal),
+            (false, 1 | 5) | (true, 0..=9 | 16..=21) => return reader.slice(hevc, nal),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Splits an Annex B access unit: parameter sets go to their own fields (the packetizer sends
@@ -1131,6 +1260,221 @@ mod tests {
         }
     }
 
+    mod rec {
+        //! A backend that records what the encoder asks of it and writes real H.264 headers
+        //! (slices of QP 26), so the QP reader has something to read.
+        use super::super::super::backend::{BackendError, Capabilities};
+        use super::super::super::gpu::AvcProfile;
+        use super::super::super::vaapi_headers::{avc_parameter_sets, avc_slice_header, AvcStream};
+        use super::*;
+
+        pub(super) static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        fn note(call: String) {
+            lock(&CALLS).push(call);
+        }
+
+        struct Recording {
+            stream: AvcStream,
+            frame_num: u32,
+        }
+
+        impl EncoderBackend for Recording {
+            fn name(&self) -> &str {
+                "recording"
+            }
+            fn codec(&self) -> Codec {
+                Codec::H264
+            }
+            fn encode(
+                &mut self,
+                _frame: &PixelBuffer,
+                force_idr: bool,
+                out: &mut EncodedUnit,
+            ) -> Result<bool, BackendError> {
+                note(format!("encode idr={force_idr}"));
+                if force_idr {
+                    self.frame_num = 0;
+                    out.data.extend(avc_parameter_sets(&self.stream));
+                }
+                let (slice, _) = avc_slice_header(&self.stream, force_idr, self.frame_num, 0, 0);
+                out.data.extend(slice);
+                self.frame_num = (self.frame_num + 1) % 256;
+                out.key_frame = force_idr;
+                Ok(true)
+            }
+            fn set_bitrate(&mut self, bps: u32) -> Result<(), BackendError> {
+                note(format!("bitrate {bps}"));
+                Ok(())
+            }
+            fn set_fps(&mut self, fps: u32) -> Result<(), BackendError> {
+                note(format!("fps {fps}"));
+                Ok(())
+            }
+            fn set_max_qp(&mut self, qp: Option<u32>) -> Result<(), BackendError> {
+                note(format!("max_qp {qp:?}"));
+                Ok(())
+            }
+            fn full_range(&self) -> bool {
+                self.stream.full_range
+            }
+        }
+
+        fn caps() -> Result<Capabilities, String> {
+            Ok(Capabilities {
+                h264: true,
+                hevc: false,
+                max_width: 8192,
+                max_height: 8192,
+            })
+        }
+
+        pub(super) fn backends() -> Vec<BackendKind> {
+            vec![BackendKind {
+                name: "recording",
+                probe: caps,
+                open: |p| {
+                    note(format!(
+                        "open bps={} fps={} max_qp={:?} full={}",
+                        p.bitrate_bps, p.fps, p.max_qp, p.full_range
+                    ));
+                    Ok(Box::new(Recording {
+                        stream: AvcStream {
+                            profile: AvcProfile::High,
+                            level_idc: 40,
+                            width: p.width,
+                            height: p.height,
+                            coded_width: p.width.div_ceil(16) * 16,
+                            coded_height: p.height.div_ceil(16) * 16,
+                            fps: p.fps,
+                            full_range: p.full_range,
+                        },
+                        frame_num: 0,
+                    }))
+                },
+            }]
+        }
+    }
+
+    #[test]
+    fn tuning_priority_qp_and_colour_reach_the_backend() {
+        let sink = recorder();
+        let encoder = VideoEncoder::with_backends(Some(sink.clone()), rec::backends);
+        encoder.configure_bitrate(25_000_000, None, 4_000_000);
+        encoder.configure_codec(
+            false,
+            30,
+            ProfileLevel::H264(H264Profile::High, H264Level::L4_0),
+        );
+        encoder.configure_colour(ColourFormat::FullRange);
+        let frame = desktop(64, 48, 0, 0);
+        let mut ts = 0;
+        let mut push = |key: bool| {
+            encoder.push_video_frame(&frame, ts, key);
+            encoder.wait_idle();
+            ts += 33_333_333;
+            std::mem::take(&mut *lock(&rec::CALLS))
+        };
+        // Opened with 90% of the target for live frames and the text QP cap. The key frame is
+        // paced: a low expected rate and the full target.
+        assert_eq!(
+            push(true),
+            [
+                "open bps=3600000 fps=30 max_qp=Some(44) full=true",
+                "fps 12",
+                "bitrate 4000000",
+                "encode idr=true",
+            ]
+        );
+        // Live frames: back to the full rate and 90% of the target.
+        assert_eq!(
+            push(false),
+            ["fps 30", "bitrate 3600000", "encode idr=false"]
+        );
+        assert_eq!(push(false), ["encode idr=false"]);
+        let stats = encoder.stats();
+        assert_eq!(stats.last_qp, Some(26));
+        assert_eq!(stats.qp_mean_256, Some(26 * 256));
+        assert_eq!(stats.colour, ColourFormat::FullRange);
+        assert_eq!(
+            stats.stream_format,
+            Some(ColourFormat::FullRange.stream_format())
+        );
+        // Motion lifts the cap, text puts it back; neither costs a key frame.
+        encoder.set_content_priority(ContentPriority::Motion);
+        assert_eq!(push(false), ["max_qp None", "encode idr=false"]);
+        assert_eq!(push(false), ["encode idr=false"]);
+        encoder.set_content_priority(ContentPriority::Text);
+        assert_eq!(push(false), ["max_qp Some(44)", "encode idr=false"]);
+        // A key frame sent again after the encoder dropped one is never capped.
+        encoder.shared().intra_after_skip();
+        let retry = push(false);
+        assert_eq!(&retry[..2], ["max_qp None", "fps 12"], "{retry:?}");
+        assert_eq!(retry.last().unwrap(), "encode idr=true");
+        // The standard format reopens the backend.
+        encoder.configure_colour(ColourFormat::Standard);
+        let reopened = push(false);
+        assert!(
+            reopened[0].starts_with("open") && reopened[0].ends_with("full=false"),
+            "{reopened:?}"
+        );
+        assert_eq!(encoder.stats().colour, ColourFormat::Standard);
+        assert_eq!(lock(&sink.frames).len(), 8);
+        encoder.close();
+    }
+
+    #[test]
+    fn frame_qp_reads_parameter_sets_once_and_every_slice() {
+        use super::super::gpu::AvcProfile;
+        use super::super::vaapi_headers::{avc_parameter_sets, avc_slice_header, AvcStream};
+        let stream = AvcStream {
+            profile: AvcProfile::Main,
+            level_idc: 31,
+            width: 1280,
+            height: 720,
+            coded_width: 1280,
+            coded_height: 720,
+            fps: 30,
+            full_range: false,
+        };
+        let mut reader = SliceQpReader::new();
+        let p_slice = avc_slice_header(&stream, false, 1, 0, 2).0;
+        // No parameter sets yet: nothing to read against.
+        assert_eq!(frame_qp(&mut reader, false, &p_slice), None);
+        let mut key = avc_parameter_sets(&stream);
+        key.extend(avc_slice_header(&stream, true, 0, 0, 0).0);
+        assert_eq!(frame_qp(&mut reader, false, &key), Some(26));
+        assert_eq!(frame_qp(&mut reader, false, &p_slice), Some(26));
+        assert_eq!(frame_qp(&mut reader, false, &[0, 0, 1, 0x09, 0xf0]), None);
+    }
+
+    #[test]
+    fn qp_caps_and_live_shares() {
+        assert_eq!(max_qp(UNCAPPED_QP), None);
+        assert_eq!(max_qp(44), Some(44));
+        assert_eq!(max_qp(0), Some(1));
+        let tuning = EncoderTuning::default();
+        assert_eq!(tuning.live_share_percent, 90);
+        let share = tuning.live_share_percent;
+        assert_eq!(
+            live_bps(4_000_000, false, false, false, 0, 0, share),
+            3_600_000
+        );
+        // Pinned rates and key frames while settling pass through; the floor holds.
+        assert_eq!(
+            live_bps(4_000_000, true, false, false, 0, 0, share),
+            4_000_000
+        );
+        assert_eq!(
+            live_bps(4_000_000, false, true, true, 0, 0, share),
+            4_000_000
+        );
+        assert_eq!(
+            live_bps(100_000, false, false, false, 0, 0, share),
+            policy::MIN_BITRATE_BPS as u32
+        );
+    }
+
     #[test]
     fn a_hung_backend_is_left_for_the_next_with_a_key_frame() {
         use std::sync::atomic::Ordering;
@@ -1215,7 +1559,7 @@ mod tests {
         // 2x4 picture: white, black, red, green rows.
         let frame = PixelBuffer::from_bgrx(2, 4, 8, Arc::new(px));
         let mut pic = I420::default();
-        pic.convert_from(&frame);
+        pic.convert_from(&frame, false);
         assert_eq!(pic.y, [235, 235, 16, 16, 63, 63, 173, 173]);
         // White/black block: neutral chroma. Red/green block: average of the two.
         assert_eq!((pic.u[0], pic.v[0]), (128, 128));
@@ -1226,10 +1570,38 @@ mod tests {
     }
 
     #[test]
+    fn conversion_is_bt709_full_range() {
+        let mut px = Vec::new();
+        for (b, g, r) in [(255u8, 255u8, 255u8), (0, 0, 0), (0, 0, 255), (0, 255, 0)] {
+            px.extend_from_slice(&[b, g, r, 0, b, g, r, 0]);
+        }
+        // 2x4 picture: white, black, red, green rows.
+        let frame = PixelBuffer::from_bgrx(2, 4, 8, Arc::new(px));
+        let mut pic = I420::default();
+        pic.convert_from(&frame, true);
+        assert_eq!(pic.y, [255, 255, 0, 0, 54, 54, 182, 182]);
+        assert_eq!((pic.u[0], pic.v[0]), (128, 128));
+        let red = (99i32, 255i32);
+        let green = (30i32, 12i32);
+        assert!((i32::from(pic.u[1]) - (red.0 + green.0) / 2).abs() <= 2);
+        assert!((i32::from(pic.v[1]) - (red.1 + green.1) / 2).abs() <= 2);
+        // The threaded path matches the per-pixel formula.
+        let big = desktop(1921, 1081, 3, 1);
+        let mut threaded = I420::default();
+        threaded.convert_from(&big, true);
+        for (i, y) in threaded.y.iter().enumerate().step_by(97) {
+            let (x, row) = ((i % 1922).min(1920), (i / 1922).min(1080));
+            let o = row * big.stride() + x * 4;
+            let p = &big.bytes()[o..o + 3];
+            assert_eq!(*y, super::super::backend::luma_full(p[0], p[1], p[2]));
+        }
+    }
+
+    #[test]
     fn odd_sizes_repeat_the_last_column_and_row() {
         let frame = desktop(7, 5, 0, 0);
         let mut pic = I420::default();
-        pic.convert_from(&frame);
+        pic.convert_from(&frame, false);
         assert_eq!((pic.width, pic.height), (8, 6));
         for y in 0..6 {
             assert_eq!(pic.y[y * 8 + 7], pic.y[y * 8 + 6]);
@@ -1238,7 +1610,7 @@ mod tests {
         // The threaded path (large pictures) matches the per-pixel formula everywhere.
         let big = desktop(1921, 1081, 3, 1);
         let mut threaded = I420::default();
-        threaded.convert_from(&big);
+        threaded.convert_from(&big, false);
         for (i, y) in threaded.y.iter().enumerate().step_by(97) {
             let (x, row) = ((i % 1922).min(1920), (i / 1922).min(1080));
             let o = row * big.stride() + x * 4;
@@ -1417,12 +1789,12 @@ mod tests {
             .collect();
         eprintln!("Mbit/s per second: {}", per_second.join(" "));
         // Skip the opening key frame and the first second after the change (rate control
-        // settles); the encoder is asked for 80% of the target, as on macOS.
+        // settles); the encoder is asked for 90% of the target, as on macOS.
         let before = bits(fps..n / 2);
         let after = bits(n / 2 + fps..n);
         let keys = frames.iter().filter(|f| f.1).count();
         eprintln!(
-            "frames {n}, before {:.2} Mbit/s (target 5, encoder 4), after {:.2} Mbit/s (target 2, encoder 1.6), key frames {keys}",
+            "frames {n}, before {:.2} Mbit/s (target 5, encoder 4.5), after {:.2} Mbit/s (target 2, encoder 1.8), key frames {keys}",
             before / 1e6,
             after / 1e6
         );
@@ -1448,6 +1820,8 @@ mod tests {
                     fps: 60,
                     bitrate_bps: 8_000_000,
                     profile: ProfileLevel::H264(H264Profile::High, H264Level::L5_1),
+                    full_range: false,
+                    max_qp: None,
                 };
                 let mut backend = (super::super::openh264::KIND.open)(&params).expect("open");
                 let frames: Vec<PixelBuffer> = (0..8)
@@ -1461,7 +1835,7 @@ mod tests {
                 for i in 0..n {
                     let frame = &frames[i % frames.len()];
                     let c = Instant::now();
-                    pic.convert_from(frame);
+                    pic.convert_from(frame, false);
                     convert += c.elapsed();
                     out.data.clear();
                     backend.encode(frame, i == 0, &mut out).expect("encode");
