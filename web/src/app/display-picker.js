@@ -10,6 +10,7 @@ import { t } from '../i18n/translate.js';
 import { live } from '../transport/session-store.js';
 import { hostUpdate } from '../ui/host-update.js';
 import { applyFrost } from './preferences.js';
+import { sameDeviceStep } from './same-device.js';
 import { modeOf, sameSize } from './view.js';
 import {
   fitWorthSending,
@@ -440,8 +441,18 @@ export function createDisplayPicker({ view, device, labels, parts }) {
       overlay.receiveHostUpdate(status.update);
       if (hostUpdate.updating) return;
       if (status.sameDevice) {
-        overlay.showConnection(t('start.sameDevice'), true);
+        const step = sameDeviceStep(status);
+        if (step.go) {
+          location.replace(step.go);
+          return;
+        }
+        overlay.showConnection(t(step.say), true);
         byId('reconnect-button').hidden = true;
+        return;
+      }
+      // A host with no working video encoder cannot send a picture: say why before trying.
+      if (typeof status.videoProblem === 'string' && status.videoProblem) {
+        overlay.showConnection(status.videoProblem, true);
         return;
       }
       await open(status, ticket);

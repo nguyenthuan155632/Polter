@@ -837,6 +837,32 @@ fn static_routes_mime_types_head_and_traversal() {
 }
 
 #[test]
+fn the_hub_page_is_served_to_this_computer_only() {
+    let f = ServerFixture::start("hub");
+    f.server
+        .set_tailnet_link(Some("https://host.tailnet.test:7443"));
+    let local = f.get("/hub");
+    assert_eq!(local.status, 200);
+    assert_eq!(
+        local.headers.get("content-type").map(String::as_str),
+        Some("text/html; charset=utf-8")
+    );
+    assert!(local.text().contains("/src/hub/main.js"));
+    let remote = f.request(
+        "/hub",
+        "GET",
+        &[
+            ("Host", "host.tailnet.test:7443"),
+            ("X-Forwarded-For", "100.64.0.9"),
+        ],
+        b"",
+    );
+    assert_eq!(remote.status, 404);
+    assert!(!remote.text().contains("<html"));
+    assert_eq!(f.request("/hub", "POST", &[], b"").status, 405);
+}
+
+#[test]
 fn embedded_viewer_is_served_with_nested_paths() {
     let web = polter_app::web::WebAssets::embedded();
     let Some(index) = web.index.as_ref() else {

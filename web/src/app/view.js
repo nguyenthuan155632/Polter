@@ -1,18 +1,18 @@
 // What the viewer is looking at: the host's status, the chosen display (and the one window
 // of it that is shared instead of the whole display, if any) and its preferences.
 import { frameRateChoices, streamProfile, touchFrameRateLimit } from '../display/refresh-rate.js';
-import { measureWindowFit } from '../display/resolution.js';
+import { PIXEL_MODE_HOSTS, measureWindowFit } from '../display/resolution.js';
 import { inNativeShell } from './native-shell.js';
 import { readStoredPrefs, resolvePrefs, storePrefs } from './preferences.js';
 import { readUsable, readWindowRoom, readWindowText, scaleFit, sharpFactor, storeUsable, windowFields } from './window-share.js';
 
 /**
  * A display's current mode in the units of the host's mode API: physical pixels on
- * Windows, points plus a HiDPI flag elsewhere.
+ * Windows and Linux, points plus a HiDPI flag on macOS.
  */
 export function modeOf(display, platform) {
   const pixelWidth = display.pixelWidth || display.width;
-  if (platform === 'windows') {
+  if (PIXEL_MODE_HOSTS.includes(platform)) {
     return { width: pixelWidth, height: display.pixelHeight || display.height, hiDPI: false };
   }
   return { width: display.width, height: display.height, hiDPI: pixelWidth > display.width };

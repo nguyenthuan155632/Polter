@@ -2,7 +2,7 @@
 Type=Application
 Name=Polter
 Comment=Share this desktop with your other devices
-Exec=@BIN@ start
+Exec=sh -c "@BIN@ start >/dev/null 2>&1; exec xdg-open http://127.0.0.1:17581/hub"
 Icon=polter
 Terminal=false
 Categories=Network;RemoteAccess;

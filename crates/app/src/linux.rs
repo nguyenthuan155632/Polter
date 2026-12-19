@@ -899,8 +899,9 @@ pub fn run(args: Vec<String>) -> i32 {
         let _ = std::fs::write(&pid_path, format!("{}\n", std::process::id()));
     }
     println!(
-        "Viewer:   http://127.0.0.1:{} on this computer",
-        tailnet::LOOPBACK_PORT
+        "Hub:      http://127.0.0.1:{}{} on this computer (share links, Direct Network, who is connected)",
+        tailnet::LOOPBACK_PORT,
+        crate::web::HUB_PATH
     );
     if host.gate_settings().enabled {
         if let Err(e) = host.change_gate(Some(true), None, false) {

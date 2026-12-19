@@ -779,6 +779,17 @@ impl Host {
 
     /// Answers one API request.
     pub fn handle(&self, req: ApiCall) -> Response {
+        if req.method == "GET" && req.path == "/api/qr" {
+            return match qr_image(&req) {
+                Ok(svg) => Response::with_type(
+                    200,
+                    "image/svg+xml",
+                    svg.into_bytes(),
+                    &[("Cache-Control", "no-store")],
+                ),
+                Err(e) => e.response(),
+            };
+        }
         if let Some(window) = thumbnail_window(&req) {
             return match self.window_thumbnail(window, &req) {
                 Ok(jpeg) => {
@@ -1602,7 +1613,7 @@ impl Host {
 }
 
 /// The endpoints with a fixed path: method, path and handler.
-const ENDPOINTS: [(&str, &str, Endpoint); 15] = [
+const ENDPOINTS: [(&str, &str, Endpoint); 16] = [
     ("GET", "/api/device", Host::describe_device),
     ("GET", "/api/control-state", Host::viewing_state),
     ("POST", "/api/control-state", Host::stop_viewing),
@@ -1618,7 +1629,45 @@ const ENDPOINTS: [(&str, &str, Endpoint); 15] = [
     ("POST", "/api/clipboard", Host::clipboard),
     ("POST", "/api/displays", Host::add_display),
     ("GET", "/api/windows", Host::list_windows),
+    ("GET", "/api/peers", Host::list_peers),
 ];
+
+impl Host {
+    /// The tailnet's other computers as Tailscale last reported them, for the hub page of
+    /// this computer: name, system, whether online, and the link of each.
+    fn list_peers(&self, req: &ApiCall) -> HostResult<Object> {
+        local_only(req)?;
+        let peers: Vec<Value> = self
+            .access()
+            .map(|access| access.peers)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|node| {
+                let url = node.url()?;
+                let name = node.node_fqdn.trim_matches('.').split('.').next()?;
+                Some(Value::Object(polter_json::object! {
+                    "name" => name,
+                    "os" => node.os.as_str(),
+                    "online" => node.online,
+                    "url" => url,
+                }))
+            })
+            .collect();
+        Ok(polter_json::object! { "peers" => Value::Array(peers) })
+    }
+}
+
+/// The SVG QR code of `GET /api/qr?text=...`, for this computer only.
+fn qr_image(req: &ApiCall) -> HostResult<String> {
+    local_only(req)?;
+    let text = req.query.get("text").map(String::as_str).unwrap_or("");
+    crate::web::qr_svg(text).ok_or_else(|| {
+        HostError::new(
+            format!("Send text of 1 to {} bytes.", crate::web::QR_TEXT_LIMIT),
+            400,
+        )
+    })
+}
 
 /// Handles one API call.
 type Endpoint = fn(&Host, &ApiCall) -> HostResult<Object>;

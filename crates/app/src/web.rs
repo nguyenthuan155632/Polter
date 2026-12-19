@@ -159,6 +159,55 @@ impl WebAssets {
     }
 }
 
+/// Path of the hub page: what this computer shares and who is connected. Served only to
+/// loopback requests, for a host that has no window of its own.
+pub const HUB_PATH: &str = "/hub";
+
+/// The hub page: a shell for the scripts under `web/src/hub/`.
+pub const HUB_PAGE: &str = "<!doctype html>
+<html lang=\"en\">
+  <head>
+    <meta charset=\"utf-8\" />
+    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
+    <meta name=\"color-scheme\" content=\"dark\" />
+    <title>Polter</title>
+    <link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/polter-icon.svg\" />
+    <link rel=\"stylesheet\" href=\"/src/styles/base.css\" />
+    <link rel=\"stylesheet\" href=\"/src/hub/hub.css\" />
+    <script type=\"module\" src=\"/src/hub/main.js\"></script>
+  </head>
+  <body class=\"hub\"><main id=\"hub\"></main></body>
+</html>
+";
+
+/// Longest text `/api/qr` turns into a code: what the largest code holds.
+pub const QR_TEXT_LIMIT: usize = polter_qr::MAX_DATA_LEN;
+
+/// `text` as a QR code in SVG: one path of dark modules on white, with a quiet zone. `None`
+/// for empty text, text over [`QR_TEXT_LIMIT`] bytes, or text the code cannot hold.
+pub fn qr_svg(text: &str) -> Option<String> {
+    if text.is_empty() || text.len() > QR_TEXT_LIMIT {
+        return None;
+    }
+    let mut buf = [0u8; polter_qr::BUF_LEN];
+    if !polter_qr::encode(text.as_bytes(), &mut buf) {
+        return None;
+    }
+    let size = polter_qr::get_size(&buf);
+    let side = size + 4;
+    let mut path = String::new();
+    for y in 0..size {
+        for x in 0..size {
+            if polter_qr::get_module(&buf, x, y) {
+                path.push_str(&format!("M{} {}h1v1h-1z", x + 2, y + 2));
+            }
+        }
+    }
+    Some(format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {side} {side}\" shape-rendering=\"crispEdges\"><rect width=\"{side}\" height=\"{side}\" fill=\"#fff\"/><path fill=\"#000\" d=\"{path}\"/></svg>"
+    ))
+}
+
 /// Inserts `<script>window.__polterInitialStatus=<json>;</script>` before the first `<script`,
 /// escaping `<`, `>`, `&`, U+2028 and U+2029. `None` if the page is not UTF-8 or has no script.
 pub fn embed_status_json(body: &[u8], status_json: &[u8]) -> Option<Vec<u8>> {
@@ -249,6 +298,25 @@ mod tests {
         assert_eq!(web.file("/src/gone.js"), None);
         assert!(WebAssets::embedded_or_folder(None).folder.is_none());
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_qr_code_is_an_svg_of_bounded_text() {
+        let svg = qr_svg("https://example.test:7443").unwrap();
+        assert!(svg.starts_with("<svg ") && svg.ends_with("</svg>"));
+        assert!(
+            svg.contains("M2 2h1v1h-1z"),
+            "the finder pattern starts at the quiet zone"
+        );
+        assert_eq!(qr_svg(""), None);
+        assert!(qr_svg(&"a".repeat(QR_TEXT_LIMIT)).is_some());
+        assert_eq!(qr_svg(&"a".repeat(QR_TEXT_LIMIT + 1)), None);
+    }
+
+    #[test]
+    fn the_hub_page_loads_its_own_scripts() {
+        assert!(HUB_PAGE.contains("/src/hub/main.js"));
+        assert!(HUB_PAGE.contains("/src/hub/hub.css"));
     }
 
     #[test]

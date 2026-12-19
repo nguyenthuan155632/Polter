@@ -199,3 +199,69 @@ test('Windows controls: the menu lists fetched resolutions and requests carry th
   await settle();
   assert.deepEqual(page.requests.at(-1).body, { width: 1920, height: 1080, sessionID: 's-7' });
 });
+
+test('Linux controls: device pixels, a menu of the modes in place of the scale, no virtual fallback', async () => {
+  const display = {
+    id: 'x1', width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080,
+    modes: [[2560, 1440, 1], [1920, 1080, 1], [1280, 720, 1]], canRestore: false,
+  };
+  const host = { platform: 'linux', virtualDisplays: false, displays: [display] };
+  const page = makePage({
+    dpr: 2,
+    screen: { width: 1280, height: 720 },
+    answer({ path, method, body }) {
+      if (path === '/api/status') return { body: host };
+      if (path === '/api/displays/x1/mode' && method === 'POST' && body.width === 3000) {
+        return { status: 422, body: { error: 'no such mode' } };
+      }
+      return { body: { ...display, width: body.width, height: body.height, pixelWidth: body.width, pixelHeight: body.height } };
+    },
+  });
+  controls.mountMacModeControls(page.container, 'x1', () => {}, host);
+  const field = page.parts['.field'];
+  assert.equal(field.hidden, false);
+  assert.deepEqual(field.children, [field.children[0], page.select]);
+  assert.deepEqual(page.select.children.map((option) => option.text), ['2560 × 1440', '1920 × 1080', '1280 × 720']);
+  assert.equal(page.select.value, '1920 × 1080');
+  assert.equal(page.parts['[data-scale-note]'].hidden, true);
+  // Viewer: 1280x720 points at 2 device pixels per point = 2560x1440, which the display lists.
+  const match = page.parts['[data-match]'];
+  assert.equal(match.hidden, false);
+  assert.equal(match.disabled, false);
+  assert.match(match.textContent, /2560 × 1440/);
+  await settle();
+
+  match.onclick();
+  await settle();
+  assert.deepEqual(page.requests.at(-1), {
+    path: '/api/displays/x1/mode', method: 'POST', body: { width: 2560, height: 1440, hiDPI: false },
+  });
+
+  page.select.value = '1280 × 720';
+  page.select.onchange();
+  await settle();
+  assert.deepEqual(page.requests.at(-1).body, { width: 1280, height: 720, hiDPI: false });
+
+  // A mode the display refuses is reported; the host has no virtual displays to offer.
+  globalThis.screen = { width: 1500, height: 900 };
+  match.onclick();
+  await settle();
+  assert.equal(page.parts['[data-virtual]'].hidden, true);
+  assert.equal(page.parts['[data-message]'].hidden, false);
+});
+
+test('macOS controls: a host without virtual displays reports a refused mode instead of offering one', async () => {
+  const display = { id: 'm1', width: 1440, height: 900, pixelWidth: 2880, pixelHeight: 1800, canRestore: false };
+  const page = makePage({
+    screen: { width: 1280, height: 800 },
+    answer({ path }) {
+      if (path === '/api/status') return { body: { displays: [display] } };
+      return { status: 422, body: { error: 'no such mode' } };
+    },
+  });
+  controls.mountMacModeControls(page.container, 'm1', () => {}, { platform: 'macos', virtualDisplays: false, displays: [display] });
+  page.parts['[data-match]'].onclick();
+  await settle();
+  assert.equal(page.parts['[data-virtual]'].hidden, true);
+  assert.equal(page.parts['[data-message]'].hidden, false);
+});

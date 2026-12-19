@@ -111,7 +111,7 @@ const limitKeeper = touchUi ? null : createLimitKeeper({
   },
 });
 
-parts.sound = createAudioToggle({ video, getPrefs: viewed('prefs'), save: view.save });
+parts.sound = createAudioToggle({ video, getPrefs: viewed('prefs'), save: view.save, getHost: viewed('host') });
 const fullscreen = attachFullscreenButton({ refreshBadges: labels.badges });
 const bar = createToolbarVisibility({ toolbar, panel });
 
@@ -227,6 +227,7 @@ const transfer = createTransferHub({
   getDisplay: viewed('display'),
   getWindow: viewed('window'),
   getHostName: hostName,
+  getHost: viewed('host'),
 });
 parts.transfer = transfer;
 

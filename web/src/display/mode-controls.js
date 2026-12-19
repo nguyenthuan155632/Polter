@@ -1,5 +1,7 @@
 // Resolution controls shown in the display popover: Retina scale, "match my screen",
-// restore and the virtual display fallback for macOS hosts, a resolution list for Windows hosts.
+// restore and the virtual display fallback for macOS hosts (Linux hosts get the same controls
+// in device pixels, with a menu of the display's modes in place of the scale), a resolution
+// list for Windows hosts.
 import { hostRequest } from '../core/http.js';
 import { t, translateTree } from '../i18n/translate.js';
 import { matchTargetFor } from './resolution.js';
@@ -80,7 +82,8 @@ function openPanel() {
 const backingFactor = (hiDPI) => (hiDPI ? 2 : 1);
 
 /**
- * Mounts the macOS controls for display `id` into `container`. onChange(display, applied) runs
+ * Mounts the macOS controls for display `id` into `container`; for a Linux host, the scale row
+ * becomes a menu of the display's modes. onChange(display, applied) runs
  * with the updated display after each status refresh (applied false) or mode change (applied
  * true). Returns a function that detaches the window listeners.
  */
@@ -93,7 +96,10 @@ export function mountMacModeControls(container, id, onChange, initialHost) {
   const virtualButton = root.querySelector('[data-virtual]');
   const modeRoute = `${displayRoute(id)}/mode`;
 
-  const hostIsMac = (initialHost?.platform ?? 'macos') === 'macos';
+  const platform = initialHost?.platform ?? 'macos';
+  const hostIsMac = platform === 'macos';
+  const virtualAllowed = initialHost?.virtualDisplays !== false;
+  const menu = hostIsMac ? null : modeMenu(root, (width, height) => switchMode({ width, height, hiDPI: false }));
   let display;
   let virtualExists = false;
   let pickedFactor;
@@ -106,7 +112,7 @@ export function mountMacModeControls(container, id, onChange, initialHost) {
 
   const viewerFactor = () => pickedFactor ?? backingFactor(window.devicePixelRatio >= 1.5);
   const hostFactor = () => backingFactor(display.pixelWidth / display.width >= 1.5);
-  const viewerMode = () => matchTargetFor('macos', { hiDPI: viewerFactor() === 2 });
+  const viewerMode = () => (hostIsMac ? matchTargetFor('macos', { hiDPI: viewerFactor() === 2 }) : matchTargetFor(platform));
 
   // A virtual display takes any mode; a physical one only those it lists (when it lists any).
   function offersMode(width, height, factor) {
@@ -140,7 +146,8 @@ export function mountMacModeControls(container, id, onChange, initialHost) {
   function draw() {
     // The note explains macOS scaling; other hosts scale differently.
     factorHint.hidden = [1, 2].includes(window.devicePixelRatio) || !hostIsMac;
-    drawFactorButtons();
+    if (menu) menu.draw(display);
+    else drawFactorButtons();
     if (!display) return;
     const physical = !display.isVirtual;
     // A physical display that reports an empty mode list cannot be changed at all.
@@ -207,6 +214,10 @@ export function mountMacModeControls(container, id, onChange, initialHost) {
         sayAndDraw(error);
         return;
       }
+      if (!virtualAllowed) {
+        sayAndDraw(error);
+        return;
+      }
       virtualOffered = true;
       virtualButton.hidden = false;
       say('');
@@ -251,6 +262,39 @@ export function mountMacModeControls(container, id, onChange, initialHost) {
   panel.onWindowFocus(reload);
   panel.followViewerScreen(draw);
   return panel.close;
+}
+
+/**
+ * Puts a menu of the display's 1× modes (`display.modes`, [width, height, factor] rows) in
+ * place of the scale row; pick(width, height) runs for a chosen one. The row is hidden while
+ * the display lists no modes.
+ */
+function modeMenu(root, pick) {
+  const field = root.querySelector('.field');
+  const caption = document.createElement('span');
+  const select = document.createElement('select');
+  caption.textContent = t('modes.hostResolution');
+  select.setAttribute('aria-label', caption.textContent);
+  field.replaceChildren(caption, select);
+  select.onchange = () => {
+    const [picked] = select.selectedOptions;
+    if (picked) pick(Number(picked.dataset.width), Number(picked.dataset.height));
+  };
+  return {
+    draw(display) {
+      const sizes = Array.isArray(display?.modes) ? display.modes.filter((mode) => mode[2] === 1) : [];
+      field.hidden = sizes.length === 0;
+      if (field.hidden) return;
+      const current = { width: display.pixelWidth || display.width, height: display.pixelHeight || display.height };
+      if (!sizes.some(([width, height]) => sameSize({ width, height }, current))) sizes.unshift([current.width, current.height, 1]);
+      select.replaceChildren(...sizes.map(([width, height]) => {
+        const option = new Option(formatSize({ width, height }));
+        Object.assign(option.dataset, { width, height });
+        return option;
+      }));
+      select.value = formatSize(current);
+    },
+  };
 }
 
 // Resolution lists of Windows displays, kept for the life of the page.

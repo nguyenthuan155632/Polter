@@ -21,6 +21,7 @@ export class TargetProbe {
   #displayId;
   #windowId;
   #report;
+  #enabled;
   #queriedAt = 0;
   #queriedX = NOWHERE;
   #queriedY = NOWHERE;
@@ -31,9 +32,11 @@ export class TargetProbe {
    * `drag` is the shared drag state ({ depth, overZones, at }); locate(x, y) maps a client
    * point to a normalized stage point or null; displayId() names the shown display and
    * windowId() its shared window ('' for the whole display). report(target) runs for every
-   * new target and report(null) when the pointer left the stage.
+   * new target and report(null) when the pointer left the stage. enabled() is false while
+   * the host cannot tell what lies at a point: nothing is asked then.
    */
-  constructor({ drag, locate, displayId, windowId = () => '', report }) {
+  constructor({ drag, locate, displayId, windowId = () => '', report, enabled = () => true }) {
+    this.#enabled = enabled;
     this.#drag = drag;
     this.#locate = locate;
     this.#displayId = displayId;
@@ -43,7 +46,7 @@ export class TargetProbe {
 
   /** Called for every pointer position of the drag; queries now, later or not at all. */
   consider(clientX, clientY) {
-    if (this.#drag.overZones) return;
+    if (this.#drag.overZones || !this.#enabled()) return;
     const waited = performance.now() - this.#queriedAt;
     const travelled = (clientX - this.#queriedX) ** 2 + (clientY - this.#queriedY) ** 2;
     if (this.found && travelled < KEEP_WITHIN_PX ** 2 && waited < KEEP_FOR_MS) return;

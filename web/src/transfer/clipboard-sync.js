@@ -94,8 +94,12 @@ export class ClipboardBridge {
   #pull = { pass: null, again: false, abort: null };
   /** Sending to the host: posts run in a chain; `active` is { key, signature, echoed }. */
   #push = { chain: Promise.resolve(), active: null, pullAfter: null };
+  /** Why the host cannot sync its clipboard, and whether that was shown already. */
+  #getProblem;
+  #problemTold = false;
 
-  constructor({ getSession, getHostName, showToast, hideToast }) {
+  constructor({ getSession, getHostName, showToast, hideToast, getProblem = () => null }) {
+    this.#getProblem = getProblem;
     this.#getSession = getSession;
     this.#getHostName = getHostName;
     this.#notify = showToast;
@@ -107,6 +111,14 @@ export class ClipboardBridge {
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) noteAway();
     });
+  }
+
+  // Shows once why the host cannot sync its clipboard (its `clipboardProblem`), if it says so.
+  #tellProblem() {
+    const problem = this.#getProblem();
+    if (this.#problemTold || typeof problem !== 'string' || !problem) return;
+    this.#problemTold = true;
+    this.#notify(problem, { autoHideMs: ERROR_TOAST_MS });
   }
 
   /** Key of the current session; a change of session resets the clipboard state. */
@@ -196,6 +208,7 @@ export class ClipboardBridge {
   beforePaste = async (pasted) => {
     const key = this.sessionKey();
     if (!key) return false;
+    this.#tellProblem();
     if (typeof pasted?.then === 'function') {
       pasted = await pasted;
       if (this.sessionKey() !== key || pasted?.cancelled) return false;
@@ -419,6 +432,8 @@ export class ClipboardBridge {
 
   /** Called on Cmd/Ctrl+C or X sent to the host: the host is about to own the clipboard. */
   noteHostCopy = () => {
-    if (this.sessionKey()) this.#hostTookOver(this.#advance());
+    if (!this.sessionKey()) return;
+    this.#tellProblem();
+    this.#hostTookOver(this.#advance());
   };
 }
