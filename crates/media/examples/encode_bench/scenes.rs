@@ -24,14 +24,14 @@ impl Nv12 {
 }
 
 /// An RGB canvas used to draw content once before it is converted to NV12.
-struct Canvas {
-    width: usize,
-    height: usize,
-    rgb: Vec<[u8; 3]>,
+pub struct Canvas {
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Vec<[u8; 3]>,
 }
 
 impl Canvas {
-    fn new(width: usize, height: usize, fill: [u8; 3]) -> Canvas {
+    pub fn new(width: usize, height: usize, fill: [u8; 3]) -> Canvas {
         Canvas {
             width,
             height,
@@ -39,7 +39,7 @@ impl Canvas {
         }
     }
 
-    fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: [u8; 3]) {
+    pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: [u8; 3]) {
         for row in y.min(self.height)..(y + h).min(self.height) {
             let start = row * self.width;
             for px in &mut self.rgb[start + x.min(self.width)..start + (x + w).min(self.width)] {
@@ -99,7 +99,7 @@ impl Canvas {
     }
 
     /// Draws a run of glyphs; returns the x after the last one.
-    fn text(&mut self, x: usize, y: usize, len: usize, seed: u32, color: [u8; 3]) -> usize {
+    pub fn text(&mut self, x: usize, y: usize, len: usize, seed: u32, color: [u8; 3]) -> usize {
         for i in 0..len {
             self.glyph(x + i * CELL_W, y, seed.wrapping_add(i as u32 * 7919), color);
         }
@@ -131,9 +131,9 @@ impl Canvas {
 }
 
 /// Width of a text cell in pixels.
-const CELL_W: usize = 9;
+pub const CELL_W: usize = 9;
 /// Height of a text line in pixels (even, so chroma rows stay aligned when scrolling).
-const LINE_H: usize = 18;
+pub const LINE_H: usize = 18;
 
 /// BT.709 video-range Y'CbCr of an sRGB-coded colour.
 fn rgb_to_ycbcr(rgb: [u8; 3]) -> (u8, u8, u8) {
@@ -150,7 +150,7 @@ fn rgb_to_ycbcr(rgb: [u8; 3]) -> (u8, u8, u8) {
     )
 }
 
-fn hash(mut x: u32) -> u32 {
+pub fn hash(mut x: u32) -> u32 {
     x ^= x >> 16;
     x = x.wrapping_mul(0x7feb_352d);
     x ^= x >> 15;

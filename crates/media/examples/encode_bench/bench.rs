@@ -16,8 +16,8 @@ use objc2_core_video::{
     kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, CVPixelBuffer,
     CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
-    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferPool,
-    CVPixelBufferUnlockBaseAddress,
+    CVPixelBufferGetPixelFormatType, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferPool, CVPixelBufferUnlockBaseAddress,
 };
 use polter_media::clock::monotonic_host_ns;
 use polter_media::policy::{avcc_nal_units, rtp_timestamp_90khz_from_ns};
@@ -105,24 +105,24 @@ impl PicturePool {
 }
 
 /// One frame handed to the encoder.
-struct Submission {
-    mark_ns: i64,
-    at: Instant,
+pub struct Submission {
+    pub mark_ns: i64,
+    pub at: Instant,
     key: bool,
     settle: bool,
 }
 
 /// One encoded frame.
-struct Output {
-    rtp: u32,
-    bytes: usize,
-    at: Instant,
+pub struct Output {
+    pub rtp: u32,
+    pub bytes: usize,
+    pub at: Instant,
 }
 
 /// Writes the encoded frames as Annex B and records their sizes.
-struct Recorder {
-    file: Mutex<BufWriter<File>>,
-    outputs: Mutex<Vec<Output>>,
+pub struct Recorder {
+    pub file: Mutex<BufWriter<File>>,
+    pub outputs: Mutex<Vec<Output>>,
 }
 
 impl VideoFrameSink for Recorder {
@@ -153,10 +153,12 @@ impl VideoFrameSink for Recorder {
 }
 
 /// Transport that only encodes, recording what reaches the encoder.
-struct BenchTransport {
-    encoder: VideoEncoder,
-    submissions: Mutex<Vec<Submission>>,
-    settle: Mutex<bool>,
+pub struct BenchTransport {
+    pub encoder: VideoEncoder,
+    pub submissions: Mutex<Vec<Submission>>,
+    pub settle: Mutex<bool>,
+    /// Pixel format code of every submitted picture.
+    pub formats: Mutex<Vec<u32>>,
 }
 
 impl MediaTransportSession for BenchTransport {
@@ -206,6 +208,10 @@ impl MediaTransportSession for BenchTransport {
     }
     fn push_video_frame(&self, picture: &PixelBuffer, timestamp_ns: i64, key: bool) {
         let settle = *self.settle.lock().unwrap();
+        self.formats
+            .lock()
+            .unwrap()
+            .push(CVPixelBufferGetPixelFormatType(picture.as_cv()));
         self.submissions.lock().unwrap().push(Submission {
             mark_ns: timestamp_ns,
             at: Instant::now(),
@@ -369,7 +375,7 @@ struct RunResult {
     late_ticks: usize,
 }
 
-fn percentile(values: &[f64], p: f64) -> f64 {
+pub fn percentile(values: &[f64], p: f64) -> f64 {
     if values.is_empty() {
         return f64::NAN;
     }
@@ -379,7 +385,7 @@ fn percentile(values: &[f64], p: f64) -> f64 {
     sorted[rank]
 }
 
-fn mean(values: &[f64]) -> f64 {
+pub fn mean(values: &[f64]) -> f64 {
     if values.is_empty() {
         f64::NAN
     } else {
@@ -418,6 +424,7 @@ fn encode_run(
         encoder: encoder.clone(),
         submissions: Mutex::new(Vec::new()),
         settle: Mutex::new(false),
+        formats: Mutex::new(Vec::new()),
     });
     let feed = ScreenFeed::new(transport.clone());
     let _ = feed.update(Some(fps), None);
@@ -478,7 +485,7 @@ fn encode_run(
     )
 }
 
-fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> bool {
+pub fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> bool {
     let mut filled = 0;
     while filled < buf.len() {
         match reader.read(&mut buf[filled..]) {
