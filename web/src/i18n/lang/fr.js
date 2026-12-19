@@ -44,6 +44,8 @@ export default {
   pad: {
     more: 'Afficher ou masquer les boutons',
     refresh: 'Actualiser l’image',
+    smaller: 'Texte plus petit',
+    larger: 'Texte plus grand',
     group: 'Souris à l’écran',
     left: 'Bouton gauche : touchez pour cliquer, maintenez pour glisser',
     middle: 'Bouton du milieu : touchez pour cliquer, maintenez pour glisser',

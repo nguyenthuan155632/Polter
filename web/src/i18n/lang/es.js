@@ -44,6 +44,8 @@ export default {
   pad: {
     more: 'Mostrar u ocultar los botones',
     refresh: 'Actualizar la imagen',
+    smaller: 'Texto más pequeño',
+    larger: 'Texto más grande',
     group: 'Ratón en pantalla',
     left: 'Botón izquierdo: toca para hacer clic, mantén para arrastrar',
     middle: 'Botón central: toca para hacer clic, mantén para arrastrar',

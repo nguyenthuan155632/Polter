@@ -292,6 +292,6 @@ body:is(.plain-glass, .native-video) *::after {
   backdrop-filter: none !important;
 }
 
-body:is(.plain-glass, .native-video) :is(#pad-keyboard-button, #pad-windows-button, #pad-touch-button, #pad-refresh-button, #pad-more-button) {
+body:is(.plain-glass, .native-video) :is(#pad-keyboard-button, #pad-windows-button, #pad-touch-button, #pad-refresh-button, #pad-smaller-button, #pad-larger-button, #pad-more-button) {
   background: rgb(var(--c-panel) / 0.62);
 }

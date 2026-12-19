@@ -44,6 +44,8 @@ export default {
   pad: {
     more: 'ボタンの表示を切り替え',
     refresh: '画面を更新',
+    smaller: '文字を小さく',
+    larger: '文字を大きく',
     group: '画面上のマウス',
     left: '左ボタン：タップでクリック、長押しでドラッグ',
     middle: '中ボタン：タップでクリック、長押しでドラッグ',

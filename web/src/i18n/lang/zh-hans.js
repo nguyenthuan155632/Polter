@@ -44,6 +44,8 @@ export default {
   pad: {
     more: '显示或隐藏按钮',
     refresh: '刷新画面',
+    smaller: '缩小文字',
+    larger: '放大文字',
     group: '屏幕鼠标',
     left: '左键：轻点单击，按住拖动',
     middle: '中键：轻点单击，按住拖动',

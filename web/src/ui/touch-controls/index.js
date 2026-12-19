@@ -1,7 +1,9 @@
 // Controls for touch screens: the on-screen mouse with its switch, the keyboard button, the
-// window switcher, the trackpad/direct switch and the refresh button in the bottom right
+// window switcher, the trackpad/direct switch, the refresh button and the two text size
+// buttons in the bottom right
 // corner with the button that folds them away, and the keyboard with its special-key strip.
 import { byId } from '../../core/dom.js';
+import { usesCtrlShortcuts } from '../../input/command-keys.js';
 import { t } from '../../i18n/translate.js';
 import { mountKeyStrip } from './key-strip.js';
 import { mountMousePad } from './mouse-pad.js';
@@ -12,12 +14,14 @@ class TouchControls {
   padKeyboard = byId('pad-keyboard-button');
   padTouch = byId('pad-touch-button');
   padRefresh = byId('pad-refresh-button');
+  padSmaller = byId('pad-smaller-button');
+  padLarger = byId('pad-larger-button');
   padMore = byId('pad-more-button');
   pointerSwitch = byId('mouse-button');
   strip = byId('key-strip');
 
-  constructor({ touchUi, input, getPrefs, save, closePanel, windowStack, refreshView }) {
-    Object.assign(this, { touchUi, input, getPrefs, save, closePanel, windowStack, refreshView });
+  constructor({ touchUi, input, getPrefs, getHost, save, closePanel, windowStack, refreshView }) {
+    Object.assign(this, { touchUi, input, getPrefs, getHost, save, closePanel, windowStack, refreshView });
   }
 
   /**
@@ -28,6 +32,8 @@ class TouchControls {
     if (this.padKeyboard) this.padKeyboard.hidden = !shown;
     if (this.padTouch) this.padTouch.hidden = !shown;
     if (this.padRefresh) this.padRefresh.hidden = !(shown && this.refreshView);
+    if (this.padSmaller) this.padSmaller.hidden = !shown;
+    if (this.padLarger) this.padLarger.hidden = !shown;
     this.windowStack?.refresh(shown);
   }
 
@@ -113,6 +119,15 @@ class TouchControls {
     }
   }
 
+  /**
+   * The text size buttons: the shortcut most apps take for larger and smaller text, Command
+   * (Ctrl on Windows and Linux) with = or -, pressed in the app in front.
+   */
+  resizeText(larger) {
+    const modifier = usesCtrlShortcuts(this.getHost?.()?.platform) ? 'ControlLeft' : 'MetaLeft';
+    this.input.pressCombo(modifier, larger ? 'Equal' : 'Minus');
+  }
+
   toggleKeyboard() {
     this.closePanel();
     const { input } = this;
@@ -157,6 +172,13 @@ export function installTouchControls(deps) {
       event.stopPropagation();
       windowStack?.close();
       controls.refreshPicture();
+    };
+  }
+  for (const [button, larger] of [[controls.padSmaller, false], [controls.padLarger, true]]) {
+    if (!button) continue;
+    button.onclick = (event) => {
+      event.stopPropagation();
+      controls.resizeText(larger);
     };
   }
   if (controls.padMore) {

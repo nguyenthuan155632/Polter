@@ -44,6 +44,8 @@ export default {
   pad: {
     more: 'Mostrar ou ocultar os botões',
     refresh: 'Atualizar a imagem',
+    smaller: 'Texto menor',
+    larger: 'Texto maior',
     group: 'Mouse na tela',
     left: 'Botão esquerdo: toque para clicar, segure para arrastar',
     middle: 'Botão do meio: toque para clicar, segure para arrastar',

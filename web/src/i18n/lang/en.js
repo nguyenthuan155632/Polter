@@ -44,6 +44,8 @@ export default {
   pad: {
     more: 'Show or hide the buttons',
     refresh: 'Refresh the picture',
+    smaller: 'Smaller text',
+    larger: 'Larger text',
     group: 'On-screen mouse',
     left: 'Left button: tap to click, hold to drag',
     middle: 'Middle button: tap to click, hold to drag',
