@@ -11,7 +11,8 @@
 //
 // `epoch` counts connection attempts and teardowns: asynchronous steps of connect() compare
 // it with the value they started with and stop quietly once it has moved on.
-import { attachNativeVideo, detachNativeVideo, tapModeForNewLink } from '../app/native-video.js';
+import { attachNativeVideo, detachNativeVideo, nativeVideoPossible, tapModeForNewLink } from '../app/native-video.js';
+import { colourChoice } from '../app/preferences.js';
 import { byId } from '../core/dom.js';
 import { hostRequest } from '../core/http.js';
 import { t } from '../i18n/translate.js';
@@ -21,6 +22,7 @@ import { Link } from './link.js';
 import { applyTunedOffer, offerBody, orderReceiverCodecs, settleCodec, streamPicture } from './local-offer.js';
 import { Playback } from './playback.js';
 import { ReconnectLoop } from './reconnect-loop.js';
+import { colourNeedsHevc, effectiveColour, probeColours } from './colour-format.js';
 import { createStallRecovery, DecodeWatch } from './decode-watch.js';
 import { countDecodedFrames, readVideoInbound, sampleRtcStats } from './rtc-stats.js';
 import { live } from './session-store.js';
@@ -215,6 +217,13 @@ export function createSessionController({
       isPaused: () => paused || link.awaitingApproval,
       hostCodecList: () => (Array.isArray(getHost()?.codecs) ? getHost().codecs : []),
       codecChoice: () => getPrefs()?.codec,
+      colourInForce: () => link.colour,
+      onColourStall() {
+        retries.cancel(false);
+        const transfer = getTransfer?.();
+        if (transfer && !transfer.hasActionToast?.()) transfer.showToast(t('link.nowStandardColour'), 6000);
+        connect();
+      },
       onHevcStall() {
         retries.cancel(false);
         const transfer = getTransfer?.();
@@ -295,6 +304,7 @@ export function createSessionController({
     ledger: startup,
     isCurrent: (link) => link.current,
     notify: () => getTransfer?.()?.showToast(t('link.hevcStopped'), 6000),
+    notifyColour: () => getTransfer?.()?.showToast(t('link.nowStandardColour'), 6000),
     reconnect() {
       retries.cancel(false);
       connect();
@@ -377,22 +387,44 @@ export function createSessionController({
     }
   }
 
+  // The colour format a new link asks for: the stored choice where this host, this browser,
+  // the codec in use and the decoder that shows the picture all allow it (the Android app's
+  // decoder is not told about colour formats), unless it already failed to decode here.
+  async function colourForLink(host, prefs, codecChoice) {
+    const choice = startup.colourFor(colourChoice(prefs));
+    if (choice === 'standard') return choice;
+    return effectiveColour({
+      choice,
+      host,
+      decodable: await probeColours(),
+      codecChoice: startup.avoidHevc && codecChoice === 'auto' ? 'H264' : codecChoice,
+      nativeVideo: nativeVideoPossible(),
+    });
+  }
+
   // Adds the receive-only transceivers and sets the tuned local description. Resolves to
-  // the codec decision and the HEVC level the decoder confirmed.
+  // the codec decision (with its colour format) and the HEVC level the decoder confirmed.
   async function describeLocally(link, host, display, prefs) {
     const { pc } = link;
     const transceiver = pc.addTransceiver('video', RECEIVE_ONLY);
     const decoderCodecs = RTCRtpReceiver.getCapabilities?.('video')?.codecs || [];
     const picture = streamPicture(display);
+    const choice = startup.codecFor(prefs.codec);
+    let colour = await colourForLink(host, prefs, choice);
+    // Without codec preferences the offer cannot single out the HEVC profile of the colour.
+    const shapeable = decoderCodecs.length > 0 && Boolean(transceiver.setCodecPreferences);
+    if (colourNeedsHevc(colour) && !shapeable) colour = 'standard';
+    link.colour = colour;
     const codec = await settleCodec({
-      choice: startup.codecFor(prefs.codec),
+      choice,
       avoidHevc: startup.avoidHevc,
       hostCodecs: host.codecs,
       receiverCodecs: decoderCodecs,
       picture,
       fps: prefs.fps,
+      colour,
     });
-    if (decoderCodecs.length && transceiver.setCodecPreferences) {
+    if (shapeable) {
       transceiver.setCodecPreferences(orderReceiverCodecs(decoderCodecs, codec));
     }
     if (prefs.audio) pc.addTransceiver('audio', RECEIVE_ONLY);
@@ -565,5 +597,6 @@ export function createSessionController({
     },
     forgetStartupFailures: () => startup.clearFailures(),
     allowHevcAgain: () => startup.allowHevc(),
+    allowColourAgain: () => startup.allowColour(),
   };
 }

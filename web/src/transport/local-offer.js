@@ -2,6 +2,7 @@
 // an SDP offer raised to the H.264 / HEVC levels the decoder confirms (browsers under-state
 // them), and the body of POST /api/offer.
 import { contentPriority } from '../app/preferences.js';
+import { colourNeedsHevc, HEVC_COLOUR_PROFILES, hevcProfileOf } from './colour-format.js';
 import { canAskDecoder, playableHevc, raisedH264Profile } from './decoder-levels.js';
 
 /** Upper-case codec name without the 'video/' prefix or dots: 'video/H264' -> 'H264'. */
@@ -48,23 +49,45 @@ async function canAutoSelectHevc(hostCodecs, receiverCodecs, picture, fps) {
 
 /**
  * Settles the codec of a new session. `choice` is the user's preference ('auto' or a codec
- * name); `avoidHevc` turns an automatic choice into H.264 after HEVC failed to decode.
- * Resolves to { asked, hevcAuto, preferred }: the codec to tune the offer for, whether HEVC
- * was picked automatically, and the normalized name that leads the receiver's codec list.
+ * name); `avoidHevc` turns an automatic choice into H.264 after HEVC failed to decode;
+ * `colour` is the colour format the session asks for (see transport/colour-format.js), and
+ * one sent only with HEVC turns an automatic choice into HEVC with H.264 as its fallback.
+ * Resolves to { asked, hevcAuto, preferred, colour }: the codec to tune the offer for, whether
+ * HEVC was picked automatically, the normalized name that leads the receiver's codec list,
+ * and the colour format.
  */
-export async function settleCodec({ choice, avoidHevc, hostCodecs, receiverCodecs, picture, fps }) {
+export async function settleCodec({ choice, avoidHevc, hostCodecs, receiverCodecs, picture, fps, colour = 'standard' }) {
   const asked = avoidHevc && choice === 'auto' ? 'H264' : choice;
-  if (asked !== 'auto') return { asked, hevcAuto: false, preferred: normalizeCodecName(asked) };
+  if (asked === 'auto' && colourNeedsHevc(colour)) return { asked: 'H265', hevcAuto: true, preferred: 'H265', colour };
+  if (asked !== 'auto') return { asked, hevcAuto: false, preferred: normalizeCodecName(asked), colour };
   const hevcAuto = await canAutoSelectHevc(hostCodecs, receiverCodecs, picture, fps);
-  return { asked, hevcAuto, preferred: hevcAuto ? 'H265' : 'H264' };
+  return { asked, hevcAuto, preferred: hevcAuto ? 'H265' : 'H264', colour };
 }
 
 /**
  * Receiver codecs with the preferred codec first (for H.264: High profile with
  * packetization-mode 1 ahead of its other variants), then H.264 as the fallback of an
  * automatic HEVC choice, then everything else in the browser's order.
+ *
+ * A colour format sent only with HEVC (10bit, 444) needs the host to pick an HEVC payload
+ * type of its profile-id: those lead, every other HEVC entry is left out, H.264 follows as
+ * the fallback, then the rest. When the browser lists no HEVC of that profile the order is
+ * the plain one.
  */
-export function orderReceiverCodecs(codecs, { preferred, hevcAuto }) {
+export function orderReceiverCodecs(codecs, { preferred, hevcAuto, colour }) {
+  const profile = HEVC_COLOUR_PROFILES[colour];
+  if (profile && codecs.some((codec) => hevcProfileOf(codec) === profile)) {
+    const place = (codec) => {
+      const hevc = hevcProfileOf(codec);
+      if (hevc) return hevc === profile ? 0 : -1;
+      return normalizeCodecName(codec.mimeType) === 'H264' ? 1 : 2;
+    };
+    return codecs
+      .map((codec) => ({ codec, at: place(codec) }))
+      .filter(({ at }) => at >= 0)
+      .sort((left, right) => left.at - right.at)
+      .map(({ codec }) => codec);
+  }
   const place = ({ mimeType, sdpFmtpLine }) => {
     const name = normalizeCodecName(mimeType);
     if (name !== preferred) return hevcAuto && name === 'H264' ? 2 : 3;
@@ -217,7 +240,8 @@ function viewerLimit(touchUi, display, dataSaver) {
 
 /**
  * Body of POST /api/offer for the local description `sdp`. `windowFields` (windowId and
- * windowFit) ask for one window of the display instead of all of it.
+ * windowFit) ask for one window of the display instead of all of it. A colour format other
+ * than standard (`codec.colour`, from settleCodec) is asked for by name.
  */
 export function offerBody({ sdp, display, prefs, codec, avoidHevc, hevcLevel, switchDirection, touchUi, windowFields }) {
   const body = { sdp, displayID: display.id, fps: prefs.fps, audio: prefs.audio, showCursor: false, priority: contentPriority(prefs) };
@@ -226,6 +250,7 @@ export function offerBody({ sdp, display, prefs, codec, avoidHevc, hevcLevel, sw
   if (codec.hevcAuto) body.preferredCodec = 'H265';
   else if (avoidHevc && prefs.codec === 'auto') body.preferredCodec = 'H264';
   if (hevcLevel) body.hevcLevel = hevcLevel;
+  if (codec.colour && codec.colour !== 'standard') body.colour = codec.colour;
   if (switchDirection) body.switchDirection = true;
   return Object.assign(body, windowFields, viewerLimit(touchUi, display, prefs.dataSaver));
 }

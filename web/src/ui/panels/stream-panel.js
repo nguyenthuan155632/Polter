@@ -1,11 +1,13 @@
 // The stream popover: the quality mode, sharp text or smooth motion, the stats badge switch,
 // the alert for a finished job, hiding the host's screen where the host can, on touch screens
-// how a finger steers, Ctrl+Alt+Del for Windows hosts, the codec menu with its live diagnostics, and
-// Wake-on-LAN.
+// how a finger steers, Ctrl+Alt+Del for Windows hosts, the codec and colour format menus with
+// their live diagnostics, and Wake-on-LAN.
 import { byId, make } from '../../core/dom.js';
 import { hostRequest } from '../../core/http.js';
-import { applyFrost, choosePriority, contentPriority } from '../../app/preferences.js';
+import { nativeVideoPossible } from '../../app/native-video.js';
+import { applyFrost, choosePriority, colourChoice, contentPriority } from '../../app/preferences.js';
 import { t } from '../../i18n/translate.js';
+import { colourOptions, knownColours, probeColours } from '../../transport/colour-format.js';
 import { choiceRow, menuRow } from './fields.js';
 import { MediaReadings } from './media-readings.js';
 import { wakeSection } from './wake-list.js';
@@ -18,8 +20,26 @@ function playableCodecs(offered, normalizeCodecName) {
   return offered.filter((codec) => names.has(normalizeCodecName(codec)));
 }
 
+const COLOUR_TITLES = {
+  standard: 'stream.colourStandard',
+  full: 'stream.colourFull',
+  '10bit': 'stream.colour10bit',
+  '444': 'stream.colour444',
+};
+
+/**
+ * [value, title] choices of the colour menu with `codec` as the codec choice, or null when
+ * only Standard would be listed. The browser's decoders are as far as they are known yet.
+ */
+export function colourMenuChoices(host, codec, { decodable = knownColours(), nativeVideo = nativeVideoPossible() } = {}) {
+  const names = colourOptions({ host, decodable, codecChoice: codec, nativeVideo });
+  return names.length > 1 ? names.map((name) => [name, t(COLOUR_TITLES[name])]) : null;
+}
+
 export function mountStreamPanel(popover, deps) {
   const { getPrefs, getSession, getHost, save, refreshBadges, connect } = deps;
+  // The decoders are asked once per page, early, so the menu is complete when first shown.
+  probeColours().catch(() => {});
   const button = byId('stream-button');
   // Presses the matching mode button while the popover shows it.
   let showSaver = null;
@@ -70,6 +90,16 @@ export function mountStreamPanel(popover, deps) {
     deps.onCodecChange?.();
     save();
     refreshBadges();
+    connect();
+  }
+
+  // A colour format is chosen when the session starts: a new session applies it.
+  function chooseColour(colour) {
+    const prefs = getPrefs();
+    if (!prefs || colourChoice(prefs) === colour) return;
+    prefs.colour = colour;
+    deps.onColourChange?.();
+    save();
     connect();
   }
 
@@ -174,6 +204,17 @@ export function mountStreamPanel(popover, deps) {
       chooseCodec,
     );
     fold.append(codec.row);
+    const colours = colourMenuChoices(host, prefs.codec);
+    if (colours) {
+      const chosen = colourChoice(prefs);
+      const colour = menuRow(
+        t('stream.colour'),
+        colours,
+        colours.some(([name]) => name === chosen) ? chosen : 'standard',
+        chooseColour,
+      );
+      fold.append(colour.row, make('p', t('stream.colourNote'), 'sub'));
+    }
     // Blur over a moving picture is redrawn with every frame; turning it off tells its cost.
     const frost = choiceRow(
       t('stream.frost'),

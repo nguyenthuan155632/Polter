@@ -297,6 +297,12 @@ export function createNativeVideo({ shell, env = globalThis, method = tapMethod(
     /** The tap way a new session's peer connection is made for: 'script', 'legacy' or 'none'. */
     tapModeForNewLink: () => (wanted() ? method : 'none'),
 
+    /**
+     * Whether the app may decode the picture: the page runs in the app and can tap frames.
+     * Whatever the app's switch says now, as it may turn on during a session.
+     */
+    possible: () => Boolean(shell.present) && method !== 'none',
+
     /** Extra RTCPeerConnection configuration for a tap way. */
     peerConfig: peerConfigFor,
 
@@ -373,6 +379,7 @@ export function createNativeVideo({ shell, env = globalThis, method = tapMethod(
 const nativeVideo = createNativeVideo({ shell: nativeShell });
 
 export const tapModeForNewLink = nativeVideo.tapModeForNewLink;
+export const nativeVideoPossible = nativeVideo.possible;
 export const nativePeerConfig = nativeVideo.peerConfig;
 export const attachNativeVideo = nativeVideo.attach;
 export const detachNativeVideo = nativeVideo.detach;

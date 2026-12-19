@@ -1,6 +1,8 @@
 // Recovery when a new connection shows no picture: ask for a keyframe, look again, then
-// reconnect, switch from HEVC to H.264 after repeated decode stalls, or give up.
+// reconnect, switch from HEVC to H.264 after repeated decode stalls (from a 10-bit or 4:4:4
+// colour format to the standard one first), or give up.
 import { hostUpdate } from '../ui/host-update.js';
+import { colourNeedsHevc } from './colour-format.js';
 import { createHevcStallCounter, readVideoInbound } from './rtc-stats.js';
 
 /** Without a picture after connecting, the first look happens after this long. */
@@ -20,6 +22,8 @@ export class StartupLedger {
   hostLacksHevc = false;
   /** This device's decoder got stuck on HEVC: every codec choice becomes H.264 for the page. */
   decoderLacksHevc = false;
+  /** HEVC in a 10-bit or 4:4:4 colour format did not decode: standard colour from now on. */
+  colourDropped = false;
   stalls = createHevcStallCounter();
 
   clearFailures() {
@@ -28,6 +32,7 @@ export class StartupLedger {
   }
 
   allowHevc() {
+    this.colourDropped = false;
     this.avoidHevc = false;
     this.hostLacksHevc = false;
     this.decoderLacksHevc = false;
@@ -46,6 +51,31 @@ export class StartupLedger {
     this.fallBackToH264();
   }
 
+  /** A new colour choice is tried again even after its format failed to decode. */
+  allowColour() {
+    this.colourDropped = false;
+    this.clearFailures();
+  }
+
+  /**
+   * Whether a decode failure of a session sent in `colour` is answered by going back to the
+   * standard colour format (and keeping HEVC) rather than leaving HEVC.
+   */
+  dropsColourFirst(colour) {
+    return colourNeedsHevc(colour) && !this.colourDropped;
+  }
+
+  /** HEVC in this colour format did not decode: the standard format from now on. */
+  dropColour() {
+    this.colourDropped = true;
+    this.clearFailures();
+  }
+
+  /** The colour format to ask for: `colour`, unless one sent with HEVC failed to decode. */
+  colourFor(colour) {
+    return this.colourDropped && colourNeedsHevc(colour) ? 'standard' : colour;
+  }
+
   /** The codec preference to ask for: `choice`, unless the host or this decoder lost HEVC. */
   codecFor(choice) {
     return (this.hostLacksHevc || this.decoderLacksHevc) && choice !== 'auto' ? 'H264' : choice;
@@ -61,12 +91,14 @@ export class StartupLedger {
  * Watches one link from 'connected' until its first picture.
  *
  *   idle --arm--> waiting --FIRST_LOOK_MS--> (keyframe requested) --second look delay-->
- *     picture: confirmed | HEVC stalled twice: onHevcStall() |
+ *     picture: confirmed | HEVC stalled twice: onColourStall() while a 10-bit or 4:4:4
+ *     colour format can be dropped, else onHevcStall() |
  *     nothing decoded: onRetry() up to MAX_STARTUP_RECOVERIES times, then onGiveUp(h264Offered)
  *
  * Every step is skipped once the link is replaced, the page is hidden, the host is updating
  * or `isPaused()` holds. `hostCodecList()` and `codecChoice()` read the host's codecs and the
- * user's codec preference.
+ * user's codec preference;
+ * `colourInForce()` the colour format the link asked for.
  */
 export class StartupWatch {
   #link;
@@ -162,6 +194,7 @@ export class StartupWatch {
     this.#timer = null;
     if (this.#dormant() || this.#settled()) return;
     const { hostCodecList, codecChoice, onHevcStall, onRetry, onGiveUp } = this.#hooks;
+    const dropColour = this.#ledger.dropsColourFirst(this.#hooks.colourInForce?.());
     const ledger = this.#ledger;
     const after = await readVideoInbound(this.#link.pc);
     if (this.#dormant()) return;
@@ -175,8 +208,12 @@ export class StartupWatch {
       h264Offered,
       fellBack: ledger.avoidHevc,
       showing: this.#playable(),
+      mayDropColour: dropColour,
     });
-    if (stalledTwice) {
+    if (stalledTwice && dropColour) {
+      ledger.dropColour();
+      this.#hooks.onColourStall();
+    } else if (stalledTwice) {
       ledger.fallBackToH264();
       onHevcStall();
     } else if (after && after.framesDecoded !== 0 && this.#playable()) {

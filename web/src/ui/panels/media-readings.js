@@ -6,6 +6,7 @@ import { t } from '../../i18n/translate.js';
 import { describeNetworkPath, isRelayPath } from '../network-path.js';
 import {
   captureDetailLine,
+  colourDetailLine,
   pictureDetailLine,
   pictureReading,
   priorityDetailLine,
@@ -87,6 +88,8 @@ export class MediaReadings {
     this.#showCapture(null);
     this.priority = row(t('stream.priorityInForce'), '');
     this.#showPriority(null);
+    this.colour = row(t('stream.colourFormat'), '');
+    this.#showColour(null);
     this.network = row('Connection', 'Waiting for media…');
     this.relayRow = make('dd', null, 'relay-row');
     this.relayRow.hidden = true;
@@ -152,6 +155,14 @@ export class MediaReadings {
     this.priority.previousElementSibling.hidden = !line;
   }
 
+  // The colour format the host encodes in; the row is left out for hosts that do not report it.
+  #showColour(stats) {
+    const line = colourDetailLine(stats);
+    this.colour.textContent = line;
+    this.colour.hidden = !line;
+    this.colour.previousElementSibling.hidden = !line;
+  }
+
   #showNetwork() {
     this.network.textContent = dotted(describeNetworkPath(this.#path), this.#rtt, this.#rate) || 'Waiting for network…';
     this.relayRow.hidden = !isRelayPath(this.#path);
@@ -163,6 +174,7 @@ export class MediaReadings {
     this.encoder.textContent = pipelineLine(stats, 'encoder', this.#hostStats) || 'Waiting for encoder…';
     this.#showCapture(stats);
     this.#showPriority(stats);
+    this.#showColour(stats);
     this.#path = stats.networkPath || '';
     this.#showNetwork();
     this.#hostStats = stats;
@@ -223,6 +235,7 @@ export class MediaReadings {
       this.#path = this.#rtt = this.#rate = '';
       this.#showCapture(null);
       this.#showPriority(null);
+      this.#showColour(null);
     }
     this.#busy = true;
     const [host, browser] = await Promise.allSettled([this.#readHost(session), this.readBrowser(session)]);

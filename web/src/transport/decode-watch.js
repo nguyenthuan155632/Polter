@@ -49,15 +49,24 @@ export function judgeInterval(before, after, fps) {
 /**
  * The page's answer to a stuck decoder: a new session once per page, with H.264 when HEVC
  * got stuck (`ledger` keeps that for the page, whatever codec is saved), and a notice saying
- * so. `isCurrent(link)` tells whether the session is still the live one. Returns
+ * so. HEVC in a 10-bit or 4:4:4 colour format (`link.colour`) first goes back to the standard
+ * colour format with `notifyColour()`, which does not spend the page's one recovery.
+ * `isCurrent(link)` tells whether the session is still the live one. Returns
  * onStall(link, sample).
  */
-export function createStallRecovery({ ledger, isCurrent, notify, reconnect }) {
+export function createStallRecovery({ ledger, isCurrent, notify, notifyColour = () => {}, reconnect }) {
   let used = false;
   return (link, sample) => {
     if (used || !isCurrent(link)) return false;
+    const hevc = /h265|hevc/i.test(sample?.codec || '');
+    if (hevc && ledger.dropsColourFirst?.(link.colour)) {
+      ledger.dropColour();
+      notifyColour();
+      reconnect();
+      return true;
+    }
     used = true;
-    if (/h265|hevc/i.test(sample?.codec || '')) {
+    if (hevc) {
       ledger.decoderStalled();
       notify();
     }

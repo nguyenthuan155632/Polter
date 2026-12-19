@@ -13,6 +13,8 @@ import { live } from './session-store.js';
  */
 export class Link {
   id = null;
+  /** The colour format this session asked for (see colour-format.js). */
+  colour = 'standard';
 
   constructor(audio, tapMode = 'none') {
     const pc = new RTCPeerConnection({ iceServers: [], ...peerConfigFor(tapMode) });

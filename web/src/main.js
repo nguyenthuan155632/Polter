@@ -283,6 +283,7 @@ const panels = installPopovers({
   clearHideTimer: bar.clearHideTimer,
   onHostUpdate: overlay.receiveHostUpdate,
   onCodecChange: transport.allowHevcAgain,
+  onColourChange: transport.allowColourAgain,
   privacy,
   showToast: toast,
 });

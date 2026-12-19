@@ -164,6 +164,12 @@ export function priorityDetailLine(stats) {
   return '';
 }
 
+/** The diagnostics line of the colour format in force ('10-bit 4:2:0, video range'), or '' when the host does not say. */
+export function colourDetailLine(stats) {
+  const format = stats?.colourFormat;
+  return typeof format === 'string' ? format.trim() : '';
+}
+
 /** The diagnostics line of the capture size: 'full size' or '2/3 of full size (step 2), …'. */
 export function captureDetailLine(stats) {
   const reading = captureStep(stats);

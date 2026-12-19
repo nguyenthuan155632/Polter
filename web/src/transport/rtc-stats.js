@@ -103,6 +103,8 @@ export async function sampleRtcStats(pc = live.session?.pc, timeoutMs = 250) {
 /**
  * True when an automatic-codec HEVC stream receives frames and packets without loss
  * but decodes none, after a keyframe was requested: the browser accepted HEVC it cannot play.
+ * `mayDropColour` counts any HEVC stream, whatever the codec choice: one in a 10-bit or
+ * 4:4:4 colour format can go back to the standard format first.
  *
  * `before` and `after` are two readVideoInbound() samples around the keyframe request;
  * `showing` tells whether the video element already has a picture.
@@ -115,9 +117,10 @@ export function looksLikeHevcDecodeStall({
   h264Offered,
   fellBack,
   showing,
+  mayDropColour = false,
 } = {}) {
   if (!before || !after) return false;
-  const mayFallBack = codecChoice === 'auto' && !fellBack && h264Offered === true;
+  const mayFallBack = mayDropColour === true || (codecChoice === 'auto' && !fellBack && h264Offered === true);
   if (!mayFallBack || askedKeyframe !== true || showing) return false;
   if (after.framesDecoded !== 0 || !/h265|hevc/i.test(after.codec || '')) return false;
   const lossless = Math.max(before.packetsLost || 0, after.packetsLost || 0) === 0;
