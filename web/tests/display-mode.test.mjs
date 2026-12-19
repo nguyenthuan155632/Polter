@@ -177,3 +177,64 @@ test('zero-sized stage falls back cleanly to fullscreenElement, inner size, or s
     },
   );
 });
+
+const { actualSizeRatio, createDesktopViewport } = await import('../src/display/desktop-viewport.js');
+
+test('actual size is host points per video pixel, whatever size the stream is sent at', () => {
+  const display = { width: 1512, height: 982 };
+  // The native stream: exactly one host point per CSS pixel.
+  assert.equal(actualSizeRatio({ shown: display, pixelsPerPoint: 2, videoWidth: 3024, videoHeight: 1964 }), 0.5);
+  // A stream lowered to 2/3 (or by the viewer's limit) is drawn larger, at the same size on screen.
+  const lowered = actualSizeRatio({ shown: display, pixelsPerPoint: 2, videoWidth: 2016, videoHeight: 1310 });
+  assert.equal(2016 * lowered, 1512);
+  // Even rounding of an odd native size still counts as the native stream.
+  assert.equal(actualSizeRatio({ shown: { width: 1511, height: 981 }, pixelsPerPoint: 2, videoWidth: 3022, videoHeight: 1962 }), 0.5);
+  // A shared window, by its own points.
+  assert.equal(actualSizeRatio({ shown: { width: 800, height: 600 }, pixelsPerPoint: 2, videoWidth: 1200, videoHeight: 900 }), 800 / 1200);
+  // Points of another shape (a window record not yet updated): the host's backing scale.
+  assert.equal(actualSizeRatio({ shown: { width: 800, height: 600 }, pixelsPerPoint: 2, videoWidth: 1000, videoHeight: 900 }), 0.5);
+  // Nothing known.
+  assert.equal(actualSizeRatio({ shown: null, pixelsPerPoint: 0, videoWidth: 1000, videoHeight: 900 }), 0);
+  assert.equal(actualSizeRatio({ shown: display, pixelsPerPoint: 2, videoWidth: 0, videoHeight: 0 }), 0.5);
+});
+
+test('a picture at actual size keeps its size on screen when the stream gets smaller', () => {
+  let relayout = null;
+  const saved = { window: globalThis.window, ratio: globalThis.devicePixelRatio, observer: globalThis.ResizeObserver, media: globalThis.matchMedia };
+  globalThis.devicePixelRatio = 2;
+  globalThis.window = { devicePixelRatio: 2, addEventListener() {} };
+  globalThis.ResizeObserver = class {
+    constructor(callback) {
+      relayout = callback;
+    }
+    observe() {}
+  };
+  globalThis.matchMedia = () => ({ addEventListener() {} });
+  try {
+    const classes = new Set();
+    const stage = {
+      clientWidth: 1000,
+      clientHeight: 600,
+      scrollLeft: 0,
+      scrollTop: 0,
+      classList: { add: (name) => classes.add(name), toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)) },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1000, height: 600 }),
+      scrollTo() {},
+    };
+    const video = { videoWidth: 3024, videoHeight: 1964, style: {}, addEventListener() {} };
+    const display = { width: 1512, height: 982, pixelWidth: 3024, pixelHeight: 1964 };
+    const ratio = (videoWidth, videoHeight) =>
+      actualSizeRatio({ shown: display, pixelsPerPoint: display.pixelWidth / display.width, videoWidth, videoHeight });
+    const view = createDesktopViewport(stage, video, { style: {} }, ratio);
+    view.setViewMode('actual');
+    assert.equal(view.frame.width, 1512);
+
+    video.videoWidth = 2016;
+    video.videoHeight = 1310;
+    relayout();
+    assert.equal(view.frame.width, 1512);
+    assert.ok(Math.abs(view.frame.height - 982) < 1);
+  } finally {
+    Object.assign(globalThis, { window: saved.window, devicePixelRatio: saved.ratio, ResizeObserver: saved.observer, matchMedia: saved.media });
+  }
+});

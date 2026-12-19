@@ -529,7 +529,7 @@ test('createDesktopViewport handles fit vs actual pixel scaling and scroll offse
   const extent = { hidden: true, style: {} };
   let hostScale = 2;
 
-  const view = createDesktopViewport(stage, video, extent, () => hostScale);
+  const view = createDesktopViewport(stage, video, extent, () => (hostScale ? 1 / hostScale : 0));
   assert.equal(stageClasses.contains('desk-mode'), true);
   assert.equal(extent.hidden, false);
   assert.equal(view.viewMode, 'fit');

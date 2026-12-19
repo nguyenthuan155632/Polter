@@ -11,7 +11,7 @@ import { createView } from './app/view.js';
 import { sameChoice, storeWindowText } from './app/window-share.js';
 import { byId } from './core/dom.js';
 import { hostRequest } from './core/http.js';
-import { createDesktopViewport } from './display/desktop-viewport.js';
+import { actualSizeRatio, createDesktopViewport } from './display/desktop-viewport.js';
 import { createLimitKeeper, wantedLimit } from './display/stage-limit.js';
 import { lowerFrameRate, measureViewerRefreshRate } from './display/refresh-rate.js';
 import { createTouchViewport } from './display/touch-viewport.js';
@@ -185,14 +185,20 @@ const clicks = {
 for (const [id, run] of Object.entries(clicks)) byId(id).onclick = run;
 attachToolbarAutoHide({ toolbar, panel, stage, visibility: bar });
 
-// Host pixels per CSS pixel at natural size: the display's own scale, or this screen's.
-function pixelsPerPoint() {
+// CSS pixels per video pixel at actual size: one host point per CSS pixel, from the size in
+// points of the display or shared window, so a stream sent smaller keeps its size on screen.
+function actualRatio(videoWidth, videoHeight) {
   const { display } = view;
-  return display && display.width > 0 ? display.pixelWidth / display.width : devicePixelRatio;
+  return actualSizeRatio({
+    shown: view.window ?? display,
+    pixelsPerPoint: display && display.width > 0 ? display.pixelWidth / display.width : devicePixelRatio,
+    videoWidth,
+    videoHeight,
+  });
 }
 const viewport = touchUi
   ? createTouchViewport(stage, video)
-  : createDesktopViewport(stage, video, byId('scroll-extent'), pixelsPerPoint, () => limitKeeper?.poke());
+  : createDesktopViewport(stage, video, byId('scroll-extent'), actualRatio, () => limitKeeper?.poke());
 parts.viewport = viewport;
 // Inside the Android app the picture may be drawn by the app, under the page, at this place.
 startNativeVideo({ getFrame: () => viewport.frame });
