@@ -20,6 +20,7 @@ pub mod system;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 #[path = "system_linux.rs"]
 pub mod system;
+pub mod tabs;
 pub mod thumbnail;
 pub mod transports;
 pub mod troubleshoot;

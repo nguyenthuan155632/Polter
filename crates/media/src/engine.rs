@@ -1811,6 +1811,13 @@ impl StreamHub {
         }
     }
 
+    /// Sends a text message to one session; false when it is gone or the message did not go.
+    pub fn post(&self, session_id: &str, text: &str) -> bool {
+        self.inner
+            .session(session_id)
+            .is_some_and(|session| session.transport.send_data_channel_text(text))
+    }
+
     /// Renegotiates audio for a session; `None` when the session is gone or cannot renegotiate.
     pub fn add_audio(&self, session_id: &str, sdp: &str) -> Result<Option<String>, MediaError> {
         let Some(session) = self.inner.session(session_id) else {

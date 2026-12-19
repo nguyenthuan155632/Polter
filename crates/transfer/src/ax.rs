@@ -411,6 +411,36 @@ impl AxElement {
         }
     }
 
+    /// A number attribute (`AXValue` of a radio button), with a Boolean read as 0 or 1.
+    pub fn number_attribute(&self, name: &str) -> Option<i64> {
+        self.set_timeout();
+        let attr = to_cfstring(name);
+        let attr_ref = Retained::as_ptr(&attr) as CFTypeRef;
+        let mut value: CFTypeRef = std::ptr::null();
+        // SAFETY: valid element, a CFString attribute name and an out-pointer; on success
+        // `value` is a +1 reference, owned below.
+        let err = unsafe { AXUIElementCopyAttributeValue(self.cf.0, attr_ref, &mut value) };
+        let owned = CfRef(value);
+        if err != AX_SUCCESS || owned.0.is_null() {
+            return None;
+        }
+        // SAFETY: `owned` is a live CF object; plain type-id getters.
+        let type_id = unsafe { CFGetTypeID(owned.0) };
+        if type_id == unsafe { CFBooleanGetTypeID() } {
+            // SAFETY: `owned` is a live CFBoolean.
+            return Some(i64::from(unsafe { CFBooleanGetValue(owned.0) } != 0));
+        }
+        if type_id != unsafe { CFNumberGetTypeID() } {
+            return None;
+        }
+        let mut number = 0i64;
+        // SAFETY: `owned` is a CFNumber; `number` has room for an SInt64.
+        let read = unsafe {
+            CFNumberGetValue(owned.0, CF_NUMBER_SINT64, (&mut number as *mut i64).cast())
+        };
+        (read != 0).then_some(number)
+    }
+
     /// `AXPosition` and `AXSize` of a window, in global points (top-left origin).
     pub fn frame(&self) -> Option<(CGPoint, CGSize)> {
         let Some(AxValue::Point(origin)) = self.attribute(K_AX_POSITION) else {
@@ -515,3 +545,11 @@ pub const K_AX_FRONTMOST: &str = "AXFrontmost";
 pub const K_AX_MAIN: &str = "AXMain";
 /// The action that presses a button or menu item.
 pub const K_AX_PRESS: &str = "AXPress";
+/// `AXValue` (of a radio button: 1 when selected).
+pub const K_AX_VALUE: &str = "AXValue";
+/// `AXTabs` of a tab group: its tab buttons.
+pub const K_AX_TABS: &str = "AXTabs";
+/// Role of tab groups.
+pub const K_AX_TAB_GROUP_ROLE: &str = "AXTabGroup";
+/// Role of radio buttons (the tabs of a tab group).
+pub const K_AX_RADIO_BUTTON_ROLE: &str = "AXRadioButton";

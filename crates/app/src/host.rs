@@ -24,6 +24,9 @@ use crate::window::{
     read_fit, read_room, read_window_id, RoomDisplays, WindowReport, WindowShares, WindowSystem,
 };
 
+#[path = "host_tabs.rs"]
+mod host_tabs;
+
 /// Frame rates a viewer may ask for.
 pub const FRAME_RATE_CHOICES: [i64; 4] = [30, 60, 90, 120];
 /// Grace period before physical display modes are restored after the last session.
@@ -227,6 +230,8 @@ pub struct Host {
     transfer: PlatformTransfer,
     media: StreamHub,
     windows: Option<Arc<WindowShares>>,
+    /// The tabs of shared terminal windows.
+    tabs: Option<Arc<crate::tabs::TabWatch>>,
     thumbnails: Option<Thumbnails>,
     privacy: Option<Arc<PrivacyScreen>>,
     state: Mutex<HostState>,
@@ -417,6 +422,9 @@ impl Host {
             #[cfg(target_os = "macos")]
             media.set_screen_cover_probe(Some(Arc::new(polter_platform::screen_covered)));
         }
+        let tabs = windows
+            .as_ref()
+            .map(|shares| host_tabs::tab_watch(shares, &media));
         // Stills are of windows that could be shared, so only where windows can be shared.
         let thumbnails = system
             .stills
@@ -444,6 +452,7 @@ impl Host {
             transfer,
             media,
             windows,
+            tabs,
             thumbnails,
             privacy,
             state: Mutex::new(HostState {
@@ -1228,9 +1237,11 @@ impl Host {
         };
         request.window_id = shared.as_ref().map(|shared| shared.window.id);
         let (session, answer) = self.media.answer(request).map_err(window_error)?;
-        let mut reply = polter_json::object! { "sessionID" => session, "sdp" => answer };
+        let mut reply = polter_json::object! { "sessionID" => session.as_str(), "sdp" => answer };
         if let Some(shared) = shared {
-            reply.insert("window", shared.to_json());
+            let mut window = shared.to_json();
+            self.watch_tabs(&session, &shared, &mut window);
+            reply.insert("window", window);
         }
         Ok(reply)
     }
@@ -1271,6 +1282,9 @@ impl Host {
         let body = decode(&req.body)?;
         if action == "privacy" {
             return self.session_privacy(session, &body);
+        }
+        if action == "tab" {
+            return self.session_tab(session, &body);
         }
         // Read before a window is taken for the switch, so that a bad field leaves it alone.
         let settings = if action == "audio" {
@@ -1381,7 +1395,9 @@ impl Host {
         }
         let mut reply = Object::new();
         if let Some(shared) = shared {
-            reply.insert("window", shared.to_json());
+            let mut window = shared.to_json();
+            self.watch_tabs(session, &shared, &mut window);
+            reply.insert("window", window);
         }
         Ok(reply)
     }
