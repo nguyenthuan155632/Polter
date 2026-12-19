@@ -1,4 +1,5 @@
-//! Display list rows, "match screen", mode restore and the persistent virtual display.
+//! Display list rows, "match screen", mode restore, the persistent virtual display and the
+//! passing one that gives a shared window more room than its own display has.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -64,11 +65,23 @@ fn high_x(rect: &CGRect) -> f64 {
     }
 }
 
+/// Serial number of the room display (the user's virtual display has 1).
+const ROOM_SERIAL: u32 = 2;
+
+/// One of the two virtual displays: the user's, or the room display made for a shared window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    User,
+    Room,
+}
+
 /// Displays service: list rows, mode matching and restore, and the virtual display.
 pub struct ScreenSet<S: DisplaySettingsStore> {
     mtm: MainThreadMarker,
     store: S,
     monitor: Option<VirtualMonitor>,
+    /// The room display and its size: never saved, never listed, never the user's.
+    room: Option<(VirtualMonitor, VirtualSize)>,
     virtual_in_progress: bool,
     settings: DisplaySettings,
 }
@@ -80,6 +93,7 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
             mtm,
             store,
             monitor: None,
+            room: None,
             virtual_in_progress: false,
             settings: DisplaySettings::default(),
         }
@@ -93,6 +107,70 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
     /// Display id of the virtual display, if one exists.
     pub fn virtual_screen_id(&self) -> Option<CGDirectDisplayID> {
         self.monitor.as_ref().map(VirtualMonitor::display_id)
+    }
+
+    /// Display id of the room display, if one exists.
+    pub fn room_screen_id(&self) -> Option<CGDirectDisplayID> {
+        self.room.as_ref().map(|(monitor, _)| monitor.display_id())
+    }
+
+    fn slot(&self, slot: Slot) -> Option<&VirtualMonitor> {
+        match slot {
+            Slot::User => self.monitor.as_ref(),
+            Slot::Room => self.room.as_ref().map(|(monitor, _)| monitor),
+        }
+    }
+
+    /// Makes the room display, or grows it, to at least `side` x `side` points (HiDPI when
+    /// `retina`); its id. It is never saved, so it does not come back at the next launch, and
+    /// the user's virtual display is never touched. A display that fails to configure is
+    /// removed again.
+    pub fn ensure_room(
+        &mut self,
+        side: i64,
+        retina: bool,
+    ) -> Result<CGDirectDisplayID, SystemError> {
+        let spec = match &self.room {
+            Some((monitor, size)) if size.retina == retina => {
+                if size.width >= side && size.height >= side {
+                    return Ok(monitor.display_id());
+                }
+                VirtualSize {
+                    width: side.max(size.width),
+                    height: side.max(size.height),
+                    retina,
+                }
+            }
+            _ => VirtualSize {
+                width: side,
+                height: side,
+                retina,
+            },
+        };
+        let prepared = self.stage(spec, Slot::Room)?;
+        self.virtual_in_progress = true;
+        let result = self.apply_prepared(spec, &prepared, Slot::Room);
+        self.virtual_in_progress = false;
+        // A display made just now goes away with `prepared` when it failed.
+        result?;
+        match prepared.created_screen {
+            Some(monitor) => self.room = Some((monitor, spec)),
+            None => {
+                if let Some((_, size)) = self.room.as_mut() {
+                    *size = spec;
+                }
+            }
+        }
+        self.room_screen_id().ok_or_else(|| {
+            SystemError::internal("macOS refused the requested virtual display mode.")
+        })
+    }
+
+    /// Removes the room display; macOS moves any window still on it to another display.
+    pub fn drop_room(&mut self) {
+        if !self.virtual_in_progress {
+            self.room = None;
+        }
     }
 
     fn stored_virtual_spec(&mut self) -> Result<Option<VirtualSize>, SystemError> {
@@ -158,7 +236,7 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
         Ok(())
     }
 
-    fn stage_virtual(&self, spec: VirtualSize) -> Result<Prepared, SystemError> {
+    fn stage(&self, spec: VirtualSize, slot: Slot) -> Result<Prepared, SystemError> {
         let limit: i64 = if spec.retina { 4096 } else { 8192 };
         if !(1..=limit).contains(&spec.width) || !(1..=limit).contains(&spec.height) {
             return Err(SystemError::internal(format!(
@@ -171,7 +249,7 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
                 409,
             ));
         }
-        let virtual_id = self.virtual_screen_id();
+        let virtual_id = self.slot(slot).map(VirtualMonitor::display_id);
         let desktop: Vec<CGDirectDisplayID> = screen_display_ids(self.mtm)
             .into_iter()
             .filter(|&id| Some(id) != virtual_id)
@@ -195,14 +273,19 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
         };
         let unavailable =
             || SystemError::internal("macOS refused the requested virtual display mode.");
-        let created_screen = if self.monitor.is_some() {
-            None
-        } else {
-            Some(VirtualMonitor::new(&format!("{APP_NAME} Display")).map_err(|_| unavailable())?)
+        let created_screen = match (self.slot(slot), slot) {
+            (Some(_), _) => None,
+            (None, Slot::User) => Some(
+                VirtualMonitor::new(&format!("{APP_NAME} Display")).map_err(|_| unavailable())?,
+            ),
+            (None, Slot::Room) => Some(
+                VirtualMonitor::numbered(&format!("{APP_NAME} Window Room"), ROOM_SERIAL)
+                    .map_err(|_| unavailable())?,
+            ),
         };
         let display = created_screen
             .as_ref()
-            .or(self.monitor.as_ref())
+            .or(self.slot(slot))
             .ok_or_else(unavailable)?;
         let configured = display
             .configure(spec.width as usize, spec.height as usize, spec.retina)
@@ -277,9 +360,9 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
     }
 
     fn apply(&mut self, spec: VirtualSize) -> Result<(), SystemError> {
-        let prepared = self.stage_virtual(spec)?;
+        let prepared = self.stage(spec, Slot::User)?;
         self.virtual_in_progress = true;
-        let result = self.apply_prepared(spec, &prepared);
+        let result = self.apply_prepared(spec, &prepared, Slot::User);
         self.virtual_in_progress = false;
         result?;
         if let Some(display) = prepared.created_screen {
@@ -288,11 +371,16 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
         Ok(())
     }
 
-    fn apply_prepared(&self, spec: VirtualSize, prepared: &Prepared) -> Result<(), SystemError> {
+    fn apply_prepared(
+        &self,
+        spec: VirtualSize,
+        prepared: &Prepared,
+        slot: Slot,
+    ) -> Result<(), SystemError> {
         let display = prepared
             .created_screen
             .as_ref()
-            .or(self.monitor.as_ref())
+            .or(self.slot(slot))
             .ok_or_else(|| {
                 SystemError::internal("macOS refused the requested virtual display mode.")
             })?;
@@ -405,6 +493,7 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
         }
         screen_display_ids(self.mtm)
             .into_iter()
+            .filter(|&d| Some(d) != self.room_screen_id())
             .find(|&d| self.persistent_key(d).as_deref() == Some(id))
     }
 
@@ -603,12 +692,15 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
         })
     }
 
-    /// Rows of all screens, plus the virtual display when AppKit does not list it yet.
+    /// Rows of all screens, plus the virtual display when AppKit does not list it yet. The room
+    /// display is not one a viewer picks: it is left out.
     pub fn list(&self) -> Vec<DisplayRow> {
+        let room = self.room_screen_id();
         let mut rows: Vec<DisplayRow> = NSScreen::screens(self.mtm)
             .iter()
             .filter_map(|screen| {
                 native_screen_id(&screen)
+                    .filter(|&id| Some(id) != room)
                     .and_then(|id| self.row(id, Some(&screen.localizedName().to_string())))
             })
             .collect();

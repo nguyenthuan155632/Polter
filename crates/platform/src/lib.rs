@@ -64,7 +64,7 @@ pub use settings::{
     VIRTUAL_DISPLAY_KEY,
 };
 #[cfg(target_os = "macos")]
-pub use virtual_monitor::{VirtualMonitor, VirtualMonitorError};
+pub use virtual_monitor::{VirtualMonitor, VirtualMonitorError, LARGEST_PIXELS};
 #[cfg(not(target_os = "macos"))]
 pub use virtual_none::{VirtualMonitor, VirtualMonitorError};
 #[cfg(target_os = "windows")]

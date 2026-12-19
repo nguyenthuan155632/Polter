@@ -79,6 +79,9 @@ fn require(
     Ok(())
 }
 
+/// Longest side of a virtual monitor, in pixels.
+pub const LARGEST_PIXELS: u32 = 8192;
+
 const DESCRIPTOR: &CStr = c"CGVirtualDisplayDescriptor";
 const DISPLAY: &CStr = c"CGVirtualDisplay";
 const SETTINGS: &CStr = c"CGVirtualDisplaySettings";
@@ -88,6 +91,12 @@ impl VirtualMonitor {
     /// Creates a virtual monitor with the given name (vendor 0x5456, product 1, serial 1,
     /// up to 8192 x 8192 pixels, 520 x 325 mm), its callbacks on the main queue.
     pub fn new(name: &str) -> Result<Self, VirtualMonitorError> {
+        Self::numbered(name, 1)
+    }
+
+    /// [`Self::new`] with another serial number, so that a second monitor is told apart from
+    /// the first (macOS keeps its arrangement under the serial).
+    pub fn numbered(name: &str, serial: u32) -> Result<Self, VirtualMonitorError> {
         let descriptor_class = class(DESCRIPTOR)?;
         let display_class = class(DISPLAY)?;
         require(
@@ -126,9 +135,9 @@ impl VirtualMonitor {
             let _: () = msg_send![&*descriptor, setName: &*name];
             let _: () = msg_send![&*descriptor, setVendorID: 0x5456u32];
             let _: () = msg_send![&*descriptor, setProductID: 1u32];
-            let _: () = msg_send![&*descriptor, setSerialNum: 1u32];
-            let _: () = msg_send![&*descriptor, setMaxPixelsWide: 8192u32];
-            let _: () = msg_send![&*descriptor, setMaxPixelsHigh: 8192u32];
+            let _: () = msg_send![&*descriptor, setSerialNum: serial];
+            let _: () = msg_send![&*descriptor, setMaxPixelsWide: LARGEST_PIXELS];
+            let _: () = msg_send![&*descriptor, setMaxPixelsHigh: LARGEST_PIXELS];
             let _: () = msg_send![&*descriptor, setSizeInMillimeters: CGSize::new(520.0, 325.0)];
         }
         // SAFETY: `alloc` on an NSObject subclass.

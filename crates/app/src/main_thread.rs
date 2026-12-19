@@ -44,6 +44,23 @@ pub trait Displays {
     fn revive_virtual(&mut self) -> Result<(), SystemError>;
     /// Restores physical displays after the last session.
     fn revert_physical(&mut self);
+    /// Display id of the virtual display the user made, if any.
+    fn virtual_id(&self) -> Option<u32> {
+        None
+    }
+    /// Display id of the room display made for a shared window, if any.
+    fn room_id(&self) -> Option<u32> {
+        None
+    }
+    /// Makes the room display, or grows it, to at least `side` x `side` points; its id.
+    fn ensure_room(&mut self, _side: i64, _retina: bool) -> Result<u32, SystemError> {
+        Err(SystemError::new(
+            "This computer cannot make a virtual display.",
+            404,
+        ))
+    }
+    /// Removes the room display.
+    fn drop_room(&mut self) {}
 }
 
 impl<S: DisplaySettingsStore> Displays for ScreenSet<S> {
@@ -79,6 +96,22 @@ impl<S: DisplaySettingsStore> Displays for ScreenSet<S> {
     }
     fn revert_physical(&mut self) {
         ScreenSet::revert_physical(self)
+    }
+    #[cfg(target_os = "macos")]
+    fn virtual_id(&self) -> Option<u32> {
+        ScreenSet::virtual_screen_id(self)
+    }
+    #[cfg(target_os = "macos")]
+    fn room_id(&self) -> Option<u32> {
+        ScreenSet::room_screen_id(self)
+    }
+    #[cfg(target_os = "macos")]
+    fn ensure_room(&mut self, side: i64, retina: bool) -> Result<u32, SystemError> {
+        ScreenSet::ensure_room(self, side, retina)
+    }
+    #[cfg(target_os = "macos")]
+    fn drop_room(&mut self) {
+        ScreenSet::drop_room(self)
     }
 }
 
