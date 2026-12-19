@@ -307,14 +307,10 @@ impl TabWatch {
         std::thread::spawn(move || run(weak));
     }
 
-    /// The tabs to put in an answer about `window`, as JSON; also noted as sent to `session`.
-    pub fn answer(&self, session: &str, window: &WindowInfo) -> Value {
-        let list = self.terminals.tabs(window).unwrap_or_default();
-        let json = list.to_json();
-        if let Some(sent) = lock(&self.state).sessions.get_mut(session) {
-            *sent = Some((window.id, list));
-        }
-        json
+    /// The tabs to put in an answer about `window`, as JSON. The watch sends them once more
+    /// on its first read: an answer may reach the viewer before its session does.
+    pub fn answer(&self, window: &WindowInfo) -> Value {
+        self.terminals.tabs(window).unwrap_or_default().to_json()
     }
 
     /// Reads the tabs of every watched session's window once and tells the viewers whose

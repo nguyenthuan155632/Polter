@@ -38,7 +38,7 @@ impl Host {
             return;
         };
         tabs.watch(session);
-        json.insert("tabs", tabs.answer(session, &shared.window));
+        json.insert("tabs", tabs.answer(&shared.window));
     }
 
     /// Switches the terminal a session shares to a tab: `{"tab": "<id>", "title": "<seen>"}`.
