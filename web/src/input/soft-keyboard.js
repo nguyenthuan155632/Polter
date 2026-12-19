@@ -205,10 +205,15 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
     const content = textSink.value;
     const hasSentinel = content.startsWith(SENTINEL);
     const typed = hasSentinel ? content.slice(SENTINEL.length) : content;
-    if (!composing && !mirrored && keys.sticky.size && shortcutCode(typed)) {
-      typeShortcut(typed);
-      emptyField();
-      return;
+    // The one character added to what was typed before, while a modifier is latched, is a
+    // shortcut's key; words typed earlier may still be in the field.
+    if (!composing && keys.sticky.size) {
+      const { erase, type } = textDifference(mirrored, typed);
+      if (erase === 0 && shortcutCode(type)) {
+        typeShortcut(type);
+        emptyField();
+        return;
+      }
     }
     sendDifference(typed);
     if (composing) return;
