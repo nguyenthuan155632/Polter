@@ -124,7 +124,6 @@ export default {
     unmute: 'Play the host’s sound',
     mouse: 'Mouse',
     mouseLabel: 'Show or hide the on-screen mouse',
-    keys: 'Keys',
     keyboard: 'Keyboard',
     fullscreen: 'Full screen',
     leaveFullscreen: 'Leave full screen',

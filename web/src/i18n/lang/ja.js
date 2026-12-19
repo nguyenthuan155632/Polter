@@ -124,7 +124,6 @@ export default {
     unmute: 'ホストの音を出す',
     mouse: 'マウス',
     mouseLabel: '画面上のマウスの表示を切り替え',
-    keys: 'キー',
     keyboard: 'キーボード',
     fullscreen: 'フルスクリーン',
     leaveFullscreen: 'フルスクリーンを終了',

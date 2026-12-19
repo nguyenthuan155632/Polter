@@ -124,7 +124,6 @@ export default {
     unmute: '播放主機聲音',
     mouse: '滑鼠',
     mouseLabel: '顯示或隱藏螢幕滑鼠',
-    keys: '按鍵',
     keyboard: '鍵盤',
     fullscreen: '全螢幕',
     leaveFullscreen: '結束全螢幕',

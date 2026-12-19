@@ -124,7 +124,6 @@ export default {
     unmute: '播放主机声音',
     mouse: '鼠标',
     mouseLabel: '显示或隐藏屏幕鼠标',
-    keys: '按键',
     keyboard: '键盘',
     fullscreen: '全屏',
     leaveFullscreen: '退出全屏',

@@ -124,7 +124,6 @@ export default {
     unmute: 'Ouvir o som do host',
     mouse: 'Mouse',
     mouseLabel: 'Mostrar ou ocultar o mouse na tela',
-    keys: 'Teclas',
     keyboard: 'Teclado',
     fullscreen: 'Tela cheia',
     leaveFullscreen: 'Sair da tela cheia',

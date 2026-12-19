@@ -408,7 +408,6 @@ test('mouse dock button hold-and-slide enforces 3px deadzone and drags smoothly'
     'mouse-button': { ...noopEl },
     'key-strip': { ...noopEl },
     'text-sink': { ...noopEl },
-    'keyboard-button': { ...noopEl },
   };
   globalThis.window = { innerWidth: 390, innerHeight: 844, addEventListener() {}, removeEventListener() {} };
   globalThis.document = { getElementById: (id) => byId[id] ?? null };
@@ -811,7 +810,7 @@ test('the mouse switch hides only the mouse pad and keeps the pointer', async ()
       querySelectorAll: () => [],
     };
   };
-  const ids = ['mouse-pad', 'pad-keyboard-button', 'pad-touch-button', 'pad-refresh-button', 'pad-more-button', 'mouse-button', 'key-strip', 'text-sink', 'keyboard-button'];
+  const ids = ['mouse-pad', 'pad-keyboard-button', 'pad-touch-button', 'pad-refresh-button', 'pad-more-button', 'mouse-button', 'key-strip', 'text-sink'];
   const byId = Object.fromEntries(ids.map((id) => [id, element()]));
   globalThis.window = { innerWidth: 390, innerHeight: 844, addEventListener() {}, removeEventListener() {} };
   globalThis.document = { getElementById: (id) => byId[id] ?? null };

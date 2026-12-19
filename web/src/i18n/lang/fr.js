@@ -124,7 +124,6 @@ export default {
     unmute: 'Écouter le son de l’hôte',
     mouse: 'Souris',
     mouseLabel: 'Afficher ou masquer la souris à l’écran',
-    keys: 'Touches',
     keyboard: 'Clavier',
     fullscreen: 'Plein écran',
     leaveFullscreen: 'Quitter le plein écran',

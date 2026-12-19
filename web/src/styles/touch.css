@@ -25,7 +25,7 @@ body:not(.touch-layout) .touch-only {
 
   /* Finger-sized targets. */
   #control-bar button,
-  #control-bar :is(#sound-button, #mouse-button, #keyboard-button, #photo-button, #fullscreen-button, #update-button) {
+  #control-bar :is(#sound-button, #mouse-button, #photo-button, #fullscreen-button, #update-button) {
     width: auto;
     min-width: 44px;
     height: 44px;

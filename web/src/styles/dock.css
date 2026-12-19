@@ -98,12 +98,12 @@
 }
 
 /* Round icon buttons keep their caption for screen readers only. */
-#control-bar :is(#sound-button, #mouse-button, #keyboard-button, #photo-button, #fullscreen-button) {
+#control-bar :is(#sound-button, #mouse-button, #photo-button, #fullscreen-button) {
   width: 36px;
   padding: 0;
 }
 
-#control-bar :is(#sound-button, #mouse-button, #keyboard-button, #photo-button, #fullscreen-button) .dock-caption {
+#control-bar :is(#sound-button, #mouse-button, #photo-button, #fullscreen-button) .dock-caption {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -215,7 +215,7 @@
 }
 
 /* Toggle states ----------------------------------------------------------------------------- */
-#control-bar :is(#mouse-button, #keyboard-button)[aria-pressed='true'] {
+#control-bar #mouse-button[aria-pressed='true'] {
   color: var(--violet-text);
   background: var(--violet-wash);
 }

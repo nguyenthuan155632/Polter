@@ -124,7 +124,6 @@ export default {
     unmute: '호스트 소리 켜기',
     mouse: '마우스',
     mouseLabel: '화면 마우스 보이기/숨기기',
-    keys: '키',
     keyboard: '키보드',
     fullscreen: '전체 화면',
     leaveFullscreen: '전체 화면 끝내기',

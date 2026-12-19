@@ -78,7 +78,8 @@ function stripButton(label, onPress, className) {
 export function mountKeyStrip({ touchUi, viewport, input, getHost, onHidden, sendPhoto }) {
   const strip = byId('key-strip');
   const sink = byId('text-sink');
-  const keyboardButton = () => byId('keyboard-button');
+  // The corner's keyboard button shows whether the keyboard is up.
+  const keyboardButton = () => byId('pad-keyboard-button');
   const stickies = new Map();
 
   // Keeps the strip on top of the on-screen keyboard and reserves room for both in the view.
@@ -101,7 +102,7 @@ export function mountKeyStrip({ touchUi, viewport, input, getHost, onHidden, sen
 
   function hide() {
     strip.hidden = true;
-    keyboardButton().setAttribute('aria-pressed', 'false');
+    keyboardButton()?.setAttribute('aria-pressed', 'false');
     viewport?.setKeyboardInset?.(0);
     onHidden();
   }
@@ -157,7 +158,7 @@ export function mountKeyStrip({ touchUi, viewport, input, getHost, onHidden, sen
     byId('mouse-pad').hidden = true;
     const padKeyboard = byId('pad-keyboard-button');
     if (padKeyboard) padKeyboard.hidden = true;
-    keyboardButton().setAttribute('aria-pressed', 'true');
+    keyboardButton()?.setAttribute('aria-pressed', 'true');
     place();
     setTimeout(place, SETTLE_RECHECK_MS);
   });

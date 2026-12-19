@@ -124,7 +124,6 @@ export default {
     unmute: 'Escuchar el sonido del host',
     mouse: 'Ratón',
     mouseLabel: 'Mostrar u ocultar el ratón en pantalla',
-    keys: 'Teclas',
     keyboard: 'Teclado',
     fullscreen: 'Pantalla completa',
     leaveFullscreen: 'Salir de pantalla completa',

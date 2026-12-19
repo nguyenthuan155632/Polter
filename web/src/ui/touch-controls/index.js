@@ -151,13 +151,10 @@ export function installTouchControls(deps) {
   const controls = new TouchControls({ ...deps, windowStack });
   const refreshTouchMode = () => controls.refresh();
   controls.pointerSwitch.onclick = () => controls.flipMousePad();
-  byId('keyboard-button').onclick = () => {
-    windowStack?.close();
-    controls.toggleKeyboard();
-  };
   if (controls.padKeyboard) {
     controls.padKeyboard.onclick = (event) => {
       event.stopPropagation();
+      windowStack?.close();
       controls.toggleKeyboard();
     };
   }

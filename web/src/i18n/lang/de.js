@@ -124,7 +124,6 @@ export default {
     unmute: 'Ton des Hosts abspielen',
     mouse: 'Maus',
     mouseLabel: 'Bildschirmmaus ein- oder ausblenden',
-    keys: 'Tasten',
     keyboard: 'Tastatur',
     fullscreen: 'Vollbild',
     leaveFullscreen: 'Vollbild beenden',
