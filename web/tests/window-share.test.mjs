@@ -210,6 +210,7 @@ pageTest('the fit leaves out safe areas, and the closed stage stands in for a sh
     // A keyboard that shrinks the page: the stage with the keyboard closed is measured instead.
     const shrunk = { getBoundingClientRect: () => ({ width: 390, height: 464 }) };
     assert.deepEqual(measureWindowFit(shrunk, { width: 390, height: 844 }), { width: 390, height: 763 });
+    assert.deepEqual(measureWindowFit(stage, null, { edgeToEdge: true }), { width: 390, height: 844 }, 'the app fills the safe areas');
     assert.equal(measureWindowFit({ getBoundingClientRect: () => ({ width: 0, height: 0 }) }), null);
     const landscape = { getBoundingClientRect: () => ({ width: 844, height: 390 }) };
     Object.assign(safeArea, { '--safe-top': '0px', '--safe-bottom': '21px' });
@@ -1139,7 +1140,7 @@ animatedTest('a keyboard reported in steps is followed step by step', (frames) =
   }
 });
 
-animatedTest('touches map to the right place during and after the slide, zoomed too', (frames) => {
+animatedTest('touches map to the right place during and after the slide, and a shared window never zooms', (frames) => {
   const page = viewportHarness();
   const { viewport } = page;
   viewport.reserveKeyboardRoom(true);
@@ -1154,16 +1155,21 @@ animatedTest('touches map to the right place during and after the slide, zoomed 
   frames.run(LIFT_SLIDE_MS);
   assert.deepEqual(toPicture(viewport, { x: 195, y: 419 }), { u: 0.5, v: (419 + 424) / 844 });
   assert.equal(toPicture(viewport, { x: 0, y: 420 }).v, 1, 'the top of the strip is the bottom of the window');
+  assert.equal(viewport.canZoom, false);
   viewport.zoomAt(2, { x: 195, y: 300 });
+  assert.equal(viewport.scale, 1, 'a pinch leaves a shared window as it is');
   assertFrameMatchesPicture(page);
-  assert.ok(Math.abs(toPicture(viewport, { x: 195, y: 300 }).v - (300 + 424) / 844) < 1e-9, 'the pinched point stays put');
-  assert.ok(bottomOf(viewport.frame) >= 420 - 0.01, 'zoomed, the picture still reaches the strip');
+  assert.ok(Math.abs(toPicture(viewport, { x: 195, y: 300 }).v - (300 + 424) / 844) < 1e-9);
   viewport.panBy(0, -5000);
   assert.ok(Math.abs(bottomOf(viewport.frame) - 420) < 0.01);
   assertFrameMatchesPicture(page);
   viewport.setKeyboardInset(0);
   frames.run(LIFT_SLIDE_MS + 32, () => assertFrameMatchesPicture(page));
-  assert.equal(viewport.scale, 2, 'the zoom stays');
+  assert.equal(viewport.scale, 1);
+  viewport.reserveKeyboardRoom(false);
+  assert.equal(viewport.canZoom, true);
+  viewport.zoomAt(2, { x: 195, y: 300 });
+  assert.equal(viewport.scale, 2, 'a whole display zooms as before');
 });
 
 pageTest('the closed room survives a keyboard that shrinks the page, also turned', () => {

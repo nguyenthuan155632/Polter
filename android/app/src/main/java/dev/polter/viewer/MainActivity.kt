@@ -45,6 +45,7 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
     private val bridge = Bridge(this)
     private var hostUrl = ""
     private var sessionLive = false
+    private lateinit var halo: CameraHalo
     /** Pixels of the window the keyboard covers, and whether the page handles that itself. */
     private var keyboardCover = 0
     private var pageCoversKeyboard = false
@@ -91,6 +92,8 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
         val videoSurface = SurfaceView(this)
         root.addView(videoSurface, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         root.addView(webView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        halo = CameraHalo(this)
+        root.addView(halo, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         nativeVideo = NativeVideo(videoSurface, bridge::send) {
             Toast.makeText(this, R.string.native_video_failed, Toast.LENGTH_SHORT).show()
         }
@@ -322,8 +325,26 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
             keyboardCover = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             view.setPadding(0, 0, 0, if (pageCoversKeyboard) 0 else keyboardCover)
             tellKeyboardCover()
+            // The camera's cut-out, when it sits in the top edge: the halo is drawn round it.
+            halo.setHole(cameraHole(insets))
             insets
         }
+    }
+
+    // The camera's own outline where the system gives it, which is tighter than the cut-out's
+    // box (that one reaches up to the screen's edge).
+    private fun cameraHole(insets: WindowInsetsCompat): android.graphics.Rect? {
+        val cutout = insets.displayCutout ?: return null
+        val box = cutout.boundingRects.firstOrNull { it.top <= 0 && !it.isEmpty } ?: return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val outline = android.graphics.RectF()
+            @Suppress("DEPRECATION")
+            cutout.cutoutPath?.computeBounds(outline, true)
+            if (!outline.isEmpty && outline.width() <= box.width() * 1.5f) {
+                return android.graphics.Rect().also { outline.roundOut(it) }
+            }
+        }
+        return box
     }
 
     private fun tellKeyboardCover() {
@@ -359,6 +380,7 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             holdFastestRefresh(false)
+            halo.setWorking(false)
             SessionService.stop(this)
         }
         bridge.pushState()
@@ -379,6 +401,8 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
             preferredDisplayModeId = if (hold) fastest?.modeId ?: 0 else 0
         }
     }
+
+    override fun onWorking(on: Boolean) = halo.setWorking(on && sessionLive)
 
     override fun onJobDone(text: String) {
         if (!visible && text.isNotBlank()) Notices.jobDone(this, text)

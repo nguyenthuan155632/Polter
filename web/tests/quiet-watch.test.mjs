@@ -52,3 +52,16 @@ test('the user counts as active for a moment after each event', () => {
   clock = 3000;
   assert.equal(active(), false);
 });
+
+test('work shows after two busy seconds and stops after two still ones', async () => {
+  const { createWorkWatch } = await import('../src/ui/quiet-watch.js');
+  const watch = createWorkWatch();
+  const run = (readings) => readings.map((reading) => watch.sample(reading));
+  assert.deepEqual(run([busy, busy, busy, still, busy, still, still, still]), [false, true, true, true, true, true, false, false]);
+  // The user's own scrolling neither starts nor ends it.
+  assert.deepEqual(run([{ ...busy, userActive: true }, { ...busy, userActive: true }, busy]), [false, false, false]);
+  assert.equal(watch.sample(busy), true);
+  assert.equal(watch.sample({ ...still, userActive: true }), true);
+  watch.reset();
+  assert.equal(watch.sample(still), false);
+});

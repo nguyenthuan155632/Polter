@@ -28,6 +28,7 @@ export function createNativeShell(port = globalThis.PolterShell, { timers = glob
   const handlers = new Map();
   /** CSS pixels at the bottom of the page that the app's keyboard covers. */
   let cover = 0;
+  let working = false;
   let nextRead = 1;
   let sessionTimer = null;
   let sessionLive = null;
@@ -99,6 +100,14 @@ export function createNativeShell(port = globalThis.PolterShell, { timers = glob
      */
     watchedInBackground: () => present && state.watched,
 
+    /** Something runs on the remote screen (or stopped): the app shows it round the camera. */
+    setWorking(on) {
+      const now = Boolean(on);
+      if (!present || now === working) return;
+      working = now;
+      post({ type: 'working', on: now });
+    },
+
     /** A long job finished: the app raises a notification if it is not on screen. */
     notifyJobDone(text) {
       post({ type: 'jobDone', text: String(text ?? '') });
@@ -168,6 +177,7 @@ export const inNativeShell = () => shell.present;
 export const startNativeShell = shell.start;
 export const watchedInBackground = shell.watchedInBackground;
 export const notifyJobDone = shell.notifyJobDone;
+export const tellShellWorking = shell.setWorking;
 export const keyboardMode = shell.keyboardMode;
 export const setKeyboardMode = shell.setKeyboardMode;
 export const readShellClipboard = shell.readClipboard;

@@ -2,6 +2,7 @@
 // of it that is shared instead of the whole display, if any) and its preferences.
 import { frameRateChoices, streamProfile, touchFrameRateLimit } from '../display/refresh-rate.js';
 import { measureWindowFit } from '../display/resolution.js';
+import { inNativeShell } from './native-shell.js';
 import { readStoredPrefs, resolvePrefs, storePrefs } from './preferences.js';
 import { readUsable, readWindowText, scaleFit, sharpFactor, storeUsable, windowFields } from './window-share.js';
 
@@ -79,7 +80,7 @@ export function createView(stage, { touchUi }) {
      */
     windowFit() {
       if (!touchUi) return null;
-      const fit = measureWindowFit(stage, view.closedStage());
+      const fit = measureWindowFit(stage, view.closedStage(), { edgeToEdge: inNativeShell() });
       if (!fit || view.windowText !== 'sharp') return fit;
       const density = globalThis.window?.devicePixelRatio;
       return scaleFit(fit, sharpFactor({ base: fit, density, display: view.display, usable: view.usable }));

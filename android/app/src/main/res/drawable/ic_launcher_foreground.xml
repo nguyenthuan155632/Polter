@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The ghost of web/assets/polter-icon.svg, scaled into the adaptive icon's safe zone. -->
+<!--
+  The ghost of web/assets/polter-icon.svg, scaled into the adaptive icon's safe zone, with the
+  colours turned round (a night ghost on violet) so the app is told apart from the web app.
+-->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
@@ -11,22 +14,11 @@
         android:scaleY="0.45"
         android:translateX="13.5"
         android:translateY="13.5">
-        <path android:pathData="M90 34c-27 0-46 20.5-46 48v56c0 5 5.5 7.5 9.3 4.2l6.2-5.4a6 6 0 0 1 7.9 0l6.7 5.8a6 6 0 0 0 7.9 0l4.1-3.6a6 6 0 0 1 7.8 0l4.1 3.6a6 6 0 0 0 7.9 0l6.7-5.8a6 6 0 0 1 7.9 0l6.2 5.4c3.8 3.3 9.3 0.8 9.3-4.2V82c0-27.5-19-48-46-48Z">
-            <aapt:attr name="android:fillColor">
-                <gradient
-                    android:endX="0"
-                    android:endY="146"
-                    android:startX="0"
-                    android:startY="34"
-                    android:type="linear">
-                    <item android:color="#f3f1ff" android:offset="0" />
-                    <item android:color="#c2b8ff" android:offset="0.5" />
-                    <item android:color="#9d8cff" android:offset="1" />
-                </gradient>
-            </aapt:attr>
-        </path>
         <path
             android:fillColor="#141624"
+            android:pathData="M90 34c-27 0-46 20.5-46 48v56c0 5 5.5 7.5 9.3 4.2l6.2-5.4a6 6 0 0 1 7.9 0l6.7 5.8a6 6 0 0 0 7.9 0l4.1-3.6a6 6 0 0 1 7.8 0l4.1 3.6a6 6 0 0 0 7.9 0l6.7-5.8a6 6 0 0 1 7.9 0l6.2 5.4c3.8 3.3 9.3 0.8 9.3-4.2V82c0-27.5-19-48-46-48Z" />
+        <path
+            android:fillColor="#f3f1ff"
             android:pathData="M68 82a7 9 0 1 0 14 0a7 9 0 1 0 -14 0ZM98 82a7 9 0 1 0 14 0a7 9 0 1 0 -14 0Z" />
     </group>
 </vector>

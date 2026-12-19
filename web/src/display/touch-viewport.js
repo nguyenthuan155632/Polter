@@ -168,9 +168,17 @@ class TouchViewport {
     this.#refit();
   }
 
+  /**
+   * False for a shared window: it is already sized to fill this screen, so zooming would only
+   * cut parts of it off.
+   */
+  get canZoom() {
+    return !this.#reserve;
+  }
+
   /** Zooms so that the image point now under `anchor` ends up under `target`. */
   zoomAt(requested, anchor, target = anchor) {
-    if (!this.#frame) return;
+    if (!this.#frame || !this.canZoom) return;
     this.#takeOver();
     this.#show(requested, this.#fractionAt(anchor), target);
   }
@@ -486,7 +494,8 @@ class TouchViewport {
   // the limits allow. For a shared window `at` is where the point is shown now, lift included.
   #show(requested, { u, v }, at) {
     const bounds = this.#bounds;
-    const zoom = Math.max(1, Math.min(this.#zoomLimit, requested));
+    // A shared window is never zoomed, whatever zoom the display it replaced was shown at.
+    const zoom = this.canZoom ? Math.max(1, Math.min(this.#zoomLimit, requested)) : 1;
     const width = this.#fitted.width * zoom;
     const height = this.#fitted.height * zoom;
     const x = settleOffset(at.x - bounds.left - u * width, bounds.width, width, 0);

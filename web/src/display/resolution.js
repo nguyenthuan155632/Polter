@@ -51,14 +51,16 @@ const SMALLEST_FIT = 120;
  * stage without the safe areas (notch, home indicator), read from the --safe-* properties of
  * the root element. `room` ({ width, height }) stands for the stage's own size: the stage with
  * the on-screen keyboard closed, which the window keeps while the keyboard comes and goes.
+ * With `edgeToEdge` the safe areas are filled too: the Android app hides the system bars, and
+ * a picture that stops short of them leaves a band above and below.
  * Null while the stage has no usable size.
  */
-export function measureWindowFit(stage, room = null) {
+export function measureWindowFit(stage, room = null, { edgeToEdge = false } = {}) {
   const box = nonEmpty(room) ?? nonEmpty(stage?.getBoundingClientRect?.());
   const root = globalThis.document?.documentElement;
   if (!box) return null;
   const style = root && globalThis.getComputedStyle ? globalThis.getComputedStyle(root) : null;
-  const safe = (side) => Math.max(0, parseFloat(style?.getPropertyValue(`--safe-${side}`)) || 0);
+  const safe = (side) => (edgeToEdge ? 0 : Math.max(0, parseFloat(style?.getPropertyValue(`--safe-${side}`)) || 0));
   const fit = whole({
     width: box.width - safe('left') - safe('right'),
     height: box.height - safe('top') - safe('bottom'),

@@ -279,7 +279,9 @@ export function attachTouchGestures({
       const spread = Math.abs(span - active.firstSpan);
       const travel = Math.hypot(at.x - active.origin.x, at.y - active.origin.y);
       if (spread < PAIR_DEADZONE_PX && travel < PAIR_DEADZONE_PX) return false;
-      const pinching = spread >= PINCH_MIN_SPREAD_PX && spread >= travel * PINCH_SPREAD_RATIO;
+      // Where the view cannot zoom (a shared window), two fingers always scroll.
+      const spreading = spread >= PINCH_MIN_SPREAD_PX && spread >= travel * PINCH_SPREAD_RATIO;
+      const pinching = spreading && viewport.canZoom !== false;
       active.kind = pinching ? 'pinch' : 'scroll';
       const sideways = mostlySideways(at.x - active.origin.x, at.y - active.origin.y);
       if (!pinching && sideways && flicks()) {
