@@ -12,6 +12,7 @@ export default {
     qpSoft: 'やや粗い',
     qpBlocky: 'ブロック状',
     freezes: '{count} 回停止',
+    reduced: '回線に合わせて {scale} に縮小',
   },
   link: {
     slow: '回線が不安定です',
@@ -149,6 +150,9 @@ export default {
     qpHint: '{grade}、低いほど鮮明 (0–{max})',
     shownAt: '{size} を {scale} で表示 (デバイス {shown} px)',
     freezes: '{count} 回停止 ({seconds} 秒)',
+    capture: 'キャプチャサイズ',
+    captureFull: 'フルサイズ',
+    captureReduced: 'フルサイズの {scale} (段階 {step})、ビットレートに合わせて縮小',
     mode: '画質',
     max: '最高',
     saver: 'データ節約',

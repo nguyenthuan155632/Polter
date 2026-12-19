@@ -131,6 +131,39 @@ export function pictureDetailLine(reading, codec, shown) {
   ].filter(Boolean).join(' · ');
 }
 
+/** A capture scale as a fraction of the full size: 0.75 -> '3/4', 2/3 -> '2/3'; else a percentage. */
+export function scaleFraction(scale) {
+  if (!(scale > 0)) return '';
+  for (let den = 1; den <= 4; den += 1) {
+    const num = Math.round(scale * den);
+    if (num > 0 && Math.abs(scale * den - num) < 0.01) return num === den ? '1' : `${num}/${den}`;
+  }
+  return `${Math.round(scale * 100)}%`;
+}
+
+/** The size ladder's step and scale from a host stats record, or null when not reported. */
+export function captureStep(stats) {
+  const step = stats?.captureStep;
+  if (!Number.isInteger(step) || step < 0) return null;
+  const scale = Number.isFinite(stats.captureScale) && stats.captureScale > 0 ? stats.captureScale : 1;
+  return { step, scale };
+}
+
+/** The badge's note while the host has lowered the capture size for the link; '' otherwise. */
+export function captureBadgeNote(stats) {
+  const reading = captureStep(stats);
+  if (!reading || reading.step === 0) return '';
+  return t('badge.reduced', { scale: scaleFraction(reading.scale) });
+}
+
+/** The diagnostics line of the capture size: 'full size' or '2/3 of full size (step 2), …'. */
+export function captureDetailLine(stats) {
+  const reading = captureStep(stats);
+  if (!reading) return '';
+  if (reading.step === 0) return t('stream.captureFull');
+  return t('stream.captureReduced', { scale: scaleFraction(reading.scale), step: reading.step });
+}
+
 /**
  * The scale the picture in `video` (an element whose box is the picture, as both viewports
  * lay it out) is shown at, for a stream of `width` × `height`; null when unknown.

@@ -8,7 +8,7 @@ import { hostRequest } from '../core/http.js';
 import { t } from '../i18n/translate.js';
 import { paceLine, watchFramePace } from './frame-pace.js';
 import { describeNetworkPath, isRelayPath } from './network-path.js';
-import { PictureMeter, pictureBadgeLine, shownScaleOf } from './picture-quality.js';
+import { PictureMeter, captureBadgeNote, pictureBadgeLine, shownScaleOf } from './picture-quality.js';
 import { createQuietWatch, createWorkWatch } from './quiet-watch.js';
 import { StreamMeter, gradeLink } from './stream-meter.js';
 import { createCongestionDetector } from './weak-network.js';
@@ -81,8 +81,11 @@ export class StatsHud {
   #userActive;
   /** The session the congestion detector has been watching. */
   #watched = null;
-  /** The host-reported network path, the session it is for and when it was asked for. */
-  #path = { value: '', session: null, askedAt: 0 };
+  /**
+   * The host-reported network path, the note of a lowered capture size, the session they are
+   * for and when they were asked for.
+   */
+  #path = { value: '', captureNote: '', session: null, askedAt: 0 };
 
   constructor({ getPrefs, getPanels, getTransfer, getSession, rememberRtcStats, userActive }) {
     this.#getPrefs = getPrefs;
@@ -189,13 +192,15 @@ export class StatsHud {
     const element = byId('remote-video');
     const width = reading.width || element?.videoWidth;
     const height = reading.height || element?.videoHeight;
-    return pictureBadgeLine({ ...reading, width, height }, codec, shownScaleOf(element, width, height));
+    const line = pictureBadgeLine({ ...reading, width, height }, codec, shownScaleOf(element, width, height));
+    return [line, this.#path.captureNote].filter(Boolean).join(' · ');
   }
 
   #showIdle() {
     handleMarks.quality('ok');
     handleMarks.route('');
     this.#path.value = '';
+    this.#path.captureNote = '';
     this.#path.session = null;
     if (this.#watched !== null) this.#watchCongestionOf(null);
   }
@@ -212,6 +217,7 @@ export class StatsHud {
       .then((record) => {
         if (this.#getSession() !== session) return;
         path.value = record.networkPath || '';
+        path.captureNote = captureBadgeNote(record);
         handleMarks.route(path.value);
       })
       .catch(() => {});

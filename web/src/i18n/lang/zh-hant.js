@@ -12,6 +12,7 @@ export default {
     qpSoft: '偏模糊',
     qpBlocky: '馬賽克',
     freezes: '停格 {count} 次',
+    reduced: '為適應網路縮小到 {scale}',
   },
   link: {
     slow: '網路不佳',
@@ -149,6 +150,9 @@ export default {
     qpHint: '{grade}，越低越清晰（0–{max}）',
     shownAt: '{size} 以 {scale} 顯示（裝置像素 {shown}）',
     freezes: '停格 {count} 次（{seconds} 秒）',
+    capture: '擷取尺寸',
+    captureFull: '完整尺寸',
+    captureReduced: '完整尺寸的 {scale}（第 {step} 級），為適應位元率而縮小',
     mode: '畫質',
     max: '最佳',
     saver: '節省數據',

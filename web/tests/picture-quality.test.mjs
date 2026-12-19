@@ -3,8 +3,10 @@ import test from 'node:test';
 
 globalThis.document ??= { documentElement: { lang: 'en' }, getElementById: () => null };
 const { deviceScale, onDevicePixel, scaleLabel, snapZoom, wholeScale } = await import('../src/display/pixel-scale.js');
-const { PictureMeter, codecName, pictureBadgeLine, pictureDetailLine, pictureReading, qpGrade, shownScale } =
-  await import('../src/ui/picture-quality.js');
+const {
+  PictureMeter, captureBadgeNote, captureDetailLine, codecName, pictureBadgeLine, pictureDetailLine, pictureReading, qpGrade,
+  scaleFraction, shownScale,
+} = await import('../src/ui/picture-quality.js');
 const { t } = await import('../src/i18n/translate.js');
 
 const chromeRecord = (at, values) => ({
@@ -155,4 +157,29 @@ test('PictureMeter reads against the previous record of the same session', () =>
   meter.forget();
   assert.equal(meter.read(second, 'b').qp, null);
   assert.equal(meter.read(null, 'b'), null);
+});
+
+test('the capture step reads as a fraction of the full size', () => {
+  assert.equal(scaleFraction(1), '1');
+  assert.equal(scaleFraction(0.75), '3/4');
+  assert.equal(scaleFraction(2 / 3), '2/3');
+  assert.equal(scaleFraction(0.5), '1/2');
+  assert.equal(scaleFraction(1 / 3), '1/3');
+  assert.equal(scaleFraction(0.6), '60%');
+  assert.equal(scaleFraction(0), '');
+});
+
+test('the badge names the capture step only while it is lowered; diagnostics always', () => {
+  // Hosts that do not report a step (Linux, Windows) show nothing.
+  assert.equal(captureBadgeNote({}), '');
+  assert.equal(captureDetailLine({ networkPath: 'direct' }), '');
+  // The full size: nothing in the badge.
+  assert.equal(captureBadgeNote({ captureStep: 0, captureScale: 1 }), '');
+  assert.equal(captureDetailLine({ captureStep: 0, captureScale: 1 }), t('stream.captureFull'));
+  const lowered = { captureStep: 2, captureScale: 2 / 3 };
+  assert.equal(captureBadgeNote(lowered), t('badge.reduced', { scale: '2/3' }));
+  assert.equal(captureDetailLine(lowered), t('stream.captureReduced', { scale: '2/3', step: 2 }));
+  if (t('badge.reduced', { scale: '2/3' }).startsWith('reduced')) {
+    assert.equal(captureBadgeNote(lowered), 'reduced to 2/3 for the link');
+  }
 });

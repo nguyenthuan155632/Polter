@@ -12,6 +12,7 @@ export default {
     qpSoft: 'flou',
     qpBlocky: 'pixelisé',
     freezes: 'figé {count}×',
+    reduced: 'réduit à {scale} pour la connexion',
   },
   link: {
     slow: 'Connexion faible',
@@ -149,6 +150,9 @@ export default {
     qpHint: '{grade}, plus bas = plus net (0–{max})',
     shownAt: '{size} affiché à {scale} ({shown} px de l’appareil)',
     freezes: 'figé {count}× ({seconds} s)',
+    capture: 'Taille de capture',
+    captureFull: 'taille complète',
+    captureReduced: '{scale} de la taille complète (palier {step}), réduite pour le débit',
     mode: 'Qualité',
     max: 'Optimale',
     saver: 'Économie',

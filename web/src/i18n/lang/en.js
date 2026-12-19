@@ -12,6 +12,7 @@ export default {
     qpSoft: 'soft',
     qpBlocky: 'blocky',
     freezes: 'froze {count}×',
+    reduced: 'reduced to {scale} for the link',
   },
   link: {
     slow: 'Weak connection',
@@ -149,6 +150,9 @@ export default {
     qpHint: '{grade}, lower is sharper (0–{max})',
     shownAt: '{size} shown at {scale} ({shown} device px)',
     freezes: 'froze {count}× ({seconds} s)',
+    capture: 'Capture size',
+    captureFull: 'full size',
+    captureReduced: '{scale} of full size (step {step}), lowered for the bitrate',
     mode: 'Quality',
     max: 'Best',
     saver: 'Saver',

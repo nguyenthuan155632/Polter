@@ -4,7 +4,7 @@ import { byId, copyText, make } from '../../core/dom.js';
 import { hostRequest } from '../../core/http.js';
 import { t } from '../../i18n/translate.js';
 import { describeNetworkPath, isRelayPath } from '../network-path.js';
-import { pictureDetailLine, pictureReading, shownScaleOf } from '../picture-quality.js';
+import { captureDetailLine, pictureDetailLine, pictureReading, shownScaleOf } from '../picture-quality.js';
 
 const SAMPLE_EVERY_MS = 1000;
 const COPIED_LABEL_MS = 1800;
@@ -77,6 +77,8 @@ export class MediaReadings {
     this.encoder = row('Host Encoder', 'Waiting for media…');
     this.decoder = row('Browser Decoder', 'Waiting for media…');
     this.picture = row(t('stream.picture'), 'Waiting for media…');
+    this.capture = row(t('stream.capture'), '');
+    this.#showCapture(null);
     this.network = row('Connection', 'Waiting for media…');
     this.relayRow = make('dd', null, 'relay-row');
     this.relayRow.hidden = true;
@@ -125,6 +127,15 @@ export class MediaReadings {
     );
   }
 
+  // The host's capture size against its full size; the row is left out for hosts that do not
+  // lower it (they report no step).
+  #showCapture(stats) {
+    const line = captureDetailLine(stats);
+    this.capture.textContent = line;
+    this.capture.hidden = !line;
+    this.capture.previousElementSibling.hidden = !line;
+  }
+
   #showNetwork() {
     this.network.textContent = dotted(describeNetworkPath(this.#path), this.#rtt, this.#rate) || 'Waiting for network…';
     this.relayRow.hidden = !isRelayPath(this.#path);
@@ -134,6 +145,7 @@ export class MediaReadings {
     const stats = await hostRequest(`/api/sessions/${encodeURIComponent(session.id)}/stats`);
     if (!this.#live(session)) return;
     this.encoder.textContent = pipelineLine(stats, 'encoder', this.#hostStats) || 'Waiting for encoder…';
+    this.#showCapture(stats);
     this.#path = stats.networkPath || '';
     this.#showNetwork();
     this.#hostStats = stats;
@@ -192,6 +204,7 @@ export class MediaReadings {
       this.#session = session;
       this.#hostStats = this.#videoStats = null;
       this.#path = this.#rtt = this.#rate = '';
+      this.#showCapture(null);
     }
     this.#busy = true;
     const [host, browser] = await Promise.allSettled([this.#readHost(session), this.readBrowser(session)]);

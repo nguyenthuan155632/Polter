@@ -12,6 +12,7 @@ export default {
     qpSoft: '偏糊',
     qpBlocky: '马赛克',
     freezes: '卡顿 {count} 次',
+    reduced: '为适应网络缩小到 {scale}',
   },
   link: {
     slow: '网络较差',
@@ -149,6 +150,9 @@ export default {
     qpHint: '{grade}，越低越清晰（0–{max}）',
     shownAt: '{size} 以 {scale} 显示（设备像素 {shown}）',
     freezes: '卡顿 {count} 次（{seconds} 秒）',
+    capture: '采集尺寸',
+    captureFull: '完整尺寸',
+    captureReduced: '完整尺寸的 {scale}（第 {step} 级），为适应码率而缩小',
     mode: '画质',
     max: '最佳',
     saver: '省流量',

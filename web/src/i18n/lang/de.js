@@ -12,6 +12,7 @@ export default {
     qpSoft: 'weich',
     qpBlocky: 'blockig',
     freezes: '{count}× eingefroren',
+    reduced: 'für die Verbindung auf {scale} verkleinert',
   },
   link: {
     slow: 'Schwache Verbindung',
@@ -149,6 +150,9 @@ export default {
     qpHint: '{grade}, niedriger ist schärfer (0–{max})',
     shownAt: '{size} angezeigt mit {scale} ({shown} Gerätepixel)',
     freezes: '{count}× eingefroren ({seconds} s)',
+    capture: 'Aufnahmegröße',
+    captureFull: 'volle Größe',
+    captureReduced: '{scale} der vollen Größe (Stufe {step}), wegen der Bitrate verkleinert',
     mode: 'Qualität',
     max: 'Beste',
     saver: 'Datensparen',
