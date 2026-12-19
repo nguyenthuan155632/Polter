@@ -27,7 +27,7 @@ use crate::pixel::PixelBuffer;
 use crate::policy;
 pub use crate::tally::{EncodeTally, EncoderReadout};
 use crate::transport::{Callback, VideoCodec, VideoFrame, VideoFrameSink};
-use crate::tuning::{ContentPriority, EncoderTuning, SpeedPreference};
+use crate::tuning::{self, ContentPriority, EncoderTuning};
 
 extern "C-unwind" {
     fn CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
@@ -167,6 +167,8 @@ struct EncodeState {
     in_wind_down: bool,
     hevc: bool,
     profile_tier: ProfileLevel,
+    /// Highest frame QP the live session was given.
+    qp_in_force: i64,
 }
 
 struct KeyFrameState {
@@ -187,17 +189,11 @@ struct PacketizeState {
     flat_copy: Vec<u8>,
 }
 
-/// Content priority asked for and whether the live session has it yet.
-struct PriorityState {
-    wanted: ContentPriority,
-    pending: bool,
-}
-
 struct EncoderInner {
     weak_self: Weak<EncoderInner>,
     allow_software_encoder: bool,
     tuning: EncoderTuning,
-    priority: Mutex<PriorityState>,
+    priority: Mutex<ContentPriority>,
     encode: Mutex<EncodeState>,
     intra_gate: Mutex<KeyFrameState>,
     bitrate: Mutex<BitrateState>,
@@ -247,10 +243,7 @@ impl VideoEncoder {
             weak_self: weak.clone(),
             allow_software_encoder,
             tuning,
-            priority: Mutex::new(PriorityState {
-                wanted: ContentPriority::default(),
-                pending: false,
-            }),
+            priority: Mutex::new(ContentPriority::default()),
             encode: Mutex::new(EncodeState {
                 is_shut: false,
                 compressor: None,
@@ -263,6 +256,7 @@ impl VideoEncoder {
                 in_wind_down: false,
                 hevc: false,
                 profile_tier: ProfileLevel::H264(H264Profile::High, H264Level::L5_0),
+                qp_in_force: tuning::UNCAPPED_QP,
             }),
             intra_gate: Mutex::new(KeyFrameState {
                 intra_due: false,
@@ -303,16 +297,7 @@ impl VideoEncoder {
 
     /// Chooses between readable text and smooth motion; takes effect on the next frame.
     pub fn set_content_priority(&self, priority: ContentPriority) {
-        let mut p = lock(&self.inner.priority);
-        if p.wanted != priority {
-            p.wanted = priority;
-            p.pending = true;
-        }
-    }
-
-    /// Quality settings of this encoder.
-    pub fn tuning(&self) -> EncoderTuning {
-        self.inner.tuning
+        *lock(&self.inner.priority) = priority;
     }
 
     /// Sets the encoder name reported in stats.
@@ -443,6 +428,7 @@ impl VideoEncoder {
 
 struct PushDecision {
     session: Option<VtHandle>,
+    qp_change: Option<i64>,
     retired_encoder: Option<CompressionHandle>,
     ll_mode: bool,
     want_intra: bool,
@@ -687,15 +673,14 @@ impl EncoderInner {
         );
 
         let reorder_depth = if state.hevc && is_uhd { 1 } else { 0 };
-        let speed_first = match self.tuning.speed {
-            SpeedPreference::Speed => true,
-            SpeedPreference::Quality | SpeedPreference::Adaptive => false,
-        };
-        let max_qp = {
-            let mut p = lock(&self.priority);
-            p.pending = false;
-            self.tuning.max_frame_qp(p.wanted)
-        };
+        // Decided once: VideoToolbox accepts later changes of this property but ignores them.
+        let speed_first = !tuning::favour_quality(
+            self.tuning.speed,
+            i64::from(width),
+            i64::from(height),
+            state.goal_fps,
+        );
+        let max_qp = self.tuning.max_frame_qp(*lock(&self.priority));
         // SAFETY: Reading immutable VideoToolbox constants.
         unsafe {
             let tuning_props: [(&CFString, &CFType); 3] = [
@@ -731,6 +716,7 @@ impl EncoderInner {
         state.prev_encode_ns = 0;
         state.fps_hint_in_force = starting_fps_hint;
         state.polish_in_force = false;
+        state.qp_in_force = max_qp;
         {
             let mut stats = lock(&self.stats);
             stats.width = i64::from(width);
@@ -749,6 +735,7 @@ impl EncoderInner {
         let mut state = lock(&self.encode);
         let none = PushDecision {
             session: None,
+            qp_change: None,
             retired_encoder: None,
             ll_mode: false,
             want_intra: false,
@@ -792,11 +779,12 @@ impl EncoderInner {
         } else {
             0
         };
+        let key_frame_paced = kf_dropped || (kf && self.tuning.pace_key_frames);
         let (desired_expected_fps, polish_on) = policy::expected_frame_rate(
             polish_mode,
             kf,
             state.in_wind_down,
-            kf_dropped,
+            key_frame_paced,
             encode_rate,
             rate_bps,
             is_uhd,
@@ -807,6 +795,13 @@ impl EncoderInner {
         } else {
             None
         };
+        let qp_wanted = self
+            .tuning
+            .frame_qp_cap(*lock(&self.priority), kf && kf_dropped);
+        let qp_change = (qp_wanted != state.qp_in_force).then(|| {
+            state.qp_in_force = qp_wanted;
+            qp_wanted
+        });
         if fps_hint_next.is_some() || polish_on != state.polish_in_force {
             state.polish_in_force = polish_on;
             let mut b = lock(&self.bitrate);
@@ -816,6 +811,7 @@ impl EncoderInner {
         }
         PushDecision {
             session: Some(enc),
+            qp_change,
             retired_encoder: old,
             ll_mode: is_ll,
             want_intra: kf,
@@ -858,11 +854,7 @@ impl EncoderInner {
                 decision.ll_mode,
             );
         }
-        let qp_change = {
-            let mut p = lock(&self.priority);
-            std::mem::take(&mut p.pending).then(|| self.tuning.max_frame_qp(p.wanted))
-        };
-        if let Some(max_qp) = qp_change {
+        if let Some(max_qp) = decision.qp_change {
             // SAFETY: Reading an immutable VideoToolbox key constant.
             let key = unsafe { kVTCompressionPropertyKey_MaxAllowedFrameQP };
             set_property(&session.0, key, &CFNumber::new_i64(max_qp));

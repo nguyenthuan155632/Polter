@@ -33,6 +33,26 @@ fn bitrate_rules() {
         effective_bitrate_bps(1_000_000, false, true, true, 0, 0),
         1_000_000
     );
+    assert_eq!(
+        live_share_bitrate_bps(4_000_000, false, false, false, 0, 0, 90),
+        3_600_000
+    );
+    assert_eq!(
+        live_share_bitrate_bps(4_000_000, false, false, false, 0, 0, 10),
+        2_000_000
+    );
+    assert_eq!(
+        live_share_bitrate_bps(4_000_000, false, false, false, 0, 0, 120),
+        4_000_000
+    );
+    assert_eq!(
+        live_share_bitrate_bps(4_000_000, false, false, true, 0, 0, 90),
+        3_600_000
+    );
+    assert_eq!(
+        live_share_bitrate_bps(1_000_000, false, true, true, 0, 0, 90),
+        1_000_000
+    );
     assert_eq!(data_rate_limit_bytes(300_000, false), 30_000);
     assert_eq!(data_rate_limit_bytes(4_000_000, false), 375_000);
     assert_eq!(data_rate_limit_bytes(4_000_000, true), 500_000);

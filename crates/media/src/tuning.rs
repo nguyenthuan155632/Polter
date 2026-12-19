@@ -14,14 +14,15 @@ pub enum ContentPriority {
     Motion,
 }
 
-/// How VideoToolbox's "prioritize encoding speed over quality" is set.
+/// How VideoToolbox's "prioritize encoding speed over quality" is set (plain sessions only:
+/// low-latency sessions do not support it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpeedPreference {
     /// Always favour speed.
     Speed,
     /// Always favour quality.
     Quality,
-    /// Favour quality while the encode time leaves headroom in the frame interval.
+    /// Favour quality when the frame size and rate leave encode-time headroom.
     Adaptive,
 }
 
@@ -36,6 +37,9 @@ pub struct EncoderTuning {
     pub speed: SpeedPreference,
     /// Highest frame QP while [`ContentPriority::Text`] is in force; `None` leaves QP uncapped.
     pub text_max_qp: Option<i64>,
+    /// Give every key frame a low expected frame rate and the full target, as key frames below
+    /// 1.5 Mbps already get, so low-latency rate control does not drop the frames after it.
+    pub pace_key_frames: bool,
 }
 
 /// Highest QP of the codecs (no cap).
@@ -50,6 +54,7 @@ impl EncoderTuning {
             hevc_low_latency: false,
             speed: SpeedPreference::Speed,
             text_max_qp: None,
+            pace_key_frames: false,
         }
     }
 
@@ -59,6 +64,33 @@ impl EncoderTuning {
             (ContentPriority::Text, Some(qp)) => qp.clamp(1, UNCAPPED_QP),
             _ => UNCAPPED_QP,
         }
+    }
+
+    /// Highest QP of the next frame. A key frame sent again because the encoder dropped the
+    /// previous one is never capped: the viewer needs a picture before it needs a sharp one.
+    pub fn frame_qp_cap(&self, priority: ContentPriority, key_frame_retry: bool) -> i64 {
+        if key_frame_retry {
+            UNCAPPED_QP
+        } else {
+            self.max_frame_qp(priority)
+        }
+    }
+}
+
+/// Largest pixel rate (pixels per second) at which [`SpeedPreference::Adaptive`] favours
+/// quality: 2560x1440 at 30 fps. Above it, encoding favouring quality took longer than the frame
+/// interval in the encode bench.
+pub const QUALITY_PIXEL_RATE: i64 = 2560 * 1440 * 30;
+
+/// Whether a new session should favour quality over encoding speed.
+///
+/// VideoToolbox accepts later changes of the preference but ignores them, so this is decided
+/// when the session is created. Low-latency sessions do not support the preference at all.
+pub fn favour_quality(speed: SpeedPreference, width: i64, height: i64, fps: i64) -> bool {
+    match speed {
+        SpeedPreference::Speed => false,
+        SpeedPreference::Quality => true,
+        SpeedPreference::Adaptive => width * height * fps.max(1) <= QUALITY_PIXEL_RATE,
     }
 }
 
@@ -79,5 +111,41 @@ mod tests {
         assert_eq!(legacy.max_frame_qp(ContentPriority::Motion), UNCAPPED_QP);
         assert_eq!(legacy.speed, SpeedPreference::Speed);
         assert_eq!(ContentPriority::default(), ContentPriority::Text);
+    }
+
+    #[test]
+    fn text_priority_caps_qp_except_key_frame_retries() {
+        let tuning = EncoderTuning {
+            text_max_qp: Some(40),
+            ..EncoderTuning::legacy()
+        };
+        assert_eq!(tuning.max_frame_qp(ContentPriority::Text), 40);
+        assert_eq!(tuning.max_frame_qp(ContentPriority::Motion), UNCAPPED_QP);
+        assert_eq!(tuning.frame_qp_cap(ContentPriority::Text, false), 40);
+        assert_eq!(
+            tuning.frame_qp_cap(ContentPriority::Text, true),
+            UNCAPPED_QP
+        );
+        assert_eq!(
+            tuning.frame_qp_cap(ContentPriority::Motion, false),
+            UNCAPPED_QP
+        );
+        let silly = EncoderTuning {
+            text_max_qp: Some(80),
+            ..EncoderTuning::legacy()
+        };
+        assert_eq!(silly.max_frame_qp(ContentPriority::Text), UNCAPPED_QP);
+    }
+
+    #[test]
+    fn adaptive_speed_follows_the_pixel_rate() {
+        use SpeedPreference::*;
+        assert!(!favour_quality(Speed, 1280, 720, 30));
+        assert!(favour_quality(Quality, 3840, 2160, 60));
+        assert!(favour_quality(Adaptive, 2560, 1440, 30));
+        assert!(favour_quality(Adaptive, 1920, 1080, 30));
+        assert!(!favour_quality(Adaptive, 1920, 1080, 60));
+        assert!(!favour_quality(Adaptive, 2560, 1440, 60));
+        assert!(favour_quality(Adaptive, 1920, 1080, 0));
     }
 }
