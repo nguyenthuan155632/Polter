@@ -78,10 +78,4 @@ palette! {
     coral = 0xd63f59, 0xff7a85;
     /// Plate behind a QR code.
     qr_plate = 0xffffff, 0xf3f1ff;
-    /// Top of the ghost mark gradient.
-    ghost_top = 0x9a8bf5, 0xc9bfff;
-    /// Bottom of the ghost mark gradient.
-    ghost_bottom = 0x5a46d6, 0x8a76ff;
-    /// Eyes of the ghost mark.
-    ghost_eyes = 0xffffff, 0x0b0c14;
 }
