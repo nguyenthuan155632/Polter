@@ -1801,7 +1801,10 @@ mod tests {
         let system = Arc::new(FakeWindows::with(terminal()));
         let shares = WindowShares::new(system.clone(), Duration::from_millis(30));
         assert!(shares.share(99, None).is_none());
-        assert!(lock(&system.raised).is_empty(), "a closed window raises nothing");
+        assert!(
+            lock(&system.raised).is_empty(),
+            "a closed window raises nothing"
+        );
         shares.share(7, Some((844.0, 390.0))).unwrap();
         assert_eq!(*lock(&system.raised), vec![7]);
         shares.refit(7, Some((390.0, 844.0))).unwrap();
