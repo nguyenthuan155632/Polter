@@ -64,3 +64,35 @@ fn usage_errors_exit_one_without_contacting_the_host() {
     assert!(!settings.exists());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn autostart_without_a_choice_reports_the_user_service_state() {
+    let dir = common::temp_dir("cli-autostart");
+    let settings = dir.join("settings.json");
+    let config = dir.join("config");
+    let state = || {
+        let output = Command::new(BIN)
+            .arg("autostart")
+            .env("POLTER_SETTINGS_PATH", &settings)
+            .env("XDG_CONFIG_HOME", &config)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stderr.is_empty());
+        text(&output.stdout)
+    };
+    assert_eq!(
+        state(),
+        "Start at sign-in is off. Usage: polter autostart on|off\n"
+    );
+    let wants = config.join("systemd/user/graphical-session.target.wants");
+    std::fs::create_dir_all(&wants).unwrap();
+    std::fs::write(wants.join("polter.service"), "").unwrap();
+    assert_eq!(
+        state(),
+        "Start at sign-in is on. Usage: polter autostart on|off\n"
+    );
+    assert!(!settings.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
