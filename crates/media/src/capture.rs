@@ -25,7 +25,8 @@ use objc2_screen_capture_kit::{
 use crate::cf::first_attachment;
 use crate::clock::host_time_ms_from_system_units;
 use crate::error::MediaError;
-use crate::feed::FrameQueue;
+use crate::feed::{ContentPace, FrameQueue};
+use crate::ladder::{self, LadderCodec};
 use crate::limits::{even_display_size, fit_pixels, CaptureLimits};
 use crate::pixel::PixelBuffer;
 use crate::source::CaptureSource;
@@ -325,6 +326,25 @@ struct MainState {
     show_cursor: bool,
     source: CaptureSource,
     window_points: Option<(f64, f64)>,
+    /// Size ladder step applied to the fitted size (0 is the full fit).
+    size_step: usize,
+}
+
+/// What the size ladder needs to know about the capture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LadderView {
+    /// The full capture size: the source fitted to the codec level and the viewer's limit.
+    pub full: (i64, i64),
+    /// Capture frame rate.
+    pub fps: i64,
+    /// Negotiated codec family.
+    pub codec: LadderCodec,
+    /// Size ladder step in force.
+    pub step: usize,
+    /// Captured pictures with new content so far.
+    pub pictures: u64,
+    /// Host time of the latest picture with new content; 0 before the first.
+    pub latest_picture_ns: i64,
 }
 
 struct CaptureInner {
@@ -420,6 +440,7 @@ impl ScreenFeed {
                 show_cursor: false,
                 source: CaptureSource::Display(0),
                 window_points: None,
+                size_step: 0,
             }),
             trace: Mutex::new(None),
             on_feed_stopped: Mutex::new(None),
@@ -780,6 +801,58 @@ impl ScreenFeed {
         Ok(())
     }
 
+    /// What the size ladder needs; `None` before the codec limits are known.
+    pub fn ladder_view(&self) -> Option<LadderView> {
+        let main = lock(&self.inner.main);
+        let limits = main.limits?;
+        let ContentPace {
+            pictures,
+            latest_ns,
+        } = self.inner.frames.content_pace();
+        Some(LadderView {
+            full: full_fit(&main, limits),
+            fps: main.fps,
+            codec: LadderCodec::from_limits(limits),
+            step: main.size_step,
+            pictures,
+            latest_picture_ns: latest_ns,
+        })
+    }
+
+    /// Size ladder step in force (0 is the full fit).
+    pub fn size_step(&self) -> usize {
+        lock(&self.inner.main).size_step
+    }
+
+    /// Moves the stream to size ladder `step` of the fitted size, resizing the running stream
+    /// in place (the encoder starts over at the new size with a key frame). Without a stream
+    /// the step applies to the next one. Restores the previous step on failure.
+    pub fn set_size_step(&self, step: usize) -> Result<(), MediaError> {
+        let (stream, config, previous) = {
+            let mut main = lock(&self.inner.main);
+            let previous = std::mem::replace(&mut main.size_step, step);
+            match (&main.stream, &main.config) {
+                (Some(stream), Some(config)) => (stream.clone(), config.clone(), previous),
+                _ => return Ok(()),
+            }
+        };
+        // SAFETY: Reading configuration properties.
+        let size_before = unsafe { (config.0.width(), config.0.height()) };
+        adopt_fit(&lock(&self.inner.main), &config);
+        // SAFETY: Reading configuration properties.
+        let size_after = unsafe { (config.0.width(), config.0.height()) };
+        if size_after == size_before {
+            return Ok(());
+        }
+        let result = stream.apply_config(&config);
+        if result.is_err() {
+            let mut main = lock(&self.inner.main);
+            main.size_step = previous;
+            adopt_fit(&main, &config);
+        }
+        result
+    }
+
     /// Changes the frame rate and/or cursor visibility of the running stream.
     pub fn update(&self, fps: Option<i64>, show_cursor: Option<bool>) -> Result<(), MediaError> {
         if let Some(fps) = fps {
@@ -809,17 +882,23 @@ impl ScreenFeed {
     }
 }
 
-fn adopt_fit(main: &MainState, config: &ConfigHandle) {
-    let Some(limits) = main.limits else {
-        return;
-    };
-    let (width, height) = fit_pixels(
+/// The source's size fitted to the codec level at the capture rate and the viewer's limit.
+fn full_fit(main: &MainState, limits: CaptureLimits) -> (i64, i64) {
+    fit_pixels(
         main.panel_pixels.0,
         main.panel_pixels.1,
         main.fps,
         limits,
         main.size_limit,
-    );
+    )
+}
+
+/// Sets the stream size: the full fit at the size ladder's step.
+fn adopt_fit(main: &MainState, config: &ConfigHandle) {
+    let Some(limits) = main.limits else {
+        return;
+    };
+    let (width, height) = ladder::scaled_size(full_fit(main, limits), main.size_step);
     // SAFETY: Setting configuration properties.
     unsafe {
         config.0.setWidth(width as usize);

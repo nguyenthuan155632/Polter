@@ -3,6 +3,7 @@
 //! picture repeated while the viewer has not painted yet. Everything here runs on the capture
 //! queue.
 
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::clock::monotonic_host_ns;
@@ -97,12 +98,24 @@ impl QueueState {
     }
 }
 
+/// How much the captured content changes, readable from any thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) struct ContentPace {
+    /// Captured pictures with new content so far (re-pushes not counted).
+    pub(crate) pictures: u64,
+    /// Host time of the latest one; 0 before the first.
+    pub(crate) latest_ns: i64,
+}
+
 /// The frame pipeline between a capture backend and the transport.
 pub(crate) struct FrameQueue {
     weak_self: Weak<FrameQueue>,
     transport: Arc<dyn MediaTransportSession>,
     queue: SerialQueue,
     q: Mutex<QueueState>,
+    pictures: AtomicU64,
+    latest_picture_ns: AtomicI64,
 }
 
 impl FrameQueue {
@@ -132,7 +145,18 @@ impl FrameQueue {
                 stale_before_ns: 0,
                 frames_lost: false,
             }),
+            pictures: AtomicU64::new(0),
+            latest_picture_ns: AtomicI64::new(0),
         })
+    }
+
+    /// How much the content changes, for the size ladder.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn content_pace(&self) -> ContentPace {
+        ContentPace {
+            pictures: self.pictures.load(Ordering::Relaxed),
+            latest_ns: self.latest_picture_ns.load(Ordering::Relaxed),
+        }
     }
 
     /// The capture queue.
@@ -406,6 +430,9 @@ impl FrameQueue {
         }
         q.content_seen_ns = timestamp_ns;
         q.content_host_stamp = monotonic_host_ns();
+        self.pictures.fetch_add(1, Ordering::Relaxed);
+        self.latest_picture_ns
+            .store(q.content_host_stamp, Ordering::Relaxed);
         q.was_moving = is_moving;
         q.latest_image = Some(image.clone());
         q.resend_timer = None;

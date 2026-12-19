@@ -248,6 +248,20 @@ struct ViewerPhase {
     window_watch: Option<WindowWatch>,
 }
 
+/// What the size ladder of a session needs from the engine.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "only the macOS capture resizes in place")
+)]
+struct LadderLink {
+    /// The ladder's watch is running.
+    started: AtomicBool,
+    /// The viewer's bitrate cap in Mbps (`None`: the default cap).
+    cap_mbps: Mutex<Option<i64>>,
+    /// A fixed benchmark bitrate is in force: the ladder stays off.
+    fixed_rate: bool,
+}
+
 struct LiveViewer {
     weak_self: Weak<LiveViewer>,
     transport: Arc<dyn MediaTransportSession>,
@@ -259,12 +273,16 @@ struct LiveViewer {
     gate: SerialGate,
     callbacks: SessionCallbacks,
     hop: SerialQueue,
+    ladder: LadderLink,
 }
 
 /// Delays between capture restart attempts.
 const RESTART_RETRY_DELAYS_MS: [u64; 4] = [0, 350, 750, 1500];
 /// Interval of the cursor shape poll.
 const CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(75);
+/// Interval of the size ladder's look at the bitrate and the motion.
+#[cfg(target_os = "macos")]
+const LADDER_INTERVAL: Duration = Duration::from_millis(500);
 /// Delay before restarting capture after a display change.
 const CAPTURE_RESTART_DELAY: Duration = Duration::from_millis(300);
 /// Interval of the shared window's lookup.
@@ -857,6 +875,8 @@ impl LiveViewer {
                 st.feed_running
             };
             session.watch_cursor();
+            #[cfg(target_os = "macos")]
+            session.watch_ladder();
             if feed_running {
                 session.capture.request_keyframe();
                 (session.callbacks.started_ok)();
@@ -974,6 +994,84 @@ impl LiveViewer {
             }
             drop(session);
             std::thread::sleep(CURSOR_POLL_INTERVAL);
+        });
+    }
+
+    /// Records the viewer's bitrate cap for the size ladder.
+    fn note_bitrate_cap(&self, max_bitrate_mbps: Option<i64>, update_bitrate: bool) {
+        if update_bitrate {
+            *lock(&self.ladder.cap_mbps) = max_bitrate_mbps;
+        }
+    }
+
+    /// Starts the size ladder: twice a second it looks at the encoder's target bitrate and the
+    /// motion and moves the capture to the step the ladder picks. Off with a fixed bitrate.
+    #[cfg(target_os = "macos")]
+    fn watch_ladder(&self) {
+        if self.ladder.fixed_rate || self.ladder.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = self.weak_self.clone();
+        std::thread::spawn(move || {
+            let mut ladder = crate::ladder::SizeLadder::new();
+            let opened = std::time::Instant::now();
+            let mut seen_pictures: Option<(u64, std::time::Instant)> = None;
+            loop {
+                std::thread::sleep(LADDER_INTERVAL);
+                let Some(session) = weak.upgrade() else {
+                    return;
+                };
+                if session.is_shut() {
+                    return;
+                }
+                let Some(view) = session.capture.ladder_view() else {
+                    continue;
+                };
+                let now = std::time::Instant::now();
+                let content_fps = match seen_pictures {
+                    Some((pictures, at)) if now > at => {
+                        view.pictures.saturating_sub(pictures) as f64
+                            / now.duration_since(at).as_secs_f64()
+                    }
+                    _ => 0.0,
+                };
+                seen_pictures = Some((view.pictures, now));
+                let idle_ms = if view.latest_picture_ns > 0 {
+                    (crate::clock::monotonic_host_ns() - view.latest_picture_ns).max(0) / 1_000_000
+                } else {
+                    0
+                };
+                let target_bps = match session.transport.stats(true).get("targetBitrate") {
+                    Some(Value::Int(bps)) => *bps,
+                    Some(Value::Double(bps)) => *bps as i64,
+                    _ => 0,
+                };
+                let cap_bps = policy::bitrate_cap_bps(*lock(&session.ladder.cap_mbps));
+                let target_bps = target_bps.min(cap_bps);
+                // A step the capture could not apply leaves the previous one in force.
+                ladder.adopt(view.step);
+                let sample = crate::ladder::LadderSample {
+                    now_ms: i64::try_from(now.duration_since(opened).as_millis())
+                        .unwrap_or(i64::MAX),
+                    full: view.full,
+                    fps: view.fps,
+                    codec: view.codec,
+                    target_bps,
+                    cap_bps,
+                    fixed_rate: false,
+                    content_fps,
+                    idle_ms,
+                };
+                let Some(step) = ladder.tick(&sample) else {
+                    continue;
+                };
+                let _ = session.switch_in_turn(|| {
+                    if session.is_shut() {
+                        return Ok(());
+                    }
+                    session.capture.set_size_step(step)
+                });
+            }
         });
     }
 }
@@ -1361,6 +1459,12 @@ impl StreamHub {
                 );
             }
         }
+        // Reproducible comparison arm. User sessions use the live bandwidth estimate.
+        let pinned_bps = if capture.trace().is_some() && engine.config.benchmark_fixed_rate {
+            Some(6_000_000)
+        } else {
+            None
+        };
         let callbacks = self.session_callbacks(&id);
         let session = Arc::new_cyclic(|weak| LiveViewer {
             weak_self: weak.clone(),
@@ -1382,6 +1486,11 @@ impl StreamHub {
             gate: SerialGate::new(),
             callbacks,
             hop: engine.hop.clone(),
+            ladder: LadderLink {
+                started: AtomicBool::new(false),
+                cap_mbps: Mutex::new(request.max_bitrate_mbps),
+                fixed_rate: pinned_bps.is_some(),
+            },
         });
         session.attach_hooks();
         if source.window_id().is_some() {
@@ -1404,12 +1513,6 @@ impl StreamHub {
                 return Err(MediaError::SessionClosed);
             }
 
-            // Reproducible comparison arm. User sessions use the live bandwidth estimate.
-            let pinned_bps = if capture.trace().is_some() && engine.config.benchmark_fixed_rate {
-                Some(6_000_000)
-            } else {
-                None
-            };
             let options = MediaTransportOfferOptions {
                 sdp: request.sdp.clone(),
                 fps: request.fps,
@@ -1535,6 +1638,7 @@ impl StreamHub {
         let Some(session) = self.inner.session(session_id) else {
             return Ok(false);
         };
+        session.note_bitrate_cap(max_bitrate_mbps, update_bitrate);
         if fps.is_some() || show_cursor.is_some() {
             return session.switch_in_turn(|| {
                 if !self.inner.is_current(session_id, &session) {
@@ -1609,6 +1713,7 @@ impl StreamHub {
             {
                 return Ok(false);
             }
+            session.note_bitrate_cap(max_bitrate_mbps, update_bitrate);
             session.set_source(source);
             Ok(true)
         });
@@ -1676,6 +1781,15 @@ impl StreamHub {
                     result.insert("networkPath".into(), Value::Str(path));
                 }
             }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let step = session.capture.size_step();
+            result.insert("captureStep".into(), Value::Int(step as i64));
+            result.insert(
+                "captureScale".into(),
+                Value::Double(crate::ladder::step_scale(step)),
+            );
         }
         if detailed {
             result.insert("hostMonoMs".into(), Value::Double(FrameJournal::host_ms()));
@@ -1866,6 +1980,11 @@ mod tests {
             gate: SerialGate::new(),
             callbacks,
             hop: SerialQueue::new("media.engine.test"),
+            ladder: LadderLink {
+                started: AtomicBool::new(false),
+                cap_mbps: Mutex::new(None),
+                fixed_rate: false,
+            },
         });
         Rig {
             viewer,

@@ -29,6 +29,7 @@ pub mod encoder;
 pub mod engine;
 pub mod error;
 mod feed;
+pub mod ladder;
 pub mod limits;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod linux;
