@@ -758,6 +758,8 @@ fn params(codec: Codec, profile: ProfileLevel, width: u32, height: u32) -> OpenP
         fps: 30,
         bitrate_bps: 6_000_000,
         profile,
+        full_range: false,
+        max_qp: None,
     }
 }
 
@@ -946,6 +948,54 @@ fn h264_session_settings() {
         (60, 3_000_000)
     );
     assert_eq!(rc.rcParams.vbvBufferSize, gpu::vbv_bits(3_000_000, 60));
+}
+
+#[test]
+fn qp_cap_is_set_at_open_and_in_place() {
+    let (_g, fake) = FakeNv::get();
+    fake.reset("");
+    let mut p = params(
+        Codec::H264,
+        ProfileLevel::H264(H264Profile::High, H264Level::L4_0),
+        1280,
+        720,
+    );
+    p.max_qp = Some(44);
+    let mut enc = NvEncoder::open(&fake.names(), &p).unwrap();
+    use NV_ENC_RC_PARAMS_bitfields0 as b;
+    let config: NV_ENC_CONFIG = fake.kept("fake_nv_last_config");
+    let rc = config.rcParams;
+    assert_eq!(b::enableMaxQP.get(rc.bitfields0), 1);
+    assert_eq!(
+        (rc.maxQP.qpInterP, rc.maxQP.qpInterB, rc.maxQP.qpIntra),
+        (44, 44, 44)
+    );
+    let f = frame(1280, 720);
+    let mut unit = EncodedUnit::default();
+    assert!(enc.encode(&f, true, &mut unit).unwrap());
+    // Lifted in place, without a reset or an IDR (the stand-in checks both).
+    enc.set_max_qp(None).unwrap();
+    let rc = fake
+        .kept::<NV_ENC_CONFIG>("fake_nv_last_reconf_config")
+        .rcParams;
+    assert_eq!(b::enableMaxQP.get(rc.bitfields0), 0);
+    enc.set_max_qp(Some(30)).unwrap();
+    let rc = fake
+        .kept::<NV_ENC_CONFIG>("fake_nv_last_reconf_config")
+        .rcParams;
+    assert_eq!(b::enableMaxQP.get(rc.bitfields0), 1);
+    assert_eq!(rc.maxQP.qpIntra, 30);
+    // The same cap again changes nothing.
+    enc.set_max_qp(Some(30)).unwrap();
+    assert_eq!(fake.count("fake_nv_reconf_count"), 2);
+    unit.data.clear();
+    assert!(enc.encode(&f, false, &mut unit).unwrap());
+    assert!(!unit.key_frame);
+    // NVENC converts the ARGB input itself and keeps video range.
+    assert!(!enc.full_range());
+    drop(enc);
+    assert_eq!(fake.errors(), "");
+    assert_eq!(fake.live(), 0);
 }
 
 #[test]

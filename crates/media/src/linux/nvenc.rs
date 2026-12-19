@@ -525,6 +525,8 @@ pub(crate) struct NvEncoder {
     height: u32,
     fps: u32,
     bitrate: u32,
+    /// Highest frame QP, or `None` for no cap.
+    max_qp: Option<u32>,
     config: Box<NV_ENC_CONFIG>,
     init: Box<NV_ENC_INITIALIZE_PARAMS>,
     input: CUdeviceptr,
@@ -588,6 +590,7 @@ impl NvEncoder {
                 height,
                 fps: params.fps.max(1),
                 bitrate: params.bitrate_bps.max(1),
+                max_qp: params.max_qp,
                 config: Box::new(zeroed()),
                 init: Box::new(zeroed()),
                 input: 0,
@@ -639,7 +642,8 @@ impl NvEncoder {
             .to_string())
     }
 
-    /// Rate control of the session: CBR at the bitrate, short VBV, no lookahead or reordering.
+    /// Rate control of the session: CBR at the bitrate, short VBV, no lookahead or reordering,
+    /// and the QP cap when there is one.
     fn set_rate_control(&mut self) {
         let vbv = gpu::vbv_bits(self.bitrate, self.fps);
         let rc = &mut self.config.rcParams;
@@ -654,6 +658,13 @@ impl NvEncoder {
         use NV_ENC_RC_PARAMS_bitfields0 as b;
         b::enableLookahead.set(&mut rc.bitfields0, 0);
         b::zeroReorderDelay.set(&mut rc.bitfields0, 1);
+        let qp = self.max_qp.unwrap_or(0);
+        rc.maxQP = NV_ENC_QP {
+            qpInterP: qp,
+            qpInterB: qp,
+            qpIntra: qp,
+        };
+        b::enableMaxQP.set(&mut rc.bitfields0, u32::from(self.max_qp.is_some()));
         self.init.frameRateNum = self.fps;
         self.init.frameRateDen = 1;
     }
@@ -981,6 +992,18 @@ impl EncoderBackend for NvEncoder {
         self.fps = fps;
         self.reconfigure().map_err(|e| {
             self.fps = old;
+            BackendError::Failed(format!("{}: {e}", self.name))
+        })
+    }
+
+    fn set_max_qp(&mut self, qp: Option<u32>) -> Result<(), BackendError> {
+        if qp == self.max_qp {
+            return Ok(());
+        }
+        let old = self.max_qp;
+        self.max_qp = qp;
+        self.reconfigure().map_err(|e| {
+            self.max_qp = old;
             BackendError::Failed(format!("{}: {e}", self.name))
         })
     }

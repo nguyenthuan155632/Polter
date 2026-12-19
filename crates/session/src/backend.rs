@@ -46,7 +46,6 @@ impl MediaTransportBackend for RtcBackend {
         polter_media::supported_codecs()
     }
 
-    #[cfg(target_os = "macos")]
     fn supported_colours(&self) -> Vec<String> {
         polter_media::supported_colour_formats()
             .into_iter()

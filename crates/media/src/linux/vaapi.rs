@@ -703,6 +703,10 @@ pub(crate) struct VaEncoder {
     fps: u32,
     bitrate: u32,
     level_idc: u8,
+    /// Highest frame QP, or `None` for the driver's own limit.
+    max_qp: Option<u32>,
+    /// Full range (0-255) pictures, signalled in the VUI.
+    full_range: bool,
     rc_dirty: bool,
 
     config: u32,
@@ -812,6 +816,8 @@ impl VaEncoder {
             fps,
             bitrate: params.bitrate_bps.max(1),
             level_idc,
+            max_qp: params.max_qp,
+            full_range: params.full_range,
             rc_dirty: false,
             config: VA_INVALID_ID,
             context: VA_INVALID_ID,
@@ -1241,7 +1247,8 @@ impl VaEncoder {
                     return Err("NV12 image layout is not usable".into());
                 }
                 let (luma, chroma) = bytes.split_at_mut(o1);
-                gpu::bgrx_to_nv12(frame, w, h, cw, ch, &mut luma[o0..], p0, chroma, p1)
+                let full = self.full_range;
+                gpu::bgrx_to_nv12(frame, w, h, cw, ch, &mut luma[o0..], p0, chroma, p1, full)
             },
         )
     }
@@ -1280,7 +1287,11 @@ impl VaEncoder {
         pipeline.filter_flags = VA_FILTER_SCALING_DEFAULT;
         pipeline.processing_mode = VAProcPerformanceMode;
         pipeline.input_color_properties.color_range = VA_SOURCE_RANGE_FULL;
-        pipeline.output_color_properties.color_range = VA_SOURCE_RANGE_REDUCED;
+        pipeline.output_color_properties.color_range = if self.full_range {
+            VA_SOURCE_RANGE_FULL
+        } else {
+            VA_SOURCE_RANGE_REDUCED
+        };
         pipeline.output_color_properties.colour_primaries = 1;
         pipeline.output_color_properties.transfer_characteristics = 1;
         pipeline.output_color_properties.matrix_coefficients = 1;
@@ -1318,6 +1329,7 @@ impl VaEncoder {
             coded_width: self.coded_width,
             coded_height: self.coded_height,
             fps: self.fps,
+            full_range: self.full_range,
         }
     }
 
@@ -1330,6 +1342,7 @@ impl VaEncoder {
             coded_height: self.coded_height,
             fps: self.fps,
             tools: self.target.tools,
+            full_range: self.full_range,
         }
     }
 
@@ -1343,6 +1356,8 @@ impl VaEncoder {
             90
         };
         rc.param.window_size = 1000;
+        // 0 leaves the driver's own limit.
+        rc.param.max_qp = self.max_qp.unwrap_or(0);
         VAEncMiscParameterRateControl_rc_flags::disable_frame_skip.set(&mut rc.param.rc_flags, 1);
         buffers.add(self.context, VAEncMiscParameterBufferType, &rc)?;
         let vbv = gpu::vbv_bits(self.bitrate, self.fps);
@@ -1719,6 +1734,18 @@ impl EncoderBackend for VaEncoder {
             self.rc_dirty = true;
         }
         Ok(())
+    }
+
+    fn set_max_qp(&mut self, qp: Option<u32>) -> Result<(), BackendError> {
+        if qp != self.max_qp {
+            self.max_qp = qp;
+            self.rc_dirty = true;
+        }
+        Ok(())
+    }
+
+    fn full_range(&self) -> bool {
+        self.full_range
     }
 }
 

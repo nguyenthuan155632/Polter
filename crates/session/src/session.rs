@@ -614,7 +614,6 @@ impl SessionInner {
                 &stats.video_format_params,
                 host_colour_formats,
             );
-            #[cfg(target_os = "macos")]
             self.encoder.configure_colour(colour);
             self.encoder.set_encoder_display_name(encoder_name);
             self.encoder.arm_key_frame();
@@ -922,16 +921,9 @@ fn session_colour(
     grant_colour(requested, &offered(), hevc, fmtp)
 }
 
-/// Colour formats this machine's hardware encoder produces.
-#[cfg(target_os = "macos")]
+/// Colour formats beyond the standard one this machine's encoder produces.
 fn host_colour_formats() -> Vec<ColourFormat> {
     polter_media::supported_colour_formats()
-}
-
-/// Colour formats this machine's encoder produces: none beyond the standard one.
-#[cfg(not(target_os = "macos"))]
-fn host_colour_formats() -> Vec<ColourFormat> {
-    Vec::new()
 }
 
 /// Minimum spacing of forwarded key-frame requests: 1.5 x RTT clamped to 150..400 ms.
@@ -985,13 +977,9 @@ impl MediaTransportSession for RtcSession {
         self.inner.update_stream(ceiling_mbps, retarget, fps)
     }
 
-    #[cfg(target_os = "macos")]
     fn set_content_priority(&self, priority: ContentPriority) {
         self.inner.encoder.set_content_priority(priority);
     }
-
-    #[cfg(not(target_os = "macos"))]
-    fn set_content_priority(&self, _priority: ContentPriority) {}
 
     fn colour_format(&self) -> ColourFormat {
         lock(&self.inner.control).colour
