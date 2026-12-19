@@ -54,6 +54,10 @@ pub struct OutboundStream {
     pub transport_cc_ext: u8,
     /// Largest RTP payload including header extensions (e.g. 1180).
     pub payload_budget: u16,
+    /// RED (RFC 2198) payload type every packet is wrapped in, 0 when off. With RED the
+    /// header carries this payload type and the payload starts with a one-byte RED block
+    /// header naming `pt`.
+    pub red_pt: u8,
     /// Playout delay `(min_10ms << 12) | max_10ms`, updatable from another thread.
     pub playout_bounds: AtomicU32,
     /// Packets sent (RTCP SR sender's packet count).
@@ -111,6 +115,44 @@ impl OutboundStream {
         self.playout_bounds.store(packed, Ordering::Relaxed);
     }
 
+    /// Wraps every packet in RED with payload type 1..=127 (any other value turns RED off).
+    pub fn set_red(&mut self, red_pt: u8) {
+        self.red_pt = if (1..=127).contains(&red_pt) && red_pt != self.pt {
+            red_pt
+        } else {
+            0
+        };
+    }
+
+    /// Length of the RED block header ahead of every payload: 1 with RED, else 0.
+    pub fn red_len(&self) -> usize {
+        usize::from(self.red_pt != 0)
+    }
+
+    /// Offset of the codec payload: the RTP header plus the RED block header, if any.
+    pub fn payload_at(&self) -> usize {
+        self.header_len() + self.red_len()
+    }
+
+    /// Writes the header of a RED packet carrying one block of payload type `block_pt` (such
+    /// as ULPFEC) at `rtp_ticks` with the next sequence number and M=0; returns the offset
+    /// of the block. Needs RED to be on.
+    pub fn write_red_block_header(
+        &mut self,
+        dst: &mut [u8],
+        rtp_ticks: u32,
+        block_pt: u8,
+    ) -> Result<usize, RtpError> {
+        let at = self.payload_at();
+        if self.red_pt == 0 || dst.len() < at {
+            return Err(RtpError::InvalidInput);
+        }
+        let seq = self.take_seqno();
+        self.write_header(dst, false, seq, rtp_ticks);
+        dst[at - 1] = block_pt & 0x7F;
+        Ok(at)
+    }
+
     /// Enables the transport-wide-cc extension with id 1..=14; any other id disables it.
     pub fn set_twcc(&mut self, ext_id: u8) {
         self.transport_cc_ext = if ext_id_valid(ext_id) { ext_id } else { 0 };
@@ -151,7 +193,7 @@ impl OutboundStream {
     }
 
     pub(crate) fn usable_payload(&self) -> usize {
-        let ext = self.extension_len();
+        let ext = self.extension_len() + self.red_len();
         let max = self.payload_budget as usize;
         if max > ext + 16 {
             max - ext
@@ -166,11 +208,20 @@ impl OutboundStream {
         let extended = with_playout || with_transport_cc;
 
         dst[0] = if extended { 0x90 } else { 0x80 }; // V=2, P=0, X=extended, CC=0
-        dst[1] = (if marker { 0x80 } else { 0x00 }) | (self.pt & 0x7F);
+        let header_pt = if self.red_pt != 0 {
+            self.red_pt
+        } else {
+            self.pt
+        };
+        dst[1] = (if marker { 0x80 } else { 0x00 }) | (header_pt & 0x7F);
         put_be16(&mut dst[2..], seq);
         put_be32(&mut dst[4..], ts);
         put_be32(&mut dst[8..], self.ssrc);
         if !extended {
+            if self.red_pt != 0 {
+                // Primary RED block header: F=0, then the codec payload type.
+                dst[FIXED_HEADER_LEN] = self.pt & 0x7F;
+            }
             return FIXED_HEADER_LEN;
         }
 
@@ -202,6 +253,9 @@ impl OutboundStream {
             dst[pos] = 0; // padding to the 32-bit boundary
             pos += 1;
         }
+        if self.red_pt != 0 {
+            dst[pos] = self.pt & 0x7F;
+        }
         FIXED_HEADER_LEN + extension_total
     }
 
@@ -212,6 +266,7 @@ impl OutboundStream {
     }
 
     pub(crate) fn account(&mut self, content_len: usize, rtp_ticks: u32) {
+        let content_len = content_len + self.red_len();
         self.packet_count = self.packet_count.wrapping_add(1);
         self.octet_count = self.octet_count.wrapping_add(content_len as u32);
         self.last_ticks = rtp_ticks;

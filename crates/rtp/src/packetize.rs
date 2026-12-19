@@ -88,7 +88,7 @@ fn send_whole_unit<S: PacketSink + ?Sized>(
     marker: bool,
     sink: &mut S,
 ) -> Result<usize, RtpError> {
-    let preamble_len = sender.header_len();
+    let preamble_len = sender.payload_at();
     let buf = sink.reserve().ok_or(RtpError::NoBuffer)?;
     if buf.len() < preamble_len + nal.len() {
         return Err(RtpError::NoBuffer);
@@ -116,7 +116,7 @@ fn send_h264_parameter_sets<S: PacketSink + ?Sized>(
         return Ok(n1 + n2);
     }
 
-    let preamble_len = sender.header_len();
+    let preamble_len = sender.payload_at();
     let buf = sink.reserve().ok_or(RtpError::NoBuffer)?;
     if buf.len() < preamble_len + content_len {
         return Err(RtpError::NoBuffer);
@@ -154,7 +154,7 @@ fn send_h264_fragments<S: PacketSink + ?Sized>(
     let fragment_indicator = (unit_header & 0xE0) | 28; // F | NRI | Type=28 (FU-A)
     let unit_kind = unit_header & 0x1F;
 
-    let preamble_len = sender.header_len();
+    let preamble_len = sender.payload_at();
     let piece_budget = sender.usable_payload().wrapping_sub(2);
     if piece_budget == 0 {
         // A zero-byte fragment would never advance.
@@ -216,7 +216,7 @@ fn send_h265_parameter_sets<S: PacketSink + ?Sized>(
         return Ok(n1 + n2 + n3);
     }
 
-    let preamble_len = sender.header_len();
+    let preamble_len = sender.payload_at();
     let buf = sink.reserve().ok_or(RtpError::NoBuffer)?;
     if buf.len() < preamble_len + content_len {
         return Err(RtpError::NoBuffer);
@@ -264,7 +264,7 @@ fn send_h265_fragments<S: PacketSink + ?Sized>(
     let fragment_nal_byte1 = nal[1]; // LayerId low bits | TID
     let unit_type = (nal[0] >> 1) & 0x3F;
 
-    let preamble_len = sender.header_len();
+    let preamble_len = sender.payload_at();
     let piece_budget = sender.usable_payload().wrapping_sub(3);
     if piece_budget == 0 {
         // A zero-byte fragment would never advance.

@@ -1,5 +1,5 @@
 //! RTP / RTCP for the WebRTC engine: RFC 6184 H.264 and RFC 7798 HEVC packetization,
-//! RFC 4588 RTX, RFC 8285 header extensions (playout-delay, transport-wide-cc),
+//! RFC 4588 RTX, RFC 2198 RED with RFC 5109 ULPFEC, RFC 8285 header extensions (playout-delay, transport-wide-cc),
 //! RTCP SR building and RR / NACK / TWCC / PLI / FIR parsing, plus the pre-allocated
 //! single-producer single-consumer TX slab ring the packetizer writes into.
 //!
@@ -8,12 +8,17 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![forbid(unsafe_code)]
 
+mod fec;
 mod packetize;
 mod repair;
 mod rtcp;
 mod slab;
 mod stream;
 
+pub use fec::{
+    interleaved_mask, strip_red, ulpfec_header_len, write_ulpfec, ULPFEC_HEADER_LEN,
+    ULPFEC_LONG_HEADER_LEN, ULPFEC_MAX_MEDIA, ULPFEC_SHORT_HEADER_LEN,
+};
 pub use packetize::{packetize_h264, packetize_h265};
 pub use repair::{
     write_padding_packet, write_repair_packet, MAX_PADDING_LEN, PADDING_TRANSPORT_CC_AT,
