@@ -158,6 +158,8 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
 
   function cancel() {
     abandoned = true;
+    // A composition cut short by the keyboard going away never ends by itself.
+    composing = false;
     if (commitTimer) {
       clearTimeout(commitTimer);
       commitTimer = 0;
@@ -280,6 +282,8 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
         }, 0);
         return;
       }
+      // Plain input outside a composition: one left open (its end never came) is over.
+      if (!COMPOSITION_INPUT_TYPES.has(event.inputType)) composing = false;
       if (abandoned) {
         if (COMPOSITION_INPUT_TYPES.has(event.inputType)) {
           emptyField();
