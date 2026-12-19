@@ -178,14 +178,59 @@ pub(crate) struct BoundSocket {
     pub(crate) near_port: u16,
 }
 
-/// Creates and binds the session socket the way the engine always has.
+/// Ports the session socket may bind, read once from `POLTER_RTC_PORTS` (`<lo>-<hi>` or one
+/// port); `None` for any free port. An invalid value is ignored with a warning.
+#[cfg(unix)]
+fn port_range() -> Option<(u16, u16)> {
+    static RANGE: std::sync::OnceLock<Option<(u16, u16)>> = std::sync::OnceLock::new();
+    *RANGE.get_or_init(|| {
+        let text = std::env::var("POLTER_RTC_PORTS").ok()?;
+        let range = parse_port_range(&text);
+        if range.is_none() {
+            eprintln!("polter: ignoring POLTER_RTC_PORTS={text:?}: expected <lo>-<hi> or a port");
+        }
+        range
+    })
+}
+
+/// `<lo>-<hi>` or a single port, with `0 < lo <= hi`.
+#[cfg(unix)]
+pub(crate) fn parse_port_range(text: &str) -> Option<(u16, u16)> {
+    let text = text.trim();
+    let (lo, hi) = text.split_once('-').unwrap_or((text, text));
+    let lo: u16 = lo.trim().parse().ok()?;
+    let hi: u16 = hi.trim().parse().ok()?;
+    (lo > 0 && lo <= hi).then_some((lo, hi))
+}
+
+/// Binds `fd` to the first free port of `range` (any free port when `None`) with `bind`.
+#[cfg(unix)]
+fn bind_in(
+    fd: RawFd,
+    range: Option<(u16, u16)>,
+    bind: fn(RawFd, u16) -> Option<u16>,
+) -> Option<u16> {
+    match range {
+        None => bind(fd, 0),
+        Some((lo, hi)) => (lo..=hi).find_map(|port| bind(fd, port)),
+    }
+}
+
+/// Creates and binds the session socket the way the engine always has, on a port from
+/// `POLTER_RTC_PORTS` when it is set.
 #[cfg(unix)]
 pub(crate) fn create_udp_socket() -> Option<BoundSocket> {
+    create_udp_socket_in(port_range())
+}
+
+/// [`create_udp_socket`] on the first free port of `range`; `None` when none is free.
+#[cfg(unix)]
+pub(crate) fn create_udp_socket_in(range: Option<(u16, u16)>) -> Option<BoundSocket> {
     let mut bound: Option<(RawFd, u16, bool)> = None;
     let fd = os::datagram_socket(os::V6_FAMILY);
     if fd >= 0 {
         let port = if set_int_opt(fd, os::V6_LEVEL, os::V6_ONLY_OPT, 0) {
-            os::bind_v6_any(fd)
+            bind_in(fd, range, os::bind_v6_any)
         } else {
             None
         };
@@ -199,7 +244,7 @@ pub(crate) fn create_udp_socket() -> Option<BoundSocket> {
         if fd < 0 {
             return None;
         }
-        let Some(port) = os::bind_v4_any(fd) else {
+        let Some(port) = bind_in(fd, range, os::bind_v4_any) else {
             close_fd(fd);
             return None;
         };
@@ -356,6 +401,38 @@ mod tests {
         let (sock_r, pipe_r) = poll_sock_and_pipe(bound.fd, false, wake.rd, 1000).unwrap();
         assert!(sock_r && !pipe_r);
         assert_eq!(bound.sock.recv_from(&mut buf).unwrap().0, 4);
+    }
+
+    #[test]
+    fn port_ranges_parse() {
+        assert_eq!(parse_port_range("40000-40010"), Some((40000, 40010)));
+        assert_eq!(parse_port_range(" 40000 - 40000 "), Some((40000, 40000)));
+        assert_eq!(parse_port_range("41000"), Some((41000, 41000)));
+        assert_eq!(parse_port_range("0-10"), None);
+        assert_eq!(parse_port_range("10-9"), None);
+        assert_eq!(parse_port_range("70000"), None);
+        assert_eq!(parse_port_range("a-b"), None);
+        assert_eq!(parse_port_range(""), None);
+    }
+
+    #[test]
+    fn socket_binds_the_first_free_port_of_a_range() {
+        // A free port pair found by binding to any port, then released.
+        let probe = create_udp_socket_in(None).expect("socket");
+        let lo = probe.near_port;
+        drop(probe);
+        let Some(hi) = lo.checked_add(1) else { return };
+        let first = create_udp_socket_in(Some((lo, hi))).expect("first port");
+        assert_eq!(first.near_port, lo);
+        let second = create_udp_socket_in(Some((lo, hi)));
+        if let Some(second) = &second {
+            assert_eq!(second.near_port, hi);
+        }
+        // The range is exhausted: no fallback to an ephemeral port.
+        if second.is_some() {
+            assert!(create_udp_socket_in(Some((lo, hi))).is_none());
+        }
+        assert!(create_udp_socket_in(Some((lo, lo))).is_none());
     }
 
     #[test]
