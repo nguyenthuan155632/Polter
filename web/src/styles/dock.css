@@ -373,6 +373,11 @@
   transition: opacity 0.18s ease;
 }
 
+/* A second line carries how evenly frames reach the screen. */
+#stats-badge-text {
+  white-space: pre-line;
+}
+
 #stats-badge.pointer-near {
   opacity: 0;
 }

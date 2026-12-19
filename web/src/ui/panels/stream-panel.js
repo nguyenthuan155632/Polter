@@ -4,6 +4,7 @@
 // Wake-on-LAN.
 import { byId, make } from '../../core/dom.js';
 import { hostRequest } from '../../core/http.js';
+import { applyFrost } from '../../app/preferences.js';
 import { t } from '../../i18n/translate.js';
 import { choiceRow, menuRow } from './fields.js';
 import { MediaReadings } from './media-readings.js';
@@ -158,6 +159,18 @@ export function mountStreamPanel(popover, deps) {
       chooseCodec,
     );
     fold.append(codec.row);
+    // Blur over a moving picture is redrawn with every frame; turning it off tells its cost.
+    const frost = choiceRow(
+      t('stream.frost'),
+      [['off', t('stream.off')], ['on', t('stream.on')]],
+      prefs.frost === false ? 'off' : 'on',
+      (choice) => {
+        getPrefs().frost = choice === 'on';
+        save();
+        applyFrost(getPrefs());
+      },
+    );
+    fold.append(frost.row);
     const readings = new MediaReadings({
       fold,
       codecMenu: codec.select,

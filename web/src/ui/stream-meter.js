@@ -34,7 +34,9 @@ export class StreamMeter {
 
   /**
    * Reads one statistics report of `session`. Answers null without incoming video, else
-   * { codec, fps, rttMs, mbps, lossPct, packets, framesDropped, frames, bytes, compared }.
+   * { codec, fps, rttMs, mbps, lossPct, packets, framesDropped, frames, bytes, bufferMs,
+   * decodeMs, compared }. `bufferMs` is the mean wait of a frame in the jitter buffer and
+   * `decodeMs` the mean time its decoding took.
    * Those from mbps on describe the time since the previous reading of the same session
    * (`frames` and `bytes` per second); `compared` is false (and mbps null, the others 0) when
    * there is none.
@@ -50,6 +52,10 @@ export class StreamMeter {
       lost: video.packetsLost ?? 0,
       dropped: video.framesDropped ?? 0,
       frames: video.framesReceived ?? video.framesDecoded ?? 0,
+      buffered: video.jitterBufferDelay ?? 0,
+      emitted: video.jitterBufferEmittedCount ?? 0,
+      decoding: video.totalDecodeTime ?? 0,
+      decoded: video.framesDecoded ?? 0,
     };
     const before = this.#last;
     this.#last = counters;
@@ -63,6 +69,8 @@ export class StreamMeter {
       framesDropped: 0,
       frames: 0,
       bytes: 0,
+      bufferMs: null,
+      decodeMs: null,
       compared: false,
     };
     if (before?.session !== session || !(counters.at > before.at)) return reading;
@@ -70,6 +78,11 @@ export class StreamMeter {
     const seconds = (counters.at - before.at) / 1000;
     const lost = grown(counters.lost, before.lost);
     const packets = grown(counters.received, before.received) + lost;
+    // Mean milliseconds per frame of a running total of seconds, or null without frames.
+    const perFrame = (total, count) =>
+      counters[count] > before[count]
+        ? Math.round((grown(counters[total], before[total]) * 1000) / (counters[count] - before[count]))
+        : null;
     return {
       ...reading,
       mbps: ((counters.bytes - before.bytes) * 8) / (seconds * 1e6),
@@ -78,6 +91,8 @@ export class StreamMeter {
       framesDropped: grown(counters.dropped, before.dropped),
       frames: grown(counters.frames, before.frames) / seconds,
       bytes: grown(counters.bytes, before.bytes) / seconds,
+      bufferMs: perFrame('buffered', 'emitted'),
+      decodeMs: perFrame('decoding', 'decoded'),
       compared: true,
     };
   }

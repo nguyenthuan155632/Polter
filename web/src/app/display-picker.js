@@ -9,6 +9,7 @@ import { matchTargetFor } from '../display/resolution.js';
 import { t } from '../i18n/translate.js';
 import { live } from '../transport/session-store.js';
 import { hostUpdate } from '../ui/host-update.js';
+import { applyFrost } from './preferences.js';
 import { modeOf, sameSize } from './view.js';
 import {
   fitWorthSending,
@@ -139,6 +140,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     if (!touchUi) parts.viewport.setViewMode(view.prefs.view);
     labels.badges();
     parts.refreshTouchMode();
+    applyFrost(view.prefs);
     parts.sound.refresh();
     parts.overlay.resetWeakNetworkDetector();
     parts.overlay.refreshHud();
@@ -167,6 +169,11 @@ export function createDisplayPicker({ view, device, labels, parts }) {
         if (overtaken()) return true;
       }
       const { fps, maxBitrateMbps } = view.profile();
+      // A small window may run faster than a whole display: the choice follows the picture.
+      if (view.prefs.fps !== fps) {
+        view.prefs.fps = fps;
+        labels.badges();
+      }
       asked = view.windowFields();
       const request = hostRequest(`/api/sessions/${encodeURIComponent(link.id)}/display`, 'POST', {
         displayId: view.display.id,

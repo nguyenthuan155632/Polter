@@ -249,6 +249,20 @@ body.viewer {
   transition: transform 0.2s var(--glide);
 }
 
+/* Android app, native video: the app draws the picture on a surface under the WebView, so the
+   page is see-through down to it. The <video> keeps decoding (it is the fallback and drives
+   the layout), it is only not painted. */
+:root:has(body.native-video),
+body.viewer.native-video,
+body.native-video #app-shell,
+body.native-video #remote-stage {
+  background: transparent;
+}
+
+body.native-video #remote-video {
+  opacity: 0;
+}
+
 /* The off-screen field that receives on-screen keyboard input. */
 #text-sink {
   position: fixed;
@@ -258,4 +272,16 @@ body.viewer {
   height: 1px;
   opacity: 0;
   pointer-events: none;
+}
+
+/* Blur switched off (Stream, Advanced): controls over the picture get a denser backing instead. */
+body.plain-glass *,
+body.plain-glass *::before,
+body.plain-glass *::after {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+body.plain-glass :is(#pad-keyboard-button, #pad-windows-button, #pad-touch-button, #pad-more-button) {
+  background: rgb(var(--c-panel) / 0.62);
 }

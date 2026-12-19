@@ -147,6 +147,7 @@ export default {
     inputUnavailable: '원격 제어를 사용할 수 없습니다: {reason}',
     hud: '통계 오버레이',
     doneAlert: '작업이 끝나면 알림',
+    frost: '컨트롤 뒤 흐림 효과',
     privacy: '호스트 화면 숨기기',
     privacyFailed: '호스트 화면을 숨기거나 다시 표시할 수 없습니다.',
     touch: '터치',

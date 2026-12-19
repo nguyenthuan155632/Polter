@@ -11,6 +11,7 @@
 //
 // `epoch` counts connection attempts and teardowns: asynchronous steps of connect() compare
 // it with the value they started with and stop quietly once it has moved on.
+import { attachNativeVideo, detachNativeVideo, tapModeForNewLink } from '../app/native-video.js';
 import { byId } from '../core/dom.js';
 import { hostRequest } from '../core/http.js';
 import { t } from '../i18n/translate.js';
@@ -109,6 +110,7 @@ export function createSessionController({
   // Closes a link and tells the host (with keepalive when the page is going away).
   function retire(link, keepalive = false) {
     if (!link) return;
+    detachNativeVideo(link);
     link.playout.stop();
     link.decodeWatch?.stop();
     link.watch?.disarm();
@@ -167,6 +169,7 @@ export function createSessionController({
       startup.clearFailures();
       epoch += 1;
       live.session = null;
+      detachNativeVideo(link);
       link.sendInput.cancelPending?.();
       getInput().releaseAll({ cancelPaste: true });
       link.pc.close();
@@ -180,7 +183,7 @@ export function createSessionController({
 
   function openLink(prefs) {
     if (!window.RTCPeerConnection) throw new Error(t('start.noWebRtc'));
-    const link = new Link(prefs.audio);
+    const link = new Link(prefs.audio, tapModeForNewLink());
     const { pc, stream } = link;
     live.session = link;
     overlay.startSlowConnectHints(link);
@@ -259,6 +262,8 @@ export function createSessionController({
       link.watch.confirm();
     };
     pc.ontrack = ({ track, receiver }) => {
+      // Tapped even when no longer current: the legacy tap must pipe every receiver.
+      attachNativeVideo(link, receiver, track.kind, () => link.sendText('request-keyframe'));
       if (!link.current) return;
       stream.addTrack(track);
       if (track.kind !== 'video') return;

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 const { touchLimit, offerBody, TOUCH_ZOOM_ROOM } = await import('../src/transport/local-offer.js');
-const { streamProfile, lowerFrameRate, TOUCH_BEST_FPS } = await import('../src/display/refresh-rate.js');
+const { streamProfile, lowerFrameRate, TOUCH_BEST_FPS, touchFrameRateLimit } = await import('../src/display/refresh-rate.js');
 const watch = await import('../src/transport/decode-watch.js');
 const { StartupLedger } = await import('../src/transport/startup-watch.js');
 
@@ -78,6 +78,22 @@ test('Best starts at 60 fps at most on touch devices; desktop and Data Saver unc
   assert.deepEqual(streamProfile({ dataSaver: true }, choices, { touchUi: true }), { fps: 30, maxBitrateMbps: 3 });
   assert.deepEqual(streamProfile(best, [30, 60], { touchUi: true, ceiling: 30 }), { fps: 30, maxBitrateMbps: null });
   assert.deepEqual(streamProfile(best, [], { touchUi: true }), { fps: 60, maxBitrateMbps: null });
+});
+
+test('a small shared window may run above 60 fps on touch devices', () => {
+  const choices = [30, 60, 90, 120];
+  const display = 3024 * 1964;
+  assert.equal(touchFrameRateLimit(0, display), 60, 'a whole display keeps the limit');
+  assert.equal(touchFrameRateLimit(824 * 1200, display), 125);
+  assert.equal(touchFrameRateLimit(824 * 1600, display), 94);
+  assert.equal(touchFrameRateLimit(1920 * 1080, display), 60);
+  assert.equal(touchFrameRateLimit(3000 * 1900, display), 60, 'never below the usual limit');
+  assert.equal(touchFrameRateLimit(824 * 1200, 1280 * 800), 62, 'no more work than the whole display at 60');
+  const profile = (limit, ceiling) => streamProfile({}, choices, { touchUi: true, touchLimit: limit, ceiling }).fps;
+  assert.equal(profile(125), 120);
+  assert.equal(profile(94), 90);
+  assert.equal(profile(125, 60), 60, 'a decoder that fell behind stays lower');
+  assert.equal(streamProfile({}, [30, 60], { touchUi: true, touchLimit: 125 }).fps, 60, 'a 60 Hz host or screen');
 });
 
 test('the frame rate only ever steps down: 120 or 90 to 60, then 30, then nothing', () => {

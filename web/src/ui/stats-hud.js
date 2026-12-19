@@ -1,9 +1,12 @@
 // Once-a-second stream sampling: the stats badge text, the network colour of the reveal
 // handle, the relay marker, the Data Saver suggestion on a congested link, and the alert when
 // a long job on the host has finished.
+import { notifyJobDone, watchedInBackground } from '../app/native-shell.js';
+import { nativeVideoLine } from '../app/native-video.js';
 import { byId } from '../core/dom.js';
 import { hostRequest } from '../core/http.js';
 import { t } from '../i18n/translate.js';
+import { paceLine, watchFramePace } from './frame-pace.js';
 import { describeNetworkPath, isRelayPath } from './network-path.js';
 import { createQuietWatch } from './quiet-watch.js';
 import { StreamMeter, gradeLink } from './stream-meter.js';
@@ -20,7 +23,9 @@ const BROKEN_STATES = ['disconnected', 'failed'];
 const DONE_BUZZ_MS = [90, 70, 90];
 const DONE_TOAST_MS = 6000;
 
-const pageIsVisible = () => document.visibilityState === 'visible';
+// The Android app keeps a session alive in the background; sampling goes on there so that a
+// finished job is still noticed.
+const pageIsVisible = () => document.visibilityState === 'visible' || watchedInBackground();
 
 // The reveal handle carries the link quality as a colour and marks relayed connections.
 const handleMarks = {
@@ -67,6 +72,8 @@ export class StatsHud {
   #meter = new StreamMeter();
   #congestion = createCongestionDetector();
   #quiet = createQuietWatch();
+  /** Presented frames of the picture, counted only while the badge shows. */
+  #pace = watchFramePace(byId('remote-video'));
   #userActive;
   /** The session the congestion detector has been watching. */
   #watched = null;
@@ -95,6 +102,7 @@ export class StatsHud {
   refresh = () => {
     clearInterval(this.#timer);
     this.#meter.forget();
+    this.#pace.stop();
     const wanted = Boolean(this.#getPrefs()?.hud);
     byId('stats-badge').hidden = !wanted;
     if (wanted) {
@@ -102,6 +110,7 @@ export class StatsHud {
       byId('stats-badge-dot').className = 'badge-lamp';
     }
     if (!pageIsVisible()) return;
+    if (wanted) this.#pace.start();
     this.#sample();
     this.#timer = setInterval(() => this.#sample(), SAMPLE_EVERY_MS);
   };
@@ -115,6 +124,7 @@ export class StatsHud {
       }
       clearInterval(this.#timer);
       this.#timer = null;
+      this.#pace.stop();
     });
   }
 
@@ -144,7 +154,12 @@ export class StatsHud {
         this.#checkQuiet(reading);
       }
       if (!this.#getPrefs()?.hud) return;
-      byId('stats-badge-text').textContent = badgeLine(reading, this.#path.value);
+      const pace = this.#pace.read();
+      // While the Android app draws the picture, the page's frame callbacks no longer describe
+      // what is on the screen: the app's own figures take their place.
+      const native = nativeVideoLine();
+      const lines = [badgeLine(reading, this.#path.value), native || (pace?.shown > 0 && paceLine(pace, reading))];
+      byId('stats-badge-text').textContent = lines.filter(Boolean).join('\n');
       byId('stats-badge-dot').className = `badge-lamp ${gradeLink(reading, BADGE_LIMITS)}`;
     } catch {
       // Stats can fail while reconnecting; the next tick tries again.
@@ -187,6 +202,7 @@ export class StatsHud {
     try {
       navigator.vibrate?.(DONE_BUZZ_MS);
     } catch {}
+    notifyJobDone(t('notice.jobDone'));
     const transfer = this.#getTransfer?.();
     if (transfer && !transfer.hasActionToast?.()) transfer.showToast(t('notice.jobDone'), DONE_TOAST_MS);
   }

@@ -1,5 +1,6 @@
 // The row of special keys above the on-screen keyboard: Esc, Tab, arrows, Delete, sticky
 // modifiers, copy and paste, a button that sends a photo and one that puts the keyboard away.
+import { onShellKeyboardCover, shellKeyboardCover } from '../../app/native-shell.js';
 import { byId, make } from '../../core/dom.js';
 import { t } from '../../i18n/translate.js';
 import { usesCtrlShortcuts } from '../../input/command-keys.js';
@@ -84,13 +85,15 @@ export function mountKeyStrip({ touchUi, viewport, input, getHost, onHidden, sen
   function place() {
     if (window.scrollX !== 0 || window.scrollY !== 0) window.scrollTo(0, 0);
     const visual = window.visualViewport;
-    const covered = visual ? Math.max(0, window.innerHeight - visual.height - visual.offsetTop) : 0;
+    const hidden = visual ? Math.max(0, window.innerHeight - visual.height - visual.offsetTop) : 0;
+    const covered = Math.max(hidden, shellKeyboardCover());
     strip.style.setProperty('--kb-offset', `${covered}px`);
     const inset = strip.hidden ? 0 : covered + (strip.offsetHeight || UNMEASURED_HEIGHT_PX);
     viewport?.setKeyboardInset?.(inset, input.pointerClientY?.(), input.pointerShare?.());
   }
   window.visualViewport?.addEventListener('resize', place);
   window.visualViewport?.addEventListener('scroll', place);
+  onShellKeyboardCover(place);
 
   input.onStickyChange = () => {
     for (const [code, button] of stickies) button.setAttribute('aria-pressed', String(input.hasStickyModifier(code)));

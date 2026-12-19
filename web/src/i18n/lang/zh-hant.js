@@ -147,6 +147,7 @@ export default {
     inputUnavailable: '無法遠端控制：{reason}',
     hud: '統計浮層',
     doneAlert: '工作結束時提醒',
+    frost: '控制項背景模糊',
     privacy: '隱藏主機螢幕',
     privacyFailed: '無法隱藏或重新顯示主機螢幕。',
     touch: '觸控',

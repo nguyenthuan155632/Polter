@@ -147,6 +147,7 @@ export default {
     inputUnavailable: '无法远程控制：{reason}',
     hud: '统计浮层',
     doneAlert: '任务结束时提醒',
+    frost: '控件背景模糊',
     privacy: '隐藏主机屏幕',
     privacyFailed: '无法隐藏或重新显示主机屏幕。',
     touch: '触控',

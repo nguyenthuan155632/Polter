@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="night">#0b0c14</color>
+    <color name="ghost">#c2b8ff</color>
+    <color name="panel">#161826</color>
+    <color name="edge">#2b2e44</color>
+    <color name="text">#eceaf6</color>
+    <color name="text_dim">#9a9bb4</color>
+</resources>

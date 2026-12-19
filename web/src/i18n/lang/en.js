@@ -147,6 +147,7 @@ export default {
     inputUnavailable: 'Remote control is not available: {reason}',
     hud: 'Stats overlay',
     doneAlert: 'Alert when a job finishes',
+    frost: 'Blur behind controls',
     privacy: 'Hide the host’s screen',
     privacyFailed: 'The host’s screen could not be hidden or shown again.',
     touch: 'Touch',

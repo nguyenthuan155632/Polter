@@ -147,6 +147,7 @@ export default {
     inputUnavailable: 'リモート操作を利用できません: {reason}',
     hud: '統計オーバーレイ',
     doneAlert: '作業の終了を知らせる',
+    frost: 'コントロール背後のぼかし',
     privacy: 'ホストの画面を隠す',
     privacyFailed: 'ホストの画面を隠すことも、再表示することもできませんでした。',
     touch: 'タッチ',

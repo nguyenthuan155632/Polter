@@ -147,6 +147,7 @@ export default {
     inputUnavailable: 'O controle remoto não está disponível: {reason}',
     hud: 'Estatísticas na tela',
     doneAlert: 'Avisar quando uma tarefa terminar',
+    frost: 'Desfoque atrás dos controles',
     privacy: 'Ocultar a tela do host',
     privacyFailed: 'Não foi possível ocultar nem voltar a mostrar a tela do host.',
     touch: 'Toque',

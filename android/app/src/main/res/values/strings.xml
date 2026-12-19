@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Polter</string>
+    <string name="setup_title">Connect to your host</string>
+    <string name="setup_intro">Paste the link Polter shows on your computer: the Tailscale address, or the LAN / VPN link with its token.</string>
+    <string name="setup_hint">https://my-mac.tailnet.ts.net/</string>
+    <string name="setup_paste">Paste</string>
+    <string name="setup_open">Open</string>
+    <string name="setup_bad_link">That does not look like an http:// or https:// link.</string>
+    <string name="setup_keyboard">Keyboard</string>
+    <string name="setup_keyboard_terminal">Terminal: no suggestions or auto spacing</string>
+    <string name="setup_keyboard_normal">Normal: as in a browser</string>
+    <string name="setup_strict">Strict terminal keyboard</string>
+    <string name="setup_strict_note">Turn Strict off if your keyboard will not type accents in Terminal mode.</string>
+    <string name="setup_video">Video</string>
+    <string name="setup_native_video">Native video</string>
+    <string name="setup_native_video_note">Decodes the picture with the phone\'s own video decoder and draws it under the viewer, so it reaches the screen sooner. Turn it off if the picture looks wrong.</string>
+    <string name="native_video_failed">Native video stopped; the viewer shows the picture itself again.</string>
+    <string name="shortcut_host">Change host</string>
+    <string name="leave_title">Leave Polter?</string>
+    <string name="leave_message">The session ends when you leave.</string>
+    <string name="leave">Leave</string>
+    <string name="stay">Stay</string>
+    <string name="settings">Settings</string>
+    <string name="channel_session">Session</string>
+    <string name="channel_session_about">Shown while a session keeps running in the background.</string>
+    <string name="channel_jobs">Finished jobs</string>
+    <string name="channel_jobs_about">When the remote screen goes quiet after a long job.</string>
+    <string name="session_running">Connected to your desktop</string>
+    <string name="session_running_text">The session keeps running while you use other apps.</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="job_done_title">Job finished</string>
+    <string name="no_app_for_link">No app can open this link.</string>
+    <string name="download_started">Downloading %1$s</string>
+</resources>

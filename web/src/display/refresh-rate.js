@@ -62,14 +62,29 @@ export function frameRateChoices(hostRefreshRate, viewerHz) {
  */
 export const TOUCH_BEST_FPS = 60;
 
+/** Pixels per second a touch device is trusted to decode: a 1080p picture at TOUCH_BEST_FPS. */
+const TOUCH_PIXEL_RATE = 1920 * 1080 * TOUCH_BEST_FPS;
+
+/**
+ * Highest frame rate Best starts with on a touch device showing one window of `windowPixels`
+ * on a display of `displayPixels`: above TOUCH_BEST_FPS only while the window, at that rate,
+ * is no more work than a 1080p picture or the whole display at TOUCH_BEST_FPS. A phone-sized
+ * terminal window can then follow a 90 or 120 Hz screen.
+ */
+export function touchFrameRateLimit(windowPixels, displayPixels) {
+  if (!(windowPixels > 0)) return TOUCH_BEST_FPS;
+  const display = displayPixels > 0 ? displayPixels * TOUCH_BEST_FPS : Infinity;
+  return Math.max(TOUCH_BEST_FPS, Math.floor(Math.min(TOUCH_PIXEL_RATE, display) / windowPixels));
+}
+
 /**
  * Stream settings for the preferences: 30 fps at 3 Mbit/s in Data Saver, else the highest
- * choice, at most TOUCH_BEST_FPS on touch devices and at most `ceiling` (a step down after
+ * choice, at most `touchLimit` on touch devices and at most `ceiling` (a step down after
  * the decoder fell behind).
  */
-export function streamProfile(prefs, choices, { touchUi = false, ceiling = Infinity } = {}) {
+export function streamProfile(prefs, choices, { touchUi = false, ceiling = Infinity, touchLimit = TOUCH_BEST_FPS } = {}) {
   if (prefs?.dataSaver) return { fps: 30, maxBitrateMbps: 3 };
-  const limit = Math.min(touchUi ? TOUCH_BEST_FPS : Infinity, ceiling);
+  const limit = Math.min(touchUi ? touchLimit : Infinity, ceiling);
   const allowed = (choices.length ? choices : [DEFAULT_HZ]).filter((fps) => fps <= limit);
   return { fps: allowed.at(-1) ?? Math.min(DEFAULT_HZ, limit), maxBitrateMbps: null };
 }

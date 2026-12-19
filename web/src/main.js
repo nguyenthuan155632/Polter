@@ -2,7 +2,10 @@
 import { createAudioToggle } from './app/audio-toggle.js';
 import { detectDevice } from './app/device.js';
 import { createDisplayPicker } from './app/display-picker.js';
+import { startNativeShell } from './app/native-shell.js';
+import { startNativeVideo } from './app/native-video.js';
 import { createPrivacyScreen } from './app/privacy-screen.js';
+import { createWakeLock } from './app/wake-lock.js';
 import { createToolbarLabels } from './app/toolbar-labels.js';
 import { createView } from './app/view.js';
 import { sameChoice, storeWindowText } from './app/window-share.js';
@@ -118,6 +121,11 @@ const privacy = createPrivacyScreen({
   showToast: (message) => parts.transfer?.showToast(message),
 });
 
+// The screen stays awake while a session shows.
+const wakeLock = createWakeLock({ hasSession: () => Boolean(live.session) });
+// Inside the Android app: a live session is kept running in the background.
+startNativeShell({ hasSession: () => Boolean(live.session) });
+
 const transport = createSessionController({
   touchUi,
   getHost: viewed('host'),
@@ -132,7 +140,10 @@ const transport = createSessionController({
   onWindowAnswer: picker.adoptWindowAnswer,
   onWindowGone: picker.windowGone,
   onDecoderBehind: stepDownFrameRate,
-  onSessionStart: privacy.sessionStarted,
+  onSessionStart: (id) => {
+    privacy.sessionStarted(id);
+    wakeLock.sync();
+  },
   getInput: part('input'),
   getTransfer: part('transfer'),
   overlay,
@@ -159,6 +170,8 @@ const viewport = touchUi
   ? createTouchViewport(stage, video)
   : createDesktopViewport(stage, video, byId('scroll-extent'), pixelsPerPoint);
 parts.viewport = viewport;
+// Inside the Android app the picture may be drawn by the app, under the page, at this place.
+startNativeVideo({ getFrame: () => viewport.frame });
 if (touchUi) {
   view.closedStage = () => viewport.closedStage();
 }

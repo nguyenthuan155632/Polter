@@ -1,6 +1,6 @@
 // What the viewer is looking at: the host's status, the chosen display (and the one window
 // of it that is shared instead of the whole display, if any) and its preferences.
-import { frameRateChoices, streamProfile } from '../display/refresh-rate.js';
+import { frameRateChoices, streamProfile, touchFrameRateLimit } from '../display/refresh-rate.js';
 import { measureWindowFit } from '../display/resolution.js';
 import { readStoredPrefs, resolvePrefs, storePrefs } from './preferences.js';
 import { readUsable, readWindowText, scaleFit, sharpFactor, storeUsable, windowFields } from './window-share.js';
@@ -121,7 +121,27 @@ export function createView(stage, { touchUi }) {
     /** Stream profile (frame rate and bitrate cap) of `prefs` for the current display and screen. */
     profile(prefs = view.prefs) {
       const choices = frameRateChoices(view.display?.refreshRate, view.screenHz);
-      return streamProfile(prefs, choices, { touchUi, ceiling: view.fpsCeiling });
+      const touchLimit = touchFrameRateLimit(view.windowPixels(), view.displayPixels());
+      return streamProfile(prefs, choices, { touchUi, ceiling: view.fpsCeiling, touchLimit });
+    },
+
+    /** Pixels of the whole display's picture, or 0 when unknown. */
+    displayPixels() {
+      const { pixelWidth, pixelHeight } = view.display || {};
+      return pixelWidth > 0 && pixelHeight > 0 ? pixelWidth * pixelHeight : 0;
+    },
+
+    /**
+     * Pixels of the shared window's picture on a touch screen, from the size asked for (or
+     * the window's own) and the display's scale; 0 for a whole display, while the host shows
+     * the lock screen instead, or when unknown.
+     */
+    windowPixels() {
+      const { display, window: shared } = view;
+      if (!touchUi || !shared || view.windowLocked) return 0;
+      const size = view.windowFit() || shared;
+      const scale = display?.width > 0 && display?.pixelWidth > 0 ? display.pixelWidth / display.width : 0;
+      return size.width > 0 && size.height > 0 ? size.width * size.height * scale * scale : 0;
     },
 
     /** Loads the current display's preferences; a stored codec the host no longer offers becomes 'auto'. */

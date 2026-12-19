@@ -147,6 +147,7 @@ export default {
     inputUnavailable: 'Le contrôle à distance n’est pas disponible : {reason}',
     hud: 'Statistiques à l’écran',
     doneAlert: 'Alerte à la fin d’une tâche',
+    frost: 'Flou derrière les commandes',
     privacy: 'Masquer l’écran de l’hôte',
     privacyFailed: 'Impossible de masquer ou de réafficher l’écran de l’hôte.',
     touch: 'Toucher',

@@ -147,6 +147,7 @@ export default {
     inputUnavailable: 'Fernsteuerung ist nicht verfügbar: {reason}',
     hud: 'Statistik-Overlay',
     doneAlert: 'Hinweis, wenn eine Aufgabe endet',
+    frost: 'Unschärfe hinter Bedienelementen',
     privacy: 'Bildschirm des Hosts verbergen',
     privacyFailed: 'Der Bildschirm des Hosts konnte nicht verborgen oder wieder gezeigt werden.',
     touch: 'Berührung',

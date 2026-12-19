@@ -3,6 +3,7 @@
 // A snapshot is { kind, sig } with the content of its kind: 'text' has `text`, 'html' has
 // `html` and `text`, 'files' has `files`, and 'empty' has nothing. Two snapshots with the
 // same `sig` carry the same content.
+import { readShellClipboard } from '../app/native-shell.js';
 import { extensionForMime, htmlHasMedia } from '../core/mime.js';
 
 const EMPTY = Object.freeze({ kind: 'empty', sig: '' });
@@ -78,7 +79,7 @@ async function richTextAmong(items) {
  */
 export async function readLocalClipboard() {
   const { clipboard } = navigator;
-  if (!clipboard) return null;
+  if (!clipboard) return readShellText();
   try {
     if (clipboard.read) {
       const items = await clipboard.read();
@@ -88,8 +89,15 @@ export async function readLocalClipboard() {
     const text = await clipboard.readText();
     return text ? textSnapshot(text) : EMPTY;
   } catch {
-    return null;
+    return readShellText();
   }
+}
+
+// A WebView may refuse clipboard reads; inside the Android app its native side reads the text.
+async function readShellText() {
+  const text = await readShellClipboard();
+  if (text === null) return null;
+  return text ? textSnapshot(text) : EMPTY;
 }
 
 /**

@@ -1,7 +1,12 @@
 // Per-display viewer preferences, stored in localStorage.
 import { displayPrefsKey } from '../core/storage-keys.js';
 
-export const PREF_DEFAULTS = { codec: 'auto', dataSaver: false, audio: true, touch: 'trackpad', pad: true, corner: true, doneAlert: true, privacy: false, view: 'fit', hud: false };
+export const PREF_DEFAULTS = { codec: 'auto', dataSaver: false, audio: true, touch: 'trackpad', pad: true, corner: true, doneAlert: true, privacy: false, frost: true, view: 'fit', hud: false };
+
+/** Shows the controls over the picture with or without their blur, as the preferences ask. */
+export function applyFrost(prefs, body = globalThis.document?.body) {
+  body?.classList.toggle('plain-glass', prefs?.frost === false);
+}
 
 /** The stored preferences of a display (an empty object when missing or unreadable). */
 export function readStoredPrefs(displayId) {

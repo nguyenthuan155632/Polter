@@ -9,6 +9,7 @@
 // tapped would leave the top of the screen; closing it lowers the picture back to where it was.
 // The lift is drawn by transform alone, one animation frame at a time, so `frame` is right at
 // every moment, also halfway through. Three fingers pan the hidden top into view.
+import { shellKeyboardCover } from '../app/native-shell.js';
 import { ClosedRoom } from './closed-room.js';
 import { watchLayout } from './layout-watch.js';
 
@@ -142,7 +143,7 @@ class TouchViewport {
     const win = globalThis.window;
     const visual = win?.visualViewport;
     const covering = visual && win.innerHeight - visual.height - (visual.offsetTop || 0) > COVERING_PX;
-    return !covering;
+    return !covering && !(shellKeyboardCover() > COVERING_PX);
   }
 
   /**
