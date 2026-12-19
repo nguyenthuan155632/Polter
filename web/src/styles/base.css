@@ -296,7 +296,7 @@ body:is(.plain-glass, .native-video) :is(#pad-keyboard-button, #pad-windows-butt
   background: rgb(var(--c-panel) / 0.62);
 }
 
-/* The bar over the picture, too: without blur its thin fill lets the picture crowd its labels. */
+/* The bar over the picture, too, and solid: any see-through fill there lets the picture crowd its labels. */
 body:is(.plain-glass, .native-video) #control-bar {
-  background: rgb(var(--c-panel) / 0.96);
+  background: rgb(var(--c-panel));
 }
