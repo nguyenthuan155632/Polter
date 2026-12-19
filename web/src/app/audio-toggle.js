@@ -5,14 +5,31 @@ import { hostRequest } from '../core/http.js';
 import { t } from '../i18n/translate.js';
 import { live } from '../transport/session-store.js';
 
-export function createAudioToggle({ video, getPrefs, save }) {
+/** Why the host cannot send sound (its `soundProblem`), or null when it can. */
+export function soundProblemOf(host) {
+  return typeof host?.soundProblem === 'string' && host.soundProblem ? host.soundProblem : null;
+}
+
+export function createAudioToggle({ video, getPrefs, save, getHost = () => null }) {
   const button = byId('sound-button');
   const audible = (prefs) => prefs.audio && !video.muted;
+  let blocked = false;
 
-  /** Shows whether sound is on. */
+  /** Shows whether sound is on, or why the host has none. */
   function refresh() {
     const prefs = getPrefs();
     if (!prefs) return;
+    const problem = soundProblemOf(getHost());
+    if (problem || blocked) {
+      blocked = Boolean(problem);
+      button.disabled = blocked;
+    }
+    if (problem) {
+      setButtonLabel('sound-button', t('bar.sound'));
+      button.setAttribute('aria-pressed', 'false');
+      button.title = problem;
+      return;
+    }
     const on = audible(prefs);
     setButtonLabel('sound-button', t('bar.sound'));
     button.setAttribute('aria-pressed', String(on));
@@ -59,6 +76,7 @@ export function createAudioToggle({ video, getPrefs, save }) {
   }
 
   button.onclick = () => {
+    if (soundProblemOf(getHost())) return;
     const session = live.session;
     const prefs = getPrefs();
     if (!prefs || !session?.id) return;

@@ -33,9 +33,9 @@ function answersDrop(found, { busy, displayId, sharedWindowId, clientX, clientY 
 /**
  * Installs the window drag listeners. enqueue(items, roots, destination, options) is the
  * upload queue; inputMark() and sessionKey() describe the state at drop time so a later
- * automatic paste can check nothing changed.
+ * automatic paste can check nothing changed. getHost() is the host's latest status.
  */
-export function attachDropZone({ stage, viewport, getSession, getDisplay, getWindow, showToast, enqueue, inputMark, sessionKey }) {
+export function attachDropZone({ stage, viewport, getSession, getDisplay, getWindow, getHost, showToast, enqueue, inputMark, sessionKey }) {
   const zoneRow = byId('drop-targets');
   const zones = Array.from(zoneRow.querySelectorAll('.drop-target'));
   const fallbackZone = zones.find((zone) => zone.dataset.destination === 'downloads') ?? zones[0] ?? null;
@@ -64,6 +64,8 @@ export function attachDropZone({ stage, viewport, getSession, getDisplay, getWin
     locate: toStagePoint,
     displayId: shownDisplayId,
     windowId: sharedWindowId,
+    // A host that says it cannot find what lies at a point (`dropAtPoint: false`) is not asked.
+    enabled: () => getHost?.()?.dropAtPoint !== false,
     report(target) {
       if (!target) {
         hint.conceal();
