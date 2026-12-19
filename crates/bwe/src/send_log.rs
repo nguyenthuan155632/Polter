@@ -14,6 +14,8 @@ pub struct SentRecord {
     pub valid: bool,
     /// Packet was a retransmission.
     pub is_repair: bool,
+    /// Packet was probe padding (kept out of the delivered and loss figures).
+    pub is_padding: bool,
     /// Feedback status: 0 = unreported, 1 = reported lost, 2 = reported received.
     pub reported: u8,
     /// Send time in microseconds.

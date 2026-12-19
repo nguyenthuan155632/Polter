@@ -222,8 +222,10 @@ impl Bwe {
                 if sent.reported != 2 {
                     self.log.slots[idx].reported = 2;
                     self.log.mark_counted(seq);
-                    delivered_bytes = delivered_bytes.wrapping_add(sent.wire_bytes as u32);
-                    arrived = arrived.wrapping_add(1);
+                    if !sent.is_padding {
+                        delivered_bytes = delivered_bytes.wrapping_add(sent.wire_bytes as u32);
+                        arrived = arrived.wrapping_add(1);
+                    }
                     let transit_micros = arrival_micros.wrapping_sub(sent.sent_micros);
                     latest_transit_micros = transit_micros;
                     transit_seen = true;
@@ -232,19 +234,31 @@ impl Bwe {
                         send_seen = true;
                     }
                     self.detector.add_packet(sent.sent_micros, arrival_micros);
+                    self.note_cluster_report(
+                        seq,
+                        sent.wire_bytes,
+                        sent.reported == 1,
+                        Some(Some(arrival_micros)),
+                    );
                 }
             } else if st == 3 {
                 // Received without a delta: counted as received and acknowledged.
                 if sent.reported != 2 {
                     self.log.slots[idx].reported = 2;
                     self.log.mark_counted(seq);
-                    delivered_bytes = delivered_bytes.wrapping_add(sent.wire_bytes as u32);
-                    arrived = arrived.wrapping_add(1);
+                    if !sent.is_padding {
+                        delivered_bytes = delivered_bytes.wrapping_add(sent.wire_bytes as u32);
+                        arrived = arrived.wrapping_add(1);
+                    }
+                    self.note_cluster_report(seq, sent.wire_bytes, sent.reported == 1, Some(None));
                 }
             } else if sent.reported == 0 {
                 self.log.slots[idx].reported = 1;
                 self.log.mark_counted(seq);
-                missing = missing.wrapping_add(1);
+                if !sent.is_padding {
+                    missing = missing.wrapping_add(1);
+                }
+                self.note_cluster_report(seq, sent.wire_bytes, false, None);
             }
         }
 
@@ -258,6 +272,7 @@ impl Bwe {
         self.note_delivered(now_micros, delivered_bytes);
         self.steer_delay_rate(now_micros);
         self.steer_loss_rate(now_micros, arrived, missing);
+        self.settle_probe(now_micros);
 
         Ok(self.settle(now_micros))
     }

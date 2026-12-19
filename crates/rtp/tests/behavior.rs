@@ -402,3 +402,48 @@ fn slab_spsc_across_threads() {
     t.join().unwrap();
     assert!(slab.peek_read().is_none());
 }
+
+#[test]
+fn padding_only_packet_layout() {
+    let mut out = [0u8; 300];
+    let n = write_padding_packet(
+        97,
+        0x0102_0304,
+        0x0A0B,
+        0x1122_3344,
+        3,
+        0xBEEF,
+        200,
+        &mut out,
+    );
+    assert_eq!(n, Ok(220));
+    assert_eq!(
+        &out[..20],
+        &[
+            0xB0, 97, 0x0A, 0x0B, 0x11, 0x22, 0x33, 0x44, 1, 2, 3, 4, 0xBE, 0xDE, 0, 1, 0x31, 0xBE,
+            0xEF, 0
+        ]
+    );
+    assert_eq!(usize::from(PADDING_TRANSPORT_CC_AT), 17);
+    assert!(out[20..219].iter().all(|&b| b == 0));
+    assert_eq!(out[219], 200);
+    // The largest padding fits the one-octet count.
+    assert_eq!(
+        write_padding_packet(97, 1, 1, 0, 3, 1, MAX_PADDING_LEN, &mut out),
+        Ok(20 + MAX_PADDING_LEN)
+    );
+    assert_eq!(out[20 + MAX_PADDING_LEN - 1], 255);
+    // Bad extension id, zero or oversized padding, or a short buffer are refused.
+    for (ext, len, cap) in [
+        (0, 10, 300),
+        (15, 10, 300),
+        (3, 0, 300),
+        (3, 256, 300),
+        (3, 10, 29),
+    ] {
+        assert_eq!(
+            write_padding_packet(97, 1, 1, 0, ext, 1, len, &mut out[..cap]),
+            Err(RtpError::InvalidInput)
+        );
+    }
+}

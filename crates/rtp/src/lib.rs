@@ -15,7 +15,9 @@ mod slab;
 mod stream;
 
 pub use packetize::{packetize_h264, packetize_h265};
-pub use repair::write_repair_packet;
+pub use repair::{
+    write_padding_packet, write_repair_packet, MAX_PADDING_LEN, PADDING_TRANSPORT_CC_AT,
+};
 pub use rtcp::{
     read_compound, write_sender_report, write_sender_report_at_rate, FirTracker, RtcpDigest,
 };

@@ -578,7 +578,15 @@ impl Session {
         // Pre-negotiation bitrate limits apply before the I/O thread starts.
         let floor = inner.lowest_bps.load(Ordering::Acquire);
         let ceiling = inner.highest_bps.load(Ordering::Acquire);
-        let bwe = Bwe::new(floor, ceiling);
+        let mut bwe = Bwe::new(floor, ceiling);
+        // Probe padding goes out as RTX with a transport-wide sequence number; without both
+        // negotiated there is nothing the viewer would count, so nothing is probed.
+        if offer.repair_payload_type == 0
+            || inner.repair_source_id == 0
+            || !(1..=14).contains(&offer.transport_cc_ext)
+        {
+            bwe.set_probing(false);
+        }
         inner.limits_changed.store(false, Ordering::Release);
 
         let remote_fp = String::from_utf8_lossy(&offer.far_cert_digest).into_owned();

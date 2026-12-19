@@ -1,6 +1,6 @@
 //! Transport-wide-cc (TWCC) RTCP feedback parser and trendline delay-based bandwidth
 //! estimator, with an acknowledged/sent bitrate estimator, a one-way queuing delay tracker,
-//! an AIMD rate controller and a loss-based controller.
+//! an AIMD rate controller, a loss-based controller and a bandwidth prober.
 //!
 //! Sans-IO: every entry point takes the current time in microseconds as an argument.
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -13,6 +13,7 @@ mod controller;
 mod detector;
 mod feedback;
 mod meter;
+mod probe;
 mod queue;
 mod send_log;
 
@@ -21,6 +22,7 @@ use core::fmt;
 pub use detector::{DelayDetector, PacketGroup, SlopePoint};
 pub use feedback::ReferenceClock;
 pub use meter::{ByteSample, RateMeter};
+pub use probe::{ProbeCluster, ProbeOutcome, ProbePhase, ProbeReason, Prober};
 pub use queue::{PathDelay, QueueDelay};
 pub use send_log::{SendLog, SentRecord};
 
@@ -179,6 +181,9 @@ pub struct Bwe {
     pub loss: LossWindow,
     /// Round-trip time tracker.
     pub path: PathDelay,
+
+    /// Bandwidth prober.
+    pub probe: Prober,
 }
 
 /// Packets accounted for since the loss controller last ran.
@@ -259,12 +264,16 @@ impl Bwe {
             outgoing_bps: 0.0,
             loss: LossWindow::default(),
             path: PathDelay::default(),
+            probe: Prober::default(),
         }
     }
 
-    /// Resets the estimator to its initial state, as `new` does.
+    /// Resets the estimator to its initial state, as `new` does (probing stays allowed or
+    /// forbidden as it was).
     pub fn init(&mut self, floor_bps: u32, ceiling_bps: u32) {
+        let probing = self.probe.enabled;
         *self = Bwe::new(floor_bps, ceiling_bps);
+        self.probe.enabled = probing;
     }
 
     /// Changes the bitrate bounds (zero keeps a bound) and re-clamps every target.
@@ -339,10 +348,12 @@ impl Bwe {
             wire_bytes,
             valid: true,
             is_repair,
+            is_padding: false,
             reported: 0,
             sent_micros,
         });
         self.note_outgoing(sent_micros, wire_bytes as u32);
+        self.note_cluster_send(seqno, sent_micros, wire_bytes);
     }
 
     /// Adds sent bytes to the outgoing meter, pooling packets sent within 20 ms of the

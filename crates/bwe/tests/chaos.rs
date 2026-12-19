@@ -21,11 +21,12 @@ fn tag(prev_net: NetRegime, cur_net: NetRegime, prev_src: SrcRegime, cur_src: Sr
     )
 }
 
-fn run_trajectory(seed: u64, total_sec: f64) -> bool {
+fn run_trajectory(seed: u64, total_sec: f64, probing: bool) -> bool {
     let fps = fps_for_seed(seed);
     let mut rng = traj_rng(seed);
 
     let mut sim = Sim::new(seed ^ 0xA5A5_A5A5, fps);
+    sim.probing = probing;
 
     let mut net = initial_net();
     let mut cur_net = NetRegime::Clean;
@@ -189,20 +190,30 @@ fn run_trajectory(seed: u64, total_sec: f64) -> bool {
     true
 }
 
-#[test]
-fn bwe_chaos_trajectories() {
+fn run_all(probing: bool) -> u64 {
     let num_seeds = DEFAULT_NUM_SEEDS;
     let mut failed = 0u64;
     for seed in 1..=num_seeds {
-        if !run_trajectory(seed, DEFAULT_TRAJ_SEC) {
+        if !run_trajectory(seed, DEFAULT_TRAJ_SEC, probing) {
             failed += 1;
         }
     }
     println!(
-        "bwe_chaos: {}/{} PASS ({:.1} sim-min across 30/60/120 fps)",
+        "bwe_chaos (probing {}): {}/{} PASS ({:.1} sim-min across 30/60/120 fps)",
+        if probing { "on" } else { "off" },
         num_seeds - failed,
         num_seeds,
         (num_seeds as f64 * DEFAULT_TRAJ_SEC) / 60.0
     );
-    assert_eq!(failed, 0);
+    failed
+}
+
+#[test]
+fn bwe_chaos_trajectories() {
+    assert_eq!(run_all(false), 0);
+}
+
+#[test]
+fn bwe_chaos_trajectories_with_probing() {
+    assert_eq!(run_all(true), 0);
 }

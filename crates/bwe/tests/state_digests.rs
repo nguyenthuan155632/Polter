@@ -2,10 +2,12 @@
 //!
 //! Two generated workloads are run and the full estimator state is hashed (FNV-1a 64,
 //! little-endian field bytes, doubles by bit pattern) after every call:
-//! - the chaos simulator, seeds 1..=200, 45 s each (631 800 frames);
+//! - the chaos simulator, seeds 1..=200, 45 s each (631 800 frames), once without probing
+//!   and once with the simulator sending the probe padding the estimator asks for;
 //! - 4000 random call sequences (packet sends, well-formed, truncated, mis-padded and
 //!   corrupted TWCC feedback, RTT samples including 0/negative/NaN/inf, initial RTT,
-//!   limit changes and time jumps).
+//!   limit changes and time jumps), once as is and once with probe padding requested and
+//!   sent at random points in between.
 //!
 //! The expected digests assume strict IEEE evaluation: every floating-point operation is
 //! rounded on its own, with no fused multiply-add.
@@ -20,6 +22,9 @@ use polter_bwe::{Bwe, PacketGroup, RATE_SAMPLES, SLOPE_POINTS};
 
 const TRAJ_HASH: u64 = 0x9402_42eb_87b1_4815;
 const TRAJ_FRAMES: u64 = 631_800;
+const PROBED_TRAJ_HASH: u64 = 0x4f73_f157_2f2f_88ca;
+const PROBED_FUZZ_HASH: u64 = 0x9cd2_05f1_79b5_dc56;
+const PROBED_FUZZ_COUNTS: (u64, u64, u64) = (298_981, 107_786, 79_942);
 const FUZZ_HASH: u64 = 0x64b5_1126_b722_03cd;
 const FUZZ_OPS: u64 = 239_362;
 const FUZZ_FEEDBACKS: u64 = 107_712;
@@ -142,6 +147,52 @@ impl Hasher {
         self.i64(b.path.window_began_micros);
     }
 
+    fn prober(&mut self, b: &Bwe) {
+        let p = &b.probe;
+        let c = &p.cluster;
+        self.b(p.enabled);
+        self.u8(p.phase as u8);
+        self.u8(p.reason as u8);
+        self.u32(c.target_bps);
+        self.u32(c.base_bps);
+        self.i64(c.began_micros);
+        self.i64(c.ends_micros);
+        self.b(c.has_packets);
+        self.u16(c.first_seqno);
+        self.u16(c.last_seqno);
+        self.u32(c.packets);
+        self.u32(c.sent_bytes);
+        self.u32(c.padding_bytes);
+        self.i64(c.first_sent_micros);
+        self.i64(c.last_sent_micros);
+        self.u32(c.last_sent_bytes);
+        self.u32(c.resolved);
+        self.u32(c.received);
+        self.u32(c.lost);
+        self.u32(c.received_bytes);
+        self.b(c.has_arrival);
+        self.i64(c.first_arrival_micros);
+        self.u32(c.first_arrival_bytes);
+        self.i64(c.last_arrival_micros);
+        self.b(p.initial_done);
+        self.u8(p.run_left);
+        self.u32(p.next_target_bps);
+        self.f64(p.budget_bytes);
+        self.i64(p.budget_micros);
+        self.u32(p.peak_bps);
+        self.i64(p.peak_micros);
+        self.b(p.recovery_armed);
+        self.i64(p.idle_since_micros);
+        self.b(p.motion_owed);
+        self.i64(p.last_cluster_micros);
+        self.u8(p.outcome as u8);
+        self.u32(p.measured_bps);
+        self.u32(p.raised_count);
+        self.u32(p.unraised_count);
+        self.u64(p.padding_total);
+        self.i64(p.shield_until_micros);
+    }
+
     fn full(&mut self, b: &Bwe) {
         self.scalars(b);
         for s in b.delivered.samples.iter().take(RATE_SAMPLES) {
@@ -166,10 +217,11 @@ impl Hasher {
     }
 }
 
-fn trace_traj(seed: u64, total_sec: f64) -> (u64, u64) {
+fn trace_traj(seed: u64, total_sec: f64, probing: bool) -> (u64, u64) {
     let fps = fps_for_seed(seed);
     let mut rng = traj_rng(seed);
     let mut sim = Sim::new(seed ^ 0xA5A5_A5A5, fps);
+    sim.probing = probing;
     let mut net = initial_net();
     let mut cur_net = NetRegime::Clean;
     let mut _cur_src = SrcRegime::Active4k;
@@ -189,8 +241,16 @@ fn trace_traj(seed: u64, total_sec: f64) -> (u64, u64) {
         }
         let _ = sim.step_frame(&net);
         h.scalars(&sim.bwe);
+        if probing {
+            h.prober(&sim.bwe);
+        }
     }
     h.full(&sim.bwe);
+    if probing {
+        for s in sim.bwe.log.slots.iter() {
+            h.b(s.is_padding);
+        }
+    }
     (h.0, total_frames as u64)
 }
 
@@ -218,7 +278,7 @@ struct FuzzStats {
     accepted: u64,
 }
 
-fn fuzz_seq(k: u64, stats: &mut FuzzStats, pkt: &mut [u8], syms: &mut [u8]) -> u64 {
+fn fuzz_seq(k: u64, stats: &mut FuzzStats, pkt: &mut [u8], syms: &mut [u8], probing: bool) -> u64 {
     let mut st = k.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
     let mut min_bps = 0u32;
     let mut max_bps = 0u32;
@@ -237,6 +297,30 @@ fn fuzz_seq(k: u64, stats: &mut FuzzStats, pkt: &mut [u8], syms: &mut [u8]) -> u
     let nops = 20 + rnd(&mut st, 80);
     let mut h = Hasher::new();
     for _ in 0..nops {
+        if probing && rnd(&mut st, 4) == 0 {
+            // Probe padding as the caller sends it, at odd times and sizes.
+            now += rnd(&mut st, 3000) as i64;
+            let due = bwe.padding_due(now);
+            let mut left = due;
+            let mut sent = 0u32;
+            while left > 0 && sent < 64 {
+                let size: u16 = if rnd(&mut st, 16) == 0 {
+                    rnd(&mut st, 65536) as u16
+                } else {
+                    (100 + rnd(&mut st, 1100)) as u16
+                };
+                bwe.on_padding_sent(next_seq, now, size);
+                next_seq = next_seq.wrapping_add(1);
+                left = left.saturating_sub(size as u32);
+                sent += 1;
+            }
+            h.u8(7);
+            h.u32(due);
+            h.u32(sent);
+            h.scalars(&bwe);
+            h.prober(&bwe);
+            stats.ops += 1;
+        }
         let r = rnd(&mut st, 100);
         let mut rc: i32 = 0;
         let mut out: u32 = 0;
@@ -453,6 +537,12 @@ fn fuzz_seq(k: u64, stats: &mut FuzzStats, pkt: &mut [u8], syms: &mut [u8]) -> u
         h.scalars(&bwe);
     }
     h.full(&bwe);
+    if probing {
+        h.prober(&bwe);
+        for s in bwe.log.slots.iter() {
+            h.b(s.is_padding);
+        }
+    }
     stats.ops += nops as u64;
     h.0
 }
@@ -462,12 +552,29 @@ fn chaos_trajectories_known_digest() {
     let mut all = Hasher::new();
     let mut frames = 0u64;
     for seed in 1..=200u64 {
-        let (h, n) = trace_traj(seed, 45.0);
+        let (h, n) = trace_traj(seed, 45.0, false);
         frames += n;
         all.u64(h);
     }
     assert_eq!(frames, TRAJ_FRAMES);
     assert_eq!(all.0, TRAJ_HASH, "trajectory digest {:#018x}", all.0);
+}
+
+#[test]
+fn probed_chaos_trajectories_known_digest() {
+    let mut all = Hasher::new();
+    let mut frames = 0u64;
+    for seed in 1..=200u64 {
+        let (h, n) = trace_traj(seed, 45.0, true);
+        frames += n;
+        all.u64(h);
+    }
+    assert_eq!(frames, TRAJ_FRAMES);
+    assert_eq!(
+        all.0, PROBED_TRAJ_HASH,
+        "probed trajectory digest {:#018x}",
+        all.0
+    );
 }
 
 #[test]
@@ -477,11 +584,32 @@ fn random_call_sequences_known_digest() {
     let mut pkt = vec![0u8; 32768];
     let mut syms = vec![0u8; 8192];
     for k in 1..=4000u64 {
-        let h = fuzz_seq(k, &mut stats, &mut pkt, &mut syms);
+        let h = fuzz_seq(k, &mut stats, &mut pkt, &mut syms, false);
         all.u64(h);
     }
     assert_eq!(stats.ops, FUZZ_OPS);
     assert_eq!(stats.feedbacks, FUZZ_FEEDBACKS);
     assert_eq!(stats.accepted, FUZZ_ACCEPTED);
     assert_eq!(all.0, FUZZ_HASH, "fuzz digest {:#018x}", all.0);
+}
+
+#[test]
+fn probed_random_call_sequences_known_digest() {
+    let mut all = Hasher::new();
+    let mut stats = FuzzStats::default();
+    let mut pkt = vec![0u8; 32768];
+    let mut syms = vec![0u8; 8192];
+    for k in 1..=4000u64 {
+        let h = fuzz_seq(k, &mut stats, &mut pkt, &mut syms, true);
+        all.u64(h);
+    }
+    assert_eq!(
+        (stats.ops, stats.feedbacks, stats.accepted),
+        PROBED_FUZZ_COUNTS
+    );
+    assert_eq!(
+        all.0, PROBED_FUZZ_HASH,
+        "probed fuzz digest {:#018x}",
+        all.0
+    );
 }

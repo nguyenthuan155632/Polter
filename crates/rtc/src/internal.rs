@@ -248,6 +248,11 @@ pub(crate) struct Io {
     pub(crate) path_rtt_millis: f64,
     pub(crate) in_frame: bool,
     pub(crate) frame_ticks: u32,
+    /// RTP sequence number of the last video packet sent, valid once `sent_media` is set.
+    pub(crate) last_media_seq: u16,
+    pub(crate) sent_media: bool,
+    /// Rotates probe padding over the most recent video packets.
+    pub(crate) padding_cursor: u16,
     pub(crate) stalled_since_millis: u64,
     pub(crate) bwe: Bwe,
     pub(crate) history: Box<[HistorySlot]>,
@@ -290,6 +295,9 @@ impl Io {
             path_rtt_millis: 0.0,
             in_frame: false,
             frame_ticks: 0,
+            last_media_seq: 0,
+            sent_media: false,
+            padding_cursor: 0,
             stalled_since_millis: 0,
             bwe,
             history: history.into_boxed_slice(),

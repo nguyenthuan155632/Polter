@@ -110,7 +110,13 @@ impl Bwe {
         };
         if self.detector.verdict == BwUsage::Overuse {
             self.detector.verdict = BwUsage::Normal;
-            self.back_off(now_micros, &load);
+            if self.probe_shields_cut() {
+                // The queue is the probe's own: hold instead of cutting.
+                self.phase = RatePhase::Hold;
+                self.steered_micros = now_micros;
+            } else {
+                self.back_off(now_micros, &load);
+            }
         } else if self.detector.verdict == BwUsage::Underuse
             || (!app_idle && queue_tracked && self.queue.delay_millis > 75.0)
         {

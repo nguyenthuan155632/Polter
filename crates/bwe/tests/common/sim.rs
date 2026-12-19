@@ -41,6 +41,8 @@ pub struct SimNet {
     pub wifi_jitter_stall_ms: f64,
     pub demand_bps: f64,
     pub vbr_fill: f64,
+    /// Competing traffic sharing the bottleneck queue, bits per second.
+    pub cross_bps: f64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -48,6 +50,8 @@ pub struct SimSample {
     pub target_bps: u32,
     pub sent_bps: f64,
     pub queue_ms: f64,
+    /// Padding bytes sent for bandwidth probes during the frame.
+    pub padding_bytes: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -69,8 +73,13 @@ pub struct Sim {
     pub bwe: Bwe,
     pub frame_us: i64,
     pub now_us: i64,
+    /// Ask the estimator for probe padding every millisecond and send it.
+    pub probing: bool,
+    /// Padding bytes sent so far.
+    pub padding_total: u64,
     next_seq: u16,
     byte_credit: f64,
+    cross_credit: f64,
 
     queue_drain_us: i64,
     cur_queue_ms: f64,
@@ -105,8 +114,11 @@ impl Sim {
             bwe: Bwe::new(300_000, 25_000_000),
             frame_us: 1_000_000 / fps as i64,
             now_us,
+            probing: false,
+            padding_total: 0,
             next_seq: 0,
             byte_credit: 0.0,
+            cross_credit: 0.0,
             queue_drain_us: now_us,
             cur_queue_ms: 0.0,
             next_stall_us: 0,
@@ -231,6 +243,19 @@ impl Sim {
             4000
         };
 
+        if net.cross_bps > 0.0 {
+            self.cross_credit += net.cross_bps * ((self.frame_us as f64) / 1e6) / 8.0;
+            let cross_bytes = self.cross_credit as u32;
+            self.cross_credit -= cross_bytes as f64;
+            if self.queue_drain_us < self.now_us {
+                self.queue_drain_us = self.now_us;
+            }
+            if ((self.queue_drain_us - self.now_us) as f64) < qmax_us && !net.blackout {
+                self.queue_drain_us += (((cross_bytes as f64) * 8.0 * 1e6) / cap_bps) as i64;
+            }
+        }
+
+        let mut last_send_us = self.now_us;
         for k in 0..npkts {
             let sz: u16 = if frame_bytes > SIM_MAX_PKT_BYTES {
                 SIM_MAX_PKT_BYTES as u16
@@ -249,34 +274,37 @@ impl Sim {
             self.next_seq = self.next_seq.wrapping_add(1);
 
             self.bwe.on_packet_sent(seq, send_us, sz, false);
+            last_send_us = send_us;
+            self.transmit(net, seq, send_us, sz, cap_bps, qmax_us);
+        }
 
-            if self.queue_drain_us < send_us {
-                self.queue_drain_us = send_us;
+        let mut padding_bytes = 0u32;
+        if self.probing {
+            let ticks = self.frame_us / 1000;
+            for k in 0..ticks {
+                let mut send_us = self.now_us + k * 1000;
+                if send_us < last_send_us {
+                    send_us = last_send_us;
+                }
+                loop {
+                    let due = self.bwe.padding_due(send_us);
+                    if due == 0 {
+                        break;
+                    }
+                    let sz: u16 = if due > SIM_MAX_PKT_BYTES {
+                        SIM_MAX_PKT_BYTES as u16
+                    } else {
+                        due as u16
+                    };
+                    let seq = self.next_seq;
+                    self.next_seq = self.next_seq.wrapping_add(1);
+                    self.bwe.on_padding_sent(seq, send_us, sz);
+                    padding_bytes += sz as u32;
+                    last_send_us = send_us;
+                    self.transmit(net, seq, send_us, sz, cap_bps, qmax_us);
+                }
             }
-            let q_wait_us = self.queue_drain_us - send_us;
-            let mut ser_us = (((sz as f64) * 8.0 * 1e6) / cap_bps) as i64;
-            if ser_us < 1 {
-                ser_us = 1;
-            }
-
-            if net.blackout || ((q_wait_us + ser_us) as f64) > qmax_us {
-                self.rx_ring[(seq & 4095) as usize].valid = false;
-                continue;
-            }
-            self.queue_drain_us += ser_us;
-
-            if net.loss_rate > 0.0 && rng_uniform(&mut self.rng) < net.loss_rate {
-                self.rx_ring[(seq & 4095) as usize].valid = false;
-                continue;
-            }
-
-            let jitter_ms = self.wifi_jitter_delay_ms(net, self.queue_drain_us);
-            let recv_us = self.queue_drain_us + ((net.prop_one_way_ms + jitter_ms) * 1000.0) as i64;
-            let next_inf = (self.inflight_tail + 1) & 8191;
-            if next_inf != self.inflight_head {
-                self.inflight[self.inflight_tail] = (seq, recv_us);
-                self.inflight_tail = next_inf;
-            }
+            self.padding_total += padding_bytes as u64;
         }
 
         self.cur_queue_ms = if self.queue_drain_us > self.now_us {
@@ -346,6 +374,46 @@ impl Sim {
             target_bps: self.bwe.allowed_bps,
             sent_bps: self.bwe.outgoing_bps,
             queue_ms: self.cur_queue_ms,
+            padding_bytes,
+        }
+    }
+
+    /// Sends one packet through the bottleneck queue, loss and jitter.
+    fn transmit(
+        &mut self,
+        net: &SimNet,
+        seq: u16,
+        send_us: i64,
+        sz: u16,
+        cap_bps: f64,
+        qmax_us: f64,
+    ) {
+        if self.queue_drain_us < send_us {
+            self.queue_drain_us = send_us;
+        }
+        let q_wait_us = self.queue_drain_us - send_us;
+        let mut ser_us = (((sz as f64) * 8.0 * 1e6) / cap_bps) as i64;
+        if ser_us < 1 {
+            ser_us = 1;
+        }
+
+        if net.blackout || ((q_wait_us + ser_us) as f64) > qmax_us {
+            self.rx_ring[(seq & 4095) as usize].valid = false;
+            return;
+        }
+        self.queue_drain_us += ser_us;
+
+        if net.loss_rate > 0.0 && rng_uniform(&mut self.rng) < net.loss_rate {
+            self.rx_ring[(seq & 4095) as usize].valid = false;
+            return;
+        }
+
+        let jitter_ms = self.wifi_jitter_delay_ms(net, self.queue_drain_us);
+        let recv_us = self.queue_drain_us + ((net.prop_one_way_ms + jitter_ms) * 1000.0) as i64;
+        let next_inf = (self.inflight_tail + 1) & 8191;
+        if next_inf != self.inflight_head {
+            self.inflight[self.inflight_tail] = (seq, recv_us);
+            self.inflight_tail = next_inf;
         }
     }
 }

@@ -1,12 +1,13 @@
 //! Media path of the I/O thread: RTCP sender reports, RTCP feedback (RR, PLI, FIR, NACK,
-//! TWCC), RTX retransmission, the priority audio ring and the paced TX slab drain.
+//! TWCC), RTX retransmission, the priority audio ring, the paced TX slab drain and bandwidth
+//! probe padding.
 
 use std::sync::atomic::Ordering;
 
 use polter_bwe::{BwUsage, RatePhase};
 use polter_rtp::{
-    read_compound, write_repair_packet, write_sender_report, write_sender_report_at_rate,
-    SLAB_SLOT_SIZE,
+    read_compound, write_padding_packet, write_repair_packet, write_sender_report,
+    write_sender_report_at_rate, MAX_PADDING_LEN, SLAB_SLOT_SIZE,
 };
 
 use crate::internal::{lock, Inner, Io, SealedSlot, AUDIO_RING_MASK, AUDIO_SLOT_MAX, HISTORY_MASK};
@@ -617,6 +618,8 @@ pub(crate) fn drain_tx_slab(inner: &Inner, io: &mut Io) -> i32 {
         }
         // The 12-byte RTP header stays in the clear under SRTP; M=1 marks the frame end.
         let hdr = &slot.slot().data;
+        io.last_media_seq = u16::from_be_bytes([hdr[2], hdr[3]]);
+        io.sent_media = true;
         if (hdr[1] & 0x80) == 0 {
             io.in_frame = true;
             io.frame_ticks = frame_ticks_of(hdr);
@@ -643,5 +646,124 @@ pub(crate) fn drain_tx_slab(inner: &Inner, io: &mut Io) -> i32 {
         inner.fire_request_keyframe();
     }
 
+    // Probe padding only goes out once the queued media is gone.
+    if backpressure == 0 && send_probe_padding(inner, io, &srtp, remote) {
+        io.pacer.wait_micros = PROBE_TICK_MICROS;
+        backpressure = 3;
+    }
+
     backpressure
+}
+
+/// How often the I/O loop comes back while a probe cluster is sending.
+const PROBE_TICK_MICROS: u64 = 1000;
+/// Most padding packets sent in one pass of the I/O loop.
+const PROBE_PACKETS_PER_PASS: u32 = 48;
+/// Recent video packets probe padding may repeat.
+const PADDING_SOURCE_SPAN: u16 = 16;
+/// A video packet older than this is not repeated as padding.
+const PADDING_SOURCE_MAX_AGE_MILLIS: u64 = 1000;
+
+/// Sends the padding the estimator's prober asks for: RFC 4588 retransmissions of recent
+/// video packets (which the viewer drops as duplicates) or, before any video went out,
+/// padding-only packets on the retransmission stream. Each carries a transport-wide sequence
+/// number and is entered in the estimator's send log. Returns true while a cluster is
+/// sending, so the caller comes back within a millisecond.
+fn send_probe_padding(
+    inner: &Inner,
+    io: &mut Io,
+    srtp: &polter_srtp::Srtp,
+    remote: std::net::SocketAddr,
+) -> bool {
+    let repair_type = io.offer.repair_payload_type;
+    if repair_type == 0 {
+        return false;
+    }
+    let mut padded = 0u64;
+    let mut padded_bytes = 0u64;
+    let mut buf = Aligned([0u8; SLAB_SLOT_SIZE]);
+    let now = now_millis();
+    while padded < u64::from(PROBE_PACKETS_PER_PASS) {
+        let due = io.bwe.padding_due(now_micros() as i64);
+        if due == 0 {
+            break;
+        }
+        let transport_next = io.transport_seqno;
+        let repair_next = io.repair_seqno;
+        let mut wire_len = 0usize;
+
+        if io.sent_media {
+            for step in 0..PADDING_SOURCE_SPAN {
+                let offset = io.padding_cursor.wrapping_add(step) % PADDING_SOURCE_SPAN;
+                let seq = io.last_media_seq.wrapping_sub(offset);
+                let entry = &io.history[usize::from(seq) & HISTORY_MASK];
+                if !entry.valid
+                    || entry.seq != seq
+                    || now < entry.send_millis
+                    || now - entry.send_millis > PADDING_SOURCE_MAX_AGE_MILLIS
+                    || entry.transport_cc_at < 16
+                    || usize::from(entry.transport_cc_at) + 2 > usize::from(entry.preamble_len)
+                {
+                    continue;
+                }
+                if let Ok(n) = write_repair_packet(
+                    &entry.data,
+                    usize::from(entry.preamble_len),
+                    usize::from(entry.content_len),
+                    repair_type,
+                    inner.repair_source_id,
+                    repair_next,
+                    entry.transport_cc_at,
+                    transport_next,
+                    &mut buf.0[..SLAB_SLOT_SIZE - 32],
+                ) {
+                    io.padding_cursor = offset.wrapping_add(1);
+                    wire_len = n;
+                    break;
+                }
+            }
+        }
+        if wire_len == 0 {
+            let padding_len = (due as usize).clamp(1, MAX_PADDING_LEN);
+            match write_padding_packet(
+                repair_type,
+                inner.repair_source_id,
+                repair_next,
+                io.frame_ticks,
+                io.offer.transport_cc_ext,
+                transport_next,
+                padding_len,
+                &mut buf.0[..SLAB_SLOT_SIZE - 32],
+            ) {
+                Ok(n) => wire_len = n,
+                Err(_) => break,
+            }
+        }
+
+        let Ok(sealed_len) = srtp.protect_rtp(&mut buf.0, wire_len) else {
+            break;
+        };
+        if sealed_len == 0 {
+            break;
+        }
+        // A protected sequence number is never reused, sent or not.
+        io.repair_seqno = repair_next.wrapping_add(1);
+        match inner.sock.send_to(&buf.0[..sealed_len], remote) {
+            Ok(sent) if sent > 0 => {
+                io.transport_seqno = transport_next.wrapping_add(1);
+                io.bwe
+                    .on_padding_sent(transport_next, now_micros() as i64, sent as u16);
+                padded += 1;
+                padded_bytes += sent as u64;
+            }
+            // The socket pushes back: the cluster gets what it got.
+            _ => break,
+        }
+    }
+    if padded > 0 {
+        let mut st = lock(&inner.counters);
+        st.packet_count += padded;
+        st.wire_bytes += padded_bytes;
+    }
+    io.bwe.is_probing()
 }
