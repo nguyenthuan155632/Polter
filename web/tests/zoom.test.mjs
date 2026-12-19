@@ -276,3 +276,42 @@ test('keyboardInset adds bottom pan slack when zoomed in and clamps back on dism
   h.view.setKeyboardInset(0);
   assert.ok(Math.abs(h.view.frame.top - normalMinTop) < 1e-9);
 });
+
+test('a pinch rests on 1:1 (one stream pixel per device pixel) and goes on past it', () => {
+  const h = createHarness();
+  const exact = 1920 / (412 * 2.625);
+  const centre = { x: 206, y: 457.5 };
+  const seen = [];
+  for (let step = 0; step < 80; step += 1) {
+    h.view.zoomAt(h.view.scale * 1.01, centre);
+    seen.push(h.view.scale);
+  }
+  const resting = seen.filter((scale) => Math.abs(scale - exact) < 1e-9);
+  assert.ok(resting.length >= 2, 'expected the pinch to rest on 1:1 for a few steps');
+  assert.ok(seen.at(-1) > exact * 1.2, `expected the pinch to go on past 1:1, got ${seen.at(-1)}`);
+
+  // Back onto the stop: drawn on whole device pixels, without smoothing.
+  for (let step = 0; step < 200 && Math.abs(h.view.scale - exact) > 1e-9; step += 1) {
+    h.view.zoomAt(h.view.scale / 1.01, centre);
+  }
+  assert.ok(Math.abs(h.view.scale - exact) < 1e-9);
+  assert.ok(h.video.classList.contains('pixel-exact'));
+  const { left, top, width } = h.view.frame;
+  assert.ok(Math.abs(width * 2.625 - 1920) < 1e-6);
+  for (const edge of [left, top]) {
+    const devicePixels = edge * 2.625;
+    assert.ok(Math.abs(devicePixels - Math.round(devicePixels)) < 1e-6, `edge ${edge} is between device pixels`);
+  }
+
+  // Off the stop the picture is smoothed again.
+  h.view.zoomAt(2.5, centre);
+  assert.ok(!h.video.classList.contains('pixel-exact'));
+});
+
+test('an unzoomed picture is left where it was', () => {
+  const h = createHarness();
+  assert.equal(h.view.scale, 1);
+  assert.equal(h.view.frame.left, 0);
+  assert.ok(Math.abs(h.view.frame.top - (915 - 1080 * (412 / 1920)) / 2) < 1e-9);
+  assert.ok(!h.video.classList.contains('pixel-exact'));
+});

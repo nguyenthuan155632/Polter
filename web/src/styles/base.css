@@ -245,6 +245,12 @@ body.viewer {
   pointer-events: none;
 }
 
+/* Each stream pixel covers a whole number of device pixels (1:1, 2:1…): smoothing could only
+   blur it. Every other scale keeps the browser's smooth scaling. */
+#remote-video.pixel-exact {
+  image-rendering: pixelated;
+}
+
 #remote-video.keys-pan {
   transition: transform 0.2s var(--glide);
 }

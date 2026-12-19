@@ -12,6 +12,7 @@
 import { shellKeyboardCover } from '../app/native-shell.js';
 import { ClosedRoom } from './closed-room.js';
 import { watchLayout } from './layout-watch.js';
+import { markPixelExact, onDevicePixel, snapZoom, wholeScale } from './pixel-scale.js';
 
 /** Class that animates the video while it slides for the keyboard (whole displays), and how long it stays on. */
 const SLIDE_CLASS = 'keys-pan';
@@ -68,7 +69,11 @@ class TouchViewport {
   #source = { width: 0, height: 0 };
   #density = 1;
   #zoom = 1;
+  /** The zoom a pinch asks for before it is stopped on a pixel-exact scale (see snapZoom). */
+  #wantedZoom = 1;
   #zoomLimit = 1;
+  /** Device pixels per stream pixel with the picture fitted (zoom 1). */
+  #fitScale = 0;
   /** What a zoomed view showed, kept so the zoom survives the video briefly losing its size. */
   #remembered = null;
   #keyboardInset = 0;
@@ -176,11 +181,22 @@ class TouchViewport {
     return !this.#reserve;
   }
 
-  /** Zooms so that the image point now under `anchor` ends up under `target`. */
+  /**
+   * Zooms so that the image point now under `anchor` ends up under `target`. A pinch that
+   * passes a zoom where one stream pixel covers a whole number of device pixels (1:1 first of
+   * all) rests there for a moment, so the picture can be shown without resampling.
+   */
   zoomAt(requested, anchor, target = anchor) {
     if (!this.#frame || !this.canZoom) return;
     this.#takeOver();
-    this.#show(requested, this.#fractionAt(anchor), target);
+    // `requested` builds on the zoom shown; the pinch goes on from the zoom it asked for.
+    const wanted = this.#clampZoom((this.#wantedZoom * requested) / this.#zoom);
+    this.#show(snapZoom(wanted, this.#fitScale, 1, this.#zoomLimit), this.#fractionAt(anchor), target);
+    this.#wantedZoom = wanted;
+  }
+
+  #clampZoom(requested) {
+    return this.canZoom ? Math.max(1, Math.min(this.#zoomLimit, requested)) : 1;
   }
 
   /** Moves a zoomed (or keyboard-raised) picture by a client distance. */
@@ -381,14 +397,26 @@ class TouchViewport {
 
   /** Draws the picture at its closed place less the lift, and reports the new frame. */
   #paint() {
-    const bounds = this.#bounds;
     const zoom = this.#zoom;
     const width = this.#fitted.width * zoom;
     const height = this.#fitted.height * zoom;
-    const x = this.#base.x;
-    const y = this.#base.y - this.#lift;
-    this.#frame = { left: bounds.left + x, top: bounds.top + y, width, height };
-    this.#video.style.transform = `translate3d(${x}px,${y}px,0) scale(${zoom})`;
+    this.#place(this.#base.x, this.#base.y - this.#lift, width, height);
+  }
+
+  /**
+   * Puts the picture at offset (x, y) in the stage and reports the new frame. At a
+   * whole-number scale (1:1 above all) its edges go on whole device pixels, so each stream
+   * pixel lands on its own device pixels; any other scale resamples wherever it sits.
+   */
+  #place(x, y, width, height) {
+    const bounds = this.#bounds;
+    const zoom = this.#zoom;
+    const exact = wholeScale(this.#fitScale * zoom) > 0;
+    const left = exact ? onDevicePixel(x, bounds.left, this.#density) : x;
+    const top = exact ? onDevicePixel(y, bounds.top, this.#density) : y;
+    this.#frame = { left: bounds.left + left, top: bounds.top + top, width, height };
+    this.#video.style.transform = `translate3d(${left}px,${top}px,0) scale(${zoom})`;
+    markPixelExact(this.#video, this.#fitScale * zoom);
     this.#remembered = zoom > 1 ? this.#sightline() : null;
     this.#listener?.();
   }
@@ -445,8 +473,9 @@ class TouchViewport {
     const closedHeight = bounds.width && bounds.height ? this.#closedRoom.note(bounds, this.#pageShrunk()).height : 0;
     if (!(bounds.width && bounds.height && videoWidth && videoHeight)) {
       this.#frame = null;
-      this.#zoom = 1;
+      this.#zoom = this.#wantedZoom = 1;
       this.#zoomLimit = 1;
+      markPixelExact(this.#video, 0);
       this.#listener?.();
       return;
     }
@@ -472,6 +501,7 @@ class TouchViewport {
     this.#density = density;
     this.#source = { width: videoWidth, height: videoHeight };
     this.#fitted = { width: videoWidth * fit, height: videoHeight * fit };
+    this.#fitScale = fit * density;
     this.#zoomLimit = Math.max(MIN_ZOOM_LIMIT, 2 / (fit * density));
     const { style } = this.#video;
     style.width = `${this.#fitted.width}px`;
@@ -495,11 +525,11 @@ class TouchViewport {
   #show(requested, { u, v }, at) {
     const bounds = this.#bounds;
     // A shared window is never zoomed, whatever zoom the display it replaced was shown at.
-    const zoom = this.canZoom ? Math.max(1, Math.min(this.#zoomLimit, requested)) : 1;
+    const zoom = this.#clampZoom(requested);
     const width = this.#fitted.width * zoom;
     const height = this.#fitted.height * zoom;
     const x = settleOffset(at.x - bounds.left - u * width, bounds.width, width, 0);
-    this.#zoom = zoom;
+    this.#zoom = this.#wantedZoom = zoom;
     if (this.#reserve) {
       if (this.#liftAnimation) this.#stopLift();
       const y = settleOffset(at.y + this.#lift - bounds.top - v * height, this.#closedHeight, height, 0);
@@ -510,10 +540,7 @@ class TouchViewport {
       return;
     }
     const y = settleOffset(at.y - bounds.top - v * height, bounds.height, height, this.#keyboardInset);
-    this.#frame = { left: bounds.left + x, top: bounds.top + y, width, height };
-    this.#video.style.transform = `translate3d(${x}px,${y}px,0) scale(${zoom})`;
-    this.#remembered = zoom > 1 ? this.#sightline() : null;
-    this.#listener?.();
+    this.#place(x, y, width, height);
   }
 }
 
