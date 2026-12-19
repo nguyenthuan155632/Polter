@@ -721,6 +721,15 @@ impl WindowSystem for X11Windows {
             .map(output_rect)
     }
 
+    /// One pixel per point on every RandR output: X11 geometry is in pixels, whatever scale
+    /// the toolkits draw at.
+    fn display_scale(&self, display: u32) -> Option<f64> {
+        self.outputs()
+            .iter()
+            .any(|o| o.id == display)
+            .then_some(1.0)
+    }
+
     fn can_arrange(&self) -> bool {
         let supported = self.values(self.root, self.atoms._NET_SUPPORTED);
         supported.contains(&self.atoms._NET_MOVERESIZE_WINDOW)
@@ -1118,6 +1127,8 @@ mod tests {
         assert_eq!(first.display, outputs[0].id);
         let bounds = system.display_bounds(first.display).unwrap();
         assert_eq!(bounds, Rect::new(0.0, 0.0, 1280.0, 800.0));
+        assert_eq!(system.display_scale(first.display), Some(1.0));
+        assert_eq!(system.display_scale(first.display.wrapping_add(1)), None);
         let visible = system.visible_area(first.display).unwrap();
         assert_eq!(visible, bounds, "no panel on this desktop");
         let area = system.fit_area(&first).unwrap();

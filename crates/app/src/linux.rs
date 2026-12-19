@@ -195,7 +195,7 @@ fn log_file() -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-fn systemctl(args: &[&str]) -> Option<std::process::Output> {
+pub(crate) fn systemctl(args: &[&str]) -> Option<std::process::Output> {
     Command::new("systemctl")
         .arg("--user")
         .args(args)
@@ -206,7 +206,7 @@ fn systemctl(args: &[&str]) -> Option<std::process::Output> {
 
 /// Whether the user service is installed (systemd knows the unit).
 #[cfg(target_os = "linux")]
-fn service_installed() -> bool {
+pub(crate) fn service_installed() -> bool {
     systemctl(&["cat", crate::system::SERVICE_UNIT]).is_some_and(|o| o.status.success())
 }
 

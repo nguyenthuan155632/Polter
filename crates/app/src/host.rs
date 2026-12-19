@@ -1213,7 +1213,7 @@ impl Host {
             self.window_shares()?;
         }
         if req.direct {
-            request.local_ips = vec![self.gate_host_ip(req)?];
+            request.local_ips = self.gate_host_ips(req)?;
         } else {
             let link = self.tailnet_link(req.client_ip.as_deref())?;
             let node = link.viewer;
@@ -1241,20 +1241,24 @@ impl Host {
         Ok(reply)
     }
 
-    /// The address a gate viewer reached this Mac on, once its token is confirmed current.
-    fn gate_host_ip(&self, req: &ApiCall) -> HostResult<String> {
+    /// The addresses a gate viewer reaches this host on, once its token is confirmed current:
+    /// those `POLTER_RTC_ADVERTISE` names, else the detected one.
+    fn gate_host_ips(&self, req: &ApiCall) -> HostResult<Vec<String>> {
         let settings = self.gate_settings();
         if !settings.enabled || req.gate_token.as_deref() != Some(settings.token.as_str()) {
             return Err(HostError::new("This direct link is no longer valid.", 401));
         }
-        direct::advertised_ip(req.host_header.as_deref(), req.client_ip.as_deref()).ok_or_else(
-            || {
+        if let Some(ips) = advertise_override() {
+            return Ok(ips.to_vec());
+        }
+        direct::advertised_ip(req.host_header.as_deref(), req.client_ip.as_deref())
+            .map(|ip| vec![ip])
+            .ok_or_else(|| {
                 HostError::new(
                     "Direct Network needs a network interface with an IPv4 address.",
                     500,
                 )
-            },
-        )
+            })
     }
 
     /// The tailnet link to the viewer at `viewer_ip`: the cached one, or a fresh lookup.
@@ -1707,6 +1711,32 @@ pub fn parse_double(raw: &str) -> Option<f64> {
     raw.parse::<f64>().ok()
 }
 
+/// Addresses read once from `POLTER_RTC_ADVERTISE` that direct sessions advertise in place of
+/// the detected one, for a host behind NAT or a published container port.
+fn advertise_override() -> Option<&'static [String]> {
+    static IPS: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    IPS.get_or_init(|| {
+        let text = std::env::var("POLTER_RTC_ADVERTISE").ok()?;
+        let ips = parse_advertise(&text);
+        if ips.is_none() {
+            eprintln!("polter: ignoring POLTER_RTC_ADVERTISE={text:?}: expected IP addresses");
+        }
+        ips
+    })
+    .as_deref()
+}
+
+/// Comma-separated IP literals; `None` when any is not one or none is given.
+fn parse_advertise(text: &str) -> Option<Vec<String>> {
+    let ips: Vec<String> = text
+        .split(',')
+        .map(str::trim)
+        .filter(|ip| !ip.is_empty())
+        .map(|ip| ip.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string()))
+        .collect::<Option<_>>()?;
+    (!ips.is_empty()).then_some(ips)
+}
+
 fn lan_json(lans: &[LanSegment]) -> Value {
     Value::Array(lans.iter().map(|l| Value::Object(l.to_object())).collect())
 }
@@ -1714,6 +1744,22 @@ fn lan_json(lans: &[LanSegment]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advertised_addresses_are_ip_literals() {
+        assert_eq!(
+            parse_advertise("203.0.113.7"),
+            Some(vec!["203.0.113.7".to_string()])
+        );
+        assert_eq!(
+            parse_advertise(" 192.168.1.20 , fd00::1,"),
+            Some(vec!["192.168.1.20".to_string(), "fd00::1".to_string()])
+        );
+        assert_eq!(parse_advertise(""), None);
+        assert_eq!(parse_advertise(" , "), None);
+        assert_eq!(parse_advertise("192.168.1.20,host.local"), None);
+        assert_eq!(parse_advertise("192.168.1.300"), None);
+    }
 
     #[test]
     fn frame_rates_outside_the_choices_are_refused() {

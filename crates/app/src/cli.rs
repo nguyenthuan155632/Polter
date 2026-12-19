@@ -27,7 +27,7 @@ const COMMANDS: &[(&str, Handler)] = &[
     ("display", Cli::display_command),
     ("direct", Cli::gate_command),
     ("wake", Cli::wake_command),
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     ("autostart", Cli::autostart_command),
 ];
 
@@ -71,7 +71,7 @@ const HELP_ROWS: &[(&str, &str)] = &[
         "wake <peer|mac>",
         "Send Wake-on-LAN packet to an offline peer or MAC",
     ),
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     (
         "autostart on|off",
         "Start the {app} host when you sign in, or not",
@@ -838,9 +838,9 @@ impl Cli {
         1
     }
 
-    /// `autostart on|off`: the host starts when this user signs in (the user's `Run` key, no
-    /// administrator rights), or not.
-    #[cfg(target_os = "windows")]
+    /// `autostart on|off`: the host starts when this user signs in (the user's `Run` key on
+    /// Windows, the systemd user service on Linux; no administrator rights), or not.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn autostart_command(&mut self, args: &[String]) -> i32 {
         let enable = match args.first().map(String::as_str) {
             Some("on") => true,
@@ -857,7 +857,11 @@ impl Cli {
                 return 2;
             }
         };
-        match polter_win_system::run::set_starts_at_logon(enable) {
+        #[cfg(target_os = "windows")]
+        let changed = polter_win_system::run::set_starts_at_logon(enable);
+        #[cfg(target_os = "linux")]
+        let changed = crate::system::set_starts_at_login(enable);
+        match changed {
             Ok(()) if enable => {
                 self.say(&format!("{APP_NAME} now starts when you sign in."));
                 0
@@ -1333,6 +1337,10 @@ mod tests {
         assert!(!is_command(&args(&["--headless"])));
         assert!(!is_command(&args(&["-psn_0_1234"])));
         assert!(!is_command(&args(&["bogus"])));
+        assert_eq!(
+            is_command(&args(&["autostart"])),
+            cfg!(any(target_os = "linux", target_os = "windows"))
+        );
     }
 
     #[test]
@@ -1366,6 +1374,10 @@ mod tests {
             *lines.last().unwrap(),
             "  polter --help                      Show this help message"
         );
+        #[cfg(target_os = "linux")]
+        assert!(lines.contains(
+            &"  polter autostart on|off            Start the Polter host when you sign in, or not"
+        ));
         for line in &lines[3..] {
             if line.len() > 37 && !line.contains("display add") {
                 assert_eq!(&line[36..37], " ");
