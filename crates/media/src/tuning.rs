@@ -105,6 +105,9 @@ impl Default for EncoderTuning {
             // Low-latency rate control is available for HEVC on current macOS and kept text
             // far sharper once still (the old plain sessions settled 0.01-0.03 SSIM lower).
             hevc_low_latency: true,
+            // Caps of 36 and 40 dropped so many frames that stale pictures cost more than
+            // sharper ones gained; 44 only drops frames the bitrate cannot carry.
+            text_max_qp: Some(44),
             ..EncoderTuning::legacy()
         }
     }
