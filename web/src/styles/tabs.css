@@ -1,9 +1,8 @@
 /*
- * The tab strip of a shared terminal window: one chip per tab, in a row from the top right
- * corner, just below the dock's handle, and below the dock while the dock is out.
- * The chips have the corner buttons' thin light outline over a solid ground. The strip
- * is only as wide as its chips, so the picture around it keeps its touches; it scrolls sideways
- * under the finger when the chips do not fit.
+ * The tabs of a shared terminal window, in the top right corner just below the dock's handle
+ * (below the dock while it is out): a small button that counts them and, while it is open,
+ * one chip per tab stacked under it. Folded away it takes no more room than a corner button.
+ * Button and chips are solid, as they lie over the terminal's own text.
  */
 #tab-strip {
   --strip-edge: max(12px, env(safe-area-inset-right));
@@ -12,52 +11,82 @@
   top: calc(max(5px, env(safe-area-inset-top)) + 20px);
   right: var(--strip-edge);
   display: flex;
+  flex-direction: column;
+  align-items: flex-end;
   gap: 6px;
-  width: max-content;
   max-width: calc(100% - 2 * var(--strip-edge));
-  padding: 2px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  overscroll-behavior: contain;
-  scrollbar-width: none;
-  touch-action: pan-x;
-  -webkit-overflow-scrolling: touch;
-  transition: top 0.28s var(--glide), opacity 0.16s ease;
+  pointer-events: none;
+  transition: top 0.28s var(--glide);
 }
 
-#tab-strip::-webkit-scrollbar {
+#tab-strip[hidden],
+.tab-list[hidden] {
   display: none;
 }
 
-#tab-strip[hidden] {
-  display: none;
-}
-
-/* While the dock is out it spans the top on a phone: the strip moves below it. */
+/* While the dock is out it spans the top on a phone: the tabs move below it. */
 #control-bar:not(.collapsed) ~ #tab-strip {
   top: calc(max(16px, env(safe-area-inset-top)) + 60px);
 }
 
+.tab-toggle,
 .tab-chip {
   flex: none;
-  /* Every chip as wide as the next, so a title that changes moves nothing. */
-  width: clamp(104px, 31vw, 168px);
   height: 32px;
-  padding: 0 12px;
-  overflow: hidden;
   border: 1px solid rgb(var(--c-paper) / 0.62);
   border-radius: var(--pill);
   color: rgb(var(--c-paper) / 0.92);
-  /* Solid: the chips lie over the terminal's own text, which must not show through. */
   background: rgb(var(--c-panel));
   box-shadow: 0 0 0 1px rgb(var(--c-shade) / 0.35), 0 2px 6px rgb(var(--c-shade) / 0.35);
   font: 500 12.5px/30px var(--face-ui);
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: manipulation;
+  transition: background-color var(--quick), border-color var(--quick);
+}
+
+.tab-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 10px 0 9px;
+}
+
+.tab-toggle .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.tab-toggle[aria-expanded='true'] {
+  border-color: rgb(var(--c-violet) / 0.9);
+}
+
+/* The stack: each chip as wide as its title needs, up to most of the screen. */
+.tab-list {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  max-height: calc(100vh - 220px);
+  padding: 1px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  pointer-events: auto;
+}
+
+.tab-list::-webkit-scrollbar {
+  display: none;
+}
+
+.tab-chip {
+  max-width: min(78vw, 300px);
+  padding: 0 12px;
+  overflow: hidden;
   text-align: left;
   white-space: nowrap;
   text-overflow: ellipsis;
-  cursor: pointer;
-  touch-action: pan-x;
-  transition: background-color var(--quick), border-color var(--quick);
+  touch-action: pan-y;
 }
 
 .tab-chip[aria-selected='true'] {
@@ -66,11 +95,11 @@
   background: linear-gradient(rgb(var(--c-violet) / 0.5), rgb(var(--c-violet) / 0.5)), rgb(var(--c-panel));
 }
 
-.tab-chip:is(:hover, :focus-visible) {
+:is(.tab-toggle, .tab-chip):is(:hover, :focus-visible) {
   border-color: rgb(var(--c-violet) / 0.8);
 }
 
-.tab-chip:active {
+:is(.tab-toggle, .tab-chip):active {
   transform: translateY(1px);
 }
 

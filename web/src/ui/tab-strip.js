@@ -7,7 +7,7 @@ import { hostRequest } from '../core/http.js';
 import { t } from '../i18n/translate.js';
 
 /** Longest title shown on a chip, in characters (the ellipsis included). */
-export const TITLE_CHARS = 24;
+export const TITLE_CHARS = 40;
 /** Below this height of the visible page, an open keyboard leaves no room for the strip. */
 export const KEYBOARD_ROOM = 560;
 /** Most tabs taken from one message. */
@@ -106,34 +106,50 @@ export class TabModel {
 }
 
 /**
- * Builds the strip in `parent`. `getWindow()` gives the shared window (or null),
- * `isLocked()` whether the lock screen shows in its place, `keyboardOpen()` whether the
- * on-screen keyboard is up, `getSession()` the live session, `showToast(text)` a notice.
+ * Builds the tabs' corner in `parent`: a small button that counts the tabs, and under it,
+ * while it is open, one chip per tab stacked downwards. `getWindow()` gives the shared window
+ * (or null), `isLocked()` whether the lock screen shows in its place, `keyboardOpen()` whether
+ * the on-screen keyboard is up, `getSession()` the live session, `showToast(text)` a notice.
  * Answers { receive(message), answer(window), refresh() }.
  */
 export function mountTabStrip({ parent, getWindow, isLocked, keyboardOpen, getSession, showToast }) {
   const model = new TabModel();
   const strip = make('div', null, 'tab-strip');
   strip.id = 'tab-strip';
-  strip.setAttribute('role', 'tablist');
-  strip.setAttribute('aria-label', t('tabs.label'));
   strip.hidden = true;
+  const toggle = make('button', null, 'tab-toggle');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.innerHTML =
+    '<svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M1.75 12.25v-6.5A1.75 1.75 0 0 1 3.5 4h2.6l1.4 1.75h5A1.75 1.75 0 0 1 14.25 7.5v4.75Z" /></svg>';
+  const count = make('span', '', 'tab-count');
+  toggle.append(count);
+  const list = make('div', null, 'tab-list');
+  list.setAttribute('role', 'tablist');
+  list.hidden = true;
+  strip.append(toggle, list);
   parent.append(strip);
   let drawn = '';
   let session = null;
 
-  // A vertical wheel scrolls the strip sideways on desktop.
-  strip.addEventListener('wheel', (event) => {
-    if (event.deltaX || !event.deltaY) return;
-    strip.scrollLeft += event.deltaY;
-    event.preventDefault();
-  }, { passive: false });
+  /** Opens the stack of tabs or folds it away. */
+  function open(wanted) {
+    list.hidden = !wanted;
+    toggle.setAttribute('aria-expanded', String(wanted));
+  }
+  toggle.onclick = () => open(list.hidden);
+  // A touch anywhere else folds the stack away.
+  globalThis.document?.addEventListener?.('pointerdown', (event) => {
+    if (!list.hidden && !strip.contains(event.target)) open(false);
+  }, true);
 
   async function pick(tab) {
     const link = getSession();
     const shared = getWindow();
     if (!link?.id || !shared) return;
     model.choose(tab.id);
+    open(false);
     refresh();
     try {
       const answer = await hostRequest(`/api/sessions/${encodeURIComponent(link.id)}/tab`, 'POST', {
@@ -150,7 +166,7 @@ export function mountTabStrip({ parent, getWindow, isLocked, keyboardOpen, getSe
   }
 
   // One chip per tab, kept from one drawing to the next: only what changed is written, so a
-  // title that changes does not make the strip blink.
+  // title that changes does not make the stack blink.
   const chips = [];
 
   function newChip() {
@@ -174,16 +190,6 @@ export function mountTabStrip({ parent, getWindow, isLocked, keyboardOpen, getSe
     }
   }
 
-  // Keeps the selected chip in sight without moving the page.
-  function bringSelectedIntoSight() {
-    const selected = strip.querySelector?.('[aria-selected="true"]');
-    if (!selected || !(strip.clientWidth > 0)) return;
-    const left = selected.offsetLeft;
-    const right = left + selected.offsetWidth;
-    if (left < strip.scrollLeft) strip.scrollLeft = left;
-    else if (right > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = right - strip.clientWidth;
-  }
-
   /** Draws the strip for what is shared now. */
   function refresh() {
     const link = getSession();
@@ -201,20 +207,23 @@ export function mountTabStrip({ parent, getWindow, isLocked, keyboardOpen, getSe
       viewportHeight: globalThis.visualViewport?.height ?? globalThis.innerHeight ?? Infinity,
     });
     strip.hidden = !shown;
-    if (!shown) return;
-    strip.setAttribute('aria-label', t('tabs.label'));
+    if (!shown) {
+      open(false);
+      return;
+    }
+    toggle.setAttribute('aria-label', `${t('tabs.label')}: ${tabs.length}`);
+    list.setAttribute('aria-label', t('tabs.label'));
     const key = JSON.stringify([t('tabs.untitled', { n: 1 }), tabs]);
     if (key === drawn) return;
     drawn = key;
-    const marked = chips.findIndex((button) => button.getAttribute('aria-selected') === 'true');
+    count.textContent = String(tabs.length);
     while (chips.length < tabs.length) {
       const button = newChip();
       chips.push(button);
-      strip.append(button);
+      list.append(button);
     }
     while (chips.length > tabs.length) chips.pop().remove();
     tabs.forEach((tab, place) => fill(chips[place], tab, place));
-    if (tabs.findIndex((tab) => tab.selected) !== marked) bringSelectedIntoSight();
   }
 
   /** A host message `{"state":"tabs","window","tabs"}`. */
