@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-const { KEYBOARD_ROOM, TITLE_CHARS, TabModel, readTabs, shortTitle, stripShown } = await import('../src/ui/tab-strip.js');
+const { KEYBOARD_ROOM, TITLE_CHARS, TabModel, chipText, readTabs, shortTitle, stripShown } = await import('../src/ui/tab-strip.js');
 
 const tabs = (...titles) => titles.map((title, at) => ({ id: String(at), title, selected: at === 0 }));
 
@@ -97,4 +97,13 @@ test('a failed switch puts the host list back', () => {
   // A mark for a tab that is gone from the list is not shown.
   model.choose('5');
   assert.deepEqual(model.shown('7').map((tab) => tab.selected), [true, false]);
+});
+
+test('a turning glyph at the start of a title shows as a steady dot', () => {
+  assert.equal(chipText('◐ Video quality', 0), '● Video quality');
+  assert.equal(chipText('◑ Video quality', 0), '● Video quality');
+  assert.equal(chipText('⠋ building', 0), '● building');
+  assert.equal(chipText('✳ Nyx app icon', 1), '✳ Nyx app icon');
+  assert.equal(chipText('zsh', 0), 'zsh');
+  assert.equal(chipText('', 1), 'Tab 2');
 });

@@ -42,6 +42,17 @@ export function shortTitle(title, place, max = TITLE_CHARS) {
   return `${chars.slice(0, Math.max(1, max - 1)).join('').trimEnd()}…`;
 }
 
+// The glyphs a program turns at the start of its title while it works.
+const SPINNER = /^[\u25d0-\u25d3\u25f4-\u25f7\u2800-\u28ff]\s*/u;
+
+/**
+ * A chip's text: the shortened title, with a turning glyph at its start replaced by a steady
+ * dot. The host reads titles every second or two, so a turning glyph would only flicker.
+ */
+export function chipText(title, place) {
+  return shortTitle(String(title ?? '').replace(SPINNER, '\u25cf '), place);
+}
+
 /**
  * Whether the strip shows: a window is shared (not the whole display, nor the lock screen in
  * its place) and has more than one tab, and no open keyboard leaves too little room.
@@ -138,15 +149,29 @@ export function mountTabStrip({ parent, getWindow, isLocked, keyboardOpen, getSe
     refresh();
   }
 
-  function chip(tab, place) {
-    const button = make('button', shortTitle(tab.title, place), 'tab-chip');
+  // One chip per tab, kept from one drawing to the next: only what changed is written, so a
+  // title that changes does not make the strip blink.
+  const chips = [];
+
+  function newChip() {
+    const button = make('button', '', 'tab-chip');
     button.type = 'button';
     button.setAttribute('role', 'tab');
-    button.setAttribute('aria-selected', String(tab.selected));
-    button.title = tab.title;
-    if (tab.title.trim()) button.setAttribute('aria-label', tab.title);
-    button.onclick = () => pick(tab);
+    button.onclick = () => button.tab && pick(button.tab);
     return button;
+  }
+
+  function fill(button, tab, place) {
+    button.tab = tab;
+    const text = chipText(tab.title, place);
+    if (button.textContent !== text) button.textContent = text;
+    const selected = String(tab.selected);
+    if (button.getAttribute('aria-selected') !== selected) button.setAttribute('aria-selected', selected);
+    const label = tab.title.trim() ? tab.title : text;
+    if (button.title !== label) {
+      button.title = label;
+      button.setAttribute('aria-label', label);
+    }
   }
 
   // Keeps the selected chip in sight without moving the page.
@@ -181,8 +206,15 @@ export function mountTabStrip({ parent, getWindow, isLocked, keyboardOpen, getSe
     const key = JSON.stringify([t('tabs.untitled', { n: 1 }), tabs]);
     if (key === drawn) return;
     drawn = key;
-    strip.replaceChildren(...tabs.map(chip));
-    bringSelectedIntoSight();
+    const marked = chips.findIndex((button) => button.getAttribute('aria-selected') === 'true');
+    while (chips.length < tabs.length) {
+      const button = newChip();
+      chips.push(button);
+      strip.append(button);
+    }
+    while (chips.length > tabs.length) chips.pop().remove();
+    tabs.forEach((tab, place) => fill(chips[place], tab, place));
+    if (tabs.findIndex((tab) => tab.selected) !== marked) bringSelectedIntoSight();
   }
 
   /** A host message `{"state":"tabs","window","tabs"}`. */

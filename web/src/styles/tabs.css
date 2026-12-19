@@ -1,6 +1,6 @@
 /*
- * The tab strip of a shared terminal window: chips in the top right corner, beside the dock's
- * handle (it stays clear of the handle in the middle) and below the dock while the dock is out.
+ * The tab strip of a shared terminal window: one chip per tab, in a row from the top right
+ * corner, just below the dock's handle, and below the dock while the dock is out.
  * The chips look like the corner buttons: blurred, dimmed, with a thin light outline. The strip
  * is only as wide as its chips, so the picture around it keeps its touches; it scrolls sideways
  * under the finger when the chips do not fit.
@@ -9,12 +9,12 @@
   --strip-edge: max(12px, env(safe-area-inset-right));
   position: absolute;
   z-index: 2;
-  top: max(8px, env(safe-area-inset-top));
+  top: calc(max(5px, env(safe-area-inset-top)) + 20px);
   right: var(--strip-edge);
   display: flex;
   gap: 6px;
   width: max-content;
-  max-width: calc(50% - 54px - var(--strip-edge));
+  max-width: calc(100% - 2 * var(--strip-edge));
   padding: 2px;
   overflow-x: auto;
   overflow-y: hidden;
@@ -36,12 +36,12 @@
 /* While the dock is out it spans the top on a phone: the strip moves below it. */
 #control-bar:not(.collapsed) ~ #tab-strip {
   top: calc(max(16px, env(safe-area-inset-top)) + 60px);
-  max-width: calc(100% - 2 * var(--strip-edge));
 }
 
 .tab-chip {
   flex: none;
-  max-width: 200px;
+  /* Every chip as wide as the next, so a title that changes moves nothing. */
+  width: clamp(104px, 31vw, 168px);
   height: 32px;
   padding: 0 12px;
   overflow: hidden;
@@ -53,6 +53,7 @@
   backdrop-filter: var(--frost-12);
   box-shadow: 0 0 0 1px rgb(var(--c-shade) / 0.35), 0 2px 6px rgb(var(--c-shade) / 0.35);
   font: 500 12.5px/30px var(--face-ui);
+  text-align: left;
   white-space: nowrap;
   text-overflow: ellipsis;
   cursor: pointer;
