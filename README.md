@@ -122,7 +122,7 @@ cd Polter
 packaging/install.sh
 ```
 
-The script builds `Polter.app`, copies it to `~/Applications` and links the `polter` command
+The script builds `Polter.app`, copies it to `/Applications` and links the `polter` command
 into `/opt/homebrew/bin` or `~/.local/bin`.
 
 To build without installing, run `packaging/build.sh`; the app is written to
