@@ -22,7 +22,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
 };
 
-use super::backend::{Button, Injector, Scroll};
+use super::backend::{Button, FingerScroll, Injector, Scroll};
 use super::keys::{self, KEY_BACKSPACE, KEY_CAPSLOCK, KEY_ENTER, KEY_NUMLOCK, KEY_TAB};
 use super::slots::{Lend, SlotTable};
 
@@ -228,6 +228,7 @@ pub(crate) struct WaylandInjector {
     held_buttons: Vec<u32>,
     locked: u32,
     sent_modifiers: (u32, u32),
+    finger: FingerScroll,
 }
 
 impl WaylandInjector {
@@ -277,6 +278,7 @@ impl WaylandInjector {
             held_buttons: Vec::new(),
             locked: 0,
             sent_modifiers: (0, 0),
+            finger: FingerScroll::default(),
         };
         me.send_keymap()?;
         me.queue.roundtrip(&mut me.state).map_err(err)?;
@@ -484,6 +486,7 @@ impl Injector for WaylandInjector {
         match scroll {
             Scroll::Smooth { dx, dy } => {
                 let delta = [dx, dy];
+                self.finger.note(dx, dy, Instant::now());
                 self.pointer.axis_source(wl_pointer::AxisSource::Finger);
                 for (axis, i) in axes {
                     let value = (delta[i] * UNITS_PER_NOTCH / PIXELS_PER_NOTCH).clamp(-1e4, 1e4);
@@ -493,6 +496,8 @@ impl Injector for WaylandInjector {
                 }
             }
             Scroll::Steps { dx, dy } => {
+                // A wheel turn after finger scrolling begins a new scroll.
+                self.scroll_stop()?;
                 let steps = [dx, dy];
                 self.pointer.axis_source(wl_pointer::AxisSource::Wheel);
                 for (axis, i) in axes {
@@ -505,6 +510,40 @@ impl Injector for WaylandInjector {
             }
         }
         self.pointer.frame();
+        self.flush()
+    }
+
+    fn scroll_stop(&mut self) -> Result<(), String> {
+        let Some(moved) = self.finger.finish() else {
+            return Ok(());
+        };
+        let time = now_ms(self.started);
+        self.pointer.axis_source(wl_pointer::AxisSource::Finger);
+        let axes = [
+            wl_pointer::Axis::HorizontalScroll,
+            wl_pointer::Axis::VerticalScroll,
+        ];
+        for (axis, moved) in axes.into_iter().zip(moved) {
+            if moved {
+                self.pointer.axis_stop(time, axis);
+            }
+        }
+        self.pointer.frame();
+        self.flush()
+    }
+
+    fn set_caps_lock(&mut self, on: bool) -> Result<(), String> {
+        let locked = if on {
+            self.locked | MOD_LOCK
+        } else {
+            self.locked & !MOD_LOCK
+        };
+        if locked == self.locked {
+            return Ok(());
+        }
+        self.locked = locked;
+        let depressed = self.depressed();
+        self.send_modifiers(depressed, locked);
         self.flush()
     }
 
@@ -571,6 +610,9 @@ impl Injector for WaylandInjector {
             }
         }
         self.queue.dispatch_pending(&mut self.state).map_err(err)?;
+        if self.finger.quiet(Instant::now()) {
+            self.scroll_stop()?;
+        }
         self.flush()
     }
 }

@@ -61,7 +61,7 @@ impl DropTargetResult {
         Self::new("downloads", "Downloads")
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(crate) fn desktop() -> Self {
         Self::new("desktop", "Desktop")
     }

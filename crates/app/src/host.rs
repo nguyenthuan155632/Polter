@@ -165,6 +165,15 @@ pub struct HostSystem {
 impl HostSystem {
     /// The live services.
     pub fn live(settings_path: PathBuf) -> HostSystem {
+        #[cfg(target_os = "linux")]
+        let probe = Arc::new(
+            polter_transfer::DropTargetProbe::new().with_paster(Arc::new(
+                |x, y, display, terminal| {
+                    polter_input::PlatformInputSession::new(display).click_and_paste(x, y, terminal)
+                },
+            )),
+        );
+        #[cfg(not(target_os = "linux"))]
         let probe = Arc::new(polter_transfer::DropTargetProbe::new());
         let paste_probe = probe.clone();
         let drag = Arc::new(polter_transfer::NativeFileDrag::new());

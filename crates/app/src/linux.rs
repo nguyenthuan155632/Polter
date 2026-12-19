@@ -76,6 +76,19 @@ fn modes_switchable(_desktop: &Desktop) -> bool {
     true
 }
 
+/// Whether a drop lands where it is released (in the folder, on the desktop or pasted into
+/// the app there): on X11, which tells what window lies under a point.
+#[cfg(target_os = "linux")]
+fn drops_at_point(desktop: &Desktop) -> bool {
+    *desktop == Desktop::X11
+}
+
+/// Whether a drop lands where it is released: not yet on Windows.
+#[cfg(target_os = "windows")]
+fn drops_at_point(_desktop: &Desktop) -> bool {
+    false
+}
+
 /// Fields `/api/status` adds on Linux and Windows: the desktop, what this host can offer (so
 /// the viewer hides the rest), why video or sound is off, and the screen sharing approval state.
 pub fn host_report() -> Object {
@@ -84,7 +97,7 @@ pub fn host_report() -> Object {
         "desktop" => desktop.label(),
         "virtualDisplays" => false,
         "displayModes" => modes_switchable(desktop),
-        "dropAtPoint" => false,
+        "dropAtPoint" => drops_at_point(desktop),
     };
     if let Some(why) = polter_media::encoder::encoder_unavailable_reason() {
         report.insert("videoProblem", why);
