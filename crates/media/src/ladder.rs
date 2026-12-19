@@ -259,11 +259,6 @@ impl SizeLadder {
         self.step = step.min(SCALE_STEPS.len() - 1);
     }
 
-    /// The smoothed target bitrate.
-    pub fn smoothed_bps(&self) -> f64 {
-        self.smooth_bps
-    }
-
     fn change_allowed(&mut self, now: i64) -> bool {
         while self.changes.front().is_some_and(|at| now - *at >= 60_000) {
             self.changes.pop_front();

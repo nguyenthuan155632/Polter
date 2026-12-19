@@ -390,7 +390,10 @@ impl PlatformTransfer {
         transfer_id: &str,
         asked_top: &str,
     ) -> Result<String, TransferError> {
-        let key = format!("{destination}\u{1F}{transfer_id}\u{1F}{asked_top}");
+        let key = format!(
+            "{destination}\u{1F}{}\u{1F}{transfer_id}\u{1F}{asked_top}",
+            anchor_dir.display()
+        );
         let now = (self.clock)();
         let mut state = lock(&self.cache);
         if let Some(existing) = state.folder_holds.get_mut(&key) {

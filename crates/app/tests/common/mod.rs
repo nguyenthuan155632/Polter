@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -734,8 +734,4 @@ pub fn host_request(method: &str, path: &str, body: &str) -> ApiCall {
 
 pub fn body_json(response: &Response) -> Object {
     polter_json::parse_object(&response.body).unwrap_or_default()
-}
-
-pub fn path_exists(path: &Path) -> bool {
-    path.exists()
 }

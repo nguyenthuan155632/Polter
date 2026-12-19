@@ -236,7 +236,7 @@ pub fn copy_to_general_pasteboard(text: &str) {
 }
 
 /// The app bundle that contains this executable (resolving a CLI symlink), else the installed
-/// copy in /Applications, else the one in ~/Applications.
+/// copy in /Applications.
 pub fn resolve_app_bundle_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
@@ -250,12 +250,5 @@ pub fn resolve_app_bundle_path() -> PathBuf {
             }
         }
     }
-    let system = PathBuf::from(format!("/Applications/{APP_NAME}.app"));
-    if system.exists() {
-        return system;
-    }
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    home.join(format!("Applications/{APP_NAME}.app"))
+    PathBuf::from(format!("/Applications/{APP_NAME}.app"))
 }

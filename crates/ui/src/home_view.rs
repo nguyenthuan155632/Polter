@@ -409,11 +409,6 @@ impl HomeViewController {
         this
     }
 
-    /// Replaces the desired-height callback.
-    pub fn set_height_sink(&self, f: Option<Rc<dyn Fn(f64)>>) {
-        *self.height_sink.borrow_mut() = f;
-    }
-
     fn assemble_views(&self, scroll_area: &NSScrollView, sections_stack: &NSStackView) {
         let mtm = self.mtm;
         let root: &NSView = &self.base_view;

@@ -77,7 +77,7 @@ pub fn stop_running() -> Result<usize, String> {
     if !run::signal_stop_event().map_err(|e| format!("Could not stop {APP_NAME}: {e}"))? {
         return Ok(0);
     }
-    let deadline = Instant::now() + super::STOP_LIMIT + Duration::from_secs(2);
+    let deadline = Instant::now() + crate::linux::STOP_LIMIT + Duration::from_secs(2);
     while Instant::now() < deadline {
         if !host_answers() {
             return Ok(1);
@@ -204,7 +204,7 @@ pub(crate) fn watch_sleep(woke: impl Fn() + Send + 'static) {
             let before = polter_win_system::clock::uptime_ns();
             std::thread::sleep(pause);
             let passed = polter_win_system::clock::uptime_ns().saturating_sub(before);
-            if u128::from(passed) >= (pause + super::SLEEP_GAP).as_nanos() {
+            if u128::from(passed) >= (pause + crate::linux::SLEEP_GAP).as_nanos() {
                 woke();
             }
         });

@@ -421,6 +421,20 @@ fn loopback_host_origin_and_funnel_security() {
             .status,
         200
     );
+    // A GET carries no Origin: what a browser says about the page that made it decides.
+    for (site, status) in [
+        ("cross-site", 403),
+        ("same-site", 403),
+        ("same-origin", 200),
+        ("none", 200),
+    ] {
+        let headers = [("Sec-Fetch-Site", site)];
+        assert_eq!(
+            f.request("/api/status", "GET", &headers, b"").status,
+            status
+        );
+        assert_eq!(f.request("/", "GET", &headers, b"").status, 200);
+    }
     let mut client = Client::connect(f.port).unwrap();
     client.write(b"GET / HTTP/1.1\r\n\r\n").unwrap();
     let response = client.response(false).unwrap();

@@ -22,8 +22,7 @@ export const hostUpdate = {
 };
 
 /**
- * Tracks the update states the host reports (status answers and 'host-update-state'
- * messages). Constructing it picks up the version kept across the update reload.
+ * Tracks the update states the host reports in its status answers. Constructing it picks up the version kept across the update reload.
  */
 export class HostUpdateFollower {
   #getPanels;

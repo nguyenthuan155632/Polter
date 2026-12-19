@@ -11,7 +11,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGDirectDisplayID, CGDisplayBounds, CGEvent};
 
-use crate::daemon::socket_file;
+use crate::daemon::{socket_file, LINE_BUFFER_LIMIT};
 use crate::json::{self, base64_encode, push_quoted, write_f64, Value};
 use crate::keymap::{normalized, point_in_bounds};
 use crate::message::{PackedInput, BIN_MOUSE_DOWN, BIN_MOUSE_MOVE, BIN_MOUSE_UP, BIN_WHEEL};
@@ -511,16 +511,21 @@ impl HelperLink {
         if data.first() != Some(&b'{') {
             return self.lock().relay_frame(session_id, display, data);
         }
-        // JSON messages are relayed verbatim and leave the tracking alone.
+        // JSON messages are relayed verbatim and leave the tracking alone. One longer than
+        // the helper's line buffer is not sent, as if the helper were unreachable: the helper
+        // would close the link over it, releasing every session's held input.
         let mut untouched = PointerTrack::default();
-        relay_line(
+        match relay_line(
             session_id,
             display,
             data,
             &mut untouched,
             sys::uptime_seconds(),
-        )
-        .is_some_and(|line| self.lock().deliver(&line, true))
+        ) {
+            Some(line) if line.len() > LINE_BUFFER_LIMIT => false,
+            Some(line) => self.lock().deliver(&line, true),
+            None => false,
+        }
     }
 
     /// Asks the helper to release a session, without connecting if not connected.

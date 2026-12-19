@@ -360,17 +360,21 @@ fn strict_transfer_encoding_and_nul_ctl_hardening() {
             &[("X-Filename", "badte.bin"), ("Transfer-Encoding", bad)],
             b"",
         );
-        assert_eq!(
-            exchange(port, &[&head, b"0\r\n\r\n"]).status,
-            400,
+        // The body is not read once the head is refused, so the close may reset the
+        // connection before the answer is read.
+        assert!(
+            matches!(
+                status_or_reset(port, &[&head, b"0\r\n\r\n"]),
+                Some(400) | None
+            ),
             "{bad:?}"
         );
         assert!(!fx.uploads().join("badte.bin").exists());
     }
-    assert_eq!(
-        exchange(port, &[b"POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Filename: dupte.bin\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"]).status,
-        400
-    );
+    assert!(matches!(
+        status_or_reset(port, &[b"POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Filename: dupte.bin\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"]),
+        Some(400) | None
+    ));
     assert!(!fx.uploads().join("dupte.bin").exists());
 
     let body = b"3\r\nabc\r\n0\r\n\r\n";

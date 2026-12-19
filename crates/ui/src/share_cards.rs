@@ -1142,19 +1142,6 @@ impl GateCard {
         self.brief_button.set_click_action(f);
     }
 
-    /// Switch object that mirrors the enabled state; the card shows a pill toggle bound to it.
-    pub fn gate_switch(&self) -> &NSSwitch {
-        &self.gate_switch
-    }
-
-    /// True while the port popover is shown.
-    pub fn is_port_popover_shown(&self) -> bool {
-        self.open_editor
-            .borrow()
-            .as_ref()
-            .is_some_and(|(p, _)| p.isShown())
-    }
-
     /// Refreshes the card.
     pub fn update(&self, state: &HomeState, lang: &UiLanguage) {
         set_text(&self.title_text, &lang.t("direct.title"));

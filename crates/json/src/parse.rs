@@ -6,10 +6,15 @@
 //! surrogate escapes rejected, at most 513 nested levels, literals overflowing to
 //! positive infinity rejected while negative infinity is kept.
 
+use std::collections::HashSet;
+
 use crate::value::{Decimal, Number, Object, Value};
 
 /// Deepest nesting level accepted (a scalar inside counts as a level).
 pub const MAX_DEPTH: usize = 513;
+
+/// Object size up to which a duplicate key is found by scanning the entries.
+const KEYS_SCANNED: usize = 32;
 
 /// Reader options.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -184,6 +189,9 @@ impl Parser<'_> {
     fn object(&mut self, depth: usize) -> Result<Value, ParseError> {
         self.i += 1;
         let mut out = Object::new();
+        // Keys seen so far, kept once the object is large: scanning the entries for each new
+        // key would make a long object cost the square of its length.
+        let mut seen: Option<HashSet<String>> = None;
         self.skip_blanks();
         if self.peek() == Some(b'}') {
             self.i += 1;
@@ -202,8 +210,15 @@ impl Parser<'_> {
             self.i += 1;
             self.skip_blanks();
             let v = self.value(depth + 1)?;
-            if !out.contains_key(&key) {
+            let is_new = match &mut seen {
+                Some(seen) => seen.insert(key.clone()),
+                None => !out.contains_key(&key),
+            };
+            if is_new {
                 out.push_unchecked(key, v);
+                if seen.is_none() && out.len() >= KEYS_SCANNED {
+                    seen = Some(out.entries().iter().map(|(k, _)| k.clone()).collect());
+                }
             }
             self.skip_blanks();
             match self.peek() {

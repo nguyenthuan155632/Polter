@@ -192,7 +192,6 @@ export default {
     off: 'オフ',
     on: 'オン',
     sendCad: 'Ctrl+Alt+Del を送信',
-    cadNeedsUnlock: 'Ctrl+Alt+Del を送るには、Windows ホストの Polter で「リモートロック解除」をオンにしてください。',
     advanced: '詳細と診断',
     codec: 'コーデック',
     codecAuto: '自動',

@@ -1,10 +1,13 @@
 #!/bin/bash
-# Builds Polter.app, copies it to ~/Applications and links the `polter` CLI.
+# Builds Polter.app, copies it to /Applications and links the `polter` CLI.
 set -eu
 cd "$(dirname "$0")"
 ./build.sh
-app="$HOME/Applications/Polter.app"
-mkdir -p "$HOME/Applications"
+app="/Applications/Polter.app"
+if [[ ! -w /Applications ]] || [[ -e "$app" && ! -w "$app" ]]; then
+    echo "/Applications cannot be written to by this account." >&2
+    exit 1
+fi
 if [[ -e "$app" ]] && [[ "$(defaults read "$app/Contents/Info" CFBundleIdentifier)" != dev.polter.host ]]; then
     echo "Another app occupies $app." >&2
     exit 1

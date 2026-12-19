@@ -1,14 +1,13 @@
-// Messages the host sends on the control channel: JSON objects with a `type`, and two
-// plain-text signals.
+// Messages the host sends on the control channel: JSON objects with a `type`, and one
+// plain-text signal.
 import { t } from '../i18n/translate.js';
 import { HOST_CURSOR_NAMES } from '../ui/remote-cursor.js';
 
 /**
  * Returns the control channel's message handler for one session. JSON messages without a
  * handler here (clipboard and file transfer) go to the transfer hub; malformed ones are
- * ignored. `onSwitched()` runs when the host reversed the control direction and
- * `onDisplaysChanged()` when its display configuration changed. `onEncoderFailed()` runs
- * when the host can no longer encode the negotiated codec, `onScreenSharing(state)` when the
+ * ignored. `onSwitched()` runs when the host reversed the control direction. `onEncoderFailed()`
+ * runs when the host can no longer encode the negotiated codec, `onScreenSharing(state)` when the
  * desktop's screen sharing question changes (Linux portal desktops), `onWindow(message)` when
  * the shared window was closed, hidden, shown again or resized.
  */
@@ -18,22 +17,12 @@ export function createControlRouter({
   overlay,
   getTransfer,
   onSwitched,
-  onDisplaysChanged,
   onEncoderFailed = () => {},
   onScreenSharing = () => {},
   onWindow = () => {},
 }) {
   // A handler that returns false leaves the message to the transfer hub.
   const byType = new Map([
-    ['host-update-state', ({ update }) => {
-      overlay.receiveHostUpdate(update);
-    }],
-    ['direction-switched', () => {
-      onSwitched();
-    }],
-    ['sas-result', ({ ok }) => {
-      if (ok === false) getTransfer?.()?.showToast(t('stream.cadNeedsUnlock'), 5000);
-    }],
     ['encoder-failed', () => {
       onEncoderFailed();
     }],
@@ -79,7 +68,6 @@ export function createControlRouter({
     if (!isCurrent()) return;
     if (typeof data !== 'string') return;
     if (data.startsWith('{')) await routeJson(data);
-    else if (data === 'display-configuration-changed') await onDisplaysChanged();
     else if (data === 'direction-switched') onSwitched();
   };
 }

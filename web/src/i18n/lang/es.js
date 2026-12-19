@@ -192,7 +192,6 @@ export default {
     off: 'No',
     on: 'Sí',
     sendCad: 'Enviar Ctrl+Alt+Supr',
-    cadNeedsUnlock: 'Activa el desbloqueo remoto en Polter en el host Windows para enviar Ctrl+Alt+Supr.',
     advanced: 'Avanzado y diagnóstico',
     codec: 'Códec',
     codecAuto: 'Automático',

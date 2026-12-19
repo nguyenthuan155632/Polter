@@ -330,7 +330,6 @@ export function createInputController({
       typing.flush();
       keys.toggle(code);
     },
-    releaseStickyModifiers: () => keys.releaseSticky(),
     hasStickyModifier: (code) => keys.sticky.has(code),
     set onStickyChange(listener) {
       keys.onStickyChange = listener;
