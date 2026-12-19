@@ -5,8 +5,10 @@ import { hostRequest } from '../../core/http.js';
 import { t } from '../../i18n/translate.js';
 import { describeNetworkPath, isRelayPath } from '../network-path.js';
 import {
+  StallCount,
   captureDetailLine,
   colourDetailLine,
+  hostQp,
   pictureDetailLine,
   pictureReading,
   priorityDetailLine,
@@ -62,6 +64,7 @@ export class MediaReadings {
   #session;
   #hostStats = null;
   #videoStats = null;
+  #stalls = new StallCount();
   #path = '';
   #rtt = '';
   #rate = '';
@@ -215,14 +218,19 @@ export class MediaReadings {
     this.#videoStats = video;
   }
 
-  // QP and its meaning, the stream's size against the size it is shown at, freezes, key
-  // frames and repair requests.
+  // QP and its meaning (the browser's and the host's), the stream's size against the size it is
+  // shown at, stalls, key frames and repair requests. While the Android app shows the picture,
+  // stalls read from the browser's decoder do not describe the screen and are left out.
   #showPicture(video, earlier, codec) {
     const reading = pictureReading(video, earlier);
+    this.#stalls.add(reading);
+    const native = document.body?.classList?.contains('native-video');
+    const stalls = native ? { stalls: null, stallSeconds: null } : this.#stalls.totals;
     const element = byId('remote-video');
     const width = reading.width || element?.videoWidth;
     const height = reading.height || element?.videoHeight;
-    const line = pictureDetailLine({ ...reading, width, height }, codec, shownScaleOf(element, width, height));
+    const shown = shownScaleOf(element, width, height);
+    const line = pictureDetailLine({ ...reading, width, height, ...stalls }, codec, shown, hostQp(this.#hostStats));
     this.picture.textContent = line || 'Waiting for media…';
   }
 
@@ -232,6 +240,7 @@ export class MediaReadings {
     if (session !== this.#session) {
       this.#session = session;
       this.#hostStats = this.#videoStats = null;
+      this.#stalls = new StallCount();
       this.#path = this.#rtt = this.#rate = '';
       this.#showCapture(null);
       this.#showPriority(null);

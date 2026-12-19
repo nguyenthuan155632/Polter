@@ -11,8 +11,14 @@ export default {
     qpGood: '良好',
     qpSoft: 'やや粗い',
     qpBlocky: 'ブロック状',
-    freezes: '{count} 回停止',
     reduced: '回線に合わせて {scale} に縮小',
+  },
+  picture: {
+    qpHost: '(ホスト)',
+    stalls: '{count} 回停滞',
+    hostQp: 'ホスト QP {qp}',
+    hostQpMean: 'ホスト QP {qp} (平均 {mean})',
+    stallsDetail: '{count} 回停滞 ({seconds} 秒)',
   },
   link: {
     slow: '回線が不安定です',
@@ -151,7 +157,6 @@ export default {
     picture: '映像',
     qpHint: '{grade}、低いほど鮮明 (0–{max})',
     shownAt: '{size} を {scale} で表示 (デバイス {shown} px)',
-    freezes: '{count} 回停止 ({seconds} 秒)',
     capture: 'キャプチャサイズ',
     captureFull: 'フルサイズ',
     captureReduced: 'フルサイズの {scale} (段階 {step})、ビットレートに合わせて縮小',

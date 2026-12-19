@@ -11,8 +11,14 @@ export default {
     qpGood: 'bom',
     qpSoft: 'suave',
     qpBlocky: 'em blocos',
-    freezes: 'congelou {count}×',
     reduced: 'reduzido a {scale} pela conexão',
+  },
+  picture: {
+    qpHost: '(host)',
+    stalls: 'travou {count}×',
+    hostQp: 'QP do host {qp}',
+    hostQpMean: 'QP do host {qp} (média {mean})',
+    stallsDetail: 'travou {count}× ({seconds} s)',
   },
   link: {
     slow: 'Conexão fraca',
@@ -151,7 +157,6 @@ export default {
     picture: 'Imagem',
     qpHint: '{grade}, menor é mais nítido (0–{max})',
     shownAt: '{size} exibido a {scale} ({shown} px do dispositivo)',
-    freezes: 'congelou {count}× ({seconds} s)',
     capture: 'Tamanho da captura',
     captureFull: 'tamanho total',
     captureReduced: '{scale} do tamanho total (etapa {step}), reduzido pela taxa de bits',

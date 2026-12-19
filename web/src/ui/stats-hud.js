@@ -8,7 +8,7 @@ import { hostRequest } from '../core/http.js';
 import { t } from '../i18n/translate.js';
 import { paceLine, watchFramePace } from './frame-pace.js';
 import { describeNetworkPath, isRelayPath } from './network-path.js';
-import { PictureMeter, captureBadgeNote, pictureBadgeLine, shownScaleOf } from './picture-quality.js';
+import { PictureMeter, captureBadgeNote, hostQp, pictureBadgeLine, shownScaleOf } from './picture-quality.js';
 import { createQuietWatch, createWorkWatch } from './quiet-watch.js';
 import { StreamMeter, gradeLink } from './stream-meter.js';
 import { createCongestionDetector } from './weak-network.js';
@@ -71,7 +71,7 @@ export class StatsHud {
   #rememberRtcStats;
   #timer = null;
   #meter = new StreamMeter();
-  /** The picture's QP, size and freezes, read against the previous record. */
+  /** The picture's QP, size and stalls, read against the previous record. */
   #picture = new PictureMeter();
   #congestion = createCongestionDetector();
   #quiet = createQuietWatch();
@@ -82,10 +82,10 @@ export class StatsHud {
   /** The session the congestion detector has been watching. */
   #watched = null;
   /**
-   * The host-reported network path, the note of a lowered capture size, the session they are
-   * for and when they were asked for.
+   * The host-reported network path, the note of a lowered capture size, the QP the host read
+   * from its encoded frames, the session they are for and when they were asked for.
    */
-  #path = { value: '', captureNote: '', session: null, askedAt: 0 };
+  #path = { value: '', captureNote: '', qp: null, session: null, askedAt: 0 };
 
   constructor({ getPrefs, getPanels, getTransfer, getSession, rememberRtcStats, userActive }) {
     this.#getPrefs = getPrefs;
@@ -170,7 +170,7 @@ export class StatsHud {
       const native = nativeVideoLine();
       const lines = [
         badgeLine(reading, this.#path.value),
-        this.#pictureLine(report, session, reading.codec),
+        this.#pictureLine(report, session, reading.codec, Boolean(native)),
         native || (pace?.shown > 0 && paceLine(pace, reading)),
       ];
       byId('stats-badge-text').textContent = lines.filter(Boolean).join('\n');
@@ -180,9 +180,10 @@ export class StatsHud {
     }
   }
 
-  // QP, the stream's size against the size it is shown at, and freezes. In the Android app's
-  // native video the browser keeps decoding the same stream, so its figures still hold.
-  #pictureLine(report, session, codec) {
+  // QP, the stream's size against the size it is shown at, and stalls. In the Android app's
+  // native video the browser keeps decoding the same stream, so its QP and sizes still hold,
+  // but the picture on screen is the app's: stalls read from the browser's decoder are left out.
+  #pictureLine(report, session, codec, native) {
     let video = null;
     for (const entry of report.values()) {
       if (entry.type === 'inbound-rtp' && entry.kind === 'video') video = entry;
@@ -192,7 +193,9 @@ export class StatsHud {
     const element = byId('remote-video');
     const width = reading.width || element?.videoWidth;
     const height = reading.height || element?.videoHeight;
-    const line = pictureBadgeLine({ ...reading, width, height }, codec, shownScaleOf(element, width, height));
+    const stalls = native ? { stalls: null, stallSeconds: null } : {};
+    const shown = shownScaleOf(element, width, height);
+    const line = pictureBadgeLine({ ...reading, width, height, ...stalls }, codec, shown, this.#path.qp);
     return [line, this.#path.captureNote].filter(Boolean).join(' · ');
   }
 
@@ -201,6 +204,7 @@ export class StatsHud {
     handleMarks.route('');
     this.#path.value = '';
     this.#path.captureNote = '';
+    this.#path.qp = null;
     this.#path.session = null;
     if (this.#watched !== null) this.#watchCongestionOf(null);
   }
@@ -218,6 +222,7 @@ export class StatsHud {
         if (this.#getSession() !== session) return;
         path.value = record.networkPath || '';
         path.captureNote = captureBadgeNote(record);
+        path.qp = hostQp(record);
         handleMarks.route(path.value);
       })
       .catch(() => {});

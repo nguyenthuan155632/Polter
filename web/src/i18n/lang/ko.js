@@ -11,8 +11,14 @@ export default {
     qpGood: '좋음',
     qpSoft: '흐림',
     qpBlocky: '깨짐',
-    freezes: '{count}회 멈춤',
     reduced: '연결에 맞춰 {scale}로 축소',
+  },
+  picture: {
+    qpHost: '(호스트)',
+    stalls: '{count}회 끊김',
+    hostQp: '호스트 QP {qp}',
+    hostQpMean: '호스트 QP {qp} (평균 {mean})',
+    stallsDetail: '{count}회 끊김 ({seconds}초)',
   },
   link: {
     slow: '연결 상태가 약합니다',
@@ -151,7 +157,6 @@ export default {
     picture: '화면',
     qpHint: '{grade}, 낮을수록 선명 (0–{max})',
     shownAt: '{size}을(를) {scale}로 표시 (기기 {shown} px)',
-    freezes: '{count}회 멈춤 ({seconds}초)',
     capture: '캡처 크기',
     captureFull: '전체 크기',
     captureReduced: '전체 크기의 {scale} ({step}단계), 비트레이트에 맞춰 축소',

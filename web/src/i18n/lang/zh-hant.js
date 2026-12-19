@@ -11,8 +11,14 @@ export default {
     qpGood: '良好',
     qpSoft: '偏模糊',
     qpBlocky: '馬賽克',
-    freezes: '停格 {count} 次',
     reduced: '為適應網路縮小到 {scale}',
+  },
+  picture: {
+    qpHost: '（主機）',
+    stalls: '停滯 {count} 次',
+    hostQp: '主機 QP {qp}',
+    hostQpMean: '主機 QP {qp}（平均 {mean}）',
+    stallsDetail: '停滯 {count} 次（{seconds} 秒）',
   },
   link: {
     slow: '網路不佳',
@@ -151,7 +157,6 @@ export default {
     picture: '畫面',
     qpHint: '{grade}，越低越清晰（0–{max}）',
     shownAt: '{size} 以 {scale} 顯示（裝置像素 {shown}）',
-    freezes: '停格 {count} 次（{seconds} 秒）',
     capture: '擷取尺寸',
     captureFull: '完整尺寸',
     captureReduced: '完整尺寸的 {scale}（第 {step} 級），為適應位元率而縮小',
