@@ -57,6 +57,7 @@ fn relative_path_limits_and_decoding() {
     assert_eq!(safe_rel_path("%FF", true), None);
     assert_eq!(safe_rel_path("a%20b", false), Some(vec!["a%20b".into()]));
     assert_eq!(safe_rel_path("del\u{7f}", false), None);
+    assert_eq!(safe_rel_path("csi\u{9b}", false), None);
     let seg255 = "s".repeat(255);
     assert!(safe_rel_path(&seg255, false).is_some());
     assert_eq!(safe_rel_path(&"s".repeat(256), false), None);
@@ -79,6 +80,11 @@ fn percent_decoding_rules() {
 #[test]
 fn sanitize_filename_cases() {
     assert_eq!(tame_filename("report.pdf"), "report.pdf");
+    let fits = format!("{}.jpg", "n".repeat(251));
+    assert_eq!(tame_filename(&fits), fits);
+    let long = tame_filename(&format!("{}.jpg", "\u{65e5}".repeat(200)));
+    assert_eq!(long, format!("{}.jpg", "\u{65e5}".repeat(65)));
+    assert_eq!(tame_filename(&"n".repeat(300)), "n".repeat(200));
     assert_eq!(tame_filename("a/b/c.txt"), "c.txt");
     assert_eq!(tame_filename("dir%2Fc.txt"), "c.txt");
     // macOS file URLs hand back the decomposed (NFD) form of the name; Linux keeps it.

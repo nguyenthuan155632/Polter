@@ -65,7 +65,12 @@ export async function findRememberedWindow({ remembered, displays, listWindows, 
 // The display id in a '/display/<id>' address; null on any other address.
 function routedDisplayId() {
   const [, section, id = ''] = location.pathname.split('/');
-  return section === 'display' ? decodeURIComponent(id) : null;
+  if (section !== 'display') return null;
+  try {
+    return decodeURIComponent(id);
+  } catch {
+    return null;
+  }
 }
 
 /**

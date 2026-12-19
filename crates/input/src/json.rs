@@ -4,10 +4,14 @@
 //! against: integers keep 64-bit precision, numbers and booleans convert into one another only
 //! when the conversion is exact, and the first of two duplicate object keys wins.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 /// Deepest nesting of arrays and objects accepted.
 const MAX_DEPTH: usize = 512;
+
+/// Object size up to which a duplicate key is found by scanning the members.
+const KEYS_SCANNED: usize = 32;
 
 /// One parsed JSON value.
 #[derive(Clone, Debug, PartialEq)]
@@ -204,6 +208,9 @@ impl Parser<'_> {
         }
         self.eat(b'{')?;
         let mut members: Vec<Member> = Vec::new();
+        // Keys seen so far, kept once the object is large: scanning the members for each new
+        // key would make a long object cost the square of its length.
+        let mut seen: Option<HashSet<String>> = None;
         self.skip_blanks();
         if self.peek()? == b'}' {
             self.pos += 1;
@@ -218,8 +225,15 @@ impl Parser<'_> {
             let start = self.pos;
             let value = self.value(depth)?;
             let span = start..self.pos;
-            if !members.iter().any(|m| m.key == key) {
+            let is_new = match &mut seen {
+                Some(seen) => seen.insert(key.clone()),
+                None => !members.iter().any(|m| m.key == key),
+            };
+            if is_new {
                 members.push(Member { key, value, span });
+                if seen.is_none() && members.len() >= KEYS_SCANNED {
+                    seen = Some(members.iter().map(|m| m.key.clone()).collect());
+                }
             }
             self.skip_blanks();
             match self.peek()? {

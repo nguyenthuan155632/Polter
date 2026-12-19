@@ -168,6 +168,23 @@ fn duplicate_keys_keep_first() {
 }
 
 #[test]
+fn duplicate_keys_keep_first_in_a_long_object() {
+    let mut text = String::from("{");
+    for i in 0..5000 {
+        text.push_str(&format!("\"k{i}\":{i},"));
+    }
+    text.push_str("\"k7\":-1,\"k4999\":-1}");
+    let o = parse_object(text.as_bytes()).unwrap();
+    assert_eq!(o.len(), 5000);
+    assert_eq!(o.int("k7"), Some(7));
+    assert_eq!(o.int("k4999"), Some(4999));
+    assert_eq!(
+        o.keys().next().map(|k| k.to_string()),
+        Some("k0".to_string())
+    );
+}
+
+#[test]
 fn parse_object_rejects_arrays_and_garbage() {
     assert!(parse_object(b"[]").is_none());
     assert!(parse_object(b"").is_none());

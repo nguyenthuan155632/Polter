@@ -246,7 +246,7 @@ fn is_extending(c: char) -> bool {
 }
 
 /// ASCII file name for `filename=`: each non-ASCII character (with the marks that extend it)
-/// and each `"` becomes `_`.
+/// and each `"` or `\` becomes `_`.
 pub fn ascii_filename(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut joined = false;
@@ -263,13 +263,26 @@ pub fn ascii_filename(name: &str) -> String {
             continue;
         }
         joined = false;
-        out.push(if c.is_ascii() && c != '"' { c } else { '_' });
+        out.push(if c.is_ascii() && c != '"' && c != '\\' {
+            c
+        } else {
+            '_'
+        });
     }
     out
 }
 
 fn header<'a>(request: &'a Request<'_>, name: &str) -> Option<&'a str> {
     request.headers.get(name).map(String::as_str)
+}
+
+/// Whether a browser says the request was made by a page of another origin. A `GET` carries
+/// no `Origin` to check, so this is what keeps other websites from calling the API.
+fn sent_from_another_site(request: &Request<'_>) -> bool {
+    header(request, "sec-fetch-site").is_some_and(|site| {
+        let site = site.trim();
+        !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"))
+    })
 }
 
 fn same_origin(actual: Option<&str>, expected: &str) -> bool {
@@ -604,6 +617,9 @@ impl Inner {
     /// The routes both listeners share: file transfer, the host API, then the viewer's files.
     /// `embed_status` allows the page to be served with the host status inlined.
     fn respond(&self, request: &mut Request<'_>, caller: &Caller, embed_status: bool) -> Response {
+        if request.path.starts_with("/api/") && sent_from_another_site(request) {
+            return origin_error();
+        }
         match (request.method.as_str(), request.path.as_str()) {
             ("POST", "/api/files/upload") => {
                 if !caller.sent_from_page(request) {

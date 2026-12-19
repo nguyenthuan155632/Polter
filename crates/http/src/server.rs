@@ -16,6 +16,15 @@ use crate::response::Response;
 /// Idle time allowed for one socket read or write before the connection is dropped.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Connections from other machines one listener serves at a time; further ones are closed as
+/// they arrive. Each holds a thread and two descriptors, so without a bound a peer that opens
+/// sockets and sends nothing could use up the process's descriptors. Loopback connections are
+/// not counted: they come from this machine, or from a local proxy forwarding its clients.
+pub const MAX_REMOTE_CONNECTIONS: usize = 64;
+
+/// Connections one remote address may hold at a time.
+pub const MAX_CONNECTIONS_PER_PEER: usize = 24;
+
 /// Why a server did not start or stopped running.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerError {
@@ -52,6 +61,7 @@ impl std::error::Error for ServerError {}
 
 struct Tracked {
     stream: TcpStream,
+    peer: Option<IpAddr>,
     cancelled: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -65,6 +75,22 @@ struct State {
     local_addr: Option<SocketAddr>,
     connections: HashMap<u64, Tracked>,
     next_id: u64,
+}
+
+impl State {
+    /// Whether a connection from `peer` is one too many: for that address, or for all the
+    /// remote addresses together. Never for loopback.
+    fn is_full_for(&self, peer: Option<IpAddr>) -> bool {
+        let Some(peer) = peer.filter(|ip| !ip.is_loopback()) else {
+            return false;
+        };
+        let (mut remote, mut same) = (0, 0);
+        for held in self.connections.values().filter_map(|tracked| tracked.peer) {
+            remote += usize::from(!held.is_loopback());
+            same += usize::from(held == peer);
+        }
+        remote >= MAX_REMOTE_CONNECTIONS || same >= MAX_CONNECTIONS_PER_PEER
+    }
 }
 
 struct Shared {
@@ -214,6 +240,11 @@ impl Server {
             drop(stream);
             return false;
         }
+        let peer = stream.peer_addr().ok().map(|addr| addr.ip().to_canonical());
+        if state.is_full_for(peer) {
+            drop(stream);
+            return true;
+        }
         let Ok(control) = stream.try_clone() else {
             return true;
         };
@@ -224,6 +255,7 @@ impl Server {
             id,
             Tracked {
                 stream: control,
+                peer,
                 cancelled: cancelled.clone(),
                 thread: None,
             },
@@ -322,4 +354,58 @@ fn bind_listener(host: &str, port: u16) -> io::Result<TcpListener> {
         }
     }
     Err(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_holding(peers: &[IpAddr]) -> State {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut state = State::default();
+        for (id, peer) in peers.iter().enumerate() {
+            state.connections.insert(
+                id as u64,
+                Tracked {
+                    stream: TcpStream::connect(address).unwrap(),
+                    peer: Some(*peer),
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    thread: None,
+                },
+            );
+        }
+        state
+    }
+
+    fn remote(last: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(192, 168, 1, last))
+    }
+
+    #[test]
+    fn one_remote_address_holds_a_bounded_number_of_connections() {
+        let mut peers = vec![remote(7); MAX_CONNECTIONS_PER_PEER - 1];
+        assert!(!state_holding(&peers).is_full_for(Some(remote(7))));
+        peers.push(remote(7));
+        let state = state_holding(&peers);
+        assert!(state.is_full_for(Some(remote(7))));
+        assert!(!state.is_full_for(Some(remote(8))));
+    }
+
+    #[test]
+    fn remote_addresses_together_hold_a_bounded_number_of_connections() {
+        let peers: Vec<IpAddr> = (0..MAX_REMOTE_CONNECTIONS as u8).map(remote).collect();
+        let state = state_holding(&peers);
+        assert!(state.is_full_for(Some(remote(200))));
+        assert!(!state.is_full_for(Some(IpAddr::V4(Ipv4Addr::LOCALHOST))));
+        assert!(!state.is_full_for(None));
+    }
+
+    #[test]
+    fn loopback_connections_are_not_counted() {
+        let peers = vec![IpAddr::V6(Ipv6Addr::LOCALHOST); MAX_REMOTE_CONNECTIONS + 1];
+        let state = state_holding(&peers);
+        assert!(!state.is_full_for(Some(IpAddr::V6(Ipv6Addr::LOCALHOST))));
+        assert!(!state.is_full_for(Some(remote(7))));
+    }
 }
