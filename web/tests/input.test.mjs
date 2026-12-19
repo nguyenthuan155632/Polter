@@ -272,6 +272,43 @@ test('softKeyboard composition defers text until compositionend and cancels clea
   assert.equal(softKeyboard.value, '\u200b');
 });
 
+test('a sign typed with Command latched is sent as a shortcut, whatever was typed before', async () => {
+  const skListeners = new Map();
+  const softKeyboard = {
+    value: '\u200b',
+    addEventListener(type, fn) {
+      if (!skListeners.has(type)) skListeners.set(type, new Set());
+      skListeners.get(type).add(fn);
+    },
+    setSelectionRange() {},
+    focus() {},
+    blur() {},
+  };
+  const type = (value) => {
+    softKeyboard.value = value;
+    for (const fn of skListeners.get('input') ?? []) fn({ isComposing: false, inputType: 'insertText' });
+  };
+  const { sent, input } = createStageHarness({ textSink: softKeyboard });
+  const settle = () => new Promise((r) => setTimeout(r, 10));
+
+  // A word typed earlier stays in the field.
+  type('\u200bls');
+  await settle();
+  assert.deepEqual(sent, [{ type: 'text', text: 'ls' }]);
+
+  for (const [sign, code] of [['+', 'Equal'], ['=', 'Equal'], ['-', 'Minus']]) {
+    sent.length = 0;
+    input.toggleModifier('MetaLeft');
+    type(`${softKeyboard.value}${sign}`);
+    await settle();
+    const keys = sent.filter((e) => e.type === 'key').map((e) => [e.action, e.code]);
+    assert.deepEqual(keys.filter(([, key]) => key === code), [['down', code], ['up', code]], sign);
+    assert.ok(keys.some(([action, key]) => action === 'down' && key === 'MetaLeft'), sign);
+    assert.equal(sent.some((e) => e.type === 'text'), false, sign);
+    assert.equal(input.hasStickyModifier('MetaLeft'), false);
+  }
+});
+
 test('trackpadAcceleration scales smoothly by frame width while preserving micro-move precision', () => {
   // Portrait phone (<= 450px): micro-move stays 1.0, fast swipe reaches 4
   assert.equal(trackpadAcceleration(390, 0), 1);
