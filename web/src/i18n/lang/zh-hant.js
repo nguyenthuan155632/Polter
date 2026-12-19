@@ -7,6 +7,11 @@ export default {
     connecting: '連線中…',
     waiting: '請稍候…',
     loss: '封包遺失 {pct}%',
+    qpSharp: '清晰',
+    qpGood: '良好',
+    qpSoft: '偏模糊',
+    qpBlocky: '馬賽克',
+    freezes: '停格 {count} 次',
   },
   link: {
     slow: '網路不佳',
@@ -140,6 +145,10 @@ export default {
     textNote: '清晰模式下文字會變小，可在 App 中放大（終端機中按 Cmd +）。',
   },
   stream: {
+    picture: '畫面',
+    qpHint: '{grade}，越低越清晰（0–{max}）',
+    shownAt: '{size} 以 {scale} 顯示（裝置像素 {shown}）',
+    freezes: '停格 {count} 次（{seconds} 秒）',
     mode: '畫質',
     max: '最佳',
     saver: '節省數據',

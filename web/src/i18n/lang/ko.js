@@ -7,6 +7,11 @@ export default {
     connecting: '연결하는 중…',
     waiting: '잠시 기다려 주세요…',
     loss: '{pct}% 손실',
+    qpSharp: '선명함',
+    qpGood: '좋음',
+    qpSoft: '흐림',
+    qpBlocky: '깨짐',
+    freezes: '{count}회 멈춤',
   },
   link: {
     slow: '연결 상태가 약합니다',
@@ -140,6 +145,10 @@ export default {
     textNote: '선명하게는 글자가 작아집니다. 앱에서 키우세요(터미널에서는 Cmd +).',
   },
   stream: {
+    picture: '화면',
+    qpHint: '{grade}, 낮을수록 선명 (0–{max})',
+    shownAt: '{size}을(를) {scale}로 표시 (기기 {shown} px)',
+    freezes: '{count}회 멈춤 ({seconds}초)',
     mode: '화질',
     max: '최상',
     saver: '데이터 절약',

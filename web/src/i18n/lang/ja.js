@@ -7,6 +7,11 @@ export default {
     connecting: '接続しています…',
     waiting: 'お待ちください…',
     loss: '{pct}% 欠落',
+    qpSharp: '鮮明',
+    qpGood: '良好',
+    qpSoft: 'やや粗い',
+    qpBlocky: 'ブロック状',
+    freezes: '{count} 回停止',
   },
   link: {
     slow: '回線が不安定です',
@@ -140,6 +145,10 @@ export default {
     textNote: 'くっきりでは文字が小さくなります。アプリで拡大してください（ターミナルでは Cmd +）。',
   },
   stream: {
+    picture: '映像',
+    qpHint: '{grade}、低いほど鮮明 (0–{max})',
+    shownAt: '{size} を {scale} で表示 (デバイス {shown} px)',
+    freezes: '{count} 回停止 ({seconds} 秒)',
     mode: '画質',
     max: '最高',
     saver: 'データ節約',

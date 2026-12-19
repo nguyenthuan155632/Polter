@@ -7,6 +7,11 @@ export default {
     connecting: 'Verbinde…',
     waiting: 'Einen Moment…',
     loss: '{pct} % verloren',
+    qpSharp: 'scharf',
+    qpGood: 'gut',
+    qpSoft: 'weich',
+    qpBlocky: 'blockig',
+    freezes: '{count}× eingefroren',
   },
   link: {
     slow: 'Schwache Verbindung',
@@ -140,6 +145,10 @@ export default {
     textNote: 'Scharf macht Text kleiner. Vergrößere ihn in der App (Cmd + im Terminal).',
   },
   stream: {
+    picture: 'Bild',
+    qpHint: '{grade}, niedriger ist schärfer (0–{max})',
+    shownAt: '{size} angezeigt mit {scale} ({shown} Gerätepixel)',
+    freezes: '{count}× eingefroren ({seconds} s)',
     mode: 'Qualität',
     max: 'Beste',
     saver: 'Datensparen',

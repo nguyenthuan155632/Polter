@@ -1,9 +1,10 @@
 // The live diagnostics list of the stream popover: what the host encoder, the browser decoder
 // and the network path are doing, sampled once a second while the list is unfolded.
-import { copyText, make } from '../../core/dom.js';
+import { byId, copyText, make } from '../../core/dom.js';
 import { hostRequest } from '../../core/http.js';
 import { t } from '../../i18n/translate.js';
 import { describeNetworkPath, isRelayPath } from '../network-path.js';
+import { pictureDetailLine, pictureReading, shownScaleOf } from '../picture-quality.js';
 
 const SAMPLE_EVERY_MS = 1000;
 const COPIED_LABEL_MS = 1800;
@@ -75,6 +76,7 @@ export class MediaReadings {
     };
     this.encoder = row('Host Encoder', 'Waiting for media…');
     this.decoder = row('Browser Decoder', 'Waiting for media…');
+    this.picture = row(t('stream.picture'), 'Waiting for media…');
     this.network = row('Connection', 'Waiting for media…');
     this.relayRow = make('dd', null, 'relay-row');
     this.relayRow.hidden = true;
@@ -162,6 +164,7 @@ export class MediaReadings {
       Number.isFinite(video.framesDropped) && `dropped ${video.framesDropped}`,
       bufferLine(video, earlier),
     );
+    this.#showPicture(video, earlier, codec);
     const rtt = pair?.currentRoundTripTime;
     this.#rtt = Number.isFinite(rtt) ? `${Math.round(rtt * 1000)} ms RTT` : '';
     const seconds = earlier ? (video.timestamp - earlier.timestamp) / 1000 : 0;
@@ -169,6 +172,17 @@ export class MediaReadings {
     this.#rate = seconds > 0 && bits >= 0 ? `${(bits / 1e6 / seconds).toFixed(1)} Mbps` : '';
     this.#showNetwork();
     this.#videoStats = video;
+  }
+
+  // QP and its meaning, the stream's size against the size it is shown at, freezes, key
+  // frames and repair requests.
+  #showPicture(video, earlier, codec) {
+    const reading = pictureReading(video, earlier);
+    const element = byId('remote-video');
+    const width = reading.width || element?.videoWidth;
+    const height = reading.height || element?.videoHeight;
+    const line = pictureDetailLine({ ...reading, width, height }, codec, shownScaleOf(element, width, height));
+    this.picture.textContent = line || 'Waiting for media…';
   }
 
   async sample() {

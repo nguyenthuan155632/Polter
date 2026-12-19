@@ -7,6 +7,11 @@ export default {
     connecting: 'Conectando…',
     waiting: 'Un momento…',
     loss: '{pct}% perdido',
+    qpSharp: 'nítido',
+    qpGood: 'bueno',
+    qpSoft: 'suave',
+    qpBlocky: 'en bloques',
+    freezes: 'se congeló {count}×',
   },
   link: {
     slow: 'Conexión débil',
@@ -140,6 +145,10 @@ export default {
     textNote: 'Nítido hace el texto más pequeño. Amplíalo en la app (Cmd + en un terminal).',
   },
   stream: {
+    picture: 'Imagen',
+    qpHint: '{grade}, menor es más nítido (0–{max})',
+    shownAt: '{size} mostrado a {scale} ({shown} px del dispositivo)',
+    freezes: 'se congeló {count}× ({seconds} s)',
     mode: 'Calidad',
     max: 'Óptima',
     saver: 'Ahorro de datos',

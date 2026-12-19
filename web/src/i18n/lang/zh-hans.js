@@ -7,6 +7,11 @@ export default {
     connecting: '正在连接…',
     waiting: '请稍候…',
     loss: '丢包 {pct}%',
+    qpSharp: '清晰',
+    qpGood: '良好',
+    qpSoft: '偏糊',
+    qpBlocky: '马赛克',
+    freezes: '卡顿 {count} 次',
   },
   link: {
     slow: '网络较差',
@@ -140,6 +145,10 @@ export default {
     textNote: '清晰模式下文字会变小，可在应用中放大（终端中按 Cmd +）。',
   },
   stream: {
+    picture: '画面',
+    qpHint: '{grade}，越低越清晰（0–{max}）',
+    shownAt: '{size} 以 {scale} 显示（设备像素 {shown}）',
+    freezes: '卡顿 {count} 次（{seconds} 秒）',
     mode: '画质',
     max: '最佳',
     saver: '省流量',

@@ -7,6 +7,11 @@ export default {
     connecting: 'Connexion…',
     waiting: 'Un instant…',
     loss: '{pct} % perdus',
+    qpSharp: 'net',
+    qpGood: 'bon',
+    qpSoft: 'flou',
+    qpBlocky: 'pixelisé',
+    freezes: 'figé {count}×',
   },
   link: {
     slow: 'Connexion faible',
@@ -140,6 +145,10 @@ export default {
     textNote: 'Net rend le texte plus petit. Agrandissez-le dans l’app (Cmd + dans un terminal).',
   },
   stream: {
+    picture: 'Image',
+    qpHint: '{grade}, plus bas = plus net (0–{max})',
+    shownAt: '{size} affiché à {scale} ({shown} px de l’appareil)',
+    freezes: 'figé {count}× ({seconds} s)',
     mode: 'Qualité',
     max: 'Optimale',
     saver: 'Économie',

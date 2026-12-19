@@ -7,6 +7,11 @@ export default {
     connecting: 'Connecting…',
     waiting: 'Waiting…',
     loss: '{pct}% lost',
+    qpSharp: 'sharp',
+    qpGood: 'good',
+    qpSoft: 'soft',
+    qpBlocky: 'blocky',
+    freezes: 'froze {count}×',
   },
   link: {
     slow: 'Weak connection',
@@ -140,6 +145,10 @@ export default {
     textNote: 'Sharp makes text smaller. Enlarge it in the app (Cmd + in a terminal).',
   },
   stream: {
+    picture: 'Picture',
+    qpHint: '{grade}, lower is sharper (0–{max})',
+    shownAt: '{size} shown at {scale} ({shown} device px)',
+    freezes: 'froze {count}× ({seconds} s)',
     mode: 'Quality',
     max: 'Best',
     saver: 'Saver',

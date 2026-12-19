@@ -8,6 +8,7 @@ import { hostRequest } from '../core/http.js';
 import { t } from '../i18n/translate.js';
 import { paceLine, watchFramePace } from './frame-pace.js';
 import { describeNetworkPath, isRelayPath } from './network-path.js';
+import { PictureMeter, pictureBadgeLine, shownScaleOf } from './picture-quality.js';
 import { createQuietWatch, createWorkWatch } from './quiet-watch.js';
 import { StreamMeter, gradeLink } from './stream-meter.js';
 import { createCongestionDetector } from './weak-network.js';
@@ -70,6 +71,8 @@ export class StatsHud {
   #rememberRtcStats;
   #timer = null;
   #meter = new StreamMeter();
+  /** The picture's QP, size and freezes, read against the previous record. */
+  #picture = new PictureMeter();
   #congestion = createCongestionDetector();
   #quiet = createQuietWatch();
   #work = createWorkWatch();
@@ -105,6 +108,7 @@ export class StatsHud {
   refresh = () => {
     clearInterval(this.#timer);
     this.#meter.forget();
+    this.#picture.forget();
     this.#pace.stop();
     const wanted = Boolean(this.#getPrefs()?.hud);
     byId('stats-badge').hidden = !wanted;
@@ -161,12 +165,31 @@ export class StatsHud {
       // While the Android app draws the picture, the page's frame callbacks no longer describe
       // what is on the screen: the app's own figures take their place.
       const native = nativeVideoLine();
-      const lines = [badgeLine(reading, this.#path.value), native || (pace?.shown > 0 && paceLine(pace, reading))];
+      const lines = [
+        badgeLine(reading, this.#path.value),
+        this.#pictureLine(report, session, reading.codec),
+        native || (pace?.shown > 0 && paceLine(pace, reading)),
+      ];
       byId('stats-badge-text').textContent = lines.filter(Boolean).join('\n');
       byId('stats-badge-dot').className = `badge-lamp ${gradeLink(reading, BADGE_LIMITS)}`;
     } catch {
       // Stats can fail while reconnecting; the next tick tries again.
     }
+  }
+
+  // QP, the stream's size against the size it is shown at, and freezes. In the Android app's
+  // native video the browser keeps decoding the same stream, so its figures still hold.
+  #pictureLine(report, session, codec) {
+    let video = null;
+    for (const entry of report.values()) {
+      if (entry.type === 'inbound-rtp' && entry.kind === 'video') video = entry;
+    }
+    const reading = this.#picture.read(video, session);
+    if (!reading) return '';
+    const element = byId('remote-video');
+    const width = reading.width || element?.videoWidth;
+    const height = reading.height || element?.videoHeight;
+    return pictureBadgeLine({ ...reading, width, height }, codec, shownScaleOf(element, width, height));
   }
 
   #showIdle() {
