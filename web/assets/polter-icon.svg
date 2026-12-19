@@ -1,18 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" width="180" height="180">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <defs>
-    <radialGradient id="night" cx="50%" cy="36%" r="78%">
-      <stop offset="0" stop-color="#262a48"/>
-      <stop offset="0.55" stop-color="#141624"/>
-      <stop offset="1" stop-color="#0b0c14"/>
-    </radialGradient>
-    <linearGradient id="ghost" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#f3f1ff"/>
-      <stop offset="0.5" stop-color="#c2b8ff"/>
-      <stop offset="1" stop-color="#9d8cff"/>
-    </linearGradient>
+    <filter id="corona" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="26"/>
+    </filter>
   </defs>
-  <rect width="180" height="180" rx="40" fill="url(#night)"/>
-  <path d="M90 34c-27 0-46 20.500-46 48v56c0 5 5.500 7.500 9.300 4.200l6.200-5.400a6 6 0 0 1 7.900 0l6.700 5.800a6 6 0 0 0 7.900 0l4.100-3.600a6 6 0 0 1 7.800 0l4.100 3.600a6 6 0 0 0 7.900 0l6.700-5.800a6 6 0 0 1 7.900 0l6.200 5.400c3.800 3.300 9.300 0.800 9.300-4.200V82c0-27.500-19-48-46-48Z" fill="url(#ghost)"/>
-  <ellipse cx="75" cy="82" rx="7" ry="9" fill="#141624"/>
-  <ellipse cx="105" cy="82" rx="7" ry="9" fill="#141624"/>
+  <rect width="1024" height="1024" rx="300" fill="#08080D"/>
+  <g transform="rotate(12 630 600)">
+    <path d="M525 540 A105 105 0 0 1 735 540 L735 690 Q700 664 665 690 Q630 716 595 690 Q560 664 525 690 Z" fill="#F7F3EC"/>
+    <ellipse cx="692" cy="552" rx="26" ry="17" fill="#F4B860"/>
+    <circle cx="692" cy="552" r="8" fill="#08080D"/>
+  </g>
+  <circle cx="450" cy="470" r="220" fill="none" stroke="#F4B860" stroke-width="40" stroke-opacity=".75" filter="url(#corona)"/>
+  <circle cx="450" cy="470" r="220" fill="#08080D" stroke="#F9D9A6" stroke-width="16"/>
+  <path d="M420 410 L420 510 L444 486 L463 527 L481 518 L462 478 L496 476 Z" fill="#F4B860"/>
 </svg>

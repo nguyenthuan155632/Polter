@@ -1,11 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- The one-colour mark of the launcher icon, drawn close and with a thicker ring for 24dp. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
-    android:viewportWidth="180"
-    android:viewportHeight="180">
-    <path
-        android:fillColor="#ffffff"
-        android:fillType="evenOdd"
-        android:pathData="M90 34c-27 0-46 20.5-46 48v56c0 5 5.5 7.5 9.3 4.2l6.2-5.4a6 6 0 0 1 7.9 0l6.7 5.8a6 6 0 0 0 7.9 0l4.1-3.6a6 6 0 0 1 7.8 0l4.1 3.6a6 6 0 0 0 7.9 0l6.7-5.8a6 6 0 0 1 7.9 0l6.2 5.4c3.8 3.3 9.3 0.8 9.3-4.2V82c0-27.5-19-48-46-48ZM68 82a7 9 0 1 0 14 0a7 9 0 1 0 -14 0ZM98 82a7 9 0 1 0 14 0a7 9 0 1 0 -14 0Z" />
+    android:viewportWidth="600"
+    android:viewportHeight="600">
+    <group
+        android:translateX="-196"
+        android:translateY="-186">
+        <group>
+            <clip-path android:pathData="M0 0H1024V1024H0ZM186 470a264 264 0 1 0 528 0a264 264 0 1 0 -528 0Z" />
+            <group
+                android:pivotX="630"
+                android:pivotY="600"
+                android:rotation="12">
+                <path
+                    android:fillColor="#ffffff"
+                    android:fillType="evenOdd"
+                    android:pathData="M525 540A105 105 0 0 1 735 540L735 690Q700 664 665 690Q630 716 595 690Q560 664 525 690ZM666 552a26 17 0 1 0 52 0a26 17 0 1 0 -52 0Z" />
+            </group>
+        </group>
+        <path
+            android:pathData="M230 470a220 220 0 1 0 440 0a220 220 0 1 0 -440 0Z"
+            android:strokeColor="#ffffff"
+            android:strokeWidth="36" />
+        <path
+            android:fillColor="#ffffff"
+            android:pathData="M420 410L420 510L444 486L463 527L481 518L462 478L496 476Z" />
+    </group>
 </vector>
