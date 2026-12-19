@@ -5,13 +5,13 @@
 //! ```text
 //! encode_bench run --out DIR [--csv PATH] [--scenes terminal,drag,video,settle]
 //!     [--sizes 1920x1080,2560x1440] [--fps 60,30] [--mbps 0.5,1,2,4,8] [--codecs h264,hevc]
-//!     [--tunings legacy,new] [--keep]
+//!     [--tunings 'legacy;new'] [--keep]
 //! encode_bench probe
 //! ```
 //!
-//! A tuning is `legacy`, `new` or `LABEL=BASE,KEY=VALUE,...` with BASE `legacy` or `new` and keys
+//! Tunings are separated by `;`. A tuning is `legacy`, `new` or `LABEL=BASE,KEY=VALUE,...` with BASE `legacy` or `new` and keys
 //! `share` (live share %), `hevcll` (0/1), `speed` (speed/quality/adaptive), `qp` (text QP cap or
-//! `none`) and `priority` (text/motion).
+//! `none`), `pace` (key frame pacing, 0/1) and `priority` (text/motion).
 //!
 //! Per run, `DIR` holds the Annex B stream and the ffmpeg stats files; they are deleted after
 //! scoring unless `--keep` is given. Sources are never stored: every picture is drawn again from

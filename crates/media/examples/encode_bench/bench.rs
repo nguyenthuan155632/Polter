@@ -108,6 +108,8 @@ impl PicturePool {
 struct Submission {
     mark_ns: i64,
     at: Instant,
+    key: bool,
+    settle: bool,
 }
 
 /// One encoded frame.
@@ -154,6 +156,7 @@ impl VideoFrameSink for Recorder {
 struct BenchTransport {
     encoder: VideoEncoder,
     submissions: Mutex<Vec<Submission>>,
+    settle: Mutex<bool>,
 }
 
 impl MediaTransportSession for BenchTransport {
@@ -202,14 +205,18 @@ impl MediaTransportSession for BenchTransport {
         self.encoder.close();
     }
     fn push_video_frame(&self, picture: &PixelBuffer, timestamp_ns: i64, key: bool) {
+        let settle = *self.settle.lock().unwrap();
         self.submissions.lock().unwrap().push(Submission {
             mark_ns: timestamp_ns,
             at: Instant::now(),
+            key,
+            settle,
         });
         self.encoder.push_video_frame(picture, timestamp_ns, key);
     }
     fn push_audio_pcm(&self, _: &[i16], _: u64) {}
     fn set_post_stop_settle(&self, active: bool) {
+        *self.settle.lock().unwrap() = active;
         self.encoder.set_post_stop_settle(active);
     }
 }
@@ -249,6 +256,7 @@ fn parse_tuning(spec: &str) -> NamedTuning {
                 }
             }
             "qp" => tuning.text_max_qp = value.parse().ok(),
+            "pace" => tuning.pace_key_frames = value == "1",
             "priority" => {
                 priority = if value == "motion" {
                     ContentPriority::Motion
@@ -409,6 +417,7 @@ fn encode_run(
     let transport = Arc::new(BenchTransport {
         encoder: encoder.clone(),
         submissions: Mutex::new(Vec::new()),
+        settle: Mutex::new(false),
     });
     let feed = ScreenFeed::new(transport.clone());
     let _ = feed.update(Some(fps), None);
@@ -672,7 +681,17 @@ fn run_one(
         .iter()
         .map(|(_, o, s)| (o.at - s.at).as_secs_f64() * 1000.0)
         .collect();
-    if !config.keep {
+    if config.keep {
+        write_trace(
+            &work,
+            &tick_ns,
+            &submissions,
+            &outputs,
+            &by_rtp,
+            &displayed,
+            &ssim,
+        );
+    } else {
         let _ = std::fs::remove_dir_all(&work);
     }
     RunResult {
@@ -698,6 +717,46 @@ fn run_one(
         max_frame_kb: outputs.iter().map(|o| o.bytes).max().unwrap_or(0) as f64 / 1000.0,
         late_ticks,
     }
+}
+
+/// Writes `frames.csv` (every submission: time, key, settle, bytes or -1 when dropped) and
+/// `ticks.csv` (every tick: time, displayed output, SSIM) next to a kept stream.
+fn write_trace(
+    work: &Path,
+    tick_ns: &[i64],
+    submissions: &[Submission],
+    outputs: &[Output],
+    by_rtp: &HashMap<u32, usize>,
+    displayed: &[Option<usize>],
+    ssim: &[f64],
+) {
+    let origin = tick_ns.first().copied().unwrap_or(0);
+    let mut bytes = vec![-1i64; submissions.len()];
+    for o in outputs {
+        if let Some(&i) = by_rtp.get(&o.rtp) {
+            bytes[i] = o.bytes as i64;
+        }
+    }
+    let mut frames = String::from("ms,key,settle,bytes\n");
+    for (s, b) in submissions.iter().zip(&bytes) {
+        frames += &format!(
+            "{:.1},{},{},{b}\n",
+            (s.mark_ns - origin) as f64 / 1e6,
+            u8::from(s.key),
+            u8::from(s.settle)
+        );
+    }
+    let _ = std::fs::write(work.join("frames.csv"), frames);
+    let mut ticks = String::from("tick,ms,displayed,ssim\n");
+    for (i, t) in tick_ns.iter().enumerate() {
+        ticks += &format!(
+            "{i},{:.1},{},{}\n",
+            (t - origin) as f64 / 1e6,
+            displayed[i].map_or(-1, |d| d as i64),
+            ssim.get(i).copied().unwrap_or(f64::NAN)
+        );
+    }
+    let _ = std::fs::write(work.join("ticks.csv"), ticks);
 }
 
 const CSV_HEADER: &str = "scene,width,height,fps,target_mbps,codec,tuning,ssim_mean,ssim_p5,ssim_last,psnr_mean,psnr_p5,actual_mbps,peak500ms_mbps,encode_ms_mean,encode_ms_p95,submitted,encoded,dropped,max_frame_kb,late_ticks";
