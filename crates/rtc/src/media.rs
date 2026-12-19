@@ -6,11 +6,16 @@ use std::sync::atomic::Ordering;
 
 use polter_bwe::{BwUsage, RatePhase};
 use polter_rtp::{
-    read_compound, write_padding_packet, write_repair_packet, write_sender_report,
-    write_sender_report_at_rate, MAX_PADDING_LEN, SLAB_SLOT_SIZE,
+    read_compound, strip_red, write_padding_packet, write_repair_packet, write_sender_report,
+    write_sender_report_at_rate, write_ulpfec, SlabSlot, MAX_PADDING_LEN, SLAB_SLOT_SIZE,
+    ULPFEC_MAX_MEDIA,
 };
 
-use crate::internal::{lock, Inner, Io, SealedSlot, AUDIO_RING_MASK, AUDIO_SLOT_MAX, HISTORY_MASK};
+use crate::fec::Protection;
+use crate::internal::{
+    lock, FecIo, HistorySlot, Inner, Io, SealedSlot, AUDIO_RING_MASK, AUDIO_SLOT_MAX, FEC_PLAN_LEN,
+    HISTORY_MASK,
+};
 use crate::platform::{now_micros, now_millis, unix_micros, EAGAIN, EINTR, ENOBUFS};
 
 /// 4-byte aligned scratch buffer for in-place SRTP.
@@ -150,7 +155,7 @@ fn refill_pacer(io: &mut Io) -> (f64, f64) {
 /// Retransmits NACKed packets from the history as RFC 4588 RTX, within a retransmission
 /// budget; asks for a keyframe when a NACKed packet is gone from the history.
 fn resend_nacked(inner: &Inner, io: &mut Io, seqs: &[u16]) {
-    if io.offer.repair_payload_type == 0 || !inner.connected.load(Ordering::Acquire) {
+    if io.repair_type() == 0 || !inner.connected.load(Ordering::Acquire) {
         return;
     }
     let Some(remote) = io.peer else {
@@ -184,7 +189,7 @@ fn resend_nacked(inner: &Inner, io: &mut Io, seqs: &[u16]) {
     let mut repaired_bytes = 0u64;
     let mut missing_from_history = false;
     let mut repair_buf = Aligned([0u8; SLAB_SLOT_SIZE]);
-    let repair_type = io.offer.repair_payload_type;
+    let repair_type = io.repair_type();
 
     for &orig_seq in seqs {
         if io.pacer.tokens <= repair_floor {
@@ -316,8 +321,12 @@ pub(crate) fn handle_rtcp_packet(inner: &Inner, io: &mut Io, inbox: &mut [u8]) {
                     st.estimate_bps = io.bwe.allowed_bps;
                     st.encoder_bps = io.bwe.allowed_bps;
                 }
+                let fec_changed = steer_fec(inner, io);
                 if let Some(new_bps) = notify {
                     inner.fire_target_bitrate(new_bps);
+                } else if fec_changed {
+                    // The encoder target leaves room for the new FEC share.
+                    inner.fire_target_bitrate(io.bwe.allowed_bps);
                 }
             }
         }
@@ -463,6 +472,8 @@ pub(crate) fn drain_tx_slab(inner: &Inner, io: &mut Io) -> i32 {
     let mut want_intra = false;
     let mut delivered = 0u64;
     let mut delivered_bytes = 0u64;
+    let mut fec_sent = 0u64;
+    let mut fec_sent_bytes = 0u64;
 
     while let Some(mut slot) = slab.peek_slot() {
         let idx = slot.idx();
@@ -519,6 +530,26 @@ pub(crate) fn drain_tx_slab(inner: &Inner, io: &mut Io) -> i32 {
                 continue;
             }
 
+            // A slot reserved for an FEC packet gets its ULPFEC payload now, from the
+            // protected packets as they went out.
+            let mut is_fec = false;
+            let mut clear_len = clear_len;
+            if let Some(fec) = io.fec.as_mut() {
+                if is_fec_slot(s, fec) {
+                    match fill_fec_slot(s, fec, &io.history) {
+                        Some(n) => {
+                            clear_len = n;
+                            is_fec = true;
+                        }
+                        None => {
+                            slab.add_drops(1);
+                            slab.release_read(slot);
+                            continue;
+                        }
+                    }
+                }
+            }
+
             // Keep the unencrypted packet for NACK / RTX.
             let seq = u16::from_be_bytes([s.data[2], s.data[3]]);
             let hist = &mut io.history[usize::from(seq) & HISTORY_MASK];
@@ -545,6 +576,11 @@ pub(crate) fn drain_tx_slab(inner: &Inner, io: &mut Io) -> i32 {
             if stamps_transport_cc {
                 let o = usize::from(cc_at);
                 s.data[o..o + 2].copy_from_slice(&transport_next.to_be_bytes());
+                if io.fec.is_some() {
+                    // FEC protects the packet as sent, stamp included.
+                    io.history[usize::from(seq) & HISTORY_MASK].data[o..o + 2]
+                        .copy_from_slice(&transport_next.to_be_bytes());
+                }
             }
 
             let sealed_len = match srtp.protect_rtp(&mut s.data, clear_len) {
@@ -563,6 +599,7 @@ pub(crate) fn drain_tx_slab(inner: &Inner, io: &mut Io) -> i32 {
             io.sealed = Some(SealedSlot {
                 index: idx,
                 transport_seqno: stamps_transport_cc.then_some(transport_next),
+                is_fec,
             });
         }
 
@@ -616,6 +653,14 @@ pub(crate) fn drain_tx_slab(inner: &Inner, io: &mut Io) -> i32 {
             io.bwe
                 .on_packet_sent(seqno, now_micros() as i64, sent as u16, false);
         }
+        if let Some(fec) = io.fec.as_mut() {
+            let is_fec = io.sealed.is_some_and(|s| s.is_fec);
+            fec.meter.on_sent(sent, is_fec);
+            if is_fec {
+                fec_sent += 1;
+                fec_sent_bytes += sent as u64;
+            }
+        }
         // The 12-byte RTP header stays in the clear under SRTP; M=1 marks the frame end.
         let hdr = &slot.slot().data;
         io.last_media_seq = u16::from_be_bytes([hdr[2], hdr[3]]);
@@ -640,6 +685,8 @@ pub(crate) fn drain_tx_slab(inner: &Inner, io: &mut Io) -> i32 {
         let mut st = lock(&inner.counters);
         st.packet_count += delivered;
         st.wire_bytes += delivered_bytes;
+        st.fec_count += fec_sent;
+        st.fec_bytes += fec_sent_bytes;
     }
 
     if want_intra {
@@ -675,7 +722,7 @@ fn send_probe_padding(
     srtp: &polter_srtp::Srtp,
     remote: std::net::SocketAddr,
 ) -> bool {
-    let repair_type = io.offer.repair_payload_type;
+    let repair_type = io.repair_type();
     if repair_type == 0 {
         return false;
     }
@@ -766,4 +813,89 @@ fn send_probe_padding(
         st.wire_bytes += padded_bytes;
     }
     io.bwe.is_probing()
+}
+
+/// Chooses the FEC protection from the estimator's latest loss figures and refreshes the
+/// FEC share of the video bytes; returns true when the share moved enough that the encoder
+/// target should follow.
+fn steer_fec(inner: &Inner, io: &mut Io) -> bool {
+    let Some(fec) = io.fec.as_mut() else {
+        return false;
+    };
+    let now = now_micros() as i64;
+    let protection = fec.controller.update(
+        io.bwe.loss.ratio,
+        io.path_rtt_millis,
+        io.bwe.allowed_bps,
+        io.bwe.floor_bps,
+        now,
+    );
+    inner.fec_rates.store(protection.pack(), Ordering::Release);
+    let share = fec.meter.refresh(now, protection == Protection::OFF);
+    inner
+        .fec_share_ppm
+        .store((share.clamp(0.0, 1.0) * 1e6) as u32, Ordering::Release);
+    let moved = (share - fec.announced_share).abs() >= 0.02
+        || (share == 0.0) != (fec.announced_share == 0.0);
+    if moved {
+        fec.announced_share = share;
+    }
+    moved
+}
+
+/// True when the slot is a reserved FEC slot: RED payload type, ULPFEC block header.
+fn is_fec_slot(s: &SlabSlot, fec: &FecIo) -> bool {
+    let at = usize::from(s.preamble_len);
+    usize::from(s.len) == at + 1 + FEC_PLAN_LEN
+        && (s.data[1] & 0x7F) == fec.red_pt
+        && s.data[at] == fec.ulpfec_pt
+}
+
+/// Writes the ULPFEC payload into a reserved FEC slot from the plan it carries and the
+/// protected packets in the history; returns the packet length, or `None` when none of
+/// them is there any more (or the packet would not fit).
+fn fill_fec_slot(s: &mut SlabSlot, fec: &mut FecIo, history: &[HistorySlot]) -> Option<usize> {
+    let at = usize::from(s.preamble_len) + 1;
+    let seq_base = u16::from_be_bytes([s.data[at], s.data[at + 1]]);
+    let media_count = usize::from(s.data[at + 2]).min(ULPFEC_MAX_MEDIA);
+    let index = usize::from(s.data[at + 3]);
+    let fec_count = usize::from(s.data[at + 4]);
+    let mask = polter_rtp::interleaved_mask(media_count, index, fec_count);
+    let mut lens = [0usize; ULPFEC_MAX_MEDIA];
+    let mut found = 0usize;
+    for i in 0..media_count {
+        if (mask & (1u64 << i)) == 0 {
+            continue;
+        }
+        let seq = seq_base.wrapping_add(i as u16);
+        let h = &history[usize::from(seq) & HISTORY_MASK];
+        // A packet the slab dropped never went out: leave it unprotected.
+        if !h.valid || h.seq != seq {
+            continue;
+        }
+        let len = usize::from(h.preamble_len) + usize::from(h.content_len);
+        let Ok(n) = strip_red(
+            &h.data[..len],
+            usize::from(h.preamble_len),
+            &mut fec.scratch[found],
+        ) else {
+            continue;
+        };
+        lens[found] = n;
+        found += 1;
+    }
+    if found == 0 {
+        return None;
+    }
+    let mut media: [&[u8]; ULPFEC_MAX_MEDIA] = [&[]; ULPFEC_MAX_MEDIA];
+    for (k, m) in media.iter_mut().enumerate().take(found) {
+        *m = &fec.scratch[k][..lens[k]];
+    }
+    let n = write_ulpfec(
+        &media[..found],
+        seq_base,
+        &mut s.data[at..SLAB_SLOT_SIZE - 32],
+    )
+    .ok()?;
+    Some(at + n)
 }

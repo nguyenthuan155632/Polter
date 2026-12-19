@@ -7,12 +7,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use polter_bwe::Bwe;
 use polter_dtls::Dtls;
-use polter_rtp::{FirTracker, OutboundStream, Slab, SLAB_SLOT_SIZE};
+use polter_rtp::{FirTracker, OutboundStream, Slab, SLAB_SLOT_SIZE, ULPFEC_MAX_MEDIA};
 use polter_sctp::{Sctp, SctpShared};
 use polter_sdp::{CodecChoice, SdpOffer};
 use polter_srtp::Srtp;
 use polter_stun::PendingCheck;
 
+use crate::fec::{FecPlanner, FecWindow, OverheadMeter, ProtectionController};
 use crate::platform::{RawSock, WakeSignal};
 use crate::SessionCallbacks;
 
@@ -102,6 +103,8 @@ pub(crate) struct StatsState {
     pub(crate) nack_seen: u64,
     pub(crate) repair_count: u64,
     pub(crate) repair_bytes: u64,
+    pub(crate) fec_count: u64,
+    pub(crate) fec_bytes: u64,
     pub(crate) sr_count: u64,
     pub(crate) rr_count: u64,
     pub(crate) opus_count: u64,
@@ -113,6 +116,8 @@ pub(crate) struct StatsState {
     pub(crate) h264_payload_type: u8,
     pub(crate) video_payload_type: u8,
     pub(crate) repair_payload_type: u8,
+    pub(crate) red_payload_type: u8,
+    pub(crate) ulpfec_payload_type: u8,
     pub(crate) transport_cc_ext: u8,
     pub(crate) h264_profile_level: Vec<u8>,
     pub(crate) video_format_params: Vec<u8>,
@@ -155,6 +160,13 @@ pub(crate) struct Inner {
     pub(crate) audio_payload_type: AtomicU8,
     pub(crate) stereo_audio: AtomicBool,
 
+    /// Producer side of forward error correction; locked only under `video_out`.
+    pub(crate) fec_out: Mutex<FecProducer>,
+    /// Protection the I/O thread chose (`Protection::pack`), 0 when off.
+    pub(crate) fec_rates: AtomicU32,
+    /// Share of the video bytes that is FEC, in millionths.
+    pub(crate) fec_share_ppm: AtomicU32,
+
     pub(crate) lowest_bps: AtomicU32,
     pub(crate) highest_bps: AtomicU32,
     pub(crate) limits_changed: AtomicBool,
@@ -191,6 +203,56 @@ pub(crate) struct SealedSlot {
     pub(crate) index: u32,
     /// Transport-wide sequence number stamped into it, if it carries one.
     pub(crate) transport_seqno: Option<u16>,
+    /// The slot holds an FEC packet.
+    pub(crate) is_fec: bool,
+}
+
+/// Length of the plan a slot reserved for an FEC packet carries after its RED block header:
+/// sequence number base (2), media packets (1), FEC index (1), FEC packets (1).
+pub(crate) const FEC_PLAN_LEN: usize = 5;
+
+/// Forward error correction state of the packetizing threads.
+#[derive(Default)]
+pub(crate) struct FecProducer {
+    /// ULPFEC payload type, 0 while FEC is not negotiated.
+    pub(crate) ulpfec_pt: u8,
+    /// Groups frames into protected windows.
+    pub(crate) planner: FecPlanner,
+    /// Windows closed by the last frame (reused buffer).
+    pub(crate) windows: Vec<FecWindow>,
+}
+
+/// Forward error correction state of the I/O thread, present when FEC is negotiated.
+pub(crate) struct FecIo {
+    /// RED payload type of every video packet.
+    pub(crate) red_pt: u8,
+    /// ULPFEC payload type inside RED.
+    pub(crate) ulpfec_pt: u8,
+    /// RTX payload type for RED packets.
+    pub(crate) red_repair_pt: u8,
+    /// Chooses the protection.
+    pub(crate) controller: ProtectionController,
+    /// Measures the FEC share of the video bytes.
+    pub(crate) meter: OverheadMeter,
+    /// FEC share last announced through `on_rate_target`.
+    pub(crate) announced_share: f64,
+    /// Plain (RED-stripped) copies of the protected packets while an FEC packet is built.
+    pub(crate) scratch: Vec<[u8; SLAB_SLOT_SIZE]>,
+}
+
+impl FecIo {
+    /// FEC state for the negotiated payload types.
+    pub(crate) fn new(red_pt: u8, ulpfec_pt: u8, red_repair_pt: u8) -> FecIo {
+        FecIo {
+            red_pt,
+            ulpfec_pt,
+            red_repair_pt,
+            controller: ProtectionController::default(),
+            meter: OverheadMeter::default(),
+            announced_share: 0.0,
+            scratch: vec![[0u8; SLAB_SLOT_SIZE]; ULPFEC_MAX_MEDIA],
+        }
+    }
 }
 
 /// Token bucket of the video pacer.
@@ -256,6 +318,8 @@ pub(crate) struct Io {
     pub(crate) stalled_since_millis: u64,
     pub(crate) bwe: Bwe,
     pub(crate) history: Box<[HistorySlot]>,
+    /// Forward error correction, when negotiated and switched on.
+    pub(crate) fec: Option<FecIo>,
 }
 
 impl Io {
@@ -301,6 +365,16 @@ impl Io {
             stalled_since_millis: 0,
             bwe,
             history: history.into_boxed_slice(),
+            fec: None,
+        }
+    }
+
+    /// RTX payload type for retransmissions and probe padding: the one for RED while video
+    /// goes out RED-wrapped, else the one for the codec (0 without RTX).
+    pub(crate) fn repair_type(&self) -> u8 {
+        match &self.fec {
+            Some(f) => f.red_repair_pt,
+            None => self.offer.repair_payload_type,
         }
     }
 }

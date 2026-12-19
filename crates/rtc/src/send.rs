@@ -8,7 +8,10 @@ use polter_rtp::{
 };
 use polter_sdp::CodecChoice;
 
-use crate::internal::{lock, Inner, AUDIO_RING_MASK, AUDIO_RING_SLOTS, AUDIO_SLOT_MAX};
+use crate::fec::Protection;
+use crate::internal::{
+    lock, Inner, AUDIO_RING_MASK, AUDIO_RING_SLOTS, AUDIO_SLOT_MAX, FEC_PLAN_LEN,
+};
 use crate::platform::now_millis;
 use crate::{RtcError, Session, VideoFrame};
 
@@ -60,6 +63,68 @@ impl PacketSink for OutboxSink<'_> {
             self.inner.wake_io_thread();
         }
         Ok(())
+    }
+}
+
+/// After a RED-wrapped frame went into the slab, adds it to the FEC plan and queues one
+/// reserved slot per FEC packet of every window that closed. A reserved slot holds the RED
+/// header of the FEC packet (its sequence number taken now, right behind the media it
+/// protects) and the plan; the I/O thread fills in the ULPFEC payload from the packets as
+/// they went out.
+fn plan_fec(
+    inner: &Inner,
+    sender: &mut polter_rtp::OutboundStream,
+    ctx: &mut OutboxSink<'_>,
+    pkts: &Result<usize, RtpError>,
+    first_seq: u16,
+    frame: &VideoFrame<'_>,
+) {
+    let mut fec = lock(&inner.fec_out);
+    let fec = &mut *fec;
+    if fec.ulpfec_pt == 0 {
+        return;
+    }
+    let protection = Protection::unpack(inner.fec_rates.load(Ordering::Acquire));
+    let media = match pkts {
+        Ok(_) => ctx.queued as usize,
+        Err(_) => {
+            // Part of the frame is missing; the viewer asks for a key frame anyway.
+            fec.planner.reset();
+            return;
+        }
+    };
+    fec.windows.clear();
+    fec.planner.add_frame(
+        first_seq,
+        media,
+        frame.is_intra,
+        protection,
+        &mut fec.windows,
+    );
+    for w in &fec.windows {
+        for index in 0..w.fec_count {
+            let Some(buf) = ctx.reserve() else {
+                fec.planner.reset();
+                return;
+            };
+            let Ok(at) = sender.write_red_block_header(buf, frame.rtp_ticks, fec.ulpfec_pt) else {
+                fec.planner.reset();
+                return;
+            };
+            if buf.len() < at + FEC_PLAN_LEN {
+                fec.planner.reset();
+                return;
+            }
+            buf[at..at + 2].copy_from_slice(&w.seq_base.to_be_bytes());
+            buf[at + 2] = w.media_count as u8;
+            buf[at + 3] = index as u8;
+            buf[at + 4] = w.fec_count as u8;
+            if ctx.submit(at + FEC_PLAN_LEN).is_err() {
+                fec.planner.reset();
+                return;
+            }
+            sender.packet_count = sender.packet_count.wrapping_add(1);
+        }
     }
 }
 
@@ -155,6 +220,10 @@ impl Session {
             ctx.cur = None;
             if matches!(pkts, Ok(n) if n > 0) {
                 sender.last_ticks_millis = ctx.queued_millis;
+            }
+            if sender.red_pt != 0 {
+                let first_seq = sender.seq.wrapping_sub(ctx.queued as u16);
+                plan_fec(inner, &mut sender, &mut ctx, &pkts, first_seq, frame);
             }
             pkts
         };

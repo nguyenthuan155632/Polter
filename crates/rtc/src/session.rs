@@ -16,7 +16,9 @@ use polter_sdp::{
 };
 use polter_srtp::{random_bytes, srtp_global_init};
 
-use crate::internal::{lock, AudioSlot, Inner, Io, StatsState, AUDIO_RING_SLOTS};
+use crate::internal::{
+    lock, AudioSlot, FecIo, FecProducer, Inner, Io, StatsState, AUDIO_RING_SLOTS,
+};
 use crate::platform::{create_udp_socket, WakeSignal};
 use crate::transport::{candidate_sockaddr, normalize_peer_addr, transport_start_io};
 use crate::SCTP_MAX_MSG_SIZE;
@@ -132,6 +134,12 @@ pub struct Stats {
     pub repair_count: u64,
     /// RTX bytes sent.
     pub repair_bytes: u64,
+    /// Forward error correction (ULPFEC in RED) packets sent, counted in `packet_count`.
+    pub fec_count: u64,
+    /// Forward error correction bytes sent (SRTP size), counted in `wire_bytes`.
+    pub fec_bytes: u64,
+    /// Share of the video bytes that is forward error correction (0 without FEC).
+    pub fec_share: f64,
     /// RTCP sender reports sent.
     pub sr_count: u64,
     /// RTCP receiver reports received.
@@ -156,6 +164,10 @@ pub struct Stats {
     pub video_payload_type: u8,
     /// RTX payload type (0 without RTX).
     pub repair_payload_type: u8,
+    /// RED payload type video goes out in (0 without forward error correction).
+    pub red_payload_type: u8,
+    /// ULPFEC payload type (0 without forward error correction).
+    pub ulpfec_payload_type: u8,
     /// Transport-wide-cc header extension id (0 without).
     pub transport_cc_ext: u8,
     /// Opus payload type (0 without audio).
@@ -263,6 +275,10 @@ struct ApiState {
     near_is_dtls_server: bool,
     has_sctp: bool,
     dtls: Option<Dtls>,
+    /// Forward error correction is switched on for the next offer.
+    video_fec: bool,
+    /// Forward error correction was negotiated.
+    fec_negotiated: bool,
 }
 
 /// A WebRTC host session: one UDP socket, one viewer, one I/O thread.
@@ -409,6 +425,9 @@ impl Session {
             lowest_bps: AtomicU32::new(lowest_bps),
             highest_bps: AtomicU32::new(highest_bps),
             limits_changed: AtomicBool::new(false),
+            fec_out: Mutex::new(FecProducer::default()),
+            fec_rates: AtomicU32::new(0),
+            fec_share_ppm: AtomicU32::new(0),
             stop_requested: AtomicBool::new(false),
             teardown_detached: AtomicBool::new(false),
             connected: AtomicBool::new(false),
@@ -432,6 +451,8 @@ impl Session {
                 near_is_dtls_server: false,
                 has_sctp: false,
                 dtls: Some(dtls),
+                video_fec: false,
+                fec_negotiated: false,
             }),
             worker: Mutex::new(None),
         })
@@ -452,6 +473,21 @@ impl Session {
             let b = c.as_bytes();
             api.codec_pref.extend_from_slice(&b[..b.len().min(15)]);
         }
+    }
+
+    /// Switches forward error correction for video on or off; set before `handle_offer`.
+    /// When on and the offer carries `red`, `ulpfec` and an RTX type for RED (with generic
+    /// NACK), every video packet goes out wrapped in RED and ULPFEC packets follow the frames
+    /// whenever the measured loss calls for them. Off (the default), nothing changes.
+    pub fn set_video_fec(&self, enabled: bool) {
+        lock(&self.api).video_fec = enabled;
+    }
+
+    /// Share (0..1) of the video bytes currently spent on forward error correction; the
+    /// caller lowers the encoder target by it so media plus FEC fit the estimate. 0 without
+    /// FEC. `on_rate_target` fires again when it changes noticeably.
+    pub fn video_fec_overhead(&self) -> f64 {
+        f64::from(self.inner.fec_share_ppm.load(Ordering::Acquire)) / 1e6
     }
 
     /// Enables or disables strict Tailscale-only ICE/UDP enforcement (100.64.0.0/10 and
@@ -610,12 +646,22 @@ impl Session {
             answer_version: api.answer_version,
             near_port: inner.near_port,
             host_addresses,
-            with_fec: false,
+            with_fec: api.video_fec,
         };
         let answer = write_answer(&ap, answer_limit).map_err(|_| RtcError::AnswerFailed)?;
+        let fec_on = ap.negotiates_fec();
+        api.fec_negotiated = fec_on;
+        if fec_on {
+            lock(&inner.video_out).set_red(offer.red_payload_type);
+            lock(&inner.fec_out).ulpfec_pt = offer.ulpfec_payload_type;
+        }
 
         {
             let mut st = lock(&inner.counters);
+            if fec_on {
+                st.red_payload_type = offer.red_payload_type;
+                st.ulpfec_payload_type = offer.ulpfec_payload_type;
+            }
             st.chosen_codec = offer.chosen_codec;
             st.video_payload_type = offer.video_payload_type;
             st.h264_payload_type = offer.h264_payload_type;
@@ -632,7 +678,7 @@ impl Session {
         let Some(dtls) = api.dtls.take() else {
             return Err(RtcError::StartFailed);
         };
-        let io = Box::new(Io::new(
+        let mut io = Box::new(Io::new(
             api.offer.clone(),
             dtls,
             sctp,
@@ -640,6 +686,13 @@ impl Session {
             audio_out,
             bwe,
         ));
+        if fec_on {
+            io.fec = Some(FecIo::new(
+                api.offer.red_payload_type,
+                api.offer.ulpfec_payload_type,
+                api.offer.red_repair_payload_type,
+            ));
+        }
         let handle = transport_start_io(inner, io)?;
         *lock(&self.worker) = Some(handle);
         Ok(answer)
@@ -690,6 +743,16 @@ impl Session {
             return Err(RtcError::IncompatibleOffer);
         }
 
+        // Video goes out RED-wrapped once FEC was negotiated: the payload types must stay.
+        if api.fec_negotiated
+            && update.offers_video
+            && (update.red_payload_type != cur.red_payload_type
+                || update.ulpfec_payload_type != cur.ulpfec_payload_type
+                || update.red_repair_payload_type != cur.red_repair_payload_type)
+        {
+            return Err(RtcError::IncompatibleOffer);
+        }
+
         // Keep the live video sender's header extensions and feedback.
         update.h264_payload_type = cur.h264_payload_type;
         update.h264_profile_level = cur.h264_profile_level.clone();
@@ -717,7 +780,7 @@ impl Session {
             answer_version: api.answer_version,
             near_port: inner.near_port,
             host_addresses,
-            with_fec: false,
+            with_fec: api.fec_negotiated,
         };
         let answer = write_answer(&ap, answer_limit).map_err(|_| RtcError::AnswerFailed)?;
 
@@ -775,6 +838,9 @@ impl Session {
         out.nack_seen = st.nack_seen;
         out.repair_count = st.repair_count;
         out.repair_bytes = st.repair_bytes;
+        out.fec_count = st.fec_count;
+        out.fec_bytes = st.fec_bytes;
+        out.fec_share = f64::from(inner.fec_share_ppm.load(Ordering::Acquire)) / 1e6;
         out.sr_count = st.sr_count;
         out.rr_count = st.rr_count;
         out.opus_count = st.opus_count;
@@ -786,6 +852,8 @@ impl Session {
         out.h264_payload_type = st.h264_payload_type;
         out.video_payload_type = st.video_payload_type;
         out.repair_payload_type = st.repair_payload_type;
+        out.red_payload_type = st.red_payload_type;
+        out.ulpfec_payload_type = st.ulpfec_payload_type;
         out.transport_cc_ext = st.transport_cc_ext;
         out.h264_profile_level = String::from_utf8_lossy(&st.h264_profile_level).into_owned();
         out.video_format_params = String::from_utf8_lossy(&st.video_format_params).into_owned();

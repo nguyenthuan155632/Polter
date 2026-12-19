@@ -8,6 +8,7 @@
 //! (except `on_intra_wanted`, which can also fire from `send_video_frame_ex`).
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod fec;
 mod internal;
 mod media;
 mod platform;

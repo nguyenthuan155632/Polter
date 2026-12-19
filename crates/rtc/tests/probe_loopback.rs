@@ -263,7 +263,13 @@ fn connect(with_rtx: bool) -> (Session, Arc<CbState>, Peer, u32, u32) {
 }
 
 /// Streams small frames for `millis`, acknowledging every 50 ms, until `done` holds.
-fn stream(rtc: &Session, peer: &mut Peer, video_ssrc: u32, millis: u64, done: &dyn Fn(&Peer) -> bool) {
+fn stream(
+    rtc: &Session,
+    peer: &mut Peer,
+    video_ssrc: u32,
+    millis: u64,
+    done: &dyn Fn(&Peer) -> bool,
+) {
     let sps: Vec<u8> = vec![0x67, 0x42, 0xE0, 0x1F, 0xDA, 0x01, 0x40, 0x16, 0xE8];
     let pps: Vec<u8> = vec![0x68, 0xCE, 0x3C, 0x80];
     let deadline = now_millis() + millis;
@@ -319,12 +325,18 @@ fn feedback_draws_rtx_probe_padding_the_viewer_can_take() {
     let mut padding_only = 0;
     for p in &rtx {
         assert_eq!(u32::from_be_bytes([p[8], p[9], p[10], p[11]]), rtx_ssrc);
-        assert!(transport_seqno(p).is_some(), "probe packet without transport-wide seqno");
+        assert!(
+            transport_seqno(p).is_some(),
+            "probe packet without transport-wide seqno"
+        );
         let h = header_len(p);
         if p[0] & 0x20 != 0 {
             // RTP padding: the last octet counts the padding, nothing else is carried.
             let pad = usize::from(p[p.len() - 1]);
-            assert!(pad >= 1 && h + pad == p.len(), "padding-only packet carries payload");
+            assert!(
+                pad >= 1 && h + pad == p.len(),
+                "padding-only packet carries payload"
+            );
             padding_only += 1;
         } else {
             // RFC 4588: original sequence number, then the original payload.
