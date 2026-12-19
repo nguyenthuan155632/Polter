@@ -38,6 +38,7 @@ mod linux;
 pub mod pixel;
 pub mod policy;
 mod queue;
+pub mod slice_qp;
 pub mod source;
 #[cfg(target_os = "macos")]
 pub mod still;
