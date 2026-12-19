@@ -95,8 +95,15 @@ pub fn favour_quality(speed: SpeedPreference, width: i64, height: i64, fps: i64)
 }
 
 impl Default for EncoderTuning {
+    /// The host's settings, each kept because the encode bench measured it better than the
+    /// legacy one.
     fn default() -> EncoderTuning {
-        EncoderTuning::legacy()
+        EncoderTuning {
+            // Without pacing, the frames after a key frame of 1.5 Mbps or more were dropped
+            // for up to a second while low-latency rate control paid for the key frame.
+            pace_key_frames: true,
+            ..EncoderTuning::legacy()
+        }
     }
 }
 
@@ -111,6 +118,8 @@ mod tests {
         assert_eq!(legacy.max_frame_qp(ContentPriority::Motion), UNCAPPED_QP);
         assert_eq!(legacy.speed, SpeedPreference::Speed);
         assert_eq!(ContentPriority::default(), ContentPriority::Text);
+        assert!(!legacy.pace_key_frames);
+        assert!(EncoderTuning::default().pace_key_frames);
     }
 
     #[test]
