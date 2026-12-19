@@ -1,7 +1,7 @@
 /*
  * The tab strip of a shared terminal window: one chip per tab, in a row from the top right
  * corner, just below the dock's handle, and below the dock while the dock is out.
- * The chips have the corner buttons' thin light outline over a nearly solid ground. The strip
+ * The chips have the corner buttons' thin light outline over a solid ground. The strip
  * is only as wide as its chips, so the picture around it keeps its touches; it scrolls sideways
  * under the finger when the chips do not fit.
  */
@@ -48,10 +48,8 @@
   border: 1px solid rgb(var(--c-paper) / 0.62);
   border-radius: var(--pill);
   color: rgb(var(--c-paper) / 0.92);
-  /* Nearly solid: the chips lie over the terminal's own text, which must not show through. */
-  background: rgb(var(--c-panel) / 0.9);
-  -webkit-backdrop-filter: var(--frost-12);
-  backdrop-filter: var(--frost-12);
+  /* Solid: the chips lie over the terminal's own text, which must not show through. */
+  background: rgb(var(--c-panel));
   box-shadow: 0 0 0 1px rgb(var(--c-shade) / 0.35), 0 2px 6px rgb(var(--c-shade) / 0.35);
   font: 500 12.5px/30px var(--face-ui);
   text-align: left;
@@ -65,7 +63,7 @@
 .tab-chip[aria-selected='true'] {
   border-color: rgb(var(--c-violet) / 0.9);
   color: rgb(var(--c-paper));
-  background: linear-gradient(rgb(var(--c-violet) / 0.5), rgb(var(--c-violet) / 0.5)), rgb(var(--c-panel) / 0.94);
+  background: linear-gradient(rgb(var(--c-violet) / 0.5), rgb(var(--c-violet) / 0.5)), rgb(var(--c-panel));
 }
 
 .tab-chip:is(:hover, :focus-visible) {

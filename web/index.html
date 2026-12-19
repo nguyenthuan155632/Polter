@@ -22,6 +22,23 @@
         window.__polterStatusFetch = fetch('/api/status', { cache: 'no-store' });
         window.__polterStatusFetch.catch(() => {});
       }
+      // A script or stylesheet that fails to load (the host was restarting) leaves a blank
+      // page that never starts: the page is loaded again, a few times, each a little later.
+      (() => {
+        const KEY = 'polter.reloads';
+        const tries = () => Number(sessionStorage.getItem(KEY)) || 0;
+        let planned = false;
+        window.addEventListener('error', (event) => {
+          const part = event.target;
+          const broken = part?.tagName === 'SCRIPT' || (part?.tagName === 'LINK' && part.rel === 'stylesheet');
+          if (!broken || planned || tries() >= 6) return;
+          planned = true;
+          sessionStorage.setItem(KEY, String(tries() + 1));
+          setTimeout(() => location.reload(), 1000 * tries());
+        }, true);
+        // A page that has stayed up was loaded whole: the count starts over.
+        setTimeout(() => { if (!planned) sessionStorage.removeItem(KEY); }, 20000);
+      })();
     </script>
     <!-- Styles load in this order; each part may refine the ones before it. -->
     <link rel="stylesheet" href="/src/styles/base.css" />
