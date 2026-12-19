@@ -10,8 +10,16 @@ use polter_media::{
 /// Environment switch allowing the software video encoder when `"1"`.
 pub const ALLOW_SOFTWARE_ENCODER_VARIABLE: &str = "POLTER_ALLOW_SW_ENCODER";
 
+/// Environment switch offering forward error correction for video when `"1"`.
+pub const VIDEO_FEC_VARIABLE: &str = "POLTER_VIDEO_FEC";
+
 /// Whether the software encoder switch is on (exactly `"1"`; any other value is off).
 pub fn allow_software_encoder(raw: Option<&str>) -> bool {
+    raw == Some("1")
+}
+
+/// Whether the forward error correction switch is on (exactly `"1"`; any other value is off).
+pub fn video_fec(raw: Option<&str>) -> bool {
     raw == Some("1")
 }
 
@@ -19,8 +27,10 @@ pub fn allow_software_encoder(raw: Option<&str>) -> bool {
 /// Called once at startup, before the server can receive an offer.
 pub fn register_transports() {
     let raw = std::env::var(ALLOW_SOFTWARE_ENCODER_VARIABLE).ok();
+    let fec = std::env::var(VIDEO_FEC_VARIABLE).ok();
     polter_session::register(polter_session::BackendConfig {
         allow_software_encoder: allow_software_encoder(raw.as_deref()),
+        video_fec: video_fec(fec.as_deref()),
     });
 }
 
@@ -101,6 +111,14 @@ mod tests {
         assert!(allow_software_encoder(Some("1")));
         for raw in [None, Some(""), Some("0"), Some("true"), Some(" 1")] {
             assert!(!allow_software_encoder(raw));
+        }
+    }
+
+    #[test]
+    fn video_fec_switch_is_exactly_one() {
+        assert!(video_fec(Some("1")));
+        for raw in [None, Some(""), Some("0"), Some("true"), Some("1 ")] {
+            assert!(!video_fec(raw));
         }
     }
 
