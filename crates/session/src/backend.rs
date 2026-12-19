@@ -46,6 +46,14 @@ impl MediaTransportBackend for RtcBackend {
         polter_media::supported_codecs()
     }
 
+    #[cfg(target_os = "macos")]
+    fn supported_colours(&self) -> Vec<String> {
+        polter_media::supported_colour_formats()
+            .into_iter()
+            .map(|colour| colour.name().to_string())
+            .collect()
+    }
+
     fn make_session(&self) -> Result<Arc<dyn MediaTransportSession>, MediaError> {
         let session = RtcSession::new(self.system_audio, self.config.allow_software_encoder)?;
         session.set_video_fec(self.config.video_fec);

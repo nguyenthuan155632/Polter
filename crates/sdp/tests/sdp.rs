@@ -537,6 +537,47 @@ fn multiple_hevc_prefers_highest_level() {
     assert_eq!(offer.video_payload_type, 110);
 }
 
+/// An offer shaped by a viewer asking for a colour format: only HEVC of one profile, H.264
+/// after it as the fallback.
+fn single_profile_offer(profile: u8) -> String {
+    MULTI_HEVC_OFFER
+        .replace(
+            "m=video 9 UDP/TLS/RTP/SAVPF 108 110 111 112",
+            "m=video 9 UDP/TLS/RTP/SAVPF 112 96",
+        )
+        .replace("a=rtpmap:108 H265/90000\r\na=fmtp:108 level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST\r\n", "")
+        .replace("a=rtpmap:110 H265/90000\r\na=fmtp:110 level-id=153;profile-id=1;tier-flag=0;tx-mode=SRST\r\n", "")
+        .replace(
+            "a=rtpmap:111 H265/90000\r\na=fmtp:111 level-id=99999999999999999999;max-recv-level-id=186abc;profile-id=1;tier-flag=0;tx-mode=SRST\r\n",
+            "",
+        )
+        .replace("profile-id=2", &format!("profile-id={profile}"))
+        + "a=rtpmap:96 H264/90000\r\na=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640034\r\n"
+}
+
+#[test]
+fn hevc_of_one_profile_is_chosen_and_answered_with_its_profile() {
+    for profile in [2u8, 4] {
+        let offer = parse_ex(&single_profile_offer(profile), "H265");
+        assert_eq!(offer.chosen_codec, CodecChoice::H265);
+        assert_eq!(offer.video_payload_type, 112);
+        let fmtp = String::from_utf8_lossy(&offer.video_format_params).into_owned();
+        assert!(fmtp.contains(&format!("profile-id={profile}")), "{fmtp}");
+        let a = answer(&base_params(&offer));
+        assert!(
+            a.contains(&format!(
+                "a=fmtp:112 level-id=180;profile-id={profile};tier-flag=0;tx-mode=SRST\r\n"
+            )),
+            "{a}"
+        );
+        // An H.264 session of the same offer is unaffected.
+        assert_eq!(
+            parse_ex(&single_profile_offer(profile), "H264").video_payload_type,
+            96
+        );
+    }
+}
+
 #[test]
 fn wildcard_rtcp_fb_and_donl_sanitization() {
     let offer = parse_ex(WILDCARD_DONL_OFFER, "H265");

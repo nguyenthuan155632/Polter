@@ -22,6 +22,7 @@ pub mod capture;
 mod cf;
 #[cfg(target_os = "macos")]
 pub mod clock;
+pub mod colour;
 #[cfg(target_os = "macos")]
 pub mod cursor;
 #[cfg(target_os = "macos")]
@@ -57,9 +58,12 @@ pub use linux::{capture, encoder};
 pub use windows::{clock, cursor, pixel};
 
 pub use capture::{CaptureStream, ScreenFeed};
+pub use colour::{grant_colour, hevc_sps_format, CaptureFormat, ColourFormat, StreamFormat};
 pub use cursor::sample_cursor;
 #[cfg(target_os = "macos")]
 pub use cursor::{cursor_digest, cursor_look};
+#[cfg(target_os = "macos")]
+pub use encoder::supported_colour_formats;
 pub use encoder::{
     hardware_hevc_supported, rtp_timestamp_90khz, supported_codecs, EncodeTally, EncoderReadout,
     VideoEncoder,

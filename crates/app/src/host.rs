@@ -9,8 +9,8 @@ use std::time::Duration;
 use polter_http::Response;
 use polter_json::{Object, Value};
 use polter_media::{
-    AnswerRequest, CaptureLimits, CaptureSource, ContentPriority, EngineConfig, EngineHooks,
-    InputSession, MediaError, MediaTransportBackend, StreamHub, ViewerNode,
+    AnswerRequest, CaptureLimits, CaptureSource, ColourFormat, ContentPriority, EngineConfig,
+    EngineHooks, InputSession, MediaError, MediaTransportBackend, StreamHub, ViewerNode,
 };
 use polter_net::wol::{self, LanSegment, WakeContext, WakeOutcome};
 use polter_net::{desktops, direct, tailnet, LanAccess, TailnetAccess};
@@ -922,6 +922,12 @@ impl Host {
             .into_iter()
             .map(Value::from)
             .collect();
+        let colours: Vec<Value> = self
+            .media
+            .supported_colours()
+            .into_iter()
+            .map(Value::from)
+            .collect();
         let mut status = polter_json::object! {
             "name" => self.mac_name(),
             "platform" => PLATFORM,
@@ -936,6 +942,7 @@ impl Host {
             "sessions" => Value::Array(summaries),
             "displays" => Value::Array(displays),
             "codecs" => Value::Array(codecs),
+            "colours" => Value::Array(colours),
             "windowSharing" => self.windows.is_some(),
             "privacyScreen" => self.privacy.is_some(),
             "localSettings" => req.local,
@@ -1135,6 +1142,7 @@ impl Host {
         request.max_bitrate_mbps = o.opt_int("maxBitrateMbps")?;
         request.show_cursor = o.opt_bool("showCursor")? == Some(true);
         request.priority = read_priority(&o).unwrap_or_default();
+        request.colour = read_colour(&o).unwrap_or_default();
         request.codec = o.opt_string("codec")?;
         request.preferred_codec = o.opt_string("preferredCodec")?;
         request.hevc_level = o
@@ -1606,6 +1614,13 @@ fn read_size_limit(o: &Object) -> HostResult<Option<(i64, i64)>> {
     })
 }
 
+/// The colour format the viewer asks for, from `colour` (`standard`, `full`, `10bit` or `444`).
+fn read_colour(o: &Object) -> Option<ColourFormat> {
+    o.get("colour")
+        .and_then(Value::as_str)
+        .and_then(ColourFormat::from_name)
+}
+
 /// What the viewer wants to matter most in the picture, from `priority` (`text` or `motion`).
 /// Missing or anything else: unchanged.
 fn read_priority(o: &Object) -> Option<ContentPriority> {
@@ -1657,6 +1672,21 @@ mod tests {
         assert_eq!(read(r#"{"maxWidth":-4,"maxHeight":-4}"#).unwrap(), None);
         assert_eq!(read(r#"{"fps":60}"#).unwrap(), None);
         assert!(read(r#"{"maxWidth":"wide","maxHeight":720}"#).is_err());
+    }
+
+    #[test]
+    fn the_colour_is_a_known_format_name_and_anything_else_is_ignored() {
+        let read = |body: &str| read_colour(&decode(body.as_bytes()).unwrap());
+        assert_eq!(read(r#"{"colour":"10bit"}"#), Some(ColourFormat::TenBit));
+        assert_eq!(read(r#"{"colour":"444"}"#), Some(ColourFormat::Chroma444));
+        assert_eq!(read(r#"{"colour":"full"}"#), Some(ColourFormat::FullRange));
+        assert_eq!(
+            read(r#"{"colour":"standard"}"#),
+            Some(ColourFormat::Standard)
+        );
+        assert_eq!(read(r#"{}"#), None);
+        assert_eq!(read(r#"{"colour":"HDR"}"#), None);
+        assert_eq!(read(r#"{"colour":10}"#), None);
     }
 
     #[test]

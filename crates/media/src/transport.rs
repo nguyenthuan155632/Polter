@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::colour::ColourFormat;
 use crate::error::MediaError;
 use crate::limits::CaptureLimits;
 use crate::pixel::PixelBuffer;
@@ -81,6 +82,8 @@ pub struct MediaTransportOfferOptions {
     pub trace_log_file: Option<String>,
     /// Fixed benchmark bitrate replacing the bandwidth estimate.
     pub fixed_benchmark_bitrate_bps: Option<i64>,
+    /// Colour format the viewer asked for (granted only when negotiation allows it).
+    pub colour: ColourFormat,
 }
 
 impl MediaTransportOfferOptions {
@@ -98,6 +101,7 @@ impl MediaTransportOfferOptions {
             direct: false,
             trace_log_file: None,
             fixed_benchmark_bitrate_bps: None,
+            colour: ColourFormat::Standard,
         }
     }
 }
@@ -171,6 +175,11 @@ pub trait MediaTransportSession: Send + Sync {
     /// Applies what matters most in the picture from the next frame (an encoder without the
     /// setting ignores it).
     fn set_content_priority(&self, _priority: ContentPriority) {}
+    /// Colour format granted by the last negotiation (always standard for transports without
+    /// the formats); the capture is prepared in its pixel format.
+    fn colour_format(&self) -> ColourFormat {
+        ColourFormat::Standard
+    }
     /// Sends a text message on the data channel.
     fn send_data_channel_text(&self, text: &str) -> bool;
     /// Connection and encoder state.
@@ -199,6 +208,11 @@ pub trait MediaTransportBackend: Send + Sync {
     fn kind(&self) -> MediaTransportBackendKind;
     /// Codecs the host can send, e.g. `["H265", "H264"]`.
     fn supported_codecs(&self) -> Vec<String>;
+    /// Colour formats beyond the standard one the host can send (names as
+    /// [`ColourFormat::name`]); none unless the backend's encoder produces them.
+    fn supported_colours(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Creates a session.
     fn make_session(&self) -> Result<Arc<dyn MediaTransportSession>, MediaError>;
 }

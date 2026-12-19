@@ -1,5 +1,7 @@
 //! Encoder counters and the figures derived from them, shared by the encoders of every system.
 
+use crate::colour::{ColourFormat, StreamFormat};
+
 /// Name reported before an encoder has opened.
 #[cfg(target_os = "macos")]
 const DEFAULT_LABEL: &str = "VideoToolbox Low Latency";
@@ -27,6 +29,10 @@ pub struct EncodeTally {
     pub prev_stamp_ns: u64,
     /// Encoder display name.
     pub encoder_label: String,
+    /// Colour format the live session was opened for.
+    pub colour: ColourFormat,
+    /// What the encoded stream holds, once known (encoders that do not report it leave `None`).
+    pub stream_format: Option<StreamFormat>,
 }
 
 impl Default for EncodeTally {
@@ -39,6 +45,8 @@ impl Default for EncodeTally {
             first_stamp_ns: 0,
             prev_stamp_ns: 0,
             encoder_label: DEFAULT_LABEL.to_string(),
+            colour: ColourFormat::Standard,
+            stream_format: None,
         }
     }
 }
@@ -60,6 +68,10 @@ pub struct EncoderReadout {
     pub avg_encode_ms: f64,
     /// Encoder display name.
     pub name: String,
+    /// Name of the colour format the session was opened for.
+    pub colour: &'static str,
+    /// Bit depth, chroma and range of the encoded stream, when the encoder reports them.
+    pub colour_format: Option<String>,
 }
 
 impl EncodeTally {
@@ -89,6 +101,8 @@ impl EncodeTally {
             total_encode_sec,
             avg_encode_ms,
             name: self.encoder_label.clone(),
+            colour: self.colour.name(),
+            colour_format: self.stream_format.map(|f| f.describe()),
         }
     }
 }

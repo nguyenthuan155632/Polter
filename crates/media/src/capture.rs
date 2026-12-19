@@ -14,7 +14,6 @@ use objc2_core_graphics::{
     kCGColorSpaceSRGB, kCGDisplayStreamYCbCrMatrix_ITU_R_709_2, CGDisplayMode,
 };
 use objc2_core_media::{CMSampleBuffer, CMTime, CMTimeRoundingMethod};
-use objc2_core_video::kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCFrameStatus, SCShareableContent, SCStream, SCStreamConfiguration,
@@ -24,6 +23,7 @@ use objc2_screen_capture_kit::{
 
 use crate::cf::first_attachment;
 use crate::clock::host_time_ms_from_system_units;
+use crate::colour::CaptureFormat;
 use crate::error::MediaError;
 use crate::feed::{ContentPace, FrameQueue};
 use crate::ladder::{self, LadderCodec};
@@ -328,6 +328,8 @@ struct MainState {
     window_points: Option<(f64, f64)>,
     /// Size ladder step applied to the fitted size (0 is the full fit).
     size_step: usize,
+    /// CoreVideo code of the captured pictures' pixel format.
+    format: u32,
 }
 
 /// What the size ladder needs to know about the capture.
@@ -441,6 +443,7 @@ impl ScreenFeed {
                 source: CaptureSource::Display(0),
                 window_points: None,
                 size_step: 0,
+                format: CaptureFormat::Video420.fourcc(),
             }),
             trace: Mutex::new(None),
             on_feed_stopped: Mutex::new(None),
@@ -537,6 +540,18 @@ impl ScreenFeed {
             .accept_frame(image, timestamp_ns, force_key_frame);
     }
 
+    /// Sets the pixel format of streams prepared afterwards (8-bit video-range 4:2:0 until
+    /// set).
+    pub fn set_capture_format(&self, format: CaptureFormat) {
+        self.set_pixel_format_code(format.fourcc());
+    }
+
+    /// Sets any CoreVideo pixel format code for streams prepared afterwards (the encode
+    /// bench's probe asks ScreenCaptureKit for formats the host does not use).
+    pub fn set_pixel_format_code(&self, code: u32) {
+        lock(&self.inner.main).format = code;
+    }
+
     /// Creates (but does not start) a stream for `source` at `fps`, sized for `limits` and
     /// `size_limit`. `cancel` aborts after the content query.
     pub fn prepare(
@@ -558,6 +573,7 @@ impl ScreenFeed {
             main.show_cursor = show_cursor;
             main.source = source;
         }
+        let pixel_format = lock(&inner.main).format;
         let content = shareable_content(source.window_id().is_none())?;
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
             return Err(MediaError::Cancelled);
@@ -580,9 +596,7 @@ impl ScreenFeed {
         adopt_source_options(&config, source);
         // SAFETY: Setting documented configuration properties with constants of the right type.
         unsafe {
-            config
-                .0
-                .setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+            config.0.setPixelFormat(pixel_format);
             config.0.setColorSpaceName(kCGColorSpaceSRGB);
             config
                 .0

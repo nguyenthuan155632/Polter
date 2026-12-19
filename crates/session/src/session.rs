@@ -10,9 +10,9 @@ use polter_audio::AudioPipeline;
 use polter_http::TransferPacer;
 use polter_media::clock::uptime_ns;
 use polter_media::{
-    hardware_hevc_supported, resolve_h264_profile_and_limits, resolve_hevc_limits, Callback,
-    CaptureLimits, ContentPriority, DataCallback, LabelCallback, MediaError,
-    MediaTransportAnswerResult, MediaTransportOfferOptions, MediaTransportSession,
+    grant_colour, hardware_hevc_supported, resolve_h264_profile_and_limits, resolve_hevc_limits,
+    Callback, CaptureLimits, ColourFormat, ContentPriority, DataCallback, LabelCallback,
+    MediaError, MediaTransportAnswerResult, MediaTransportOfferOptions, MediaTransportSession,
     MediaTransportSessionSnapshot, PixelBuffer, ProfileLevel, StatsMap, Value, VideoEncoder,
 };
 use polter_rtc::{CodecChoice, Session, SessionCallbacks, SessionConfig};
@@ -166,6 +166,8 @@ struct ControlState {
     connected: bool,
     answered_hosts: Vec<String>,
     watchdog: Option<Watchdog>,
+    /// Colour format granted by the negotiation.
+    colour: ColourFormat,
 }
 
 #[derive(Default)]
@@ -251,6 +253,7 @@ impl RtcSession {
                 connected: false,
                 answered_hosts: Vec::new(),
                 watchdog: None,
+                colour: ColourFormat::Standard,
             }),
             callbacks: Mutex::new(EngineCallbacks::default()),
             intra_gate: Mutex::new(IntraGate {
@@ -543,7 +546,7 @@ impl SessionInner {
         options: &MediaTransportOfferOptions,
         apply_limits: &mut dyn FnMut(CaptureLimits) -> Result<(), MediaError>,
     ) -> Result<MediaTransportAnswerResult, MediaError> {
-        let (answer_text, limits, sends_audio) = {
+        let (answer_text, limits, sends_audio, colour) = {
             let c = lock(&self.control);
             let rtc = if c.closed { None } else { self.rtc_handle() };
             let Some(rtc) = rtc else {
@@ -610,10 +613,20 @@ impl SessionInner {
                 .configure_bitrate(ceiling_bps, pinned_bps, opening_bps);
             self.encoder
                 .configure_codec(hevc_chosen, options.fps, profile);
+            let colour = session_colour(
+                options.colour,
+                hevc_chosen,
+                &stats.video_format_params,
+                host_colour_formats,
+            );
+            #[cfg(target_os = "macos")]
+            self.encoder.configure_colour(colour);
             self.encoder.set_encoder_display_name(encoder_name);
             self.encoder.arm_key_frame();
-            (answer_text, limits, stats.sends_audio)
+            (answer_text, limits, stats.sends_audio, colour)
         };
+        // The capture is prepared in the granted format from `apply_limits`.
+        lock(&self.control).colour = colour;
 
         apply_limits(limits)?;
 
@@ -760,6 +773,10 @@ impl SessionInner {
             result.insert(key.to_string(), value);
         };
         put("encoderImplementation", Value::Str(enc.name));
+        if let Some(format) = enc.colour_format {
+            put("colour", Value::Str(enc.colour.to_string()));
+            put("colourFormat", Value::Str(format));
+        }
         put("powerEfficientEncoder", Value::Bool(true));
         put("framesPerSecond", Value::Double(enc.fps));
         put("frameWidth", Value::Int(enc.width));
@@ -887,6 +904,33 @@ fn choose_hevc(requested: &str, preferred: &str, hevc_supported: fn() -> bool) -
     }
 }
 
+/// The colour format of a negotiated session: the one the viewer asked for when this machine's
+/// encoder produces it (`offered`, only asked when a format other than the standard one was
+/// requested) and the negotiated codec and HEVC payload type (`fmtp`) carry it.
+fn session_colour(
+    requested: ColourFormat,
+    hevc: bool,
+    fmtp: &str,
+    offered: fn() -> Vec<ColourFormat>,
+) -> ColourFormat {
+    if requested == ColourFormat::Standard {
+        return ColourFormat::Standard;
+    }
+    grant_colour(requested, &offered(), hevc, fmtp)
+}
+
+/// Colour formats this machine's hardware encoder produces.
+#[cfg(target_os = "macos")]
+fn host_colour_formats() -> Vec<ColourFormat> {
+    polter_media::supported_colour_formats()
+}
+
+/// Colour formats this machine's encoder produces: none beyond the standard one.
+#[cfg(not(target_os = "macos"))]
+fn host_colour_formats() -> Vec<ColourFormat> {
+    Vec::new()
+}
+
 /// Minimum spacing of forwarded key-frame requests: 1.5 x RTT clamped to 150..400 ms.
 fn keyframe_min_interval_ns(rtt_hint_millis: f64) -> u64 {
     let rtt_part = ((rtt_hint_millis.max(0.0) * 1.5) as u64).saturating_mul(1_000_000);
@@ -946,6 +990,10 @@ impl MediaTransportSession for RtcSession {
     #[cfg(not(target_os = "macos"))]
     fn set_content_priority(&self, _priority: ContentPriority) {}
 
+    fn colour_format(&self) -> ColourFormat {
+        lock(&self.inner.control).colour
+    }
+
     fn send_data_channel_text(&self, text: &str) -> bool {
         self.inner.send_data_channel_text(text)
     }
@@ -991,6 +1039,47 @@ mod tests {
         assert!(!choose_hevc("AUTO", "H264", yes));
         assert!(!choose_hevc("H264", "H265", yes));
         assert!(!choose_hevc("VP8", "H265", yes));
+    }
+
+    #[test]
+    fn colour_is_granted_only_when_asked_for_and_negotiated() {
+        fn none() -> Vec<ColourFormat> {
+            panic!("the encoder is not probed for a standard session")
+        }
+        fn all() -> Vec<ColourFormat> {
+            vec![
+                ColourFormat::FullRange,
+                ColourFormat::TenBit,
+                ColourFormat::Chroma444,
+            ]
+        }
+        fn nothing() -> Vec<ColourFormat> {
+            Vec::new()
+        }
+        assert_eq!(
+            session_colour(ColourFormat::Standard, true, "profile-id=2", none),
+            ColourFormat::Standard
+        );
+        assert_eq!(
+            session_colour(ColourFormat::TenBit, true, "profile-id=2", all),
+            ColourFormat::TenBit
+        );
+        assert_eq!(
+            session_colour(ColourFormat::TenBit, true, "profile-id=1", all),
+            ColourFormat::Standard
+        );
+        assert_eq!(
+            session_colour(ColourFormat::Chroma444, false, "", all),
+            ColourFormat::Standard
+        );
+        assert_eq!(
+            session_colour(ColourFormat::FullRange, false, "", all),
+            ColourFormat::FullRange
+        );
+        assert_eq!(
+            session_colour(ColourFormat::FullRange, false, "", nothing),
+            ColourFormat::Standard
+        );
     }
 
     #[test]

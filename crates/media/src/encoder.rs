@@ -3,7 +3,8 @@
 
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::Duration;
 
 use objc2_core_foundation::{
     CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType,
@@ -14,14 +15,18 @@ use objc2_core_media::{
     CMTimeRoundingMethod,
 };
 use objc2_core_video::{
-    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferCGColorSpaceKey, kCVImageBufferColorPrimariesKey,
+    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferICCProfileKey,
+    kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2,
     kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVPixelBufferIOSurfacePropertiesKey,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    kCVPixelBufferPixelFormatTypeKey, CVAttachmentMode, CVPixelBuffer, CVPixelBufferCreate,
+    CVPixelBufferGetPixelFormatType,
 };
 use objc2_video_toolbox::*;
 
 use crate::cf::first_attachment;
 use crate::clock::uptime_ns;
+use crate::colour::{hevc_sps_format, CaptureFormat, ColourFormat};
 use crate::limits::{H264Level, H264Profile, ProfileLevel};
 use crate::pixel::PixelBuffer;
 use crate::policy;
@@ -61,6 +66,82 @@ pub fn supported_codecs() -> Vec<String> {
 pub fn hardware_hevc_supported() -> bool {
     // SAFETY: Querying codec support has no preconditions.
     unsafe { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) }
+}
+
+/// The offered colour formats ([`ColourFormat::OFFERED`]) this machine's hardware encoder
+/// produces in a real-time HEVC session, found once per process by encoding one small picture
+/// of each and reading the stream's parameter sets. Empty without hardware HEVC.
+pub fn supported_colour_formats() -> Vec<ColourFormat> {
+    static FOUND: OnceLock<Vec<ColourFormat>> = OnceLock::new();
+    FOUND
+        .get_or_init(|| {
+            if !hardware_hevc_supported() {
+                return Vec::new();
+            }
+            ColourFormat::OFFERED
+                .into_iter()
+                .filter(|&colour| encodes_colour(colour))
+                .collect()
+        })
+        .clone()
+}
+
+/// Sink that reports when the first frame arrives.
+struct FirstFrame(Mutex<Option<mpsc::Sender<()>>>);
+
+impl VideoFrameSink for FirstFrame {
+    fn send_video_frame_ex(&self, _frame: &VideoFrame<'_>) -> i32 {
+        if let Some(done) = lock(&self.0).take() {
+            let _ = done.send(());
+        }
+        1
+    }
+}
+
+/// Whether a hardware HEVC session asked for `colour` encodes a picture in it.
+fn encodes_colour(colour: ColourFormat) -> bool {
+    let (done, arrived) = mpsc::channel();
+    let sink = Arc::new(FirstFrame(Mutex::new(Some(done))));
+    let encoder = VideoEncoder::new(Some(sink), false);
+    encoder.configure_codec(true, 30, ProfileLevel::HevcMainAuto);
+    encoder.configure_colour(colour);
+    let Some(picture) = blank_picture(640, 360, colour.capture_format().fourcc()) else {
+        return false;
+    };
+    encoder.push_video_frame(&picture, 1_000_000, true);
+    let encoded = arrived.recv_timeout(Duration::from_secs(2)).is_ok();
+    let stats = encoder.stats();
+    encoder.close();
+    encoded
+        && stats.colour == colour
+        && stats
+            .stream_format
+            .is_some_and(|format| colour.produced_by(&format))
+}
+
+/// An IOSurface-backed picture of unset content.
+fn blank_picture(width: usize, height: usize, fourcc: u32) -> Option<PixelBuffer> {
+    // SAFETY: Reading an immutable CoreVideo key constant.
+    let iosurface_key = unsafe { kCVPixelBufferIOSurfacePropertiesKey };
+    let iosurface = CFDictionary::<CFString, CFType>::empty();
+    let attrs = CFDictionary::<CFString, CFType>::from_slices(&[iosurface_key], &[&iosurface]);
+    let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
+    // SAFETY: Valid attributes and out-pointer.
+    let status = unsafe {
+        CVPixelBufferCreate(
+            None,
+            width,
+            height,
+            fourcc,
+            Some(attrs.as_opaque()),
+            NonNull::from(&mut out),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    // SAFETY: A created buffer is returned +1 (create rule).
+    NonNull::new(out).map(|ptr| PixelBuffer::new(unsafe { CFRetained::from_raw(ptr) }))
 }
 
 /// VideoToolbox constant of a profile/level.
@@ -167,6 +248,8 @@ struct EncodeState {
     in_wind_down: bool,
     hevc: bool,
     profile_tier: ProfileLevel,
+    /// Colour format granted to the session.
+    colour: ColourFormat,
     /// Highest frame QP the live session was given.
     qp_in_force: i64,
 }
@@ -218,8 +301,12 @@ fn cf_flag(value: bool) -> &'static CFBoolean {
 }
 
 fn set_property(session: &VTCompressionSession, key: &CFString, value: &CFType) {
+    let _ = set_property_status(session, key, value);
+}
+
+fn set_property_status(session: &VTCompressionSession, key: &CFString, value: &CFType) -> i32 {
     // SAFETY: Keys are VideoToolbox property constants and values have the documented types.
-    let _ = unsafe { VTSessionSetProperty(session, key, Some(value)) };
+    unsafe { VTSessionSetProperty(session, key, Some(value)) }
 }
 
 impl VideoEncoder {
@@ -256,6 +343,7 @@ impl VideoEncoder {
                 in_wind_down: false,
                 hevc: false,
                 profile_tier: ProfileLevel::H264(H264Profile::High, H264Level::L5_0),
+                colour: ColourFormat::Standard,
                 qp_in_force: tuning::UNCAPPED_QP,
             }),
             intra_gate: Mutex::new(KeyFrameState {
@@ -284,6 +372,12 @@ impl VideoEncoder {
         state.hevc = hevc;
         state.goal_fps = fps.max(1);
         state.profile_tier = profile_tier;
+    }
+
+    /// Applies the colour format granted to the session; sessions opened afterwards use it
+    /// (falling back to [`ColourFormat::Standard`] when the hardware refuses it).
+    pub fn configure_colour(&self, colour: ColourFormat) {
+        lock(&self.inner.encode).colour = colour;
     }
 
     /// Applies the negotiated bitrate cap, fixed benchmark rate and initial target.
@@ -569,63 +663,110 @@ impl EncoderInner {
             &[yes, yes],
         );
         let plain_spec = CFDictionary::<CFString, CFType>::from_slices(&[require_hw], &[yes]);
-        let pixel_fourcc =
-            CFNumber::new_i64(i64::from(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange));
         let iosurface = CFDictionary::<CFString, CFType>::empty();
-        let attrs = CFDictionary::<CFString, CFType>::from_slices(
-            &[format_key, iosurface_key],
-            &[&pixel_fourcc, &iosurface],
-        );
+        // 10-bit and 4:4:4 need HEVC; a format the hardware refuses falls back to the standard
+        // one, so asking for a format never costs the session.
+        let wanted = if state.hevc || !state.colour.needs_hevc() {
+            state.colour
+        } else {
+            ColourFormat::Standard
+        };
+        let attempts: &[ColourFormat] = if wanted == ColourFormat::Standard {
+            &[ColourFormat::Standard]
+        } else {
+            &[wanted, ColourFormat::Standard]
+        };
 
         let cookie = Box::new(EncoderCookie {
             session: Mutex::new(self.weak_self.clone()),
         });
         let cookie = NonNull::from(Box::leak(cookie));
         let refcon = cookie.as_ptr().cast::<c_void>();
-        let mut ll_rate_control = want_ll_rate_control;
-        let mut created = None;
-        if want_ll_rate_control {
-            created = self.create_session(
-                width,
-                height,
-                codec_fourcc,
-                Some(ll_spec.as_opaque()),
-                attrs.as_opaque(),
-                refcon,
+        let starting_fps_hint = state.goal_fps.max(1);
+        let mut opened = None;
+        for &colour in attempts {
+            let pixel_fourcc = CFNumber::new_i64(i64::from(colour.capture_format().fourcc()));
+            let attrs = CFDictionary::<CFString, CFType>::from_slices(
+                &[format_key, iosurface_key],
+                &[&pixel_fourcc, &iosurface],
             );
+            let want_ll_rate_control =
+                want_ll_rate_control && colour.allows_low_latency_rate_control();
+            let mut ll_rate_control = want_ll_rate_control;
+            let mut created = None;
+            if want_ll_rate_control {
+                created = self.create_session(
+                    width,
+                    height,
+                    codec_fourcc,
+                    Some(ll_spec.as_opaque()),
+                    attrs.as_opaque(),
+                    refcon,
+                );
+            }
+            if created.is_none() {
+                ll_rate_control = false;
+                created = self.create_session(
+                    width,
+                    height,
+                    codec_fourcc,
+                    Some(plain_spec.as_opaque()),
+                    attrs.as_opaque(),
+                    refcon,
+                );
+            }
+            // The software encoder only ever runs the standard format.
+            if created.is_none() && self.allow_software_encoder && colour == ColourFormat::Standard
+            {
+                created = self.create_session(
+                    width,
+                    height,
+                    codec_fourcc,
+                    None,
+                    attrs.as_opaque(),
+                    refcon,
+                );
+            }
+            let Some(created) = created else {
+                continue;
+            };
+            // SAFETY: Reading immutable VideoToolbox constants.
+            unsafe {
+                set_property(&created, kVTCompressionPropertyKey_RealTime, yes);
+                set_property(
+                    &created,
+                    kVTCompressionPropertyKey_AllowFrameReordering,
+                    cf_flag(false),
+                );
+            }
+            // SAFETY: Reading an immutable VideoToolbox key constant.
+            let profile_key = unsafe { kVTCompressionPropertyKey_ProfileLevel };
+            // The colour profiles have no exported constants: they are set by name, and a
+            // refusal falls back to the standard format.
+            let profile_status = match colour.hevc_profile_name().filter(|_| state.hevc) {
+                Some(name) => set_property_status(&created, profile_key, &CFString::from_str(name)),
+                None => {
+                    set_property(&created, profile_key, profile_level_cf(state.profile_tier));
+                    0
+                }
+            };
+            if profile_status != 0 {
+                // SAFETY: Invalidating a session we own; it delivers no further callbacks.
+                unsafe { created.invalidate() };
+                continue;
+            }
+            opened = Some((created, ll_rate_control, colour));
+            break;
         }
-        if created.is_none() {
-            ll_rate_control = false;
-            created = self.create_session(
-                width,
-                height,
-                codec_fourcc,
-                Some(plain_spec.as_opaque()),
-                attrs.as_opaque(),
-                refcon,
-            );
-        }
-        if created.is_none() && self.allow_software_encoder {
-            created =
-                self.create_session(width, height, codec_fourcc, None, attrs.as_opaque(), refcon);
-        }
-        let Some(created) = created else {
-            // SAFETY: The box came from `Box::leak` and no session references it.
+        let Some((created, ll_rate_control, colour)) = opened else {
+            // SAFETY: The box came from `Box::leak` and no live session references it.
             drop(unsafe { Box::from_raw(cookie.as_ptr()) });
             return (None, retired_encoder, false);
         };
 
-        let starting_fps_hint = state.goal_fps.max(1);
         // SAFETY: Reading immutable VideoToolbox / CoreVideo constants.
         unsafe {
-            let no: &CFType = cf_flag(false);
-            let required_props: [(&CFString, &CFType); 9] = [
-                (kVTCompressionPropertyKey_RealTime, yes),
-                (kVTCompressionPropertyKey_AllowFrameReordering, no),
-                (
-                    kVTCompressionPropertyKey_ProfileLevel,
-                    profile_level_cf(state.profile_tier),
-                ),
+            let required_props: [(&CFString, &CFType); 6] = [
                 (
                     kVTCompressionPropertyKey_ColorPrimaries,
                     kCVImageBufferColorPrimaries_ITU_R_709_2,
@@ -721,6 +862,10 @@ impl EncoderInner {
             let mut stats = lock(&self.stats);
             stats.width = i64::from(width);
             stats.height = i64::from(height);
+            stats.colour = colour;
+            // HEVC streams report what they hold from their first parameter sets; VideoToolbox
+            // H.264 streams follow the source format.
+            stats.stream_format = (!state.hevc).then(|| colour.stream_format());
         }
         (Some(session), retired_encoder, ll_rate_control)
     }
@@ -865,6 +1010,9 @@ impl EncoderInner {
             set_property(&session.0, key, &CFNumber::new_i64(fps));
         }
 
+        if lock(&self.stats).colour != ColourFormat::Standard {
+            tag_rgb_as_session(pixel_buffer);
+        }
         // SAFETY: CMTimeMake only builds a value.
         let (pts, duration) = unsafe {
             (
@@ -966,6 +1114,9 @@ impl EncoderInner {
                     }
                 }
                 (vps, sps, pps) = policy::select_hevc_parameter_sets(&sets);
+                if let Some(format) = sps.and_then(hevc_sps_format) {
+                    lock(&self.stats).stream_format = Some(format);
+                }
             } else {
                 sps = h264_parameter_set(&format, 0);
                 pps = h264_parameter_set(&format, 1);
@@ -1075,6 +1226,34 @@ impl Drop for EncoderInner {
         if let Some(encoder) = encoder {
             encoder.shut_and_free();
         }
+    }
+}
+
+/// Tags a BGRA picture with the session's BT.709 primaries and transfer function, dropping the
+/// capture's colour space. ScreenCaptureKit tags BGRA as sRGB, and VideoToolbox then converts the
+/// transfer function on its way to Y'CbCr, which lifted dark gradients in the encode bench; the
+/// 4:2:0 capture formats are converted by ScreenCaptureKit without that step. Y'CbCr pictures
+/// are left alone, and so is every picture of a standard session.
+fn tag_rgb_as_session(picture: &PixelBuffer) {
+    let buffer = picture.as_cv();
+    if CVPixelBufferGetPixelFormatType(buffer) != CaptureFormat::Bgra.fourcc() {
+        return;
+    }
+    // SAFETY: Setting and removing attachments of a live buffer with immutable CoreVideo keys
+    // and values; the capture does not read them.
+    unsafe {
+        buffer.remove_attachment(kCVImageBufferCGColorSpaceKey);
+        buffer.remove_attachment(kCVImageBufferICCProfileKey);
+        buffer.set_attachment(
+            kCVImageBufferColorPrimariesKey,
+            kCVImageBufferColorPrimaries_ITU_R_709_2,
+            CVAttachmentMode::ShouldPropagate,
+        );
+        buffer.set_attachment(
+            kCVImageBufferTransferFunctionKey,
+            kCVImageBufferTransferFunction_ITU_R_709_2,
+            CVAttachmentMode::ShouldPropagate,
+        );
     }
 }
 

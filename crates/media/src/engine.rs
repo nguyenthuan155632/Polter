@@ -10,6 +10,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use crate::capture::{CaptureStream, ScreenFeed};
+use crate::colour::ColourFormat;
 use crate::error::MediaError;
 use crate::limits::CaptureLimits;
 use crate::policy::{self, DataChannelMessage};
@@ -110,6 +111,8 @@ pub struct AnswerRequest {
     pub preferred_codec: Option<String>,
     /// HEVC level verified by the viewer.
     pub hevc_level: Option<i64>,
+    /// Colour format the viewer asked for.
+    pub colour: ColourFormat,
     /// Largest capture size the viewer can show.
     pub max_capture_size: Option<(i64, i64)>,
     /// Send audio.
@@ -140,6 +143,7 @@ impl AnswerRequest {
             codec: None,
             preferred_codec: None,
             hevc_level: None,
+            colour: ColourFormat::Standard,
             max_capture_size: None,
             audio: false,
             local_ips,
@@ -1321,6 +1325,11 @@ impl StreamHub {
         self.inner.backend.supported_codecs()
     }
 
+    /// Colour formats beyond the standard one the transport backend can send.
+    pub fn supported_colours(&self) -> Vec<String> {
+        self.inner.backend.supported_colours()
+    }
+
     /// Number of sessions.
     pub fn live_sessions(&self) -> usize {
         lock(&self.inner.state).sessions.len()
@@ -1535,8 +1544,13 @@ impl StreamHub {
                 direct: request.direct,
                 trace_log_file: event_log_file.clone(),
                 fixed_benchmark_bitrate_bps: pinned_bps,
+                colour: request.colour,
             };
             let answer = transport.negotiate_offer(&options, &mut |limits| {
+                #[cfg(target_os = "macos")]
+                session
+                    .capture
+                    .set_capture_format(transport.colour_format().capture_format());
                 session.begin_warmup(
                     source,
                     request.fps,
