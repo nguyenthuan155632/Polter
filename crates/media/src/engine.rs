@@ -24,6 +24,7 @@ use crate::transport::{
     Callback, MediaTransportBackend, MediaTransportOfferOptions, MediaTransportSession, StatsMap,
     Value,
 };
+use crate::tuning::ContentPriority;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -101,6 +102,8 @@ pub struct AnswerRequest {
     pub max_bitrate_mbps: Option<i64>,
     /// Draw the cursor into the video.
     pub show_cursor: bool,
+    /// What matters most in the picture.
+    pub priority: ContentPriority,
     /// Requested codec.
     pub codec: Option<String>,
     /// Preferred codec when the request is `auto`.
@@ -133,6 +136,7 @@ impl AnswerRequest {
             fps,
             max_bitrate_mbps: None,
             show_cursor: false,
+            priority: ContentPriority::default(),
             codec: None,
             preferred_codec: None,
             hevc_level: None,
@@ -260,6 +264,8 @@ struct LadderLink {
     cap_mbps: Mutex<Option<i64>>,
     /// A fixed benchmark bitrate is in force: the ladder stays off.
     fixed_rate: bool,
+    /// What the viewer asked to matter most in the picture; the encoder has it too.
+    priority: Mutex<ContentPriority>,
 }
 
 struct LiveViewer {
@@ -1061,6 +1067,7 @@ impl LiveViewer {
                     fixed_rate: false,
                     content_fps,
                     idle_ms,
+                    priority: *lock(&session.ladder.priority),
                 };
                 let Some(step) = ladder.tick(&sample) else {
                     continue;
@@ -1441,6 +1448,8 @@ impl StreamHub {
                 return Err(error);
             }
         };
+        // The transport's encoder lives as long as the session, so this holds for all of it.
+        transport.set_content_priority(request.priority);
         let capture = ScreenFeed::new(Arc::clone(&transport));
         let mut event_log_file: Option<String> = None;
         if request.trace {
@@ -1490,6 +1499,7 @@ impl StreamHub {
                 started: AtomicBool::new(false),
                 cap_mbps: Mutex::new(request.max_bitrate_mbps),
                 fixed_rate: pinned_bps.is_some(),
+                priority: Mutex::new(request.priority),
             },
         });
         session.attach_hooks();
@@ -1663,6 +1673,17 @@ impl StreamHub {
             .update_stream(max_bitrate_mbps, update_bitrate, fps))
     }
 
+    /// Changes what matters most in a session's picture, from the next frame; false when the
+    /// session is gone.
+    pub fn set_content_priority(&self, session_id: &str, priority: ContentPriority) -> bool {
+        let Some(session) = self.inner.session(session_id) else {
+            return false;
+        };
+        *lock(&session.ladder.priority) = priority;
+        session.transport.set_content_priority(priority);
+        true
+    }
+
     /// Changes the largest capture size a session's viewer can show; false when the session is
     /// gone or not ready. On macOS the running stream is refitted in place when its size
     /// changes; elsewhere the limit applies from the next prepared stream.
@@ -1813,6 +1834,11 @@ impl StreamHub {
             result.insert(
                 "captureScale".into(),
                 Value::Double(crate::ladder::step_scale(step)),
+            );
+            let priority = *lock(&session.ladder.priority);
+            result.insert(
+                "contentPriority".into(),
+                Value::Str(priority.name().to_string()),
             );
         }
         if detailed {
@@ -2008,6 +2034,7 @@ mod tests {
                 started: AtomicBool::new(false),
                 cap_mbps: Mutex::new(None),
                 fixed_rate: false,
+                priority: Mutex::new(ContentPriority::default()),
             },
         });
         Rig {

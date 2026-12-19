@@ -1,7 +1,22 @@
 // Per-display viewer preferences, stored in localStorage.
 import { displayPrefsKey } from '../core/storage-keys.js';
 
-export const PREF_DEFAULTS = { codec: 'auto', dataSaver: false, audio: true, touch: 'trackpad', pad: true, corner: true, doneAlert: true, privacy: false, frost: true, view: 'fit', hud: false };
+export const PREF_DEFAULTS = { codec: 'auto', dataSaver: false, audio: true, touch: 'trackpad', pad: true, corner: true, doneAlert: true, privacy: false, frost: true, view: 'fit', hud: false, priority: 'text' };
+
+/** What the host encoder is asked to favour: 'motion' when chosen, 'text' otherwise. */
+export function contentPriority(prefs) {
+  return prefs?.priority === 'motion' ? 'motion' : 'text';
+}
+
+/**
+ * Stores a picture priority choice; answers the stream settings that tell the running session,
+ * or null when the choice is unknown or already in force.
+ */
+export function choosePriority(prefs, choice) {
+  if (!prefs || !['text', 'motion'].includes(choice) || contentPriority(prefs) === choice) return null;
+  prefs.priority = choice;
+  return { priority: choice };
+}
 
 /** Shows the controls over the picture with or without their blur, as the preferences ask. */
 export function applyFrost(prefs, body = globalThis.document?.body) {
@@ -39,6 +54,7 @@ export function resolvePrefs(saved) {
     prefs.pad = false;
   }
   prefs.dataSaver = saved.dataSaver === undefined ? impliesDataSaver(saved) : Boolean(prefs.dataSaver);
+  prefs.priority = contentPriority(prefs);
   return prefs;
 }
 

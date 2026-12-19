@@ -1,10 +1,10 @@
-// The stream popover: the quality mode, the stats badge switch, the alert for a finished job,
-// hiding the host's screen where the host can, on touch screens how a finger
-// steers, Ctrl+Alt+Del for Windows hosts, the codec menu with its live diagnostics, and
+// The stream popover: the quality mode, sharp text or smooth motion, the stats badge switch,
+// the alert for a finished job, hiding the host's screen where the host can, on touch screens
+// how a finger steers, Ctrl+Alt+Del for Windows hosts, the codec menu with its live diagnostics, and
 // Wake-on-LAN.
 import { byId, make } from '../../core/dom.js';
 import { hostRequest } from '../../core/http.js';
-import { applyFrost } from '../../app/preferences.js';
+import { applyFrost, choosePriority, contentPriority } from '../../app/preferences.js';
 import { t } from '../../i18n/translate.js';
 import { choiceRow, menuRow } from './fields.js';
 import { MediaReadings } from './media-readings.js';
@@ -53,6 +53,14 @@ export function mountStreamPanel(popover, deps) {
     refreshBadges();
     showSaver?.(prefs.dataSaver);
     retuneStream({ fps, updateBitrate: true, maxBitrateMbps });
+  }
+
+  // Sharp text or smooth motion: the running session's encoder switches on its next frame.
+  function setPriority(choice) {
+    const settings = choosePriority(getPrefs(), choice);
+    if (!settings) return;
+    save();
+    retuneStream(settings);
   }
 
   function chooseCodec(codec) {
@@ -126,6 +134,13 @@ export function mountStreamPanel(popover, deps) {
     if (!prefs.dataSaver && deps.getFpsCeiling?.() < Infinity) {
       body.append(make('p', t('stream.lowered', { fps: prefs.fps }), 'sub'));
     }
+    const priority = choiceRow(
+      t('stream.priority'),
+      [['text', t('stream.sharpText')], ['motion', t('stream.smoothMotion')]],
+      contentPriority(prefs),
+      setPriority,
+    );
+    body.append(priority.row, make('p', t('stream.priorityNote'), 'sub'));
     const doneAlert = choiceRow(
       t('stream.doneAlert'),
       [['off', t('stream.off')], ['on', t('stream.on')]],

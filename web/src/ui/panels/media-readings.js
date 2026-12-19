@@ -4,7 +4,13 @@ import { byId, copyText, make } from '../../core/dom.js';
 import { hostRequest } from '../../core/http.js';
 import { t } from '../../i18n/translate.js';
 import { describeNetworkPath, isRelayPath } from '../network-path.js';
-import { captureDetailLine, pictureDetailLine, pictureReading, shownScaleOf } from '../picture-quality.js';
+import {
+  captureDetailLine,
+  pictureDetailLine,
+  pictureReading,
+  priorityDetailLine,
+  shownScaleOf,
+} from '../picture-quality.js';
 
 const SAMPLE_EVERY_MS = 1000;
 const COPIED_LABEL_MS = 1800;
@@ -79,6 +85,8 @@ export class MediaReadings {
     this.picture = row(t('stream.picture'), 'Waiting for media…');
     this.capture = row(t('stream.capture'), '');
     this.#showCapture(null);
+    this.priority = row(t('stream.priorityInForce'), '');
+    this.#showPriority(null);
     this.network = row('Connection', 'Waiting for media…');
     this.relayRow = make('dd', null, 'relay-row');
     this.relayRow.hidden = true;
@@ -136,6 +144,14 @@ export class MediaReadings {
     this.capture.previousElementSibling.hidden = !line;
   }
 
+  // What the host encoder favours; the row is left out for hosts that do not report it.
+  #showPriority(stats) {
+    const line = priorityDetailLine(stats);
+    this.priority.textContent = line;
+    this.priority.hidden = !line;
+    this.priority.previousElementSibling.hidden = !line;
+  }
+
   #showNetwork() {
     this.network.textContent = dotted(describeNetworkPath(this.#path), this.#rtt, this.#rate) || 'Waiting for network…';
     this.relayRow.hidden = !isRelayPath(this.#path);
@@ -146,6 +162,7 @@ export class MediaReadings {
     if (!this.#live(session)) return;
     this.encoder.textContent = pipelineLine(stats, 'encoder', this.#hostStats) || 'Waiting for encoder…';
     this.#showCapture(stats);
+    this.#showPriority(stats);
     this.#path = stats.networkPath || '';
     this.#showNetwork();
     this.#hostStats = stats;
@@ -205,6 +222,7 @@ export class MediaReadings {
       this.#hostStats = this.#videoStats = null;
       this.#path = this.#rtt = this.#rate = '';
       this.#showCapture(null);
+      this.#showPriority(null);
     }
     this.#busy = true;
     const [host, browser] = await Promise.allSettled([this.#readHost(session), this.readBrowser(session)]);

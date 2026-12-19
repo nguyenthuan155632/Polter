@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 
 use crate::limits::CaptureLimits;
 use crate::policy;
+use crate::tuning::ContentPriority;
 
 /// Scale of each step against the full size, as `(numerator, denominator)`, largest first.
 pub const SCALE_STEPS: [(i64, i64); 5] = [(1, 1), (3, 4), (2, 3), (1, 2), (1, 3)];
@@ -41,6 +42,9 @@ pub const MOTION_SHARE: f64 = 0.3;
 pub const SMOOTH_MS: i64 = 2_000;
 /// Motion at a low bitrate this long steps down.
 pub const DOWN_DWELL_MS: i64 = 2_500;
+/// Motion at a low bitrate this long steps down when the viewer chose smooth motion: frames
+/// keep coming at any quality then, so a picture too large for the bitrate smears at once.
+pub const MOTION_DOWN_DWELL_MS: i64 = 1_000;
 /// Down dwell right after a return to full size on a still screen: the bitrate is known low.
 pub const RETURN_DOWN_DWELL_MS: i64 = 1_000;
 /// A bitrate clearly above the next larger step's need this long steps up (doubles on flaps).
@@ -192,6 +196,8 @@ pub struct LadderSample {
     pub content_fps: f64,
     /// Time since the content last changed.
     pub idle_ms: i64,
+    /// What the viewer asked to matter most in the picture.
+    pub priority: ContentPriority,
 }
 
 /// What the last change was.
@@ -367,9 +373,12 @@ impl SizeLadder {
             self.up_ms = 0;
         }
 
-        let down_dwell = match self.last_change {
-            Some((at, Change::StillReturn)) if now - at < FLAP_WINDOW_MS => RETURN_DOWN_DWELL_MS,
-            _ => DOWN_DWELL_MS,
+        let down_dwell = match (self.last_change, sample.priority) {
+            (Some((at, Change::StillReturn)), _) if now - at < FLAP_WINDOW_MS => {
+                RETURN_DOWN_DWELL_MS
+            }
+            (_, ContentPriority::Motion) => MOTION_DOWN_DWELL_MS,
+            (_, ContentPriority::Text) => DOWN_DWELL_MS,
         };
         if self.down_ms >= down_dwell && self.step < deepest {
             let target = (self.step + 1..=deepest)
@@ -439,6 +448,7 @@ mod tests {
             fixed_rate: false,
             content_fps: fps as f64,
             idle_ms: 0,
+            priority: ContentPriority::Text,
         }
     }
 
@@ -566,6 +576,42 @@ mod tests {
             "at {at}"
         );
         assert_eq!(step, 3);
+    }
+
+    #[test]
+    fn smooth_motion_steps_down_sooner_to_the_same_step() {
+        let mut ladder = SizeLadder::new();
+        let mut now = 0;
+        let changes = run(&mut ladder, &mut now, 10_000, |t| LadderSample {
+            priority: ContentPriority::Motion,
+            ..sample(t, P1440, 30, LadderCodec::H264, 1_000_000)
+        });
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        let (at, step) = changes[0];
+        assert!(
+            (MOTION_DOWN_DWELL_MS..=MOTION_DOWN_DWELL_MS + 1_000).contains(&at),
+            "at {at}"
+        );
+        assert!(at < DOWN_DWELL_MS);
+        assert_eq!(step, 3, "the same step as sharp text picks");
+        // A bitrate that carries the picture keeps full size whatever the priority.
+        let mut ladder = SizeLadder::new();
+        let mut now = 0;
+        let changes = run(&mut ladder, &mut now, 60_000, |t| LadderSample {
+            priority: ContentPriority::Motion,
+            ..sample(t, P1080, 30, LadderCodec::H264, 4_000_000)
+        });
+        assert!(changes.is_empty(), "{changes:?}");
+        // A still screen does not step down either.
+        let mut ladder = SizeLadder::new();
+        let mut now = 0;
+        let changes = run(&mut ladder, &mut now, 30_000, |t| LadderSample {
+            priority: ContentPriority::Motion,
+            content_fps: 0.0,
+            idle_ms: t,
+            ..sample(t, P1440, 30, LadderCodec::H264, 500_000)
+        });
+        assert!(changes.is_empty(), "{changes:?}");
     }
 
     #[test]

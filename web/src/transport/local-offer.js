@@ -1,6 +1,7 @@
 // The viewer's side of offer/answer: which codec to ask for, the receiver's codec order,
 // an SDP offer raised to the H.264 / HEVC levels the decoder confirms (browsers under-state
 // them), and the body of POST /api/offer.
+import { contentPriority } from '../app/preferences.js';
 import { canAskDecoder, playableHevc, raisedH264Profile } from './decoder-levels.js';
 
 /** Upper-case codec name without the 'video/' prefix or dots: 'video/H264' -> 'H264'. */
@@ -219,7 +220,7 @@ function viewerLimit(touchUi, display, dataSaver) {
  * windowFit) ask for one window of the display instead of all of it.
  */
 export function offerBody({ sdp, display, prefs, codec, avoidHevc, hevcLevel, switchDirection, touchUi, windowFields }) {
-  const body = { sdp, displayID: display.id, fps: prefs.fps, audio: prefs.audio, showCursor: false };
+  const body = { sdp, displayID: display.id, fps: prefs.fps, audio: prefs.audio, showCursor: false, priority: contentPriority(prefs) };
   if (prefs.dataSaver) body.maxBitrateMbps = 3;
   if (prefs.codec !== 'auto') body.codec = prefs.codec;
   if (codec.hevcAuto) body.preferredCodec = 'H265';

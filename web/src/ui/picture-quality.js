@@ -156,6 +156,14 @@ export function captureBadgeNote(stats) {
   return t('badge.reduced', { scale: scaleFraction(reading.scale) });
 }
 
+/** The diagnostics line of what the host encoder favours, or '' when the host does not say. */
+export function priorityDetailLine(stats) {
+  const priority = stats?.contentPriority;
+  if (priority === 'text') return t('stream.sharpText');
+  if (priority === 'motion') return t('stream.smoothMotion');
+  return '';
+}
+
 /** The diagnostics line of the capture size: 'full size' or '2/3 of full size (step 2), …'. */
 export function captureDetailLine(stats) {
   const reading = captureStep(stats);

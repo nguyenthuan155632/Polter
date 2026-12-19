@@ -11,9 +11,9 @@ use polter_http::TransferPacer;
 use polter_media::clock::uptime_ns;
 use polter_media::{
     hardware_hevc_supported, resolve_h264_profile_and_limits, resolve_hevc_limits, Callback,
-    CaptureLimits, DataCallback, LabelCallback, MediaError, MediaTransportAnswerResult,
-    MediaTransportOfferOptions, MediaTransportSession, MediaTransportSessionSnapshot, PixelBuffer,
-    ProfileLevel, StatsMap, Value, VideoEncoder,
+    CaptureLimits, ContentPriority, DataCallback, LabelCallback, MediaError,
+    MediaTransportAnswerResult, MediaTransportOfferOptions, MediaTransportSession,
+    MediaTransportSessionSnapshot, PixelBuffer, ProfileLevel, StatsMap, Value, VideoEncoder,
 };
 use polter_rtc::{CodecChoice, Session, SessionCallbacks, SessionConfig};
 
@@ -915,6 +915,14 @@ impl MediaTransportSession for RtcSession {
     fn update_stream(&self, ceiling_mbps: Option<i64>, retarget: bool, fps: Option<i64>) -> bool {
         self.inner.update_stream(ceiling_mbps, retarget, fps)
     }
+
+    #[cfg(target_os = "macos")]
+    fn set_content_priority(&self, priority: ContentPriority) {
+        self.inner.encoder.set_content_priority(priority);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn set_content_priority(&self, _priority: ContentPriority) {}
 
     fn send_data_channel_text(&self, text: &str) -> bool {
         self.inner.send_data_channel_text(text)

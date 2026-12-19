@@ -14,6 +14,25 @@ pub enum ContentPriority {
     Motion,
 }
 
+impl ContentPriority {
+    /// The priority a viewer names (`text` or `motion`); `None` for anything else.
+    pub fn from_name(name: &str) -> Option<ContentPriority> {
+        match name {
+            "text" => Some(ContentPriority::Text),
+            "motion" => Some(ContentPriority::Motion),
+            _ => None,
+        }
+    }
+
+    /// The name the viewer uses for this priority.
+    pub fn name(self) -> &'static str {
+        match self {
+            ContentPriority::Text => "text",
+            ContentPriority::Motion => "motion",
+        }
+    }
+}
+
 /// How VideoToolbox's "prioritize encoding speed over quality" is set (plain sessions only:
 /// low-latency sessions do not support it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +150,16 @@ mod tests {
         assert_eq!(ContentPriority::default(), ContentPriority::Text);
         assert!(!legacy.pace_key_frames);
         assert!(EncoderTuning::default().pace_key_frames);
+    }
+
+    #[test]
+    fn priorities_round_trip_through_their_names() {
+        for priority in [ContentPriority::Text, ContentPriority::Motion] {
+            assert_eq!(ContentPriority::from_name(priority.name()), Some(priority));
+        }
+        assert_eq!(ContentPriority::from_name("Motion"), None);
+        assert_eq!(ContentPriority::from_name(""), None);
+        assert_eq!(ContentPriority::from_name("speed"), None);
     }
 
     #[test]

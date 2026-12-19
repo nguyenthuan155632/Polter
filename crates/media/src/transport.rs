@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::error::MediaError;
 use crate::limits::CaptureLimits;
 use crate::pixel::PixelBuffer;
+use crate::tuning::ContentPriority;
 
 /// Callback without arguments, callable from any thread.
 pub type Callback = Arc<dyn Fn() + Send + Sync>;
@@ -167,6 +168,9 @@ pub trait MediaTransportSession: Send + Sync {
         update_bitrate: bool,
         fps: Option<i64>,
     ) -> bool;
+    /// Applies what matters most in the picture from the next frame (an encoder without the
+    /// setting ignores it).
+    fn set_content_priority(&self, _priority: ContentPriority) {}
     /// Sends a text message on the data channel.
     fn send_data_channel_text(&self, text: &str) -> bool;
     /// Connection and encoder state.

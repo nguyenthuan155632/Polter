@@ -9,8 +9,8 @@ use std::time::Duration;
 use polter_http::Response;
 use polter_json::{Object, Value};
 use polter_media::{
-    AnswerRequest, CaptureLimits, CaptureSource, EngineConfig, EngineHooks, InputSession,
-    MediaError, MediaTransportBackend, StreamHub, ViewerNode,
+    AnswerRequest, CaptureLimits, CaptureSource, ContentPriority, EngineConfig, EngineHooks,
+    InputSession, MediaError, MediaTransportBackend, StreamHub, ViewerNode,
 };
 use polter_net::wol::{self, LanSegment, WakeContext, WakeOutcome};
 use polter_net::{desktops, direct, tailnet, LanAccess, TailnetAccess};
@@ -1134,6 +1134,7 @@ impl Host {
         request.direct = req.direct;
         request.max_bitrate_mbps = o.opt_int("maxBitrateMbps")?;
         request.show_cursor = o.opt_bool("showCursor")? == Some(true);
+        request.priority = read_priority(&o).unwrap_or_default();
         request.codec = o.opt_string("codec")?;
         request.preferred_codec = o.opt_string("preferredCodec")?;
         request.hevc_level = o
@@ -1230,6 +1231,10 @@ impl Host {
             "stream" => read_size_limit(&body)?,
             _ => None,
         };
+        let priority = match action {
+            "audio" => None,
+            _ => read_priority(&body),
+        };
         let mut shared = None;
         let screen = match action {
             "audio" => {
@@ -1296,6 +1301,11 @@ impl Host {
         };
         if !alive {
             return Err(closed());
+        }
+        if let Some(priority) = priority {
+            if !self.media.set_content_priority(session, priority) {
+                return Err(closed());
+            }
         }
         if let Some(size_limit) = size_limit {
             if !self.media.set_size_limit(session, size_limit)? {
@@ -1596,6 +1606,14 @@ fn read_size_limit(o: &Object) -> HostResult<Option<(i64, i64)>> {
     })
 }
 
+/// What the viewer wants to matter most in the picture, from `priority` (`text` or `motion`).
+/// Missing or anything else: unchanged.
+fn read_priority(o: &Object) -> Option<ContentPriority> {
+    o.get("priority")
+        .and_then(Value::as_str)
+        .and_then(ContentPriority::from_name)
+}
+
 /// Parses a floating-point number: a decimal or `nan` / `inf` / `infinity` with an optional sign; no spaces.
 pub fn parse_double(raw: &str) -> Option<f64> {
     if raw.is_empty() || raw.trim() != raw {
@@ -1639,5 +1657,21 @@ mod tests {
         assert_eq!(read(r#"{"maxWidth":-4,"maxHeight":-4}"#).unwrap(), None);
         assert_eq!(read(r#"{"fps":60}"#).unwrap(), None);
         assert!(read(r#"{"maxWidth":"wide","maxHeight":720}"#).is_err());
+    }
+
+    #[test]
+    fn the_priority_is_text_or_motion_and_anything_else_is_ignored() {
+        let read = |body: &str| read_priority(&decode(body.as_bytes()).unwrap());
+        assert_eq!(read(r#"{"priority":"text"}"#), Some(ContentPriority::Text));
+        assert_eq!(
+            read(r#"{"priority":"motion"}"#),
+            Some(ContentPriority::Motion)
+        );
+        assert_eq!(read(r#"{"fps":60}"#), None);
+        assert_eq!(read(r#"{"priority":null}"#), None);
+        assert_eq!(read(r#"{"priority":"Motion"}"#), None);
+        assert_eq!(read(r#"{"priority":"speed"}"#), None);
+        assert_eq!(read(r#"{"priority":1}"#), None);
+        assert_eq!(read(r#"{"priority":true}"#), None);
     }
 }
