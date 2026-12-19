@@ -58,8 +58,17 @@ export function createView(stage, { touchUi }) {
       stage.classList.toggle('cursor-baked', !touchUi && Boolean(next?.cursorBaked));
     },
 
+    /**
+     * True while the host's screen is locked or shows the screen saver: the host shows the
+     * whole display of the shared window meanwhile and returns to the window after.
+     */
+    windowLocked: false,
+
     setWindow(next) {
-      if (next?.id !== view.window?.id) view.sentFit = null;
+      if (next?.id !== view.window?.id) {
+        view.sentFit = null;
+        view.windowLocked = false;
+      }
       view.window = next || null;
     },
 

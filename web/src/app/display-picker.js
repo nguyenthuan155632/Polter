@@ -128,7 +128,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
   function adopt(display, push, shared = null) {
     view.setDisplay(display);
     view.setWindow(shared);
-    parts.viewport.reserveKeyboardRoom?.(Boolean(shared));
+    parts.viewport.reserveKeyboardRoom?.(Boolean(shared) && !view.windowLocked);
     view.loadPrefs();
     localStorage.setItem(LAST_DISPLAY_KEY, display.id);
     if (shared) rememberWindow(shared, display.id);
@@ -265,7 +265,9 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     return select(display, true, view.newTicket(), false, shared);
   }
 
-  const fitIsStale = () => Boolean(view.window) && fitWorthSending(view.sentFit, view.windowFit());
+  // Nothing is refitted while the host shows the whole display for its lock screen.
+  const fitIsStale = () =>
+    Boolean(view.window) && !view.windowLocked && fitWorthSending(view.sentFit, view.windowFit());
 
   // Asks the host to fit the shared window to this screen again, in the running session. One
   // request at a time: changes made meanwhile give one more request, measured when it is sent,
@@ -297,15 +299,33 @@ export function createDisplayPicker({ view, device, labels, parts }) {
   }
 
   /**
+   * The host's screen is locked or shows the screen saver (`locked`), or is open again: while
+   * locked the host shows the whole display so the lock screen can be seen and typed into,
+   * and the picture is laid out as a whole display; the window stays the choice, and the host
+   * shows it again by itself once unlocked, at `width` x `height` points when given.
+   */
+  function screenLocked(locked, width, height) {
+    const was = view.windowLocked;
+    view.windowLocked = locked;
+    parts.viewport.reserveKeyboardRoom?.(!locked);
+    if (!locked && width > 0 && height > 0) view.window = { ...view.window, width, height };
+    if (was !== locked) notify(t(locked ? 'windows.locked' : 'windows.unlocked'));
+    // The stage may have turned meanwhile.
+    if (!locked && was && live.session) refit();
+  }
+
+  /**
    * Returns the handler for the host's 'window' messages on `link`: the shared window was
    * closed (the host already shows its display), hidden, shown again, resized, or moved to
-   * another tab of the same window, which the host already shows.
+   * another tab of the same window, which the host already shows; or the host's screen was
+   * locked or unlocked (see screenLocked).
    */
   function followWindow(link) {
+    const resizes = ['moved', 'resized', 'locked', 'unlocked'];
     return (message) => {
       const { state, width, height } = message;
       if (live.session !== link || !view.window) return;
-      if (state === 'moved' || state === 'resized') link.decodeWatch?.settle();
+      if (resizes.includes(state)) link.decodeWatch?.settle();
       if (state === 'moved') {
         const next = readWindow(message.window);
         if (next && (message.from === view.window.id || next.id === view.window.id)) follow(next, true);
@@ -319,6 +339,8 @@ export function createDisplayPicker({ view, device, labels, parts }) {
         notify(t(`windows.${state}`));
       } else if (state === 'resized' && width > 0 && height > 0) {
         view.window = { ...view.window, width, height };
+      } else if (state === 'locked' || state === 'unlocked') {
+        screenLocked(state === 'locked', width, height);
       }
     };
   }

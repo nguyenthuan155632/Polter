@@ -177,8 +177,9 @@ const input = createInputController({
   dropPending: () => live.session?.sendInput.cancelPending?.(),
   beforePaste: transfer.syncBeforePaste,
   onRemoteCopy: transfer.noteRemoteCopy,
-  // A flick switches the tabs of a shared window's app; a whole display has no one app.
-  tabFlicks: () => Boolean(view.window),
+  // A flick switches the tabs of a shared window's app; a whole display has no one app, and
+  // neither has the lock screen shown in a window's place.
+  tabFlicks: () => Boolean(view.window) && !view.windowLocked,
 });
 parts.input = input;
 
@@ -209,6 +210,7 @@ const panels = installPopovers({
   selectDisplay: picker.selectDisplay,
   getWindow: viewed('window'),
   selectWindow: picker.selectWindow,
+  refreshTouchMode: () => parts.refreshTouchMode?.(),
   getWindowText: () => view.windowText,
   setWindowText: (choice) => {
     if (choice === view.windowText) return;
@@ -278,7 +280,6 @@ onLanguageChange(() => {
   labels.displayName();
   labels.badges();
   if (view.prefs) parts.sound.refresh();
-  bar.refreshPin();
   fullscreen.refreshLabel();
   if (panel.open) panels.closePanel();
 });

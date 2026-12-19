@@ -474,6 +474,76 @@ pageTest('rotation refits once it settles', async (t2) => {
   t2.mock.timers.reset();
 });
 
+pageTest('a locked host screen shows the display in the window\'s place until it is unlocked', async (t2) => {
+  resetPage();
+  const page = pickerHarness({ status: macStatus() });
+  await page.picker.load();
+  await page.picker.selectWindow(share.readWindow(GHOSTTY));
+  await settle();
+  const link = live.session;
+  let settled = 0;
+  link.decodeWatch = { settle: () => settled++ };
+  const follow = page.picker.followWindow(link);
+  const before = { requests: requests.length, toasts: page.toasts.length };
+  t2.mock.timers.enable({ apis: ['setTimeout'] });
+
+  follow({ type: 'window', state: 'locked' });
+  follow({ type: 'window', state: 'locked' });
+  // The window stays the choice; the picture is laid out as a whole display, told once.
+  assert.equal(page.view.window?.id, '77');
+  assert.equal(page.view.windowLocked, true);
+  assert.equal(location.pathname, '/display/1/window/77');
+  assert.equal(page.reserved.at(-1), false);
+  assert.deepEqual(page.toasts.slice(before.toasts), [['toast', t('windows.locked')]]);
+  assert.equal(settled, 2);
+
+  // Turning the screen meanwhile asks the host for nothing.
+  stageBox = { left: 0, top: 0, width: 844, height: 390 };
+  emitWindow('resize');
+  t2.mock.timers.tick(share.REFIT_DELAY_MS);
+  await flush();
+  assert.equal(requests.length, before.requests);
+  assert.equal(page.switches.length, 1);
+
+  // Unlocked: the window is back at the size the host gives, and refitted to the turned stage.
+  follow({ type: 'window', state: 'unlocked', width: 700, height: 500 });
+  await flush();
+  assert.equal(page.view.windowLocked, false);
+  assert.equal(page.reserved.at(-1), true);
+  assert.equal(page.toasts.at(-1)[1], t('windows.unlocked'));
+  assert.equal(page.toasts.length, before.toasts + 2);
+  assert.equal(page.switches.length, 2);
+  assert.equal(page.switches[1].windowId, '77');
+  assert.deepEqual(page.switches[1].windowFit, { width: 844, height: 390 });
+  // Once for the unlock, once for the refit's answer.
+  assert.equal(settled, 4);
+  t2.mock.timers.reset();
+});
+
+pageTest('an unlock without a lock and a lock after leaving the window are ignored', async () => {
+  resetPage();
+  const page = pickerHarness({ status: macStatus() });
+  await page.picker.load();
+  await page.picker.selectWindow(share.readWindow(GHOSTTY));
+  await settle();
+  const follow = page.picker.followWindow(live.session);
+  const toasts = page.toasts.length;
+  follow({ type: 'window', state: 'unlocked' });
+  assert.equal(page.toasts.length, toasts);
+  assert.equal(page.view.window?.id, '77');
+
+  // Locked, then the window closes: back to the display, and the lock is forgotten.
+  follow({ type: 'window', state: 'locked' });
+  live.session.switchedAt = performance.now() - 60_000;
+  follow({ type: 'window', state: 'closed' });
+  await settle();
+  assert.equal(page.view.window, null);
+  assert.equal(page.view.windowLocked, false);
+  assert.equal(page.reserved.at(-1), false);
+  follow({ type: 'window', state: 'locked' });
+  assert.equal(page.toasts.at(-1)[1], t('windows.closed'));
+});
+
 pageTest('a closed window leaves the view on its display without asking the host', async () => {
   resetPage();
   const page = pickerHarness({ status: macStatus() });

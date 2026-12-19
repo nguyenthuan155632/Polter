@@ -142,7 +142,7 @@
           <svg viewBox="0 0 24 24" width="24" height="24">
             <path
               d="M4 2.5L4 19.2L8.4 14.9L11.6 21.4L14.2 20.1L11 13.7L17.2 13.7Z"
-              fill="#111114"
+              fill="#1fdc68"
               stroke="#ffffff"
               stroke-width="1.65"
               stroke-linejoin="round"
@@ -303,7 +303,7 @@
           </svg>
           <span class="dock-caption" data-text="bar.sound">Sound</span>
         </button>
-        <button id="mouse-button" class="touch-only" aria-pressed="false" aria-label="Show or hide the mouse buttons" data-text-label="bar.mouseLabel">
+        <button id="mouse-button" class="touch-only" aria-pressed="false" aria-label="Show or hide the on-screen mouse" data-text-label="bar.mouseLabel">
           <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="4.25" y="1.75" width="7.5" height="12.5" rx="3.75" />
             <path d="M8 4.5v2.25" />
@@ -334,12 +334,6 @@
           </svg>
         </button>
         <span class="dock-sep" aria-hidden="true"></span>
-        <button id="pin-button" aria-pressed="false" aria-label="Pin the control bar" data-text-label="bar.pin" title="Pin the control bar (always shown)" data-text-title="bar.pinHint">
-          <svg class="icon glyph-pin" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="8" cy="5.5" r="3.25" />
-            <path d="M8 8.75v5" />
-          </svg>
-        </button>
         <button id="fullscreen-button" aria-label="Switch full screen on or off" data-text-label="bar.fullscreenLabel">
           <svg class="icon glyph-fs-enter" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M9.5 2.5h4v4M13.5 2.5 9.25 6.75M6.5 13.5h-4v-4M2.5 13.5l4.25-4.25" />
@@ -357,6 +351,7 @@
         data-text-label="bar.typing"
         rows="1"
         autocomplete="off"
+        autocorrect="off"
         autocapitalize="off"
         spellcheck="false"
       ></textarea>

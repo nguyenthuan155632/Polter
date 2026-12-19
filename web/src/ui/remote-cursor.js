@@ -7,6 +7,8 @@ export const HOST_CURSOR_NAMES = new Set(
 );
 
 const INK = '#111114';
+/** The touch pointer's own colour, picked to stand out on any picture. */
+const TINT = '#1fdc68';
 const PAPER = '#ffffff';
 
 // A closed outline: a filled path with a contrasting border.
@@ -15,16 +17,16 @@ const outline = (d, fill, border, width) =>
 // Open strokes with round ends, drawn inside a hand (`unfilled`) or as a symbol of their own.
 const strokes = (d, colour, width, unfilled = true) =>
   `<path d="${d}"${unfilled ? ' fill="none"' : ''} stroke="${colour}" stroke-width="${width}" stroke-linecap="round"/>`;
-// A symbol made of lines: drawn wide in white, then narrow in black on top.
-const haloed = (d, wide, narrow, unfilled) => strokes(d, PAPER, wide, unfilled) + strokes(d, INK, narrow, unfilled);
+// A symbol made of lines: drawn wide in white, then narrow in the tint on top.
+const haloed = (d, wide, narrow, unfilled) => strokes(d, PAPER, wide, unfilled) + strokes(d, TINT, narrow, unfilled);
 const turned = (degrees, drawing) => `<g transform="rotate(${degrees} 12 12)">${drawing}</g>`;
 
-const arrow = outline('M4 2.5L4 19.2L8.4 14.9L11.6 21.4L14.2 20.1L11 13.7L17.2 13.7Z', INK, PAPER, 1.65);
-const sideways = outline('M3 12l4-3.5V11h10V8.5L21 12l-4 3.5V13H7v2.5Z', INK, PAPER, 1.4);
-const upDown = outline('M12 3l3.5 4H13v10h2.5L12 21l-3.5-4H11V7H8.5Z', INK, PAPER, 1.4);
+const arrow = outline('M4 2.5L4 19.2L8.4 14.9L11.6 21.4L14.2 20.1L11 13.7L17.2 13.7Z', TINT, PAPER, 1.65);
+const sideways = outline('M3 12l4-3.5V11h10V8.5L21 12l-4 3.5V13H7v2.5Z', TINT, PAPER, 1.4);
+const upDown = outline('M12 3l3.5 4H13v10h2.5L12 21l-3.5-4H11V7H8.5Z', TINT, PAPER, 1.4);
 const fourWay = outline(
   'M12 2.5l3 3.2h-2v4.3h4.3V8l3.2 3-3.2 3v-2H13v4.3h2L12 21.5l-3-3.2h2V14H6.7v2L3.5 13l3.2-3v2H11V5.7H9Z',
-  INK, PAPER, 1.25,
+  TINT, PAPER, 1.25,
 );
 // Hands: a white glove with the finger gaps drawn in.
 const hand = (glove, gloveWidth, gaps, gapWidth) => outline(glove, PAPER, INK, gloveWidth) + strokes(gaps, INK, gapWidth);

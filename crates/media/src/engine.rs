@@ -15,7 +15,8 @@ use crate::limits::CaptureLimits;
 use crate::policy::{self, DataChannelMessage};
 use crate::queue::SerialQueue;
 use crate::source::{
-    wakes_window_watch, CaptureSource, WindowChange, WindowLookup, WindowSuccessor, WindowTracker,
+    wakes_window_watch, wanted_capture, CaptureSource, CoverChange, WindowChange, WindowLookup,
+    WindowSuccessor, WindowTracker,
 };
 use crate::sys::{self, ScreenWatch};
 use crate::trace::FrameJournal;
@@ -70,6 +71,9 @@ pub trait EngineHooks: Send + Sync {
 
 /// Looks a shared window up for the window watch.
 pub type WindowFollower = Arc<dyn Fn(u32) -> WindowLookup + Send + Sync>;
+
+/// Whether the host's screen is locked or shows the screen saver, for the window watch.
+pub type ScreenCoverProbe = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Engine settings provided by the app.
 #[derive(Debug, Clone, Default)]
@@ -215,12 +219,22 @@ struct SessionCallbacks {
     window_released: Arc<dyn Fn(u32) + Send + Sync>,
     window_moved: Arc<dyn Fn(u32, u32) + Send + Sync>,
     follow_window: Arc<dyn Fn(u32) -> Option<WindowLookup> + Send + Sync>,
+    screen_covered: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// The running window watch of a session.
 struct WindowWatch {
     cancel: Arc<AtomicBool>,
     poke: mpsc::Sender<()>,
+}
+
+/// Where a window watch stands with the lock screen and screen saver.
+#[derive(Debug, Default)]
+struct CoverWatch {
+    /// The screen is covered: the session shows its fallback display.
+    covered: bool,
+    /// The viewer heard that the screen is locked.
+    told: bool,
 }
 
 struct ViewerPhase {
@@ -343,7 +357,8 @@ impl LiveViewer {
 
     /// Follows the shared window: resizes the stream with it, moves to the tab that takes its
     /// place, tells the viewer when it hides, shows, changes size or moves, and returns to the
-    /// fallback display once it is gone.
+    /// fallback display once it is gone. While the screen is locked or shows the screen saver
+    /// the fallback display is shown instead and the window is not looked up.
     fn watch_window(&self) {
         let cancel = Arc::new(AtomicBool::new(false));
         let (poke, poked) = mpsc::channel();
@@ -358,6 +373,15 @@ impl LiveViewer {
         std::thread::spawn(move || {
             let mut tracker: Option<WindowTracker> = None;
             let mut schedule = WatchSchedule::new(std::time::Instant::now());
+            let mut cover = CoverWatch::default();
+            // A window picked under the lock screen gives way to the display at once.
+            if let Some(session) = weak.upgrade() {
+                if let Some(window) = session.source().window_id() {
+                    if !cancel.load(Ordering::SeqCst) && !session.is_shut() {
+                        session.follow_cover(window, &mut cover);
+                    }
+                }
+            }
             loop {
                 let wait = schedule
                     .due()
@@ -384,6 +408,11 @@ impl LiveViewer {
                 let Some(window) = session.source().window_id() else {
                     return;
                 };
+                if session.follow_cover(window, &mut cover) {
+                    // Read afresh once the screen is open again: size, place, gone.
+                    tracker = None;
+                    continue;
+                }
                 if tracker.as_ref().is_some_and(|t| t.window() != window) {
                     tracker = None;
                 }
@@ -408,6 +437,80 @@ impl LiveViewer {
                 }
             }
         });
+    }
+
+    /// Follows the lock screen and screen saver for the shared `window`: shows the fallback
+    /// display while the screen is covered and the window again after. True while covered or
+    /// just uncovered, when the window is not looked up.
+    fn follow_cover(&self, window: u32, watch: &mut CoverWatch) -> bool {
+        if (self.callbacks.screen_covered)() {
+            let entering = !watch.covered;
+            if entering {
+                *watch = CoverWatch {
+                    covered: true,
+                    told: false,
+                };
+            }
+            self.show_cover(window, entering, &mut watch.told);
+            return true;
+        }
+        if !watch.covered {
+            return false;
+        }
+        *watch = CoverWatch::default();
+        self.leave_cover(window);
+        true
+    }
+
+    /// Shows the fallback display of the shared `window` with input aimed at it, keeping the
+    /// window as the source, and tells the viewer until it heard. Called at every look while
+    /// the screen is covered: a capture restarted on the window meanwhile is moved back.
+    fn show_cover(&self, window: u32, entering: bool, told: &mut bool) {
+        let _ = self.switch_in_turn(|| {
+            if self.is_shut() || self.source().window_id() != Some(window) {
+                return Ok(());
+            }
+            self.await_warmup()?;
+            let fallback = wanted_capture(self.source(), true);
+            let on_window = self.capture.stream().is_some() && self.capture.source() != fallback;
+            if on_window {
+                if let Err(error) = self.capture.switch_source(fallback, None, None) {
+                    eprintln!("Showing the display under the lock screen failed: {error}");
+                    return Err(error);
+                }
+            }
+            if entering || on_window {
+                lock(&self.controls).set_source(fallback);
+            }
+            if !*told {
+                *told = self
+                    .transport
+                    .send_data_channel_text(&CoverChange::Locked.message());
+            }
+            Ok(())
+        });
+    }
+
+    /// Shows the shared `window` again after the screen was covered, with input aimed at it,
+    /// and tells the viewer; a window that cannot be shown any more is left as if closed.
+    fn leave_cover(&self, window: u32) {
+        let back = self.switch_in_turn(|| {
+            if self.is_shut() || self.source().window_id() != Some(window) {
+                return Ok(());
+            }
+            self.await_warmup()?;
+            let source = wanted_capture(self.source(), false);
+            if self.capture.stream().is_some() && self.capture.source() != source {
+                self.capture.switch_source(source, None, None)?;
+            }
+            lock(&self.controls).set_source(source);
+            self.post_text(&CoverChange::Unlocked(self.capture.window_size()).message());
+            Ok(())
+        });
+        if let Err(error) = back {
+            eprintln!("Return to the window after the lock screen failed: {error}");
+            self.on_window_change(window, WindowChange::Closed, FrameJournal::host_ms());
+        }
     }
 
     /// Looks at the shared window now and, if another tab took its place, moves there before
@@ -893,6 +996,7 @@ struct EngineState {
     when_window_released: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     when_window_moved: Option<Arc<dyn Fn(u32, u32) + Send + Sync>>,
     window_follower: Option<WindowFollower>,
+    screen_cover_probe: Option<ScreenCoverProbe>,
 }
 
 struct EngineInner {
@@ -1047,6 +1151,7 @@ impl StreamHub {
                     when_window_released: None,
                     when_window_moved: None,
                     window_follower: None,
+                    screen_cover_probe: None,
                 }),
             }
         });
@@ -1075,6 +1180,14 @@ impl StreamHub {
     /// about their window's changes).
     pub fn set_window_follower(&self, follower: Option<WindowFollower>) {
         lock(&self.inner.state).window_follower = follower;
+    }
+
+    /// Sets how the window watch learns that the screen is locked or shows the screen saver
+    /// (without one, a shared window is always shown). A session sharing a window shows its
+    /// fallback display meanwhile, so the lock screen can be seen and typed into, and the
+    /// window again once the screen is open; the viewer is told with `locked` and `unlocked`.
+    pub fn set_screen_cover_probe(&self, probe: Option<ScreenCoverProbe>) {
+        lock(&self.inner.state).screen_cover_probe = probe;
     }
 
     /// Sets the callback fired with `(from, to)` when a session moved from a window to the one
@@ -1389,6 +1502,14 @@ impl StreamHub {
             let follower = lock(&engine.state).window_follower.clone()?;
             Some(follower(window))
         });
+        let weak = Arc::downgrade(&self.inner);
+        let screen_covered = Arc::new(move || {
+            let Some(engine) = weak.upgrade() else {
+                return false;
+            };
+            let probe = lock(&engine.state).screen_cover_probe.clone();
+            probe.is_some_and(|probe| probe())
+        });
         SessionCallbacks {
             finished_ok,
             feed_ended,
@@ -1397,6 +1518,7 @@ impl StreamHub {
             window_released,
             window_moved,
             follow_window,
+            screen_covered,
         }
     }
 
@@ -1677,6 +1799,8 @@ mod tests {
         moved: Arc<Mutex<Vec<(u32, u32)>>>,
         /// The tab shown in the shared group; the lookup of any other id says it moved there.
         shown: Arc<Mutex<u32>>,
+        /// Whether the screen is locked or shows the screen saver.
+        covered: Arc<AtomicBool>,
     }
 
     /// A session sharing window 1 (no capture stream) whose lookups follow `shown`.
@@ -1686,6 +1810,7 @@ mod tests {
         let released = Arc::new(Mutex::new(Vec::new()));
         let moved = Arc::new(Mutex::new(Vec::new()));
         let shown = Arc::new(Mutex::new(1u32));
+        let covered = Arc::new(AtomicBool::new(false));
         let transport: Arc<dyn MediaTransportSession> = texts.clone();
         let nothing: Callback = Arc::new(|| {});
         let callbacks = SessionCallbacks {
@@ -1711,6 +1836,10 @@ mod tests {
                         WindowLookup::Moved(tab(now))
                     })
                 })
+            },
+            screen_covered: {
+                let covered = covered.clone();
+                Arc::new(move || covered.load(Ordering::SeqCst))
             },
         };
         let source = CaptureSource::Window {
@@ -1745,7 +1874,22 @@ mod tests {
             released,
             moved,
             shown,
+            covered,
         }
+    }
+
+    /// The texts sent to the viewer with `state` in them.
+    fn told(texts: &TextLog, state: &str) -> usize {
+        let wanted = format!(r#""state":"{state}""#);
+        lock(&texts.0)
+            .iter()
+            .filter(|text| text.contains(&wanted))
+            .count()
+    }
+
+    /// Lets the window watch make a few looks.
+    fn a_few_looks() {
+        std::thread::sleep(WINDOW_POLL_INTERVAL * 3);
     }
 
     /// The `(from, to)` of every `moved` message, in the order sent.
@@ -1876,6 +2020,73 @@ mod tests {
         assert!(lock(&rig.texts.0)
             .iter()
             .all(|text| text.contains(r#""state":"moved""#)));
+    }
+
+    #[test]
+    fn a_covered_screen_shows_the_display_and_keeps_the_window() {
+        let rig = rig();
+        rig.viewer.watch_window();
+        a_few_looks();
+        assert!(lock(&rig.texts.0).is_empty());
+        rig.covered.store(true, Ordering::SeqCst);
+        a_few_looks();
+        // Input aimed at the fallback display, the viewer told once, the share kept.
+        assert_eq!(*lock(&rig.aims), vec!["set None".to_string()]);
+        assert_eq!(told(&rig.texts, "locked"), 1);
+        assert_eq!(rig.viewer.source().window_id(), Some(1));
+        assert!(lock(&rig.released).is_empty());
+
+        rig.covered.store(false, Ordering::SeqCst);
+        a_few_looks();
+        rig.viewer.stop_window_watch();
+        assert_eq!(
+            *lock(&rig.aims),
+            vec!["set None".to_string(), "set Some(1)".to_string()]
+        );
+        assert_eq!(told(&rig.texts, "unlocked"), 1);
+        assert_eq!(lock(&rig.texts.0).len(), 2);
+        assert!(lock(&rig.released).is_empty());
+    }
+
+    #[test]
+    fn a_window_picked_under_the_lock_screen_gives_way_at_once() {
+        let rig = rig();
+        rig.covered.store(true, Ordering::SeqCst);
+        rig.viewer.watch_window();
+        std::thread::sleep(WINDOW_POLL_INTERVAL / 3);
+        assert_eq!(told(&rig.texts, "locked"), 1);
+        assert_eq!(*lock(&rig.aims), vec!["set None".to_string()]);
+        rig.viewer.stop_window_watch();
+    }
+
+    #[test]
+    fn window_changes_under_the_lock_screen_wait_for_the_unlock() {
+        let rig = rig();
+        rig.covered.store(true, Ordering::SeqCst);
+        rig.viewer.watch_window();
+        a_few_looks();
+        // Another tab comes forward while the screen is locked: not followed yet.
+        *lock(&rig.shown) = 2;
+        rig.viewer.poke_window_watch();
+        a_few_looks();
+        assert!(moves(&rig.texts).is_empty());
+        assert_eq!(rig.viewer.source().window_id(), Some(1));
+        assert_eq!(*lock(&rig.aims), vec!["set None".to_string()]);
+
+        rig.covered.store(false, Ordering::SeqCst);
+        a_few_looks();
+        rig.viewer.stop_window_watch();
+        assert_eq!(told(&rig.texts, "unlocked"), 1);
+        assert_eq!(moves(&rig.texts), vec![(1, 2)]);
+        assert_eq!(rig.viewer.source().window_id(), Some(2));
+        assert_eq!(
+            *lock(&rig.aims),
+            vec![
+                "set None".to_string(),
+                "set Some(1)".to_string(),
+                "follow Some(2)".to_string()
+            ]
+        );
     }
 
     #[test]

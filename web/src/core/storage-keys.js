@@ -3,9 +3,6 @@
 /** localStorage: JSON preferences of one display, keyed by display id. */
 export const displayPrefsKey = (displayId) => 'polter.display.' + displayId;
 
-/** localStorage: '1' when the control bar is pinned open, '0' otherwise. */
-export const PINNED_BAR_KEY = 'polter.pinBar';
-
 /** localStorage: 'sharp' or 'large', how a shared window is sized on this touch screen. */
 export const WINDOW_TEXT_KEY = 'polter.windowText';
 

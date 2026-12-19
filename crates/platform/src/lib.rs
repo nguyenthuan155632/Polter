@@ -1,6 +1,6 @@
 //! Display and system services of the host: display enumeration and rows, display modes and
-//! "match screen", the virtual display, capture and control permissions, and display sleep
-//! prevention.
+//! "match screen", the virtual display, capture and control permissions, display sleep
+//! prevention, and whether the screen is locked or showing the screen saver.
 //!
 //! macOS uses CoreGraphics, AppKit and IOKit. Linux and Windows list their displays and modes
 //! through `polter-desktop` (RandR on X11, the output list of Wayland compositors, the display
@@ -11,6 +11,11 @@
 
 #[cfg(target_os = "macos")]
 mod cg;
+#[cfg(target_os = "macos")]
+mod cover;
+#[cfg(not(target_os = "macos"))]
+#[path = "cover_none.rs"]
+mod cover;
 #[cfg(target_os = "macos")]
 mod display_mode;
 #[cfg(target_os = "macos")]
@@ -39,6 +44,7 @@ use std::fmt;
 
 #[cfg(target_os = "macos")]
 pub use cg::{connected_screens, CGDirectDisplayID};
+pub use cover::screen_covered;
 #[cfg(target_os = "macos")]
 pub use displays::{screen_display_ids, ScreenSet};
 #[cfg(target_os = "linux")]

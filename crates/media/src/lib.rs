@@ -63,7 +63,8 @@ pub use encoder::{
     VideoEncoder,
 };
 pub use engine::{
-    AnswerRequest, EngineConfig, EngineHooks, InputSession, StreamHub, ViewerNode, WindowFollower,
+    AnswerRequest, EngineConfig, EngineHooks, InputSession, ScreenCoverProbe, StreamHub,
+    ViewerNode, WindowFollower,
 };
 pub use error::MediaError;
 pub use limits::still_size;

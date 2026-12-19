@@ -159,7 +159,7 @@
   display: block;
 }
 
-#control-bar :is(#pin-button, #update-button) {
+#control-bar #update-button {
   position: relative;
   width: 36px;
   padding: 0;
@@ -215,16 +215,7 @@
 }
 
 /* Toggle states ----------------------------------------------------------------------------- */
-#control-bar #pin-button .glyph-pin {
-  transform: rotate(40deg);
-  transition: transform 0.18s ease;
-}
-
-#control-bar #pin-button[aria-pressed='true'] .glyph-pin {
-  transform: rotate(0deg);
-}
-
-#control-bar :is(#pin-button, #mouse-button, #keyboard-button)[aria-pressed='true'] {
+#control-bar :is(#mouse-button, #keyboard-button)[aria-pressed='true'] {
   color: var(--violet-text);
   background: var(--violet-wash);
 }

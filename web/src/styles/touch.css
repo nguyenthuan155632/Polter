@@ -25,7 +25,7 @@ body:not(.touch-layout) .touch-only {
 
   /* Finger-sized targets. */
   #control-bar button,
-  #control-bar :is(#sound-button, #mouse-button, #keyboard-button, #photo-button, #fullscreen-button, #pin-button, #update-button) {
+  #control-bar :is(#sound-button, #mouse-button, #keyboard-button, #photo-button, #fullscreen-button, #update-button) {
     width: auto;
     min-width: 44px;
     height: 44px;
@@ -296,8 +296,8 @@ body.touch-layout #stats-badge {
   max-width: calc(100% - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
 }
 
-/* Notices sit centred above the mouse pad while it shows. */
-body.touch-layout #app-shell:has(#mouse-pad:not([hidden])) #notice-stack {
+/* Notices sit centred, above the mouse pad and clear of the corner buttons, while those show. */
+body.touch-layout #app-shell:has(:is(#mouse-pad, #pad-keyboard-button):not([hidden])) #notice-stack {
   right: auto;
   bottom: calc(max(12px, env(safe-area-inset-bottom)) + 90px);
   left: 50%;
@@ -318,24 +318,29 @@ body.touch-layout #app-shell:has(#mouse-pad:not([hidden])) #notice-stack {
   width: 24px;
   height: 24px;
   pointer-events: none;
-  filter: drop-shadow(0 1.5px 2.5px rgb(var(--c-shade) / 0.45));
+  /* A dark edge for light pictures, then a green glow so the pointer is easy to find. */
+  filter: drop-shadow(0 0 1px rgb(var(--c-shade) / 0.9)) drop-shadow(0 1.5px 2.5px rgb(var(--c-shade) / 0.45))
+    drop-shadow(0 0 5px rgb(31 220 104 / 0.85));
   transform-origin: 0 0;
   will-change: transform;
 }
 
-/* --cx/--cy: the hotspot of the drawn arrow, which presses in around it. */
+/*
+ * --cx/--cy: the hotspot of the drawn arrow. The drawing is moved so the hotspot lies on the
+ * element's corner, then enlarged from that corner, so it grows and presses in around it.
+ */
 #touch-pointer svg {
   --hot-x: var(--cx, 3.8px);
   --hot-y: var(--cy, 2.3px);
   display: block;
-  scale: 1;
+  scale: 1.5;
   transform: translate(calc(-1 * var(--hot-x)), calc(-1 * var(--hot-y)));
-  transform-origin: var(--hot-x) var(--hot-y);
+  transform-origin: 0 0;
   transition: scale 0.08s ease-out;
 }
 
 #touch-pointer.pressed svg {
-  scale: 0.86;
+  scale: 1.3;
 }
 
 /* Reduced motion ---------------------------------------------------------------------------- */

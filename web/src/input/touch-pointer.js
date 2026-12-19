@@ -12,16 +12,22 @@ const CLICK_FLASH_MS = 95;
 const EDGE_MARGIN_PX = 32;
 const EDGE_MARGIN_SHARE = 0.12;
 
+/** Top gain of a fast finger step on the narrowest frames. */
+const BASE_TOP_GAIN = 4;
+/** What the top gain adds on the widest frames. */
+const WIDE_TOP_GAIN_EXTRA = 0.9;
+
 /**
  * Gain applied to finger travel. Steps up to 3 px are passed through unchanged for
  * precision; the gain then rises with step size, reaching at 12 px a maximum that grows
- * with the frame width from 1 (frames up to 450 px) to 1.45 (1100 px and wider).
+ * with the frame width from 4 (frames up to 450 px) to 4.9 (1100 px and wider), so a quick
+ * sweep crosses the picture without lifting the finger.
  */
 export function trackpadAcceleration(frameWidth, stepPx) {
   if (!Number.isFinite(frameWidth) || !Number.isFinite(stepPx)) return 1;
   const widthShare = clampUnit((frameWidth - 450) / 650);
   const speedShare = clampUnit((stepPx - 3) / 9);
-  const topGain = 1 + 0.45 * widthShare;
+  const topGain = BASE_TOP_GAIN + WIDE_TOP_GAIN_EXTRA * widthShare;
   return 1 + (topGain - 1) * speedShare;
 }
 

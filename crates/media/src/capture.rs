@@ -452,6 +452,11 @@ impl ScreenFeed {
         lock(&self.inner.main).source.display_id()
     }
 
+    /// What the stream was last pointed at.
+    pub fn source(&self) -> CaptureSource {
+        lock(&self.inner.main).source
+    }
+
     /// Size in points of the captured window when the stream was last pointed at it.
     pub fn window_size(&self) -> Option<(f64, f64)> {
         lock(&self.inner.main).window_points

@@ -1,7 +1,7 @@
 // Per-display viewer preferences, stored in localStorage.
 import { displayPrefsKey } from '../core/storage-keys.js';
 
-export const PREF_DEFAULTS = { codec: 'auto', dataSaver: false, audio: true, touch: 'trackpad', view: 'fit', hud: false };
+export const PREF_DEFAULTS = { codec: 'auto', dataSaver: false, audio: true, touch: 'trackpad', pad: true, view: 'fit', hud: false };
 
 /** The stored preferences of a display (an empty object when missing or unreadable). */
 export function readStoredPrefs(displayId) {
@@ -27,6 +27,11 @@ export function resolvePrefs(saved) {
   const prefs = { ...PREF_DEFAULTS };
   for (const name of Object.keys(PREF_DEFAULTS)) {
     if (saved[name] != null) prefs[name] = saved[name];
+  }
+  // Before the on-screen mouse had a switch of its own, hiding it meant direct touch.
+  if (saved.pad === undefined && saved.touch === 'direct') {
+    prefs.touch = 'trackpad';
+    prefs.pad = false;
   }
   prefs.dataSaver = saved.dataSaver === undefined ? impliesDataSaver(saved) : Boolean(prefs.dataSaver);
   return prefs;

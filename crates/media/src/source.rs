@@ -138,6 +138,44 @@ impl WindowChange {
     }
 }
 
+/// The lock screen or screen saver came or went while a window is shared: the session shows
+/// its fallback display meanwhile, so the lock screen can be seen and typed into, and keeps the
+/// window to return to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum CoverChange {
+    /// The screen is locked or shows the screen saver; the fallback display is shown.
+    Locked,
+    /// The screen is open again and the window is shown, at its size in points when known.
+    Unlocked(Option<(f64, f64)>),
+}
+
+impl CoverChange {
+    /// The data-channel message for the viewer.
+    pub(crate) fn message(&self) -> String {
+        match self {
+            CoverChange::Locked => r#"{"type":"window","state":"locked"}"#.to_string(),
+            CoverChange::Unlocked(Some((width, height))) if *width > 0.0 && *height > 0.0 => {
+                format!(
+                    r#"{{"type":"window","state":"unlocked","width":{},"height":{}}}"#,
+                    width.round() as i64,
+                    height.round() as i64
+                )
+            }
+            CoverChange::Unlocked(_) => r#"{"type":"window","state":"unlocked"}"#.to_string(),
+        }
+    }
+}
+
+/// What the capture of a session should show: its source, or the fallback display of a shared
+/// window while the screen is covered.
+pub(crate) fn wanted_capture(source: CaptureSource, covered: bool) -> CaptureSource {
+    if covered {
+        CaptureSource::Display(source.display_id())
+    } else {
+        source
+    }
+}
+
 /// Whether a data-channel message may switch tabs (a button or key, or any JSON message), so
 /// that the window watch looks again at once.
 pub(crate) fn wakes_window_watch(data: &[u8]) -> bool {
@@ -342,6 +380,40 @@ mod tests {
         assert!(!wakes_window_watch(&[0x04, 0]));
         assert!(!wakes_window_watch(b"video-ready"));
         assert!(!wakes_window_watch(b""));
+    }
+
+    #[test]
+    fn a_covered_screen_shows_the_fallback_display() {
+        let window = CaptureSource::Window {
+            window: 42,
+            display: 1,
+        };
+        assert_eq!(wanted_capture(window, true), CaptureSource::Display(1));
+        assert_eq!(wanted_capture(window, false), window);
+        assert_eq!(
+            wanted_capture(CaptureSource::Display(3), true),
+            CaptureSource::Display(3)
+        );
+    }
+
+    #[test]
+    fn cover_messages() {
+        assert_eq!(
+            CoverChange::Locked.message(),
+            r#"{"type":"window","state":"locked"}"#
+        );
+        assert_eq!(
+            CoverChange::Unlocked(Some((390.4, 843.6))).message(),
+            r#"{"type":"window","state":"unlocked","width":390,"height":844}"#
+        );
+        assert_eq!(
+            CoverChange::Unlocked(None).message(),
+            r#"{"type":"window","state":"unlocked"}"#
+        );
+        assert_eq!(
+            CoverChange::Unlocked(Some((0.0, 0.0))).message(),
+            r#"{"type":"window","state":"unlocked"}"#
+        );
     }
 
     #[test]

@@ -1,5 +1,6 @@
-// The stream popover: the quality mode, the stats badge switch, Ctrl+Alt+Del for Windows
-// hosts, the codec menu with its live diagnostics, and Wake-on-LAN.
+// The stream popover: the quality mode, the stats badge switch, on touch screens how a finger
+// steers, Ctrl+Alt+Del for Windows hosts, the codec menu with its live diagnostics, and
+// Wake-on-LAN.
 import { byId, make } from '../../core/dom.js';
 import { hostRequest } from '../../core/http.js';
 import { t } from '../../i18n/translate.js';
@@ -70,6 +71,25 @@ export function mountStreamPanel(popover, deps) {
     deps.refreshHud();
   }
 
+  // A touch choice: stored, then the on-screen controls follow it.
+  function setTouch(name, value) {
+    const prefs = getPrefs();
+    if (!prefs) return;
+    prefs[name] = value;
+    save();
+    deps.refreshTouchMode?.();
+  }
+
+  function touchRows(prefs) {
+    const steer = choiceRow(
+      t('stream.touch'),
+      [['trackpad', t('stream.trackpad')], ['direct', t('stream.direct')]],
+      prefs.touch === 'direct' ? 'direct' : 'trackpad',
+      (choice) => setTouch('touch', choice),
+    );
+    return [steer.row];
+  }
+
   function fill(body) {
     const prefs = getPrefs();
     const host = getHost();
@@ -91,6 +111,7 @@ export function mountStreamPanel(popover, deps) {
       body.append(make('p', t('stream.lowered', { fps: prefs.fps }), 'sub'));
     }
     body.append(hud.row);
+    if (deps.touchUi) body.append(...touchRows(prefs));
 
     if (host?.platform === 'windows') {
       const cad = make('button', t('stream.sendCad'), 'pop-wide-button');

@@ -1,6 +1,5 @@
-// The control bar: full screen button, pinning, and hiding behind the reveal handle.
+// The control bar: full screen button, and hiding behind the reveal handle.
 import { byId, setButtonLabel } from '../core/dom.js';
-import { PINNED_BAR_KEY } from '../core/storage-keys.js';
 import { t } from '../i18n/translate.js';
 
 /** The bar hides after this long without use. */
@@ -71,19 +70,17 @@ export function attachFullscreenButton({ refreshBadges }) {
 }
 
 /**
- * Hiding of the control bar. It never hides before the first frame, while pinned, while a
- * popover or the connection screen is open, or while it has focus.
+ * Hiding of the control bar. It never hides before the first frame, while a popover or the
+ * connection screen is open, or while it has focus.
  */
 export function createToolbarVisibility({ toolbar, panel }) {
   const handle = () => byId('reveal-handle');
-  const pinButton = byId('pin-button');
-  let pinned = localStorage.getItem(PINNED_BAR_KEY) === '1';
   let idleTimer = null;
   let sawFirstFrame = false;
   let keepShownUntil = 0;
 
   const stopIdleTimer = () => clearTimeout(idleTimer);
-  const hidingAllowed = () => sawFirstFrame && !pinned && !panel.open && byId('connect-overlay').hidden;
+  const hidingAllowed = () => sawFirstFrame && !panel.open && byId('connect-overlay').hidden;
 
   function setCollapsed(collapsed) {
     toolbar.classList.toggle('collapsed', collapsed);
@@ -101,7 +98,7 @@ export function createToolbarVisibility({ toolbar, panel }) {
     if (!hidingAllowed()) return;
     const idleMs = typeof delay === 'number' ? delay : IDLE_HIDE_MS;
     idleTimer = setTimeout(() => {
-      const inUse = pinned || toolbar.matches(':focus-within') || panel.open;
+      const inUse = toolbar.matches(':focus-within') || panel.open;
       if (!inUse) collapse();
     }, Math.max(idleMs, keepShownUntil - performance.now()));
   }
@@ -110,24 +107,6 @@ export function createToolbarVisibility({ toolbar, panel }) {
     setCollapsed(false);
     hideLater(delay);
   }
-
-  function refreshPin() {
-    pinButton.setAttribute('aria-pressed', String(pinned));
-    pinButton.title = t(pinned ? 'bar.unpinHint' : 'bar.pinHint');
-    if (!pinned) {
-      hideLater();
-      return;
-    }
-    stopIdleTimer();
-    setCollapsed(false);
-  }
-
-  pinButton.onclick = () => {
-    pinned = !pinned;
-    localStorage.setItem(PINNED_BAR_KEY, pinned ? '1' : '0');
-    refreshPin();
-  };
-  refreshPin();
 
   /** The first frame shows the bar for a while; later frames only restart the hide timer. */
   function noteFirstFrame() {
@@ -140,7 +119,7 @@ export function createToolbarVisibility({ toolbar, panel }) {
     reveal(FIRST_REVEAL_MS);
   }
 
-  return { reveal, collapse, scheduleHide: hideLater, refreshPin, clearHideTimer: stopIdleTimer, noteFirstFrame };
+  return { reveal, collapse, scheduleHide: hideLater, clearHideTimer: stopIdleTimer, noteFirstFrame };
 }
 
 /** Hover, Escape and stage clicks hide or keep the bar. */

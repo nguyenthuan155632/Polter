@@ -361,6 +361,9 @@ impl Host {
             media.set_on_window_moved(Some(Arc::new(move |from, to| moved.moved(from, to))));
             let follower = shares.clone();
             media.set_window_follower(Some(Arc::new(move |window| follower.lookup(window))));
+            // Under the lock screen or screen saver a shared window gives way to its display.
+            #[cfg(target_os = "macos")]
+            media.set_screen_cover_probe(Some(Arc::new(polter_platform::screen_covered)));
         }
         // Stills are of windows that could be shared, so only where windows can be shared.
         let thumbnails = system

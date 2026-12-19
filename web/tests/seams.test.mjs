@@ -76,7 +76,6 @@ test('reconnect delays back off and stop after the two-minute budget', () => {
 
 test('storage keys use the polter names', () => {
   assert.equal(keys.displayPrefsKey('abc'), 'polter.display.abc');
-  assert.equal(keys.PINNED_BAR_KEY, 'polter.pinBar');
   assert.equal(keys.LAST_DISPLAY_KEY, 'polter.lastDisplay');
   assert.equal(keys.DECODE_CACHE_KEY, 'polter.mc.v1');
   assert.equal(keys.UPDATED_VERSION_KEY, 'polter-updated-version');
@@ -171,6 +170,12 @@ test('preferences fill defaults and migrate records from before Data Saver', () 
   assert.equal(prefs.resolvePrefs({ fps: 60, maxBitrate: 20 }).dataSaver, false);
   assert.equal(prefs.resolvePrefs({ dataSaver: 0, fps: 30 }).dataSaver, false);
   assert.equal(prefs.resolvePrefs({ codec: 'H265', hud: true }).codec, 'H265');
+  // "Mouse off" stored before the pad had its own switch keeps the pointer and hides the pad.
+  assert.deepEqual(
+    [prefs.resolvePrefs({ touch: 'direct' }).touch, prefs.resolvePrefs({ touch: 'direct' }).pad],
+    ['trackpad', false],
+  );
+  assert.equal(prefs.resolvePrefs({ touch: 'direct', pad: true }).touch, 'direct');
   const store = new Map();
   globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) };
   prefs.storePrefs('d1', { codec: 'H264' });

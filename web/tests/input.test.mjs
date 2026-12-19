@@ -273,20 +273,21 @@ test('softKeyboard composition defers text until compositionend and cancels clea
 });
 
 test('trackpadAcceleration scales smoothly by frame width while preserving micro-move precision', () => {
-  // Portrait phone (<= 450px): always 1.0 regardless of swipe speed
+  // Portrait phone (<= 450px): micro-move stays 1.0, fast swipe reaches 4
   assert.equal(trackpadAcceleration(390, 0), 1);
   assert.equal(trackpadAcceleration(390, 2), 1);
-  assert.equal(trackpadAcceleration(390, 15), 1);
-  assert.equal(trackpadAcceleration(450, 20), 1);
+  assert.equal(trackpadAcceleration(390, 7.5), 2.5);
+  assert.equal(trackpadAcceleration(390, 15), 4);
+  assert.equal(trackpadAcceleration(450, 20), 4);
 
-  // Large screen / zoomed (1100px): micro-move stays 1.0, fast swipe reaches 1.45
+  // Large screen / zoomed (1100px): micro-move stays 1.0, fast swipe reaches 4.9
   assert.equal(trackpadAcceleration(1100, 2), 1);
   assert.equal(trackpadAcceleration(1100, 3), 1);
-  assert.equal(trackpadAcceleration(1100, 15), 1.45);
-  assert.equal(trackpadAcceleration(1600, 20), 1.45);
+  assert.equal(trackpadAcceleration(1100, 15), 4.9);
+  assert.equal(trackpadAcceleration(1600, 20), 4.9);
 
-  // Mid-size screen (775px): fast swipe hits midpoint 1.225
-  assert.equal(trackpadAcceleration(775, 15), 1.225);
+  // Mid-size screen (775px): fast swipe hits midpoint 4.45
+  assert.equal(trackpadAcceleration(775, 15), 4.45);
 
   // Zero delta and non-finite inputs: 1.0 and never NaN
   assert.equal(trackpadAcceleration(1100, 0), 1);
@@ -755,4 +756,72 @@ test('typeText sends the word still being committed first, as text messages', as
   ]);
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(sent.length, 2, 'the word is not sent twice');
+});
+
+test('the mouse switch hides only the mouse pad and keeps the pointer', async () => {
+  const { installTouchControls } = await import('../src/ui/touch-controls/index.js');
+  const element = () => {
+    const attributes = new Map();
+    return {
+      hidden: true,
+      style: { setProperty() {} },
+      setAttribute: (name, value) => attributes.set(name, value),
+      getAttribute: (name) => attributes.get(name),
+      addEventListener() {},
+      querySelectorAll: () => [],
+    };
+  };
+  const ids = ['mouse-pad', 'pad-keyboard-button', 'mouse-button', 'key-strip', 'text-sink', 'keyboard-button'];
+  const byId = Object.fromEntries(ids.map((id) => [id, element()]));
+  globalThis.window = { innerWidth: 390, innerHeight: 844, addEventListener() {}, removeEventListener() {} };
+  globalThis.document = { getElementById: (id) => byId[id] ?? null };
+
+  const prefs = { touch: 'trackpad' };
+  const pointer = [];
+  const { refreshTouchMode } = installTouchControls({
+    touchUi: true,
+    viewport: {},
+    input: {
+      showPointer: () => pointer.push('shown'),
+      syncPointer: () => pointer.push('synced'),
+      isTextInputOpen: () => false,
+      openTextInput() {},
+      closeTextInput() {},
+    },
+    getHost: () => null,
+    getPrefs: () => prefs,
+    save() {},
+    closePanel() {},
+  });
+  const shown = () => [!byId['mouse-pad'].hidden, !byId['pad-keyboard-button'].hidden];
+  const pressed = () => byId['mouse-button'].getAttribute('aria-pressed');
+
+  refreshTouchMode();
+  assert.deepEqual(shown(), [true, true]);
+  assert.equal(pressed(), 'true');
+
+  // Mouse off: the pad goes, the keyboard button and the drawn pointer stay.
+  pointer.length = 0;
+  byId['mouse-button'].onclick();
+  assert.deepEqual([prefs.touch, prefs.pad], ['trackpad', false]);
+  assert.deepEqual(shown(), [false, true]);
+  assert.equal(pressed(), 'false');
+  assert.deepEqual(pointer, ['shown']);
+
+  byId['mouse-button'].onclick();
+  assert.deepEqual(shown(), [true, true]);
+
+  // Direct touch has no pad; the mouse switch brings pointer and pad back.
+  prefs.touch = 'direct';
+  refreshTouchMode();
+  assert.deepEqual(shown(), [false, true]);
+  assert.equal(pressed(), 'false');
+  byId['mouse-button'].onclick();
+  assert.deepEqual([prefs.touch, prefs.pad], ['trackpad', true]);
+  assert.deepEqual(shown(), [true, true]);
+
+  // An open keyboard puts both away, whatever the switches say.
+  byId['key-strip'].hidden = false;
+  refreshTouchMode();
+  assert.deepEqual(shown(), [false, false]);
 });

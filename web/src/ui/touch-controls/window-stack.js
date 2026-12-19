@@ -63,7 +63,7 @@ function shownMark() {
  * shown; `selectWindow(row)` and `selectDisplay(display, push)` switch; `input.releaseAll()`
  * lets go of anything held before the stack takes the focus; `stage` gets the focus back.
  * `listWindows`, `newLoader` and `observe` stand in for the host and the browser in tests.
- * Answers { open(), close(), toggle(), isOpen(), refresh(padShown) }.
+ * Answers { open(), close(), toggle(), isOpen(), refresh(wanted) }.
  */
 export function mountWindowStack({
   getHost,
@@ -270,9 +270,9 @@ export function mountWindowStack({
     close,
     toggle,
     isOpen,
-    /** Shows the button beside a shown mouse pad on hosts that share windows; closes the stack otherwise. */
-    refresh(padShown) {
-      const shown = Boolean(padShown) && getHost()?.windowSharing === true;
+    /** Shows the button when `wanted` on hosts that share windows; closes the stack otherwise. */
+    refresh(wanted) {
+      const shown = Boolean(wanted) && getHost()?.windowSharing === true;
       button.hidden = !shown;
       if (!shown) close();
     },

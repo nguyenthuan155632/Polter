@@ -48,11 +48,10 @@
 }
 
 #pad-keyboard-button {
-  --dock-kb-offset: 101px;
   position: absolute;
   z-index: 2;
+  right: max(12px, env(safe-area-inset-right));
   bottom: calc(max(12px, env(safe-area-inset-bottom)) + 16px);
-  left: calc(50% + var(--dock-kb-offset));
   display: grid;
   place-items: center;
   width: 46px;
@@ -70,15 +69,16 @@
 }
 
 /*
- * The window switcher's button mirrors the keyboard button on the left of the pad. It is
+ * The window switcher's button sits above the keyboard button in the bottom right corner,
+ * clear of the pad. It is
  * see-through: no fill, a thin light outline with a dark halo, so it reads over light and
  * dark pictures alike.
  */
 #pad-windows-button {
   position: absolute;
   z-index: 2;
-  right: calc(50% + var(--dock-kb-offset, 101px));
-  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 16px);
+  right: max(12px, env(safe-area-inset-right));
+  bottom: calc(max(12px, env(safe-area-inset-bottom)) + 72px);
   display: grid;
   place-items: center;
   width: 46px;
@@ -121,19 +121,11 @@
   #mouse-pad {
     --dock-scale: 1.12;
   }
-
-  :is(#pad-keyboard-button, #pad-windows-button) {
-    --dock-kb-offset: 112px;
-  }
 }
 
 @media (min-width: 430px) {
   #mouse-pad {
     --dock-scale: 1.16;
-  }
-
-  :is(#pad-keyboard-button, #pad-windows-button) {
-    --dock-kb-offset: 116px;
   }
 }
 

@@ -1,6 +1,5 @@
-// Controls for touch screens: the trackpad/direct switch, the on-screen mouse with the
-// keyboard button on one side and the window switcher on the other, and the keyboard with its
-// special-key strip.
+// Controls for touch screens: the on-screen mouse with its switch, the keyboard button and
+// the window switcher in the bottom right corner, and the keyboard with its special-key strip.
 import { byId } from '../../core/dom.js';
 import { mountKeyStrip } from './key-strip.js';
 import { mountMousePad } from './mouse-pad.js';
@@ -16,34 +15,42 @@ class TouchControls {
     Object.assign(this, { touchUi, input, getPrefs, save, closePanel, windowStack });
   }
 
-  #showPad(shown) {
-    this.pad.hidden = !shown;
+  /** The keyboard button and, on hosts that share windows, the window switcher. */
+  #showSideButtons(shown) {
     if (this.padKeyboard) this.padKeyboard.hidden = !shown;
     this.windowStack?.refresh(shown);
   }
 
-  /** Trackpad mode shows the mouse pad while the keyboard is put away; direct mode hides it. */
+  /**
+   * While the keyboard is put away, the keyboard and window buttons show, and the mouse pad
+   * shows in trackpad mode unless it was turned off. Direct mode has no pointer to click
+   * with, so no pad either.
+   */
   refresh() {
     if (!this.touchUi) {
-      this.#showPad(false);
+      this.pad.hidden = true;
+      this.#showSideButtons(false);
       return;
     }
     const settings = this.getPrefs();
-    if (settings) this.#usePointerMode(settings.touch !== 'direct');
-  }
-
-  #usePointerMode(trackpad) {
-    this.#showPad(trackpad && this.strip.hidden);
-    this.pointerSwitch.setAttribute('aria-pressed', String(trackpad));
+    if (!settings) return;
+    const trackpad = settings.touch !== 'direct';
+    const padWanted = settings.pad !== false;
+    const keyboardAway = this.strip.hidden;
+    this.pad.hidden = !(trackpad && padWanted && keyboardAway);
+    this.#showSideButtons(keyboardAway);
+    this.pointerSwitch.setAttribute('aria-pressed', String(trackpad && padWanted));
     if (trackpad) this.input.showPointer();
     else this.input.syncPointer();
   }
 
-  flipPointerMode() {
+  /** The mouse switch: shows or hides the mouse pad; from direct mode it brings the pointer back. */
+  flipMousePad() {
     const settings = this.getPrefs();
     if (!settings) return;
-    const wasTrackpad = settings.touch !== 'direct';
-    settings.touch = wasTrackpad ? 'direct' : 'trackpad';
+    const shown = settings.touch !== 'direct' && settings.pad !== false;
+    settings.touch = 'trackpad';
+    settings.pad = !shown;
     this.save();
     this.refresh();
   }
@@ -70,7 +77,7 @@ export function installTouchControls(deps) {
     : null;
   const controls = new TouchControls({ ...deps, windowStack });
   const refreshTouchMode = () => controls.refresh();
-  controls.pointerSwitch.onclick = () => controls.flipPointerMode();
+  controls.pointerSwitch.onclick = () => controls.flipMousePad();
   byId('keyboard-button').onclick = () => {
     windowStack?.close();
     controls.toggleKeyboard();
