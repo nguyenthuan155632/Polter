@@ -23,6 +23,11 @@ const OUTPUTS_LIFETIME: Duration = Duration::from_secs(3);
 const LINES_PER_NOTCH: f64 = 3.0;
 /// Magnification that makes one zoom step (Control and a wheel notch).
 const MAGNIFY_PER_STEP: f64 = 0.1;
+/// The modifier bit of Caps Lock in the viewer's messages.
+const CAPS_LOCK_BIT: i64 = 16;
+/// Rest between the click and the paste shortcut of [`PlatformInputSession::click_and_paste`],
+/// for the window manager to give the clicked window the keyboard.
+const PASTE_SETTLE: Duration = Duration::from_millis(150);
 
 /// A window's place in global pixels, top-left origin.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,6 +77,10 @@ pub struct PlatformInputSession {
     last_press: Option<(Button, Instant, f64, f64)>,
     line_rest: (f64, f64),
     pinch: Option<f64>,
+    /// A smooth scroll went out and has not been ended.
+    scrolling: bool,
+    /// The Caps Lock state the viewer reported with its last key press.
+    caps_seen: Option<bool>,
 }
 
 impl PlatformInputSession {
@@ -96,6 +105,8 @@ impl PlatformInputSession {
             last_press: None,
             line_rest: (0.0, 0.0),
             pinch: None,
+            scrolling: false,
+            caps_seen: None,
         }
     }
 
@@ -184,6 +195,14 @@ impl PlatformInputSession {
 
     /// Injects one decoded message.
     pub fn handle_event(&mut self, event: InputEvent) {
+        let wheel = matches!(
+            event,
+            InputEvent::Binary(PackedInput::Wheel { .. })
+                | InputEvent::Json(JsonInputMessage::Wheel { .. })
+        );
+        if !wheel {
+            self.end_scroll();
+        }
         match event {
             InputEvent::Binary(frame) => self.apply_packed(frame),
             InputEvent::Json(message) => self.handle_json(message),
@@ -401,6 +420,60 @@ impl PlatformInputSession {
         let borrowed = self.borrow_modifiers(modifiers);
         self.with_injector(|inj| inj.scroll(scroll));
         self.return_modifiers(borrowed);
+        self.scrolling = matches!(scroll, Scroll::Smooth { .. });
+    }
+
+    /// Ends a smooth scroll: something other than the wheel came in. The injector also ends one
+    /// that went quiet.
+    fn end_scroll(&mut self) {
+        if std::mem::take(&mut self.scrolling) {
+            self.with_injector(|inj| inj.scroll_stop());
+        }
+    }
+
+    /// Clicks the left button at normalized `(x, y)` and presses the paste shortcut there:
+    /// Control+V, or Control+Shift+V for a terminal (whose Control+V reaches the program
+    /// inside). `false` when the point is off every output or input cannot be injected.
+    pub fn click_and_paste(&mut self, x: f64, y: f64, terminal: bool) -> bool {
+        self.end_scroll();
+        let Some(spot) = self.point(x, y, true) else {
+            return false;
+        };
+        self.move_to(spot);
+        self.with_injector(|inj| {
+            inj.button(Button::Left, true)?;
+            inj.button(Button::Left, false)
+        });
+        if self.problem.is_some() {
+            return false;
+        }
+        std::thread::sleep(PASTE_SETTLE);
+        let Some(v) = evdev_code("KeyV") else {
+            return false;
+        };
+        let chord: &[u32] = if terminal {
+            &[keys::KEY_LEFTCTRL, keys::KEY_LEFTSHIFT, v]
+        } else {
+            &[keys::KEY_LEFTCTRL, v]
+        };
+        self.with_injector(|inj| {
+            chord.iter().try_for_each(|&k| inj.key(k, true))?;
+            chord.iter().rev().try_for_each(|&k| inj.key(k, false))
+        });
+        self.problem.is_none()
+    }
+
+    /// Brings Caps Lock to the state the viewer reports with a key press, when that state
+    /// changed since its last press (or is the first one heard). A press of Caps Lock itself
+    /// toggles it as usual, so a viewer that cannot tell the state (a phone's key strip) does
+    /// not undo it.
+    fn follow_caps_lock(&mut self, modifiers: i64) {
+        let on = modifiers & CAPS_LOCK_BIT != 0;
+        if self.caps_seen == Some(on) {
+            return;
+        }
+        self.caps_seen = Some(on);
+        self.with_injector(|inj| inj.set_caps_lock(on));
     }
 
     /// Whole notches for line deltas, keeping the remainder for the next message.
@@ -606,6 +679,9 @@ impl PlatformInputSession {
             // A release of a key this session never pressed still goes out: it may be stuck.
             self.keys_pressed.retain(|&k| k != key);
         }
+        if down && !is_modifier && key != keys::KEY_CAPSLOCK {
+            self.follow_caps_lock(modifiers);
+        }
         let borrowed = if down && !is_modifier {
             self.borrow_modifiers(modifiers)
         } else {
@@ -713,13 +789,17 @@ mod tests {
         Move(f64, f64),
         Button(Button, bool),
         Scroll,
+        ScrollStop,
+        Caps(bool),
         Key(u32, bool),
         Text(String),
     }
 
     type Log = Arc<Mutex<Vec<Call>>>;
 
-    struct FakeInjector(Log);
+    /// Logs what it is asked; Caps Lock changes are logged only when they change its state,
+    /// which starts off.
+    struct FakeInjector(Log, bool);
 
     impl Injector for FakeInjector {
         fn move_pointer(
@@ -739,6 +819,17 @@ mod tests {
         }
         fn scroll(&mut self, _scroll: Scroll) -> Result<(), String> {
             self.0.lock().unwrap().push(Call::Scroll);
+            Ok(())
+        }
+        fn scroll_stop(&mut self) -> Result<(), String> {
+            self.0.lock().unwrap().push(Call::ScrollStop);
+            Ok(())
+        }
+        fn set_caps_lock(&mut self, on: bool) -> Result<(), String> {
+            if self.1 != on {
+                self.1 = on;
+                self.0.lock().unwrap().push(Call::Caps(on));
+            }
             Ok(())
         }
         fn key(&mut self, evdev: u32, down: bool) -> Result<(), String> {
@@ -778,7 +869,7 @@ mod tests {
             output(2, 1920, 0, 2560, 1440, 1),
         ];
         s.outputs_fixed = true;
-        let injector: Box<dyn Injector> = Box::new(FakeInjector(log.clone()));
+        let injector: Box<dyn Injector> = Box::new(FakeInjector(log.clone(), false));
         s.injector = Some(Arc::new(Mutex::new(injector)));
         (s, log)
     }
@@ -861,11 +952,27 @@ mod tests {
     }
 
     fn key(down: bool, code: &str) -> InputEvent {
+        key_with(down, code, 0)
+    }
+
+    fn key_with(down: bool, code: &str, modifiers: u8) -> InputEvent {
         InputEvent::Binary(PackedInput::Key {
             down,
-            modifiers: 0,
+            modifiers,
             auto_repeat: false,
             code: code.into(),
+        })
+    }
+
+    fn wheel(pixel_units: bool, dy: f32) -> InputEvent {
+        InputEvent::Binary(PackedInput::Wheel {
+            modifiers: 0,
+            pixel_units,
+            has_position: false,
+            x: 0,
+            y: 0,
+            dx: 0.0,
+            dy,
         })
     }
 
@@ -1036,6 +1143,137 @@ mod tests {
         );
         assert_eq!(window_spot(&outputs, frame, f64::NAN, 0.5), None);
         assert_eq!(window_spot(&[], frame, 0.5, 0.5), None);
+    }
+
+    #[test]
+    fn a_smooth_scroll_ends_when_other_input_comes() {
+        let (mut s, log) = session();
+        s.handle_event(wheel(true, 4.0));
+        s.handle_event(json(r#"{"type":"wheel","x":0.5,"y":0.5,"dx":0,"dy":2}"#));
+        s.handle_event(mouse_move(0, 0, 1));
+        s.handle_event(mouse_move(0xFFFF, 0, 2));
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Scroll,
+                Call::Move(959.5, 539.5),
+                Call::Scroll,
+                Call::ScrollStop,
+                Call::Move(0.0, 0.0),
+                Call::Move(1919.0, 0.0),
+            ]
+        );
+        // Wheel notches need no end, and a notch after smooth scrolling is not an end either
+        // (the injector starts a new scroll for it).
+        s.handle_event(wheel(false, 3.0));
+        s.handle_event(key(true, "KeyA"));
+        s.handle_event(wheel(true, 1.0));
+        s.handle_event(wheel(false, 3.0));
+        s.handle_event(key(false, "KeyA"));
+        let a = evdev_code("KeyA").unwrap();
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Scroll,
+                Call::Key(a, true),
+                Call::Scroll,
+                Call::Scroll,
+                Call::Key(a, false),
+            ]
+        );
+        // A paste ends a scroll too.
+        s.handle_event(wheel(true, 1.0));
+        take(&log);
+        assert!(s.click_and_paste(0.0, 0.0, false));
+        assert_eq!(take(&log)[0], Call::ScrollStop);
+    }
+
+    #[test]
+    fn caps_lock_follows_the_viewer_when_its_state_changes() {
+        let (mut s, log) = session();
+        let a = evdev_code("KeyA").unwrap();
+        let caps = evdev_code("CapsLock").unwrap();
+        s.handle_event(key_with(true, "KeyA", 16));
+        s.handle_event(key_with(false, "KeyA", 16));
+        s.handle_event(key_with(true, "KeyA", 16));
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Caps(true),
+                Call::Key(a, true),
+                Call::Key(a, false),
+                Call::Key(a, true),
+            ]
+        );
+        s.handle_event(key_with(false, "KeyA", 0));
+        s.handle_event(key_with(true, "KeyA", 0));
+        assert_eq!(
+            take(&log),
+            vec![Call::Key(a, false), Call::Caps(false), Call::Key(a, true)]
+        );
+
+        // A viewer that always reports Caps Lock off (a phone's key strip): its own Caps Lock
+        // press toggles the computer's and later presses leave it alone.
+        s.handle_event(key_with(true, "CapsLock", 0));
+        s.handle_event(key_with(false, "CapsLock", 0));
+        s.handle_event(key_with(true, "KeyB", 0));
+        let b = evdev_code("KeyB").unwrap();
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Key(caps, true),
+                Call::Key(caps, false),
+                Call::Key(b, true),
+            ]
+        );
+        // Modifiers and releases never change it.
+        s.handle_event(key_with(true, "ShiftLeft", 16));
+        s.handle_event(key_with(false, "KeyB", 16));
+        let shift = evdev_code("ShiftLeft").unwrap();
+        assert_eq!(
+            take(&log),
+            vec![Call::Key(shift, true), Call::Key(b, false)]
+        );
+    }
+
+    #[test]
+    fn click_and_paste_clicks_then_presses_the_paste_shortcut() {
+        let (mut s, log) = session();
+        let control = evdev_code("ControlLeft").unwrap();
+        let shift = evdev_code("ShiftLeft").unwrap();
+        let v = evdev_code("KeyV").unwrap();
+        assert!(s.click_and_paste(0.5, 0.5, false));
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Move(959.5, 539.5),
+                Call::Button(Button::Left, true),
+                Call::Button(Button::Left, false),
+                Call::Key(control, true),
+                Call::Key(v, true),
+                Call::Key(v, false),
+                Call::Key(control, false),
+            ]
+        );
+        s.set_display(2);
+        assert!(s.click_and_paste(1.0, 0.0, true));
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Move(4479.0, 0.0),
+                Call::Button(Button::Left, true),
+                Call::Button(Button::Left, false),
+                Call::Key(control, true),
+                Call::Key(shift, true),
+                Call::Key(v, true),
+                Call::Key(v, false),
+                Call::Key(shift, false),
+                Call::Key(control, false),
+            ]
+        );
+        assert!(!s.click_and_paste(f64::NAN, 0.5, false));
+        assert!(take(&log).is_empty());
+        assert!(s.keys_pressed.is_empty() && s.pressed_buttons.is_empty());
     }
 
     #[test]

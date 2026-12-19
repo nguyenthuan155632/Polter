@@ -2,11 +2,12 @@
 //! capture shares, so one approval at the computer covers both.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use polter_desktop::Output;
 use polter_portal::{Axis, Session};
 
-use super::backend::{Button, Injector, Scroll};
+use super::backend::{Button, FingerScroll, Injector, Scroll};
 
 /// Pixels of a smooth scroll per wheel notch (as in the other injectors).
 const PIXELS_PER_NOTCH: f64 = 48.0;
@@ -29,6 +30,7 @@ pub(crate) struct PortalInjector {
     held_keys: Vec<u32>,
     held_buttons: Vec<u32>,
     units_per_notch: f64,
+    finger: FingerScroll,
 }
 
 fn err(e: polter_portal::Error) -> String {
@@ -47,6 +49,7 @@ impl PortalInjector {
             held_keys: Vec::new(),
             held_buttons: Vec::new(),
             units_per_notch: units_per_notch(),
+            finger: FingerScroll::default(),
         })
     }
 
@@ -108,16 +111,19 @@ impl Injector for PortalInjector {
 
     fn scroll(&mut self, scroll: Scroll) -> Result<(), String> {
         let units = self.units_per_notch;
-        let session = self.live()?;
         match scroll {
             Scroll::Smooth { dx, dy } => {
                 let scale = |v: f64| (v * units / PIXELS_PER_NOTCH).clamp(-1e4, 1e4);
                 if dx != 0.0 || dy != 0.0 {
-                    session.scroll(scale(dx), scale(dy)).map_err(err)?;
+                    self.live()?.scroll(scale(dx), scale(dy)).map_err(err)?;
+                    self.finger.note(dx, dy, Instant::now());
                 }
                 Ok(())
             }
             Scroll::Steps { dx, dy } => {
+                // A wheel turn after finger scrolling begins a new scroll.
+                self.scroll_stop()?;
+                let session = self.live()?;
                 if dy != 0 {
                     session
                         .scroll_discrete(Axis::Vertical, dy.clamp(-1000, 1000))
@@ -131,6 +137,13 @@ impl Injector for PortalInjector {
                 Ok(())
             }
         }
+    }
+
+    fn scroll_stop(&mut self) -> Result<(), String> {
+        if self.finger.finish().is_none() {
+            return Ok(());
+        }
+        self.live()?.scroll_stop().map_err(err)
     }
 
     fn key(&mut self, evdev: u32, down: bool) -> Result<(), String> {
@@ -167,7 +180,11 @@ impl Injector for PortalInjector {
     }
 
     fn maintain(&mut self) -> Result<(), String> {
-        self.live().map(|_| ())
+        self.live()?;
+        if self.finger.quiet(Instant::now()) {
+            self.scroll_stop()?;
+        }
+        Ok(())
     }
 }
 

@@ -2,7 +2,7 @@
 //! desktop, shared by every session of the process (on Windows the `SendInput` one).
 
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use polter_desktop::{Desktop, Output};
 
@@ -56,13 +56,23 @@ pub(crate) trait Injector: Send {
     fn button(&mut self, button: Button, down: bool) -> Result<(), String>;
     /// Scrolls at the pointer.
     fn scroll(&mut self, scroll: Scroll) -> Result<(), String>;
+    /// Ends the smooth scroll under way, if any, so applications know the fingers lifted (and
+    /// may start kinetic scrolling).
+    fn scroll_stop(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     /// Presses or releases a key, by evdev code.
     fn key(&mut self, evdev: u32, down: bool) -> Result<(), String>;
     /// Types text exactly, whatever the keyboard layout.
     fn text(&mut self, text: &str) -> Result<(), String>;
+    /// Turns Caps Lock on or off when it is not so already; nothing where its state is unknown.
+    fn set_caps_lock(&mut self, _on: bool) -> Result<(), String> {
+        Ok(())
+    }
     /// Releases every key and button this injector holds.
     fn release_all(&mut self) -> Result<(), String>;
-    /// Housekeeping, called about twice a second (gives back borrowed keycodes after a pause).
+    /// Housekeeping, called every [`MAINTAIN_INTERVAL`] (gives back borrowed keycodes after a
+    /// pause, ends a smooth scroll that went quiet).
     fn maintain(&mut self) -> Result<(), String> {
         Ok(())
     }
@@ -70,6 +80,36 @@ pub(crate) trait Injector: Send {
     /// Windows an elevated foreground window or a secure desktop. Asking clears it.
     fn take_blocked(&mut self) -> Option<String> {
         None
+    }
+}
+
+/// A smooth scroll under way: which axes moved (horizontal, vertical) and when it last moved.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct FingerScroll {
+    moved: Option<(Instant, [bool; 2])>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl FingerScroll {
+    /// Notes smooth movement along the axes whose delta is not zero.
+    pub(crate) fn note(&mut self, dx: f64, dy: f64, now: Instant) {
+        let before = self.moved.map(|(_, axes)| axes).unwrap_or_default();
+        let axes = [before[0] || dx != 0.0, before[1] || dy != 0.0];
+        if axes != [false, false] {
+            self.moved = Some((now, axes));
+        }
+    }
+
+    /// Whether the scroll has had no movement for [`SCROLL_QUIET`] by `now`.
+    pub(crate) fn quiet(&self, now: Instant) -> bool {
+        self.moved
+            .is_some_and(|(at, _)| now.saturating_duration_since(at) >= SCROLL_QUIET)
+    }
+
+    /// Ends the scroll: the axes that moved, `None` when no scroll was under way.
+    pub(crate) fn finish(&mut self) -> Option<[bool; 2]> {
+        self.moved.take().map(|(_, axes)| axes)
     }
 }
 
@@ -95,6 +135,12 @@ pub(crate) fn output_pixel(output: &Output, x: f64, y: f64) -> (i32, i32) {
             .saturating_add(along(y, output.height, output.pixel_height)),
     )
 }
+
+/// How often [`Injector::maintain`] runs.
+const MAINTAIN_INTERVAL: Duration = Duration::from_millis(100);
+/// A smooth scroll with no new movement for this long has ended.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const SCROLL_QUIET: Duration = Duration::from_millis(150);
 
 /// The injector shared by the sessions of the process.
 pub(crate) type SharedInjector = Arc<Mutex<Box<dyn Injector>>>;
@@ -133,7 +179,7 @@ pub(crate) fn shared() -> Result<SharedInjector, String> {
     let _ = std::thread::Builder::new()
         .name("input-maintain".into())
         .spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(MAINTAIN_INTERVAL);
             let Some(injector) = weak.upgrade() else {
                 return;
             };
@@ -184,5 +230,27 @@ mod tests {
         assert_eq!(output_pixel(&o, f64::NAN, f64::INFINITY), (-2560, 0));
         let one = output(0, 0, 1, 1, 1);
         assert_eq!(output_pixel(&one, 0.0, 0.0), (0, 0));
+    }
+
+    #[test]
+    fn a_smooth_scroll_ends_after_a_quiet_moment() {
+        let start = Instant::now();
+        let mut finger = FingerScroll::default();
+        assert!(!finger.quiet(start + SCROLL_QUIET));
+        assert_eq!(finger.finish(), None);
+        // Zero deltas do not start a scroll.
+        finger.note(0.0, 0.0, start);
+        assert_eq!(finger.finish(), None);
+
+        finger.note(0.0, 4.0, start);
+        finger.note(-2.0, 0.0, start + Duration::from_millis(100));
+        assert!(!finger.quiet(start + SCROLL_QUIET));
+        assert!(finger.quiet(start + Duration::from_millis(100) + SCROLL_QUIET));
+        assert_eq!(finger.finish(), Some([true, true]));
+        assert!(!finger.quiet(start + SCROLL_QUIET * 10));
+        assert_eq!(finger.finish(), None);
+
+        finger.note(0.0, 1.0, start);
+        assert_eq!(finger.finish(), Some([false, true]));
     }
 }

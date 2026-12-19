@@ -561,6 +561,25 @@ impl Injector for X11Injector {
         self.flush()
     }
 
+    fn set_caps_lock(&mut self, on: bool) -> Result<(), String> {
+        let Some(caps) = self.caps else {
+            return Ok(());
+        };
+        let Some(state) = self
+            .conn
+            .xkb_get_state(xkb::ID::USE_CORE_KBD.into())
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            return Ok(());
+        };
+        if (u16::from(state.locked_mods) & LOCK_MASK != 0) == on {
+            return Ok(());
+        }
+        self.tap(caps)?;
+        self.flush()
+    }
+
     fn text(&mut self, text: &str) -> Result<(), String> {
         self.drain()?;
         let chars: Vec<char> = text.replace("\r\n", "\n").chars().collect();
