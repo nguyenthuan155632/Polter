@@ -20,10 +20,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// they arrive. Each holds a thread and two descriptors, so without a bound a peer that opens
 /// sockets and sends nothing could use up the process's descriptors. Loopback connections are
 /// not counted: they come from this machine, or from a local proxy forwarding its clients.
-pub const MAX_REMOTE_CONNECTIONS: usize = 64;
-
-/// Connections one remote address may hold at a time.
-pub const MAX_CONNECTIONS_PER_PEER: usize = 24;
+pub const MAX_REMOTE_CONNECTIONS: usize = 80;
 
 /// Why a server did not start or stopped running.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,18 +75,18 @@ struct State {
 }
 
 impl State {
-    /// Whether a connection from `peer` is one too many: for that address, or for all the
-    /// remote addresses together. Never for loopback.
+    /// Whether a connection from `peer` is one too many: the remote addresses together
+    /// already hold [`MAX_REMOTE_CONNECTIONS`]. Never for loopback.
     fn is_full_for(&self, peer: Option<IpAddr>) -> bool {
-        let Some(peer) = peer.filter(|ip| !ip.is_loopback()) else {
+        if peer.is_none_or(|ip| ip.is_loopback()) {
             return false;
-        };
-        let (mut remote, mut same) = (0, 0);
-        for held in self.connections.values().filter_map(|tracked| tracked.peer) {
-            remote += usize::from(!held.is_loopback());
-            same += usize::from(held == peer);
         }
-        remote >= MAX_REMOTE_CONNECTIONS || same >= MAX_CONNECTIONS_PER_PEER
+        let remote = self
+            .connections
+            .values()
+            .filter(|tracked| tracked.peer.is_some_and(|ip| !ip.is_loopback()))
+            .count();
+        remote >= MAX_REMOTE_CONNECTIONS
     }
 }
 
@@ -383,19 +380,12 @@ mod tests {
     }
 
     #[test]
-    fn one_remote_address_holds_a_bounded_number_of_connections() {
-        let mut peers = vec![remote(7); MAX_CONNECTIONS_PER_PEER - 1];
+    fn remote_addresses_together_hold_a_bounded_number_of_connections() {
+        let mut peers = vec![remote(7); MAX_REMOTE_CONNECTIONS - 1];
         assert!(!state_holding(&peers).is_full_for(Some(remote(7))));
-        peers.push(remote(7));
+        peers.push(remote(8));
         let state = state_holding(&peers);
         assert!(state.is_full_for(Some(remote(7))));
-        assert!(!state.is_full_for(Some(remote(8))));
-    }
-
-    #[test]
-    fn remote_addresses_together_hold_a_bounded_number_of_connections() {
-        let peers: Vec<IpAddr> = (0..MAX_REMOTE_CONNECTIONS as u8).map(remote).collect();
-        let state = state_holding(&peers);
         assert!(state.is_full_for(Some(remote(200))));
         assert!(!state.is_full_for(Some(IpAddr::V4(Ipv4Addr::LOCALHOST))));
         assert!(!state.is_full_for(None));

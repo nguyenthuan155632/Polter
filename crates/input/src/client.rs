@@ -512,8 +512,8 @@ impl HelperLink {
             return self.lock().relay_frame(session_id, display, data);
         }
         // JSON messages are relayed verbatim and leave the tracking alone. One longer than
-        // the helper's line buffer is dropped here: the helper would close the link over it,
-        // releasing every session's held input.
+        // the helper's line buffer is not sent, as if the helper were unreachable: the helper
+        // would close the link over it, releasing every session's held input.
         let mut untouched = PointerTrack::default();
         match relay_line(
             session_id,
@@ -522,7 +522,7 @@ impl HelperLink {
             &mut untouched,
             sys::uptime_seconds(),
         ) {
-            Some(line) if line.len() > LINE_BUFFER_LIMIT => true,
+            Some(line) if line.len() > LINE_BUFFER_LIMIT => false,
             Some(line) => self.lock().deliver(&line, true),
             None => false,
         }

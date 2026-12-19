@@ -19,11 +19,6 @@ pub const REL_DEPTH_LIMIT: usize = 32;
 pub const REL_PATH_LIMIT: usize = 1024;
 /// Longest relative path segment, in UTF-8 bytes.
 pub const SEGMENT_LIMIT: usize = 255;
-/// Length a file name too long for a directory entry is cut to, in bytes: short of
-/// [`SEGMENT_LIMIT`], as a name that is already taken gets a counter or an identifier added.
-const LEAF_LIMIT: usize = 200;
-/// Longest extension, with its dot, that is kept when a name is cut.
-const LEAF_EXTENSION_LIMIT: usize = 16;
 /// Longest transfer id, in bytes.
 pub const ID_LIMIT: usize = 48;
 
@@ -80,7 +75,7 @@ pub fn safe_rel_path(raw: &str, decode: bool) -> Option<Vec<String>> {
     if path.starts_with('/') || path.ends_with('/') || path.contains('\\') {
         return None;
     }
-    if path.chars().any(char::is_control) {
+    if path.bytes().any(|b| b < 0x20 || b == 0x7F) {
         return None;
     }
     let path_pieces: Vec<&str> = path.split('/').collect();
@@ -144,24 +139,7 @@ fn tame_filename_unix(raw: &str) -> String {
             .unwrap_or(0);
         return format!("file-{secs}");
     }
-    fit_leaf_name(base)
-}
-
-/// `name` as it is when a directory entry holds it, else cut to [`LEAF_LIMIT`] bytes: the stem
-/// is shortened and a short extension is kept.
-fn fit_leaf_name(name: &str) -> String {
-    if name.len() <= SEGMENT_LIMIT {
-        return name.to_string();
-    }
-    let (stem, extension) = match name.rfind('.') {
-        Some(dot) if dot > 0 && name.len() - dot <= LEAF_EXTENSION_LIMIT => name.split_at(dot),
-        _ => (name, ""),
-    };
-    let mut end = LEAF_LIMIT - extension.len();
-    while !stem.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{extension}", stem[..end].trim_end())
+    base.to_string()
 }
 
 /// File type seen by `lstat`.

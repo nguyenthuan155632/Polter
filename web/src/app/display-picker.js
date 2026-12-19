@@ -81,7 +81,6 @@ function routedDisplayId() {
 export function createDisplayPicker({ view, device, labels, parts }) {
   const { touchUi, phoneUi } = device;
   const notify = (text) => parts.transfer?.showToast(text, NOTICE_MS);
-  const sharesWindows = () => view.host?.windowSharing === true;
 
   function reportFailure(context, failure) {
     parts.overlay.showConnection(t('start.failed'), true, { context, error: failure.message || String(failure) });
