@@ -15,6 +15,7 @@ export default {
     hevcStopped: 'H.265 se detuvo en este dispositivo. Ahora se usa H.264.',
   },
   notice: {
+    jobDone: 'La pantalla se ha quedado quieta. Puede que la tarea haya terminado.',
     dismiss: 'Cerrar',
   },
   drop: {
@@ -28,6 +29,7 @@ export default {
     pasteIn: 'Suelta aquí para pegar en {name}',
   },
   pad: {
+    more: 'Mostrar u ocultar los botones',
     group: 'Ratón en pantalla',
     left: 'Botón izquierdo: toca para hacer clic, mantén para arrastrar',
     middle: 'Botón central: toca para hacer clic, mantén para arrastrar',
@@ -144,6 +146,9 @@ export default {
     modeNote: 'Óptima mantiene la imagen nítida y tan fluida como permita la conexión. Ahorro de datos usa menos ancho de banda.',
     inputUnavailable: 'El control remoto no está disponible: {reason}',
     hud: 'Estadísticas en pantalla',
+    doneAlert: 'Avisar cuando termine una tarea',
+    privacy: 'Ocultar la pantalla del host',
+    privacyFailed: 'No se pudo ocultar ni volver a mostrar la pantalla del host.',
     touch: 'Toque',
     trackpad: 'Trackpad',
     direct: 'Directo',

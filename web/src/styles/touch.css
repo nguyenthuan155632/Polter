@@ -297,7 +297,7 @@ body.touch-layout #stats-badge {
 }
 
 /* Notices sit centred, above the mouse pad and clear of the corner buttons, while those show. */
-body.touch-layout #app-shell:has(:is(#mouse-pad, #pad-keyboard-button):not([hidden])) #notice-stack {
+body.touch-layout #app-shell:has(:is(#mouse-pad, #pad-more-button):not([hidden])) #notice-stack {
   right: auto;
   bottom: calc(max(12px, env(safe-area-inset-bottom)) + 90px);
   left: 50%;

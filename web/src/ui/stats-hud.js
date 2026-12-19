@@ -1,9 +1,11 @@
 // Once-a-second stream sampling: the stats badge text, the network colour of the reveal
-// handle, the relay marker, and the Data Saver suggestion on a congested link.
+// handle, the relay marker, the Data Saver suggestion on a congested link, and the alert when
+// a long job on the host has finished.
 import { byId } from '../core/dom.js';
 import { hostRequest } from '../core/http.js';
 import { t } from '../i18n/translate.js';
 import { describeNetworkPath, isRelayPath } from './network-path.js';
+import { createQuietWatch } from './quiet-watch.js';
 import { StreamMeter, gradeLink } from './stream-meter.js';
 import { createCongestionDetector } from './weak-network.js';
 
@@ -14,6 +16,9 @@ const PATH_MAX_AGE_MS = 5000;
 const HANDLE_LIMITS = { fair: { rttMs: 120, lossPct: 1 }, bad: { rttMs: 260, lossPct: 4 } };
 const BADGE_LIMITS = { fair: { rttMs: 40, lossPct: 1 }, bad: { rttMs: 100, lossPct: 3 } };
 const BROKEN_STATES = ['disconnected', 'failed'];
+/** Two short buzzes when a long job has finished. */
+const DONE_BUZZ_MS = [90, 70, 90];
+const DONE_TOAST_MS = 6000;
 
 const pageIsVisible = () => document.visibilityState === 'visible';
 
@@ -61,17 +66,20 @@ export class StatsHud {
   #timer = null;
   #meter = new StreamMeter();
   #congestion = createCongestionDetector();
+  #quiet = createQuietWatch();
+  #userActive;
   /** The session the congestion detector has been watching. */
   #watched = null;
   /** The host-reported network path, the session it is for and when it was asked for. */
   #path = { value: '', session: null, askedAt: 0 };
 
-  constructor({ getPrefs, getPanels, getTransfer, getSession, rememberRtcStats }) {
+  constructor({ getPrefs, getPanels, getTransfer, getSession, rememberRtcStats, userActive }) {
     this.#getPrefs = getPrefs;
     this.#getPanels = getPanels;
     this.#getTransfer = getTransfer;
     this.#getSession = getSession;
     this.#rememberRtcStats = rememberRtcStats;
+    this.#userActive = userActive;
   }
 
   /** Starts congestion detection over for the current session. */
@@ -79,6 +87,7 @@ export class StatsHud {
 
   #watchCongestionOf(session) {
     this.#congestion.reset();
+    this.#quiet.reset();
     this.#watched = session;
   }
 
@@ -130,7 +139,10 @@ export class StatsHud {
       const reading = this.#meter.read(report, session);
       if (!reading) return;
       handleMarks.quality(gradeLink(reading, HANDLE_LIMITS));
-      if (reading.compared && session.pc.connectionState === 'connected') this.#checkCongestion(reading);
+      if (reading.compared && session.pc.connectionState === 'connected') {
+        this.#checkCongestion(reading);
+        this.#checkQuiet(reading);
+      }
       if (!this.#getPrefs()?.hud) return;
       byId('stats-badge-text').textContent = badgeLine(reading, this.#path.value);
       byId('stats-badge-dot').className = `badge-lamp ${gradeLink(reading, BADGE_LIMITS)}`;
@@ -162,6 +174,21 @@ export class StatsHud {
         handleMarks.route(path.value);
       })
       .catch(() => {});
+  }
+
+  // A picture that kept changing by itself and then went still: the job is probably done.
+  #checkQuiet({ frames, bytes }) {
+    if (this.#getPrefs()?.doneAlert === false) {
+      this.#quiet.reset();
+      return;
+    }
+    const { trigger } = this.#quiet.sample({ frames, bytes, userActive: Boolean(this.#userActive?.()) });
+    if (!trigger) return;
+    try {
+      navigator.vibrate?.(DONE_BUZZ_MS);
+    } catch {}
+    const transfer = this.#getTransfer?.();
+    if (transfer && !transfer.hasActionToast?.()) transfer.showToast(t('notice.jobDone'), DONE_TOAST_MS);
   }
 
   // A link that stays congested gets one suggestion: Data Saver, or a look at the relay.

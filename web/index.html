@@ -119,6 +119,7 @@
     <link rel="modulepreload" href="/src/ui/panels/stream-panel.js" />
     <link rel="modulepreload" href="/src/ui/panels/update-panel.js" />
     <link rel="modulepreload" href="/src/ui/panels/wake-list.js" />
+    <link rel="modulepreload" href="/src/ui/quiet-watch.js" />
     <link rel="modulepreload" href="/src/ui/remote-cursor.js" />
     <link rel="modulepreload" href="/src/ui/slow-connect.js" />
     <link rel="modulepreload" href="/src/ui/stats-hud.js" />
@@ -225,6 +226,20 @@
         <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="1.75" y="6.25" width="9.5" height="7.5" rx="1.75" />
           <path d="M4.25 4h7.5a1.75 1.75 0 0 1 1.75 1.75v5.5M6.75 1.75h6a1.75 1.75 0 0 1 1.75 1.75" />
+        </svg>
+      </button>
+      <button id="pad-more-button" class="touch-only" type="button" aria-label="Show or hide the buttons" data-text-label="pad.more" aria-expanded="true" hidden>
+        <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3.75 6 8 10.25 12.25 6" />
+        </svg>
+      </button>
+      <button id="pad-touch-button" class="touch-only" type="button" aria-label="Touch" data-touch="trackpad" hidden>
+        <svg class="icon glyph-touch-trackpad" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 2.5v9.6l2.5-2.4 1.9 3.8 1.6-.8-1.9-3.7h3.5Z" />
+        </svg>
+        <svg class="icon glyph-touch-direct" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="2.25" />
+          <circle cx="8" cy="8" r="5.5" />
         </svg>
       </button>
       <div id="key-strip" class="touch-only" role="toolbar" aria-label="Extra keys" data-text-label="strip.group" hidden></div>

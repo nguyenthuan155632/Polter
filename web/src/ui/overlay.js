@@ -3,6 +3,7 @@
 import { byId } from '../core/dom.js';
 import { ConnectionScreen } from './connection-overlay.js';
 import { HostUpdateFollower } from './host-update.js';
+import { watchUserActivity } from './quiet-watch.js';
 import { RemoteCursor } from './remote-cursor.js';
 import { SlowConnectHints } from './slow-connect.js';
 import { StatsHud } from './stats-hud.js';
@@ -12,7 +13,8 @@ export function createOverlay(deps) {
   const slowHints = new SlowConnectHints({ getHost, getPrefs, getSession, rememberRtcStats });
   const screen = new ConnectionScreen(deps, slowHints.stop);
   const follower = new HostUpdateFollower({ getPanels, getSession, getTransfer, showConnection: screen.show });
-  const hud = new StatsHud({ getPrefs, getPanels, getTransfer, getSession, rememberRtcStats });
+  const userActive = watchUserActivity();
+  const hud = new StatsHud({ getPrefs, getPanels, getTransfer, getSession, rememberRtcStats, userActive });
   const cursor = new RemoteCursor(byId('remote-stage'), byId('touch-pointer'));
   hud.pauseWhileHidden();
 

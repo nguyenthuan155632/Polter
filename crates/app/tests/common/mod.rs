@@ -94,6 +94,7 @@ pub fn fixture_web() -> WebAssets {
         index: Some(Cow::Borrowed(INDEX)),
         files,
         apple_touch_icon: None,
+        folder: None,
     }
 }
 
@@ -604,6 +605,48 @@ pub fn host_fixture_on(
     displays: impl FnOnce(Arc<Mutex<Vec<String>>>) -> Box<dyn Displays> + Send + 'static,
     backend: Arc<dyn polter_media::MediaTransportBackend>,
 ) -> HostFixture {
+    host_fixture_full(
+        tag,
+        windows,
+        stills,
+        screen_recording,
+        displays,
+        backend,
+        None,
+    )
+}
+
+/// [`host_fixture`] whose privacy screen blacks out `blackout`.
+pub fn host_fixture_blackout(
+    tag: &str,
+    blackout: Arc<dyn polter_app::privacy::Blackout>,
+) -> HostFixture {
+    let fake = |calls| -> Box<dyn Displays> {
+        Box::new(FakeDisplays {
+            virtual_size: None,
+            calls,
+        })
+    };
+    host_fixture_full(
+        tag,
+        None,
+        None,
+        true,
+        fake,
+        Arc::new(UnavailableBackend::new()),
+        Some(blackout),
+    )
+}
+
+fn host_fixture_full(
+    tag: &str,
+    windows: Option<Arc<dyn polter_app::window::WindowSystem>>,
+    stills: Option<Arc<dyn polter_app::thumbnail::StillCamera>>,
+    screen_recording: bool,
+    displays: impl FnOnce(Arc<Mutex<Vec<String>>>) -> Box<dyn Displays> + Send + 'static,
+    backend: Arc<dyn polter_media::MediaTransportBackend>,
+    blackout: Option<Arc<dyn polter_app::privacy::Blackout>>,
+) -> HostFixture {
     let root = temp_dir(tag);
     let clipboard_dir = root.join("clipboard");
     let transfer = PlatformTransfer::with_clipboard_dir(clipboard_dir);
@@ -658,6 +701,7 @@ pub fn host_fixture_on(
         host_report: Arc::new(Object::new),
         windows,
         stills,
+        blackout,
     };
     let host = Host::new(
         system,

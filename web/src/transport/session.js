@@ -42,7 +42,8 @@ const inForeground = () => document.visibilityState === 'visible';
  * the offer fields of the shared window; the host's answer about it goes to
  * onWindowAnswer(windowId, window), and onWindowGone(windowId) runs when the host no longer
  * has the window that was asked for. onDecoderBehind(session) runs when this device's decoder
- * falls behind for several seconds.
+ * falls behind for several seconds. onSessionStart(sessionId) runs once the host has named a
+ * new session.
  */
 export function createSessionController({
   touchUi,
@@ -58,6 +59,7 @@ export function createSessionController({
   onWindowAnswer,
   onWindowGone,
   onDecoderBehind = () => {},
+  onSessionStart = () => {},
   getInput,
   getTransfer,
   overlay,
@@ -464,6 +466,7 @@ export function createSessionController({
         return;
       }
       onWindowAnswer(asked.windowId, answer.window);
+      onSessionStart(link.id);
       await link.pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
       if (superseded()) return;
       soundButton.disabled = false;

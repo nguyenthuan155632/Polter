@@ -15,6 +15,7 @@ export default {
     hevcStopped: 'H.265 s’est arrêté sur cet appareil. H.264 est utilisé désormais.',
   },
   notice: {
+    jobDone: 'L’écran ne bouge plus. La tâche est peut-être terminée.',
     dismiss: 'Fermer',
   },
   drop: {
@@ -28,6 +29,7 @@ export default {
     pasteIn: 'Déposez ici pour coller dans {name}',
   },
   pad: {
+    more: 'Afficher ou masquer les boutons',
     group: 'Souris à l’écran',
     left: 'Bouton gauche : touchez pour cliquer, maintenez pour glisser',
     middle: 'Bouton du milieu : touchez pour cliquer, maintenez pour glisser',
@@ -144,6 +146,9 @@ export default {
     modeNote: 'Optimale garde une image nette et aussi fluide que la liaison le permet. Économie consomme moins de bande passante.',
     inputUnavailable: 'Le contrôle à distance n’est pas disponible : {reason}',
     hud: 'Statistiques à l’écran',
+    doneAlert: 'Alerte à la fin d’une tâche',
+    privacy: 'Masquer l’écran de l’hôte',
+    privacyFailed: 'Impossible de masquer ou de réafficher l’écran de l’hôte.',
     touch: 'Toucher',
     trackpad: 'Trackpad',
     direct: 'Direct',

@@ -836,7 +836,11 @@ pub fn run(args: Vec<String>) -> i32 {
     let upload_transfer = transfer;
     let server = HostServer::new(ServerConfig {
         port: tailnet::LOOPBACK_PORT,
-        web: Arc::new(WebAssets::embedded()),
+        web: Arc::new(WebAssets::embedded_or_folder(
+            std::env::var(crate::web::WEB_FOLDER_VARIABLE)
+                .ok()
+                .as_deref(),
+        )),
         handler: Arc::new(move |request| handler_host.handle(request)),
         open_upload: Arc::new(move |spec| {
             let mut request = UploadRequest::new(&spec.filename, &spec.destination);
@@ -980,6 +984,7 @@ pub fn run(args: Vec<String>) -> i32 {
     // A shared window fitted to a phone gets its own size back now, not after the grace a
     // viewer has to come back (none on Windows, which shares no windows).
     host.restore_windows();
+    host.lift_privacy_screen();
     #[cfg(target_os = "linux")]
     if *desktop == Desktop::Portal {
         polter_portal::shared().close();

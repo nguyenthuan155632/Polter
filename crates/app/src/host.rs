@@ -17,6 +17,7 @@ use polter_net::{desktops, direct, tailnet, LanAccess, TailnetAccess};
 use polter_transfer::{DropResult, DropTargetResult, PastedFile, PlatformTransfer};
 
 use crate::main_thread::{display_row_json, on_main, MainExecutor};
+use crate::privacy::{Blackout, PrivacyScreen};
 use crate::server::{json_response, ApiCall};
 use crate::thumbnail::{StillCamera, StillError, Thumbnails};
 use crate::window::{read_fit, read_window_id, WindowReport, WindowShares, WindowSystem};
@@ -151,6 +152,9 @@ pub struct HostSystem {
     pub windows: Option<Arc<dyn WindowSystem>>,
     /// Takes small stills of shareable windows; `None` where that is not offered.
     pub stills: Option<Arc<dyn StillCamera>>,
+    /// Blacks out the physical displays for the privacy screen; `None` where that is not
+    /// offered.
+    pub blackout: Option<Arc<dyn Blackout>>,
 }
 
 impl HostSystem {
@@ -194,6 +198,7 @@ impl HostSystem {
             host_report: Arc::new(crate::linux::host_report),
             windows: crate::window::live(),
             stills: crate::thumbnail::live(),
+            blackout: crate::privacy::live(),
         }
     }
 }
@@ -221,6 +226,7 @@ pub struct Host {
     media: StreamHub,
     windows: Option<Arc<WindowShares>>,
     thumbnails: Option<Thumbnails>,
+    privacy: Option<Arc<PrivacyScreen>>,
     state: Mutex<HostState>,
     gate_change_lock: Mutex<()>,
     gate_applier: Mutex<Option<GateApplier>>,
@@ -377,6 +383,14 @@ impl Host {
                     crate::thumbnail::STILL_KEPT,
                 )
             });
+        let privacy = system.blackout.clone().map(|blackout| {
+            let sessions = media.clone();
+            PrivacyScreen::new(
+                blackout,
+                Box::new(move |id| sessions.session_source(id).is_some()),
+                crate::privacy::TICK,
+            )
+        });
         let host = Arc::new_cyclic(|me: &Weak<Host>| Host {
             me: me.clone(),
             system,
@@ -385,6 +399,7 @@ impl Host {
             media,
             windows,
             thumbnails,
+            privacy,
             state: Mutex::new(HostState {
                 gate_settings,
                 ..HostState::default()
@@ -401,9 +416,13 @@ impl Host {
                 }
             })));
         let main = host.main.clone();
+        let privacy = host.privacy.clone();
         host.media
             .set_on_session_count_changed(Some(Arc::new(move |count| {
                 main.post(Box::new(move |s| s.clipboard.set_watching(count > 0)));
+                if let Some(privacy) = &privacy {
+                    privacy.forget_ended();
+                }
             })));
         let engine = host.media.clone();
         host.main.post(Box::new(move |s| {
@@ -439,6 +458,13 @@ impl Host {
     pub fn restore_windows(&self) {
         if let Some(shares) = &self.windows {
             shares.restore_all();
+        }
+    }
+
+    /// Lights the displays up if the privacy screen darkened them (the host is quitting).
+    pub fn lift_privacy_screen(&self) {
+        if let Some(privacy) = &self.privacy {
+            privacy.release();
         }
     }
 
@@ -911,6 +937,7 @@ impl Host {
             "displays" => Value::Array(displays),
             "codecs" => Value::Array(codecs),
             "windowSharing" => self.windows.is_some(),
+            "privacyScreen" => self.privacy.is_some(),
             "localSettings" => req.local,
             "update" => update_payload(&self.system.version),
             "direct" => self.gate_report(req.local),
@@ -1186,6 +1213,9 @@ impl Host {
             return Err(HostError::new("No such API endpoint.", 404));
         };
         let body = decode(&req.body)?;
+        if action == "privacy" {
+            return self.session_privacy(session, &body);
+        }
         // Read before a window is taken for the switch, so that a bad field leaves it alone.
         let settings = if action == "audio" {
             None
@@ -1271,6 +1301,21 @@ impl Host {
             reply.insert("window", shared.to_json());
         }
         Ok(reply)
+    }
+
+    /// Turns the privacy screen on or off for a live session: `{"on": true|false}`.
+    fn session_privacy(&self, session: &str, body: &Object) -> HostResult<Object> {
+        let Some(privacy) = &self.privacy else {
+            return Err(HostError::new("This computer cannot hide its screen.", 404));
+        };
+        let Some(on) = body.bool("on") else {
+            return Err(HostError::new("Send on as true or false.", 400));
+        };
+        if self.media.session_source(session).is_none() {
+            return Err(HostError::new("The session has ended.", 404));
+        }
+        privacy.set(session, on);
+        Ok(polter_json::object! { "on" => on })
     }
 
     fn drop_target(&self, req: &ApiCall) -> HostResult<Object> {

@@ -625,14 +625,8 @@ impl Inner {
         };
         let files = &self.config.web;
         let found = match &asset {
-            ViewerAsset::Index => files
-                .index
-                .as_ref()
-                .map(|page| (web::HTML_TYPE, page.to_vec())),
-            ViewerAsset::File(path, mime) => files
-                .files
-                .get(path)
-                .map(|file| (*mime, file.bytes.to_vec())),
+            ViewerAsset::Index => files.page().map(|page| (web::HTML_TYPE, page)),
+            ViewerAsset::File(path, mime) => files.file(path).map(|file| (*mime, file)),
         };
         if let Some((mime, body)) = found {
             if asset == ViewerAsset::Index && request.method == "GET" && embed_status {

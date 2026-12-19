@@ -15,6 +15,7 @@ export default {
     hevcStopped: 'H.265 在此裝置上停止了。現在使用 H.264。',
   },
   notice: {
+    jobDone: '畫面已靜止，工作可能已完成。',
     dismiss: '關閉',
   },
   drop: {
@@ -28,6 +29,7 @@ export default {
     pasteIn: '拖放到這裡，貼到 {name}',
   },
   pad: {
+    more: '顯示或隱藏按鈕',
     group: '螢幕滑鼠',
     left: '左鍵：輕點按一下，按住拖曳',
     middle: '中鍵：輕點按一下，按住拖曳',
@@ -144,6 +146,9 @@ export default {
     modeNote: '「最佳」會在網路許可時保持畫面清晰流暢。「節省數據」使用較少頻寬。',
     inputUnavailable: '無法遠端控制：{reason}',
     hud: '統計浮層',
+    doneAlert: '工作結束時提醒',
+    privacy: '隱藏主機螢幕',
+    privacyFailed: '無法隱藏或重新顯示主機螢幕。',
     touch: '觸控',
     trackpad: '觸控式軌跡板',
     direct: '直接',

@@ -1,7 +1,7 @@
 // Per-display viewer preferences, stored in localStorage.
 import { displayPrefsKey } from '../core/storage-keys.js';
 
-export const PREF_DEFAULTS = { codec: 'auto', dataSaver: false, audio: true, touch: 'trackpad', pad: true, view: 'fit', hud: false };
+export const PREF_DEFAULTS = { codec: 'auto', dataSaver: false, audio: true, touch: 'trackpad', pad: true, corner: true, doneAlert: true, privacy: false, view: 'fit', hud: false };
 
 /** The stored preferences of a display (an empty object when missing or unreadable). */
 export function readStoredPrefs(displayId) {

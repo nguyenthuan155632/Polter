@@ -764,6 +764,7 @@ test('the mouse switch hides only the mouse pad and keeps the pointer', async ()
     const attributes = new Map();
     return {
       hidden: true,
+      dataset: {},
       style: { setProperty() {} },
       setAttribute: (name, value) => attributes.set(name, value),
       getAttribute: (name) => attributes.get(name),
@@ -771,7 +772,7 @@ test('the mouse switch hides only the mouse pad and keeps the pointer', async ()
       querySelectorAll: () => [],
     };
   };
-  const ids = ['mouse-pad', 'pad-keyboard-button', 'mouse-button', 'key-strip', 'text-sink', 'keyboard-button'];
+  const ids = ['mouse-pad', 'pad-keyboard-button', 'pad-touch-button', 'pad-more-button', 'mouse-button', 'key-strip', 'text-sink', 'keyboard-button'];
   const byId = Object.fromEntries(ids.map((id) => [id, element()]));
   globalThis.window = { innerWidth: 390, innerHeight: 844, addEventListener() {}, removeEventListener() {} };
   globalThis.document = { getElementById: (id) => byId[id] ?? null };
@@ -820,8 +821,34 @@ test('the mouse switch hides only the mouse pad and keeps the pointer', async ()
   assert.deepEqual([prefs.touch, prefs.pad], ['trackpad', true]);
   assert.deepEqual(shown(), [true, true]);
 
-  // An open keyboard puts both away, whatever the switches say.
+  // The touch switch in the corner flips between trackpad and direct and shows which is on.
+  const touchSwitch = byId['pad-touch-button'];
+  assert.equal(touchSwitch.hidden, false);
+  assert.equal(touchSwitch.dataset.touch, 'trackpad');
+  touchSwitch.onclick({ stopPropagation() {} });
+  assert.equal(prefs.touch, 'direct');
+  assert.equal(touchSwitch.dataset.touch, 'direct');
+  assert.deepEqual(shown(), [false, true]);
+  touchSwitch.onclick({ stopPropagation() {} });
+  assert.equal(prefs.touch, 'trackpad');
+  assert.deepEqual(shown(), [true, true]);
+
+  // The fold button puts the other corner buttons away and brings them back; it stays.
+  const fold = byId['pad-more-button'];
+  assert.equal(fold.hidden, false);
+  assert.equal(fold.getAttribute('aria-expanded'), 'true');
+  fold.onclick({ stopPropagation() {} });
+  assert.equal(prefs.corner, false);
+  assert.deepEqual([shown()[1], !touchSwitch.hidden, !fold.hidden], [false, false, true]);
+  assert.equal(fold.getAttribute('aria-expanded'), 'false');
+  assert.equal(shown()[0], true);
+  fold.onclick({ stopPropagation() {} });
+  assert.deepEqual([shown()[1], !touchSwitch.hidden], [true, true]);
+
+  // An open keyboard puts all of them away, whatever the switches say.
   byId['key-strip'].hidden = false;
   refreshTouchMode();
   assert.deepEqual(shown(), [false, false]);
+  assert.equal(touchSwitch.hidden, true);
+  assert.equal(fold.hidden, true);
 });

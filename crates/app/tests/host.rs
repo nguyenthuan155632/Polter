@@ -452,6 +452,69 @@ fn window_sharing_is_reported_and_absent_without_a_window_system() {
     assert_eq!(status.bool("windowSharing"), Some(true));
 }
 
+/// Displays that log what the privacy screen did to them.
+#[derive(Default)]
+struct LoggedPanel(std::sync::Mutex<Vec<&'static str>>);
+
+impl polter_app::privacy::Blackout for LoggedPanel {
+    fn black_out(&self) {
+        self.0.lock().unwrap().push("dark");
+    }
+    fn light_up(&self) {
+        self.0.lock().unwrap().push("light");
+    }
+    fn covered(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn the_privacy_screen_is_offered_only_where_the_displays_can_be_blacked_out() {
+    let f = host_fixture("privacy-off");
+    let status = body_json(&f.host.handle(host_request("GET", "/api/status", "")));
+    assert_eq!(status.bool("privacyScreen"), Some(false));
+    let refused = f.host.handle(host_request(
+        "POST",
+        "/api/sessions/S1/privacy",
+        r#"{"on":true}"#,
+    ));
+    assert_eq!(refused.status, 404);
+    assert_eq!(
+        body_json(&refused).str("error"),
+        Some("This computer cannot hide its screen.")
+    );
+
+    let panel = std::sync::Arc::new(LoggedPanel::default());
+    let f = host_fixture_blackout("privacy-on", panel.clone());
+    let status = body_json(&f.host.handle(host_request("GET", "/api/status", "")));
+    assert_eq!(status.bool("privacyScreen"), Some(true));
+}
+
+#[test]
+fn the_privacy_screen_needs_a_live_session_and_a_clear_choice() {
+    let panel = std::sync::Arc::new(LoggedPanel::default());
+    let f = host_fixture_blackout("privacy-calls", panel.clone());
+    let ended = f.host.handle(host_request(
+        "POST",
+        "/api/sessions/S1/privacy",
+        r#"{"on":true}"#,
+    ));
+    assert_eq!(ended.status, 404);
+    assert_eq!(
+        body_json(&ended).str("error"),
+        Some("The session has ended.")
+    );
+    let unclear = f.host.handle(host_request(
+        "POST",
+        "/api/sessions/S1/privacy",
+        r#"{"on":"yes"}"#,
+    ));
+    assert_eq!(unclear.status, 400);
+    // Quitting with nothing dark leaves the displays alone.
+    f.host.lift_privacy_screen();
+    assert!(panel.0.lock().unwrap().is_empty());
+}
+
 #[test]
 fn windows_are_listed_front_to_back_with_their_display() {
     let f = window_fixture("windows-list");

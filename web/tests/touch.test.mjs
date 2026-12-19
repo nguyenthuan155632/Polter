@@ -723,3 +723,37 @@ test('pinch still zooms and flicks stay off while a display is shared', () => {
     clock.restore();
   }
 });
+
+test('a scroll glides on only when its fingers lift while moving fast enough', async () => {
+  const { glideSpeed, glideStep } = await import('../src/input/touch-gestures.js');
+  const fast = [{ at: 0, x: 0, y: 0 }, { at: 16, x: 0, y: -12 }, { at: 32, x: 0, y: -26 }, { at: 48, x: 0, y: -40 }];
+  const speed = glideSpeed(fast, 50);
+  assert.ok(Math.abs(speed.vy - -40 / 48) < 1e-9);
+  assert.equal(speed.vx, 0);
+  // Fingers that rested before lifting, a slow scroll, a single step and no scroll at all.
+  assert.equal(glideSpeed(fast, 200), null);
+  assert.equal(glideSpeed([{ at: 0, x: 0, y: 0 }, { at: 100, x: 0, y: -10 }], 100), null);
+  assert.equal(glideSpeed([{ at: 0, x: 0, y: -30 }], 5), null);
+  assert.equal(glideSpeed([], 5), null);
+  // Only the last 100 ms count: an early burst does not carry a scroll that slowed down.
+  const slowed = [{ at: 0, x: 0, y: 0 }, { at: 20, x: 0, y: -300 }, { at: 200, x: 0, y: -301 }, { at: 280, x: 0, y: -303 }];
+  assert.equal(glideSpeed(slowed, 290), null);
+});
+
+test('a glide slows down, covers a bounded distance and stops', async () => {
+  const { glideStep } = await import('../src/input/touch-gestures.js');
+  let speed = { vx: 0, vy: -1 };
+  let travelled = 0;
+  let steps = 0;
+  while (speed) {
+    const step = glideStep(speed, 16);
+    assert.ok(step.dy < 0 && step.dx === 0);
+    if (step.speed) assert.ok(Math.abs(step.speed.vy) < Math.abs(speed.vy));
+    travelled += step.dy;
+    speed = step.speed;
+    steps += 1;
+    assert.ok(steps < 200);
+  }
+  // 1 px/ms decaying with a 325 ms time constant covers at most 325 px.
+  assert.ok(travelled < -250 && travelled > -325);
+});

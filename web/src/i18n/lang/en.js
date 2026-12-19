@@ -15,6 +15,7 @@ export default {
     hevcStopped: 'H.265 stopped on this device. Using H.264 now.',
   },
   notice: {
+    jobDone: 'The screen went quiet. The job may be done.',
     dismiss: 'Close',
   },
   drop: {
@@ -28,6 +29,7 @@ export default {
     pasteIn: 'Drop here to paste into {name}',
   },
   pad: {
+    more: 'Show or hide the buttons',
     group: 'On-screen mouse',
     left: 'Left button: tap to click, hold to drag',
     middle: 'Middle button: tap to click, hold to drag',
@@ -144,6 +146,9 @@ export default {
     modeNote: 'Best keeps the picture sharp and as smooth as the link allows. Saver uses less bandwidth.',
     inputUnavailable: 'Remote control is not available: {reason}',
     hud: 'Stats overlay',
+    doneAlert: 'Alert when a job finishes',
+    privacy: 'Hide the host’s screen',
+    privacyFailed: 'The host’s screen could not be hidden or shown again.',
     touch: 'Touch',
     trackpad: 'Trackpad',
     direct: 'Direct',

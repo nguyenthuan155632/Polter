@@ -13,6 +13,7 @@ pub mod host;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod linux;
 pub mod main_thread;
+pub mod privacy;
 pub mod server;
 #[cfg(target_os = "macos")]
 pub mod system;

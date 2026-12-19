@@ -1,6 +1,8 @@
-// Controls for touch screens: the on-screen mouse with its switch, the keyboard button and
-// the window switcher in the bottom right corner, and the keyboard with its special-key strip.
+// Controls for touch screens: the on-screen mouse with its switch, the keyboard button, the
+// window switcher and the trackpad/direct switch in the bottom right corner with the button
+// that folds them away, and the keyboard with its special-key strip.
 import { byId } from '../../core/dom.js';
+import { t } from '../../i18n/translate.js';
 import { mountKeyStrip } from './key-strip.js';
 import { mountMousePad } from './mouse-pad.js';
 import { mountWindowStack } from './window-stack.js';
@@ -8,6 +10,8 @@ import { mountWindowStack } from './window-stack.js';
 class TouchControls {
   pad = byId('mouse-pad');
   padKeyboard = byId('pad-keyboard-button');
+  padTouch = byId('pad-touch-button');
+  padMore = byId('pad-more-button');
   pointerSwitch = byId('mouse-button');
   strip = byId('key-strip');
 
@@ -15,21 +19,24 @@ class TouchControls {
     Object.assign(this, { touchUi, input, getPrefs, save, closePanel, windowStack });
   }
 
-  /** The keyboard button and, on hosts that share windows, the window switcher. */
+  /** The keyboard button, the touch switch and, on hosts that share windows, the window switcher. */
   #showSideButtons(shown) {
     if (this.padKeyboard) this.padKeyboard.hidden = !shown;
+    if (this.padTouch) this.padTouch.hidden = !shown;
     this.windowStack?.refresh(shown);
   }
 
   /**
-   * While the keyboard is put away, the keyboard and window buttons show, and the mouse pad
-   * shows in trackpad mode unless it was turned off. Direct mode has no pointer to click
+   * While the keyboard is put away, the corner buttons show unless they were folded away
+   * (the button that folds them always shows), and the mouse pad shows in trackpad mode
+   * unless it was turned off. Direct mode has no pointer to click
    * with, so no pad either.
    */
   refresh() {
     if (!this.touchUi) {
       this.pad.hidden = true;
       this.#showSideButtons(false);
+      if (this.padMore) this.padMore.hidden = true;
       return;
     }
     const settings = this.getPrefs();
@@ -38,10 +45,41 @@ class TouchControls {
     const padWanted = settings.pad !== false;
     const keyboardAway = this.strip.hidden;
     this.pad.hidden = !(trackpad && padWanted && keyboardAway);
-    this.#showSideButtons(keyboardAway);
+    const unfolded = settings.corner !== false;
+    this.#showSideButtons(keyboardAway && unfolded);
+    if (this.padMore) {
+      this.padMore.hidden = !keyboardAway;
+      this.padMore.setAttribute('aria-expanded', String(unfolded));
+    }
     this.pointerSwitch.setAttribute('aria-pressed', String(trackpad && padWanted));
+    this.#markTouchMode(trackpad ? 'trackpad' : 'direct');
     if (trackpad) this.input.showPointer();
     else this.input.syncPointer();
+  }
+
+  // The touch switch shows and names the way a finger steers now.
+  #markTouchMode(mode) {
+    if (!this.padTouch) return;
+    this.padTouch.dataset.touch = mode;
+    this.padTouch.setAttribute('aria-label', `${t('stream.touch')}: ${t(`stream.${mode}`)}`);
+  }
+
+  /** The fold button: puts the other corner buttons away or brings them back. */
+  flipCorner() {
+    const settings = this.getPrefs();
+    if (!settings) return;
+    settings.corner = settings.corner === false;
+    this.save();
+    this.refresh();
+  }
+
+  /** The touch switch: a finger steers the drawn pointer (trackpad) or is the pointer (direct). */
+  flipTouchMode() {
+    const settings = this.getPrefs();
+    if (!settings) return;
+    settings.touch = settings.touch === 'direct' ? 'trackpad' : 'direct';
+    this.save();
+    this.refresh();
   }
 
   /** The mouse switch: shows or hides the mouse pad; from direct mode it brings the pointer back. */
@@ -88,7 +126,21 @@ export function installTouchControls(deps) {
       controls.toggleKeyboard();
     };
   }
+  if (controls.padTouch) {
+    controls.padTouch.onclick = (event) => {
+      event.stopPropagation();
+      controls.flipTouchMode();
+    };
+  }
+  if (controls.padMore) {
+    controls.padMore.onclick = (event) => {
+      event.stopPropagation();
+      controls.flipCorner();
+    };
+  }
   mountMousePad(deps.input);
   mountKeyStrip({ ...deps, onHidden: refreshTouchMode });
+  // After the strip has shown itself: the corner buttons give way to the open keyboard.
+  byId('text-sink')?.addEventListener('focus', refreshTouchMode);
   return { refreshTouchMode };
 }

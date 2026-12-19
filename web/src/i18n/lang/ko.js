@@ -15,6 +15,7 @@ export default {
     hevcStopped: '이 기기에서 H.265가 멈췄습니다. 이제 H.264를 사용합니다.',
   },
   notice: {
+    jobDone: '화면이 멈췄습니다. 작업이 끝난 것 같습니다.',
     dismiss: '닫기',
   },
   drop: {
@@ -28,6 +29,7 @@ export default {
     pasteIn: '여기에 놓으면 {name}에 붙여넣습니다',
   },
   pad: {
+    more: '버튼 보이기/숨기기',
     group: '화면 마우스',
     left: '왼쪽 버튼: 탭하면 클릭, 길게 누르면 드래그',
     middle: '가운데 버튼: 탭하면 클릭, 길게 누르면 드래그',
@@ -144,6 +146,9 @@ export default {
     modeNote: '최상은 연결이 허락하는 한 선명하고 부드러운 화면을 유지합니다. 데이터 절약은 대역폭을 덜 씁니다.',
     inputUnavailable: '원격 제어를 사용할 수 없습니다: {reason}',
     hud: '통계 오버레이',
+    doneAlert: '작업이 끝나면 알림',
+    privacy: '호스트 화면 숨기기',
+    privacyFailed: '호스트 화면을 숨기거나 다시 표시할 수 없습니다.',
     touch: '터치',
     trackpad: '트랙패드',
     direct: '직접',

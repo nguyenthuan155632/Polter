@@ -214,6 +214,10 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
     if (commitTimer && !(keys.sticky.size && !mirrored)) sendDifference(fieldText());
   }
 
+  function close() {
+    if (document.activeElement === textSink) stage.focus({ preventScroll: true });
+  }
+
   const resume = () => {
     abandoned = false;
   };
@@ -236,8 +240,12 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
       if (key === 'Backspace' && mirrored) return;
       if (!event.cancelable) return;
       event.preventDefault();
+      // Enter ends the line being typed, so the keyboard is put away to show the result.
+      // With a modifier latched (Shift+Enter for a new line) typing goes on.
+      const done = key === 'Enter' && !keys.sticky.size;
       if (key === 'Enter') emptyField();
       keys.tap(key);
+      if (done) close();
     },
 
     input(event) {
@@ -290,9 +298,7 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
       emptyField();
       textSink.focus({ preventScroll: true });
     },
-    close() {
-      if (document.activeElement === textSink) stage.focus({ preventScroll: true });
-    },
+    close,
     isOpen: () => document.activeElement === textSink,
   };
 }

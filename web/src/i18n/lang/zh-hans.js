@@ -15,6 +15,7 @@ export default {
     hevcStopped: 'H.265 在此设备上停止了。现在使用 H.264。',
   },
   notice: {
+    jobDone: '画面已静止，任务可能已完成。',
     dismiss: '关闭',
   },
   drop: {
@@ -28,6 +29,7 @@ export default {
     pasteIn: '拖放到此处，粘贴到 {name}',
   },
   pad: {
+    more: '显示或隐藏按钮',
     group: '屏幕鼠标',
     left: '左键：轻点单击，按住拖动',
     middle: '中键：轻点单击，按住拖动',
@@ -144,6 +146,9 @@ export default {
     modeNote: '“最佳”在网络允许时保持画面清晰流畅。“省流量”占用更少带宽。',
     inputUnavailable: '无法远程控制：{reason}',
     hud: '统计浮层',
+    doneAlert: '任务结束时提醒',
+    privacy: '隐藏主机屏幕',
+    privacyFailed: '无法隐藏或重新显示主机屏幕。',
     touch: '触控',
     trackpad: '触控板',
     direct: '直接',

@@ -279,7 +279,11 @@ impl AppState {
             } else {
                 tailnet::LOOPBACK_PORT
             },
-            web: Arc::new(WebAssets::embedded()),
+            web: Arc::new(WebAssets::embedded_or_folder(
+                std::env::var(crate::web::WEB_FOLDER_VARIABLE)
+                    .ok()
+                    .as_deref(),
+            )),
             handler: Arc::new(move |request| handler_host.handle(request)),
             open_upload: Arc::new(move |spec| {
                 let mut request = UploadRequest::new(&spec.filename, &spec.destination);
@@ -424,6 +428,7 @@ impl AppState {
 
     fn will_terminate(&self) {
         self.host.restore_windows();
+        self.host.lift_privacy_screen();
         self.recovery.stop();
         self.discovery_generation
             .set(self.discovery_generation.get() + 1);

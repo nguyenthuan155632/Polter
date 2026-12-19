@@ -15,6 +15,7 @@ export default {
     hevcStopped: 'H.265 ist auf diesem Gerät stehen geblieben. Jetzt wird H.264 verwendet.',
   },
   notice: {
+    jobDone: 'Der Bildschirm ist ruhig. Die Aufgabe ist wohl fertig.',
     dismiss: 'Schließen',
   },
   drop: {
@@ -28,6 +29,7 @@ export default {
     pasteIn: 'Hier ablegen, um in {name} einzufügen',
   },
   pad: {
+    more: 'Tasten ein- oder ausblenden',
     group: 'Bildschirmmaus',
     left: 'Linke Taste: tippen zum Klicken, halten zum Ziehen',
     middle: 'Mittlere Taste: tippen zum Klicken, halten zum Ziehen',
@@ -144,6 +146,9 @@ export default {
     modeNote: '„Beste“ hält das Bild scharf und so flüssig, wie die Verbindung erlaubt. „Datensparen“ braucht weniger Bandbreite.',
     inputUnavailable: 'Fernsteuerung ist nicht verfügbar: {reason}',
     hud: 'Statistik-Overlay',
+    doneAlert: 'Hinweis, wenn eine Aufgabe endet',
+    privacy: 'Bildschirm des Hosts verbergen',
+    privacyFailed: 'Der Bildschirm des Hosts konnte nicht verborgen oder wieder gezeigt werden.',
     touch: 'Berührung',
     trackpad: 'Trackpad',
     direct: 'Direkt',

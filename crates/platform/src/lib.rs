@@ -1,6 +1,7 @@
 //! Display and system services of the host: display enumeration and rows, display modes and
 //! "match screen", the virtual display, capture and control permissions, display sleep
-//! prevention, and whether the screen is locked or showing the screen saver.
+//! prevention, whether the screen is locked or showing the screen saver, and blacking out the
+//! physical displays while a viewer works.
 //!
 //! macOS uses CoreGraphics, AppKit and IOKit. Linux and Windows list their displays and modes
 //! through `polter-desktop` (RandR on X11, the output list of Wayland compositors, the display
@@ -9,6 +10,11 @@
 //! `src/windows/`. Everything is re-exported under the same names.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(target_os = "macos")]
+mod blackout;
+#[cfg(not(target_os = "macos"))]
+#[path = "blackout_none.rs"]
+mod blackout;
 #[cfg(target_os = "macos")]
 mod cg;
 #[cfg(target_os = "macos")]
@@ -42,6 +48,7 @@ mod windows;
 
 use std::fmt;
 
+pub use blackout::{black_out, light_up, BLACKOUT_OFFERED};
 #[cfg(target_os = "macos")]
 pub use cg::{connected_screens, CGDirectDisplayID};
 pub use cover::screen_covered;

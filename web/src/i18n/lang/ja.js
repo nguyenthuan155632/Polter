@@ -15,6 +15,7 @@ export default {
     hevcStopped: 'このデバイスで H.265 が止まりました。H.264 を使用します。',
   },
   notice: {
+    jobDone: '画面の動きが止まりました。作業が終わったようです。',
     dismiss: '閉じる',
   },
   drop: {
@@ -28,6 +29,7 @@ export default {
     pasteIn: 'ここにドロップして {name} に貼り付け',
   },
   pad: {
+    more: 'ボタンの表示を切り替え',
     group: '画面上のマウス',
     left: '左ボタン：タップでクリック、長押しでドラッグ',
     middle: '中ボタン：タップでクリック、長押しでドラッグ',
@@ -144,6 +146,9 @@ export default {
     modeNote: '「最高」は回線が許す限り鮮明でなめらかな映像を保ちます。「データ節約」は帯域を抑えます。',
     inputUnavailable: 'リモート操作を利用できません: {reason}',
     hud: '統計オーバーレイ',
+    doneAlert: '作業の終了を知らせる',
+    privacy: 'ホストの画面を隠す',
+    privacyFailed: 'ホストの画面を隠すことも、再表示することもできませんでした。',
     touch: 'タッチ',
     trackpad: 'トラックパッド',
     direct: 'ダイレクト',

@@ -2,10 +2,16 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 }
+
+/// Environment variable naming a `web` folder to serve the viewer from instead of the embedded
+/// copy. Files are read at every request, so a change to the viewer shows on the next reload
+/// without building or restarting the host. For working on the viewer.
+pub const WEB_FOLDER_VARIABLE: &str = "POLTER_WEB_DIR";
 
 /// Content type of `index.html`.
 pub const HTML_TYPE: &str = "text/html; charset=utf-8";
@@ -30,6 +36,27 @@ pub struct WebAssets {
     pub files: HashMap<String, WebFile>,
     /// Path of the apple-touch-icon file, also served at [`TOUCH_ICON_ALIAS_PATH`].
     pub apple_touch_icon: Option<String>,
+    /// A `web` folder read at every request in place of `index` and `files`.
+    pub folder: Option<PathBuf>,
+}
+
+/// The file in `folder` a served path names. `None` for a path that would leave the folder or
+/// names what the embedded viewer leaves out: dot files and `tests` and `node_modules` folders.
+fn file_in_folder(folder: &Path, served: &str) -> Option<PathBuf> {
+    let mut file = folder.to_path_buf();
+    let mut parts = 0;
+    for part in Path::new(served.strip_prefix('/')?).components() {
+        let Component::Normal(name) = part else {
+            return None;
+        };
+        let name = name.to_str()?;
+        if name.starts_with('.') || name == "tests" || name == "node_modules" {
+            return None;
+        }
+        file.push(name);
+        parts += 1;
+    }
+    (parts > 0).then_some(file)
 }
 
 /// Which file a request path names, before looking it up.
@@ -87,13 +114,48 @@ impl WebAssets {
             index: embedded::INDEX.map(Cow::Borrowed),
             files,
             apple_touch_icon: embedded::APPLE_TOUCH_ICON.map(str::to_string),
+            folder: None,
+        }
+    }
+
+    /// The embedded viewer, or the folder `named` (the value of [`WEB_FOLDER_VARIABLE`]) when
+    /// it holds a page.
+    pub fn embedded_or_folder(named: Option<&str>) -> WebAssets {
+        let mut web = WebAssets::embedded();
+        let Some(folder) = named.filter(|name| !name.is_empty()).map(PathBuf::from) else {
+            return web;
+        };
+        if folder.join("index.html").is_file() {
+            eprintln!("Serving the viewer from {}", folder.display());
+            web.folder = Some(folder);
+        } else {
+            eprintln!(
+                "{WEB_FOLDER_VARIABLE} has no index.html in {}; serving the embedded viewer",
+                folder.display()
+            );
+        }
+        web
+    }
+
+    /// The page, read from the folder when there is one.
+    pub fn page(&self) -> Option<Vec<u8>> {
+        match &self.folder {
+            Some(folder) => std::fs::read(folder.join("index.html")).ok(),
+            None => self.index.as_ref().map(|page| page.to_vec()),
+        }
+    }
+
+    /// The file served at `path`, read from the folder when there is one.
+    pub fn file(&self, path: &str) -> Option<Vec<u8>> {
+        match &self.folder {
+            Some(folder) => std::fs::read(file_in_folder(folder, path)?).ok(),
+            None => self.files.get(path).map(|file| file.bytes.to_vec()),
         }
     }
 
     /// Bytes of the apple-touch-icon file, if the page names one that is embedded.
     pub fn apple_touch_icon_png(&self) -> Option<Vec<u8>> {
-        let path = self.apple_touch_icon.as_ref()?;
-        self.files.get(path).map(|f| f.bytes.to_vec())
+        self.file(self.apple_touch_icon.as_ref()?)
     }
 }
 
@@ -152,6 +214,41 @@ mod tests {
             "<html><script>window.__polterInitialStatus={\"x\":\"\\u003c\\u0026\\u003e\\u2028\"};</script><script>a</script><script>b</script>"
         );
         assert!(embed_status_json(b"<html></html>", b"{}").is_none());
+    }
+
+    #[test]
+    fn a_folder_serves_only_what_lies_inside_it() {
+        let root = Path::new("/srv/web");
+        assert_eq!(
+            file_in_folder(root, "/src/main.js"),
+            Some(PathBuf::from("/srv/web/src/main.js"))
+        );
+        assert_eq!(file_in_folder(root, "/../secret.js"), None);
+        assert_eq!(file_in_folder(root, "/src/../../secret.js"), None);
+        assert_eq!(file_in_folder(root, "//etc/passwd.js"), None);
+        assert_eq!(file_in_folder(root, "/tests/input.test.js"), None);
+        assert_eq!(file_in_folder(root, "/src/.hidden.js"), None);
+        assert_eq!(file_in_folder(root, "/"), None);
+        assert_eq!(file_in_folder(root, "src/main.js"), None);
+    }
+
+    #[test]
+    fn a_named_folder_is_read_at_every_request() {
+        let folder = std::env::temp_dir().join(format!("polter-web-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        assert!(WebAssets::embedded_or_folder(folder.to_str())
+            .folder
+            .is_none());
+        std::fs::write(folder.join("index.html"), "one").unwrap();
+        std::fs::write(folder.join("src/main.js"), "a").unwrap();
+        let web = WebAssets::embedded_or_folder(folder.to_str());
+        assert_eq!(web.page().as_deref(), Some(&b"one"[..]));
+        assert_eq!(web.file("/src/main.js").as_deref(), Some(&b"a"[..]));
+        std::fs::write(folder.join("index.html"), "two").unwrap();
+        assert_eq!(web.page().as_deref(), Some(&b"two"[..]));
+        assert_eq!(web.file("/src/gone.js"), None);
+        assert!(WebAssets::embedded_or_folder(None).folder.is_none());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

@@ -1,4 +1,5 @@
-// The stream popover: the quality mode, the stats badge switch, on touch screens how a finger
+// The stream popover: the quality mode, the stats badge switch, the alert for a finished job,
+// hiding the host's screen where the host can, on touch screens how a finger
 // steers, Ctrl+Alt+Del for Windows hosts, the codec menu with its live diagnostics, and
 // Wake-on-LAN.
 import { byId, make } from '../../core/dom.js';
@@ -80,6 +81,20 @@ export function mountStreamPanel(popover, deps) {
     deps.refreshTouchMode?.();
   }
 
+  // Hiding the host's screen: the choice shows again as it was when the host refused it.
+  function privacyRow(prefs) {
+    const row = choiceRow(
+      t('stream.privacy'),
+      [['off', t('stream.off')], ['on', t('stream.on')]],
+      prefs.privacy === true ? 'on' : 'off',
+      async (choice) => {
+        const kept = await deps.privacy.choose(choice === 'on');
+        if (!kept) row.select(getPrefs()?.privacy === true ? 'on' : 'off');
+      },
+    );
+    return row;
+  }
+
   function touchRows(prefs) {
     const steer = choiceRow(
       t('stream.touch'),
@@ -110,7 +125,17 @@ export function mountStreamPanel(popover, deps) {
     if (!prefs.dataSaver && deps.getFpsCeiling?.() < Infinity) {
       body.append(make('p', t('stream.lowered', { fps: prefs.fps }), 'sub'));
     }
-    body.append(hud.row);
+    const doneAlert = choiceRow(
+      t('stream.doneAlert'),
+      [['off', t('stream.off')], ['on', t('stream.on')]],
+      prefs.doneAlert === false ? 'off' : 'on',
+      (choice) => {
+        getPrefs().doneAlert = choice === 'on';
+        save();
+      },
+    );
+    body.append(hud.row, doneAlert.row);
+    if (deps.privacy?.offered()) body.append(privacyRow(prefs).row);
     if (deps.touchUi) body.append(...touchRows(prefs));
 
     if (host?.platform === 'windows') {

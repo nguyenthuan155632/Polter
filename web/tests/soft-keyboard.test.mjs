@@ -102,3 +102,34 @@ test('long text is split into messages of at most 1024 code units, never inside 
   type(straddling);
   assert.deepEqual(sent, ['a'.repeat(1023), '😀b']);
 });
+
+test('Enter puts the keyboard away, unless a modifier is latched', async () => {
+  const { attachTextSink } = await import('../src/input/soft-keyboard.js');
+  const savedDocument = globalThis.document;
+  const press = (sticky) => {
+    const sink = new EventTarget();
+    sink.value = '';
+    sink.setSelectionRange = () => {};
+    sink.focus = () => {};
+    globalThis.document = { activeElement: sink };
+    let stageFocused = 0;
+    const taps = [];
+    const keys = {
+      sticky: new Set(sticky),
+      flagsWith: () => 0,
+      tap: (code) => taps.push(code),
+      releaseSticky() {},
+    };
+    attachTextSink({ stage: { focus: () => (stageFocused += 1) }, textSink: sink, keys, queue: { post() {} } });
+    const event = new Event('beforeinput', { cancelable: true });
+    Object.assign(event, { isComposing: false, inputType: 'insertLineBreak' });
+    sink.dispatchEvent(event);
+    return { taps, stageFocused };
+  };
+  try {
+    assert.deepEqual(press([]), { taps: ['Enter'], stageFocused: 1 });
+    assert.deepEqual(press(['ShiftLeft']), { taps: ['Enter'], stageFocused: 0 });
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});

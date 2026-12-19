@@ -2,7 +2,8 @@
 //
 // Trackpad mode (the default): one finger steers the drawn pointer, a tap clicks, and a
 // finger resting for 480 ms starts a drag. Two fingers either scroll or pinch-zoom the local
-// view, and a two-finger tap right-clicks. Three fingers pan the zoomed view.
+// view, and a two-finger tap right-clicks. A scroll whose fingers lift while moving glides on
+// and slows down by itself. Three fingers pan the zoomed view.
 // Direct mode: the finger itself is the pointer.
 //
 // While a window is shared, a quick sideways two-finger flick switches the app's tab instead
@@ -36,6 +37,46 @@ export const FLICK_MAX_MS = 300;
 const FLICK_MIN_PX = 40;
 /** Least average sideways speed of a flick, in CSS pixels per ms (300 px/s). */
 const FLICK_MIN_SPEED = 0.3;
+
+// Scroll momentum. The speed of a scroll is taken over its last GLIDE_WINDOW_MS; fingers that
+// lift faster than GLIDE_MIN_SPEED let it glide on, the speed falling to 1/e every
+// GLIDE_DECAY_MS until it is under GLIDE_STOP_SPEED. Fingers that rested for GLIDE_REST_MS
+// before lifting stop the scroll where it is.
+const GLIDE_WINDOW_MS = 100;
+const GLIDE_REST_MS = 60;
+/** Speeds in CSS pixels per ms. */
+const GLIDE_MIN_SPEED = 0.25;
+const GLIDE_STOP_SPEED = 0.02;
+const GLIDE_DECAY_MS = 325;
+const GLIDE_FRAME_MS = 16;
+
+/**
+ * The speed ({ vx, vy } in pixels per ms) a scroll glides on with after its fingers lift at
+ * `liftedAt`, from `track`, the scroll's positions as [{ at, x, y }] in the order made; null
+ * when the fingers had come to rest or were too slow.
+ */
+export function glideSpeed(track, liftedAt) {
+  const last = track.at(-1);
+  if (!last || liftedAt - last.at > GLIDE_REST_MS) return null;
+  const first = track.find((point) => last.at - point.at <= GLIDE_WINDOW_MS);
+  const elapsed = last.at - first.at;
+  if (!(elapsed > 0)) return null;
+  const vx = (last.x - first.x) / elapsed;
+  const vy = (last.y - first.y) / elapsed;
+  return Math.hypot(vx, vy) >= GLIDE_MIN_SPEED ? { vx, vy } : null;
+}
+
+/**
+ * One step of a glide at speed ({ vx, vy }) lasting `elapsed` ms: how far it scrolls
+ * ({ dx, dy }) and the speed it has left (`speed`, null once it has stopped).
+ */
+export function glideStep({ vx, vy }, elapsed) {
+  const kept = Math.exp(-elapsed / GLIDE_DECAY_MS);
+  const reach = GLIDE_DECAY_MS * (1 - kept);
+  const speed = { vx: vx * kept, vy: vy * kept };
+  const moving = Math.hypot(speed.vx, speed.vy) >= GLIDE_STOP_SPEED;
+  return { dx: vx * reach, dy: vy * reach, speed: moving ? speed : null };
+}
 
 const mostlySideways = (dx, dy) => Math.abs(dx) >= FLICK_AXIS_RATIO * Math.abs(dy);
 
@@ -92,6 +133,7 @@ export function attachTouchGestures({
   let gesture = null;
   let holdTimer = 0;
   let swipeTimer = 0;
+  let glideTimer = 0;
 
   const emit = (action, button = 0) => pointer.emit(action, button, keys.flagsWith());
 
@@ -111,6 +153,39 @@ export function attachTouchGestures({
     const { x, y } = pointer.pos;
     queue.post({ type: 'wheel', x, y, dx, dy, modifiers: keys.flagsWith() });
   };
+
+  function stopGlide() {
+    clearTimeout(glideTimer);
+    glideTimer = 0;
+  }
+
+  // The scroll's fingers lifted: it glides on while it has speed left.
+  function glide(ended) {
+    let speed = glideSpeed(ended.track ?? [], now());
+    let before = now();
+    const step = () => {
+      const at = now();
+      const moved = at > before ? glideStep(speed, at - before) : null;
+      if (!moved) {
+        glideTimer = 0;
+        return;
+      }
+      before = at;
+      postWheel(moved.dx, moved.dy);
+      speed = moved.speed;
+      glideTimer = speed ? setTimeout(step, GLIDE_FRAME_MS) : 0;
+    };
+    if (speed) glideTimer = setTimeout(step, GLIDE_FRAME_MS);
+  }
+
+  // A scroll step: sent, and noted for the glide after it.
+  function scrollBy(active, dx, dy) {
+    postWheel(dx, dy);
+    const track = (active.track ??= []);
+    const last = track.at(-1) ?? { x: 0, y: 0 };
+    track.push({ at: now(), x: last.x + dx, y: last.y + dy });
+    while (track.length > 2 && track.at(-1).at - track[1].at > GLIDE_WINDOW_MS) track.shift();
+  }
 
   // A possible flick turned out to be a sideways scroll: the held deltas go out now.
   function swipeIsScroll(active) {
@@ -157,7 +232,7 @@ export function attachTouchGestures({
     pair(ended) {
       if (ended.target) click(2);
     },
-    scroll() {},
+    scroll: glide,
     swipe: settleSwipe,
     flicked() {},
     pinch: bringPointerIntoView,
@@ -168,6 +243,7 @@ export function attachTouchGestures({
     if (!touchUi || !viewport.frame) return;
     cursor.wake();
     if (event.cancelable) event.preventDefault();
+    stopGlide();
     releaseDrag();
     const touches = event.targetTouches;
     const fingers = touches.length;
@@ -227,7 +303,7 @@ export function attachTouchGestures({
       active.held.dx -= dx;
       active.held.dy -= dy;
     } else if (active.kind === 'scroll' && active.target) {
-      postWheel(-dx, -dy);
+      scrollBy(active, -dx, -dy);
     }
     active.span = span;
     return true;
@@ -286,6 +362,7 @@ export function attachTouchGestures({
   stage.addEventListener('touchend', onEnd, cancelling);
   stage.addEventListener('touchcancel', () => {
     releaseDrag();
+    stopGlide();
     gesture = null;
   });
 
@@ -293,6 +370,7 @@ export function attachTouchGestures({
     cancel() {
       clearTimeout(holdTimer);
       clearTimeout(swipeTimer);
+      stopGlide();
       gesture = null;
     },
     isActive: () => gesture !== null,

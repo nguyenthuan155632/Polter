@@ -34,9 +34,10 @@ export class StreamMeter {
 
   /**
    * Reads one statistics report of `session`. Answers null without incoming video, else
-   * { codec, fps, rttMs, mbps, lossPct, packets, framesDropped, compared }. The last four
-   * describe the time since the previous reading of the same session; `compared` is false
-   * (and mbps null, the others 0) when there is none.
+   * { codec, fps, rttMs, mbps, lossPct, packets, framesDropped, frames, bytes, compared }.
+   * Those from mbps on describe the time since the previous reading of the same session
+   * (`frames` and `bytes` per second); `compared` is false (and mbps null, the others 0) when
+   * there is none.
    */
   read(report, session) {
     const { video, route, codec } = pickVideo(report);
@@ -48,6 +49,7 @@ export class StreamMeter {
       received: video.packetsReceived ?? 0,
       lost: video.packetsLost ?? 0,
       dropped: video.framesDropped ?? 0,
+      frames: video.framesReceived ?? video.framesDecoded ?? 0,
     };
     const before = this.#last;
     this.#last = counters;
@@ -59,6 +61,8 @@ export class StreamMeter {
       lossPct: 0,
       packets: 0,
       framesDropped: 0,
+      frames: 0,
+      bytes: 0,
       compared: false,
     };
     if (before?.session !== session || !(counters.at > before.at)) return reading;
@@ -72,6 +76,8 @@ export class StreamMeter {
       lossPct: packets > 0 ? (lost * 100) / packets : 0,
       packets,
       framesDropped: grown(counters.dropped, before.dropped),
+      frames: grown(counters.frames, before.frames) / seconds,
+      bytes: grown(counters.bytes, before.bytes) / seconds,
       compared: true,
     };
   }

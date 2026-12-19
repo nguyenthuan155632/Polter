@@ -2,6 +2,7 @@
 import { createAudioToggle } from './app/audio-toggle.js';
 import { detectDevice } from './app/device.js';
 import { createDisplayPicker } from './app/display-picker.js';
+import { createPrivacyScreen } from './app/privacy-screen.js';
 import { createToolbarLabels } from './app/toolbar-labels.js';
 import { createView } from './app/view.js';
 import { sameChoice, storeWindowText } from './app/window-share.js';
@@ -108,6 +109,15 @@ const overlay = createOverlay({
 });
 parts.overlay = overlay;
 
+// Hiding the host's screen follows each display's preference into every new session.
+const privacy = createPrivacyScreen({
+  getHost: viewed('host'),
+  getPrefs: viewed('prefs'),
+  getSession: liveSession,
+  save: view.save,
+  showToast: (message) => parts.transfer?.showToast(message),
+});
+
 const transport = createSessionController({
   touchUi,
   getHost: viewed('host'),
@@ -122,6 +132,7 @@ const transport = createSessionController({
   onWindowAnswer: picker.adoptWindowAnswer,
   onWindowGone: picker.windowGone,
   onDecoderBehind: stepDownFrameRate,
+  onSessionStart: privacy.sessionStarted,
   getInput: part('input'),
   getTransfer: part('transfer'),
   overlay,
@@ -229,6 +240,7 @@ const panels = installPopovers({
   clearHideTimer: bar.clearHideTimer,
   onHostUpdate: overlay.receiveHostUpdate,
   onCodecChange: transport.allowHevcAgain,
+  privacy,
   showToast: toast,
 });
 parts.panels = panels;
