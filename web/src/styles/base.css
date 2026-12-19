@@ -295,3 +295,8 @@ body:is(.plain-glass, .native-video) *::after {
 body:is(.plain-glass, .native-video) :is(#pad-keyboard-button, #pad-windows-button, #pad-touch-button, #pad-refresh-button, #pad-smaller-button, #pad-larger-button, #pad-more-button) {
   background: rgb(var(--c-panel) / 0.62);
 }
+
+/* The bar over the picture, too: without blur its thin fill lets the picture crowd its labels. */
+body:is(.plain-glass, .native-video) #control-bar {
+  background: rgb(var(--c-panel) / 0.96);
+}
