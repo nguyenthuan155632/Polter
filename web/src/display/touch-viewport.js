@@ -60,6 +60,22 @@ function settleOffset(wanted, room, size, slack) {
   return slack > 0 ? Math.max(centred - slack, Math.min(centred, wanted)) : centred;
 }
 
+/**
+ * The zoom that keeps a zoomed view (`kept`, a sightline) for a picture laid out
+ * `fittedWidth` CSS pixels wide at zoom 1 from a video of `videoWidth` × `videoHeight` at
+ * `density`. The same picture at another resolution (the host lowered or raised the capture
+ * size: same shape) keeps its size on screen, so the same part of the host screen stays in
+ * view as large as before. Another picture keeps its sharpness: a video pixel as large as one
+ * was before. 1 for an unzoomed view.
+ */
+export function keptZoom(kept, fittedWidth, videoWidth, videoHeight, density) {
+  if (!kept?.sharpness || !(fittedWidth > 0 && videoWidth > 0 && videoHeight > 0 && density > 0)) return 1;
+  const sameShape = kept.sourceWidth > 0 && kept.sourceHeight > 0 &&
+    Math.abs(videoWidth / videoHeight - kept.sourceWidth / kept.sourceHeight) <= 0.01 * (videoWidth / videoHeight);
+  if (sameShape && kept.deviceWidth > 0) return kept.deviceWidth / (fittedWidth * density);
+  return (kept.sharpness * videoWidth) / (fittedWidth * density);
+}
+
 class TouchViewport {
   #stage;
   #video;
@@ -441,10 +457,12 @@ class TouchViewport {
     return { u: (point.x - frame.left) / frame.width, v: (point.y - frame.top) / frame.height };
   }
 
-  // Sharpness (video pixels per device pixel) and image point at the middle of the view.
+  // The picture's sharpness (device pixels per video pixel) and width in device pixels, and
+  // the image point at the middle of the view.
   #sightline() {
     return {
       sharpness: (this.#frame.width / this.#source.width) * this.#density,
+      deviceWidth: this.#frame.width * this.#density,
       ...this.#fractionAt(midpoint(this.#bounds)),
       sourceWidth: this.#source.width,
       sourceHeight: this.#source.height,
@@ -512,7 +530,7 @@ class TouchViewport {
       this.#stopLift(0);
       this.#liftByUser = false;
     }
-    this.#show(keep.sharpness ? keep.sharpness / (fit * density) : 1, keep, midpoint(bounds));
+    this.#show(keptZoom(keep, this.#fitted.width, videoWidth, videoHeight, density), keep, midpoint(bounds));
     if (this.#reserve && keyboardOpen) this.#liftTo(this.#wantedLift(), false);
   }
 

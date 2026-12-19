@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createTouchViewport } from '../src/display/touch-viewport.js';
+import { createTouchViewport, keptZoom } from '../src/display/touch-viewport.js';
 
 function createHarness({ stageRect = { left: 0, top: 0, width: 412, height: 915 }, videoWidth = 1920, videoHeight = 1080, dpr = 2.625 } = {}) {
   const windowListeners = new Map();
@@ -314,4 +314,56 @@ test('an unzoomed picture is left where it was', () => {
   assert.equal(h.view.frame.left, 0);
   assert.ok(Math.abs(h.view.frame.top - (915 - 1080 * (412 / 1920)) / 2) < 1e-9);
   assert.ok(!h.video.classList.contains('pixel-exact'));
+});
+
+test('a zoomed view keeps the same part of the host screen at the same size when the stream size changes', () => {
+  const h = createHarness();
+  h.view.zoomAt(2.5, { x: 310, y: 490 });
+  h.view.panBy(-40, 30);
+  const before = { ...h.view.frame };
+  const focal = h.focalPoint();
+
+  // The host lowers the capture size to 2/3, then raises it again: no blank spell in between.
+  for (const [width, height] of [[1280, 720], [1920, 1080]]) {
+    h.setVideoSize(width, height);
+    const after = h.view.frame;
+    assert.ok(Math.abs(h.view.scale - 2.5) < 1e-9, `expected zoom 2.5 at ${width}, got ${h.view.scale}`);
+    assert.ok(Math.abs(after.width - before.width) < 1e-6);
+    assert.ok(Math.abs(after.height - before.height) < 1e-6);
+    const now = h.focalPoint();
+    assert.ok(Math.abs(now.u - focal.u) < 1e-9 && Math.abs(now.v - focal.v) < 1e-9);
+  }
+});
+
+test('an unzoomed view stays fitted when the stream size changes', () => {
+  const h = createHarness();
+  h.setVideoSize(1280, 720);
+  assert.equal(h.view.scale, 1);
+  assert.ok(Math.abs(h.view.frame.width - 412) < 1e-9);
+});
+
+test('after the stream size changes a pinch rests on the new 1:1', () => {
+  const h = createHarness();
+  h.view.zoomAt(1.5, { x: 206, y: 457.5 });
+  h.setVideoSize(2560, 1440);
+  assert.ok(Math.abs(h.view.scale - 1.5) < 1e-9);
+  const exact = 2560 / (412 * 2.625);
+  const centre = { x: 206, y: 457.5 };
+  const seen = [];
+  for (let step = 0; step < 80; step += 1) {
+    h.view.zoomAt(h.view.scale * 1.01, centre);
+    seen.push(h.view.scale);
+  }
+  assert.ok(seen.filter((scale) => Math.abs(scale - exact) < 1e-9).length >= 2, 'expected a rest on 1:1');
+});
+
+test('keptZoom keeps the size on screen for the same picture and the sharpness for another', () => {
+  const kept = { sharpness: 2.625 * (412 * 2.5) / 1920, deviceWidth: 412 * 2.5 * 2.625, sourceWidth: 1920, sourceHeight: 1080 };
+  // Same shape, lower resolution: same zoom (the fitted width is the stage's either way).
+  assert.ok(Math.abs(keptZoom(kept, 412, 1280, 720, 2.625) - 2.5) < 1e-9);
+  // Another shape (a portrait picture fitted 200 CSS px wide): a video pixel as large as before.
+  assert.ok(Math.abs(keptZoom(kept, 200, 900, 1600, 2.625) - (kept.sharpness * 900) / (200 * 2.625)) < 1e-9);
+  // Unzoomed, or nothing known.
+  assert.equal(keptZoom({ ...kept, sharpness: 0 }, 412, 1280, 720, 2.625), 1);
+  assert.equal(keptZoom(kept, 0, 1280, 720, 2.625), 1);
 });
