@@ -13,6 +13,10 @@
 //! reports the cursor in the video. wlroots never paints the
 //! cursor into a window's picture and gives windows no cursor picture: the viewer then shows
 //! its default cursor.
+//!
+//! A stream copies into GPU buffers (DMA-BUF) instead of shared memory where the encoder
+//! imports them and the session offers a common layout on the same GPU (`wl_dmabuf.rs`); the
+//! cursor copy and the stills of a window stay in shared memory.
 
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
@@ -23,7 +27,8 @@ use wayland_client::protocol::{
     wl_buffer, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
 };
 use wayland_client::{
-    event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
+    delegate_dispatch, event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle,
+    WEnum,
 };
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     ext_foreign_toplevel_handle_v1 as ext_handle, ext_foreign_toplevel_list_v1 as ext_list,
@@ -39,12 +44,19 @@ use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_manager_v1 as copy_manager,
     ext_image_copy_capture_session_v1 as copy_session,
 };
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
+};
 
 use super::clock::{wayland_time_ns, FrameStamps};
 use super::convert::{picture_from_buffer, BufferPool, ByteOrder, Transform};
 use super::cursor::cursor_from_buffer;
 use super::source::{CaptureSource, Control, SourceEvents, SourceOptions, Worker};
 use super::toplevel::id_of;
+use super::wl_dmabuf::{
+    parse_dev_t, parse_modifiers, union, DmabufEvents, DmabufHandler, DmabufState, GpuCapture,
+    Offer, Rect, Target as GpuTarget, ZwpLinuxDmabufV1, BUSY_RETRY, ROUTE_CHECK,
+};
 use super::wlr::{connect, order_of, ShmBuffer};
 use crate::clock::monotonic_host_ns;
 use crate::error::MediaError;
@@ -139,6 +151,7 @@ pub(crate) fn window_picture(window: u32) -> Result<PixelBuffer, MediaError> {
     })?;
     let mut session = Session::open(Target::Window(window), Arc::clone(&control))?
         .ok_or(MediaError::WindowNotFound)?;
+    session.gpu_allowed = false;
     let grab = Grab::default();
     let _ = grab.control.set(Arc::clone(&control));
     let deadline = Instant::now() + STILL_LIMIT;
@@ -207,6 +220,10 @@ enum Role {
 struct Constraints {
     size: Option<(u32, u32)>,
     formats: Vec<wl_shm::Format>,
+    /// The GPU that GPU buffers must be made on (`dev_t`).
+    dmabuf_device: Option<u64>,
+    /// DRM formats of GPU buffers and their modifiers.
+    dmabuf_formats: Vec<(u32, Vec<u64>)>,
     /// A full set arrived (`done`).
     done: bool,
 }
@@ -214,6 +231,8 @@ struct Constraints {
 #[derive(Default)]
 struct FrameState {
     transform: u32,
+    /// What changed since the session's previous frame (around all damage rectangles).
+    damage: Option<Rect>,
     /// When the compositor says the picture was presented (`CLOCK_MONOTONIC` on wlroots).
     presented: Option<i64>,
     ready: bool,
@@ -241,6 +260,19 @@ impl Copy {
             .iter()
             .find_map(|&f| order_of(f).map(|order| (f, order)))
     }
+
+    /// What the session offers for GPU buffers.
+    fn gpu_offer(&self) -> Offer {
+        Offer {
+            device: self.constraints.dmabuf_device,
+            formats: self
+                .constraints
+                .dmabuf_formats
+                .iter()
+                .map(|(f, mods)| (*f, Some(mods.clone())))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -259,7 +291,18 @@ struct State {
     entered: bool,
     /// The cursor hot spot in cursor buffer pixels, for the next cursor picture.
     hotspot: (i32, i32),
+    dmabuf: DmabufEvents,
 }
+
+impl DmabufState for State {
+    fn dmabuf(&mut self) -> &mut DmabufEvents {
+        &mut self.dmabuf
+    }
+}
+
+delegate_dispatch!(State: [zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1: ()] => DmabufHandler);
+delegate_dispatch!(State: [zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1: ()] => DmabufHandler);
+delegate_dispatch!(State: [zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1: u32] => DmabufHandler);
 
 /// The cursor session on the seat's pointer and the copy of its pictures.
 struct CursorCopy {
@@ -309,6 +352,10 @@ struct Session {
     cursor_off: bool,
     window: bool,
     control: Arc<Control>,
+    /// Bound only where the encoder imports GPU buffers.
+    dmabuf: Option<ZwpLinuxDmabufV1>,
+    /// The stream may copy into GPU buffers (not a still).
+    gpu_allowed: bool,
 }
 
 fn options(paint: bool) -> copy_manager::Options {
@@ -433,6 +480,8 @@ impl Session {
                 MediaError::DisplayUnavailable
             });
         }
+        let dmabuf = super::dmabuf::import_caps()
+            .and_then(|_| super::wl_dmabuf::bind(&globals, &mut queue, &mut state));
         Ok(Some(Session {
             conn,
             queue,
@@ -447,6 +496,8 @@ impl Session {
             cursor_off: false,
             window,
             control,
+            dmabuf,
+            gpu_allowed: true,
         }))
     }
 
@@ -601,6 +652,10 @@ impl Session {
         let mut shape: Option<Arc<CursorImage>> = None;
         let mut too_large = false;
         let mut reported: Option<CursorReport> = None;
+        let mut gpu = GpuCapture::new(self.gpu_allowed);
+        let mut on_gpu = gpu.active();
+        // The GPU buffer the copy in flight goes to.
+        let mut in_gpu: Option<usize> = None;
         loop {
             if self.control.stopped() {
                 if let Some(f) = frame.take() {
@@ -633,6 +688,8 @@ impl Session {
                     f.destroy();
                 }
                 drop(buffer.take());
+                in_gpu = None;
+                gpu.drop_ring();
                 self.reopen(paint);
                 next_request = now;
             }
@@ -652,6 +709,18 @@ impl Session {
                 events.cursor(report.clone());
                 reported = Some(report);
             }
+            // Back to shared memory (the encoder refused the route, or a copy failed): the
+            // next copy damages the whole buffer, so an idle screen still brings a picture.
+            if on_gpu && !gpu.active() {
+                on_gpu = false;
+                fresh_buffer = true;
+                if in_gpu.take().is_some() {
+                    if let Some(f) = frame.take() {
+                        f.destroy();
+                    }
+                    next_request = now;
+                }
+            }
             if let Some(f) = &frame {
                 let fs = &self.state.main.frame;
                 if fs.ready {
@@ -659,11 +728,36 @@ impl Session {
                         i64::try_from(self.control.frame_interval().as_nanos()).unwrap_or(i64::MAX);
                     let stamp = stamps.stamp(fs.presented, monotonic_host_ns(), interval);
                     let transform = Transform::from_wayland(fs.transform);
+                    let (rotated, damage) = (fs.transform != 0, fs.damage);
                     f.destroy();
                     frame = None;
                     failures = 0;
-                    fresh_buffer = false;
-                    if let Some(b) = &buffer {
+                    if let Some(slot) = in_gpu.take() {
+                        if rotated {
+                            gpu.fall_back(
+                                "the compositor rotates the picture it copies to the GPU",
+                            );
+                        }
+                        let picture = gpu
+                            .active()
+                            .then(|| {
+                                gpu.filled(slot, damage);
+                                gpu.picture(slot)
+                            })
+                            .flatten();
+                        let Some(picture) = picture else {
+                            // Back to memory: a whole copy at once instead of this picture.
+                            next_request = Instant::now();
+                            continue;
+                        };
+                        let dims = (picture.width(), picture.height());
+                        if size != Some(dims) {
+                            size = Some(dims);
+                            events.resized(dims.0, dims.1);
+                        }
+                        events.frame(picture, stamp);
+                    } else if let Some(b) = &buffer {
+                        fresh_buffer = false;
                         let (format, w, h, stride) = b.key;
                         let order = wl_shm::Format::try_from(format)
                             .ok()
@@ -693,6 +787,7 @@ impl Session {
                 } else if let Some(reason) = fs.failed {
                     f.destroy();
                     frame = None;
+                    let gpu_slot = in_gpu.take();
                     match reason {
                         WEnum::Value(copy_frame::FailureReason::Stopped) => {
                             return Err(self.gone());
@@ -700,6 +795,13 @@ impl Session {
                         // New constraints follow (the source changed size): the next copy
                         // uses them, at once.
                         WEnum::Value(copy_frame::FailureReason::BufferConstraints) => {
+                            next_request = Instant::now();
+                        }
+                        // A copy into a GPU buffer that failed: memory from now on, at once.
+                        _ if gpu_slot.is_some() => {
+                            if let Some(slot) = gpu_slot {
+                                gpu.copy_failed(slot);
+                            }
                             next_request = Instant::now();
                         }
                         _ => {
@@ -717,6 +819,48 @@ impl Session {
                 }
             }
             let now = Instant::now();
+            if frame.is_none() && now >= next_request && self.state.main.constraints.done {
+                if let Some((w, h)) = self.state.main.constraints.size {
+                    if on_gpu {
+                        if self.state.main.renewed {
+                            gpu.drop_ring();
+                        }
+                        let offer = self.state.main.gpu_offer();
+                        if let Some(choice) = gpu.choose(&offer, true) {
+                            match gpu.target(
+                                &choice,
+                                w,
+                                h,
+                                self.dmabuf.as_ref(),
+                                &mut self.queue,
+                                &mut self.state,
+                            ) {
+                                GpuTarget::Gpu(slot, b) => {
+                                    self.state.main.renewed = false;
+                                    self.state.main.frame = FrameState::default();
+                                    let f = self.session.create_frame(&qh, Role::Main);
+                                    f.attach_buffer(&b);
+                                    if let Some((x, y, w, h)) = gpu.damage(slot) {
+                                        f.damage_buffer(x, y, w, h);
+                                    }
+                                    f.capture();
+                                    requested_at = now;
+                                    frame = Some(f);
+                                    in_gpu = Some(slot);
+                                    continue;
+                                }
+                                // The shared-memory copy below waits for this too.
+                                GpuTarget::Busy => next_request = now + BUSY_RETRY,
+                                GpuTarget::Memory => {}
+                            }
+                        }
+                        if !gpu.active() {
+                            on_gpu = false;
+                            fresh_buffer = true;
+                        }
+                    }
+                }
+            }
             if frame.is_none() && now >= next_request && self.state.main.constraints.done {
                 if let Some((w, h)) = self.state.main.constraints.size {
                     let (format, _) = self.state.main.format().ok_or_else(|| {
@@ -745,8 +889,13 @@ impl Session {
                     }
                 }
             }
-            // While copies wait for damage, only the compositor or the control wakes us.
-            let main_wake = frame.is_none().then_some(next_request);
+            // While copies wait for damage, only the compositor or the control wakes us, and on
+            // the GPU route now and then the look whether the encoder refused it.
+            let main_wake = match &frame {
+                None => Some(next_request),
+                Some(_) if on_gpu => Some(now + ROUTE_CHECK),
+                Some(_) => None,
+            };
             let wake = match (main_wake, self.cursor_deadline()) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -958,6 +1107,13 @@ impl Dispatch<copy_session::ExtImageCopyCaptureSessionV1, Role> for State {
             copy_session::Event::ShmFormat {
                 format: WEnum::Value(format),
             } => copy.pending.formats.push(format),
+            copy_session::Event::DmabufDevice { device } => {
+                copy.pending.dmabuf_device = parse_dev_t(&device);
+            }
+            copy_session::Event::DmabufFormat { format, modifiers } => copy
+                .pending
+                .dmabuf_formats
+                .push((format, parse_modifiers(&modifiers))),
             copy_session::Event::Done => {
                 let mut done = std::mem::take(&mut copy.pending);
                 done.done = true;
@@ -995,6 +1151,12 @@ impl Dispatch<copy_frame::ExtImageCopyCaptureFrameV1, Role> for State {
                 tv_sec_lo,
                 tv_nsec,
             } => fs.presented = Some(wayland_time_ns(tv_sec_hi, tv_sec_lo, tv_nsec)),
+            copy_frame::Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => fs.damage = Some(union(fs.damage, (x, y, width, height))),
             copy_frame::Event::Ready => fs.ready = true,
             copy_frame::Event::Failed { reason } => fs.failed = Some(reason),
             _ => {}
