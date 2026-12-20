@@ -39,4 +39,18 @@ class SavedHostsTest {
         val hosts = SavedHosts.opened(SavedHosts.opened(emptyList(), "https://a.ts.net/"), "https://b.ts.net/")
         assertEquals(listOf("https://b.ts.net/"), SavedHosts.without(hosts, SavedHost("https://a.ts.net/x").key).map { it.url })
     }
+
+    @Test
+    fun aGivenNameStaysThroughNewLinksAndStoring() {
+        var hosts = SavedHosts.opened(emptyList(), "http://10.0.0.5:7444/?token=old")
+        hosts = SavedHosts.renamed(hosts, hosts[0].key, "  Work\tUbuntu \n ")
+        assertEquals("Work Ubuntu", hosts[0].label)
+        hosts = SavedHosts.opened(hosts, "http://10.0.0.5:7444/?token=new")
+        assertEquals(listOf(SavedHost("http://10.0.0.5:7444/?token=new", "Work Ubuntu")), hosts)
+        assertEquals(hosts, SavedHosts.parse(SavedHosts.store(hosts)))
+        // An empty name brings the address back.
+        hosts = SavedHosts.renamed(hosts, hosts[0].key, "   ")
+        assertEquals("10.0.0.5:7444", hosts[0].label)
+        assertEquals(SavedHosts.NAME_LIMIT, SavedHosts.cleanName("x".repeat(100))!!.length)
+    }
 }

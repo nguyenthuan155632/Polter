@@ -8,11 +8,14 @@
     <string name="setup_open">Open</string>
     <string name="setup_bad_link">That does not look like an http:// or https:// link.</string>
     <string name="setup_hosts">Your computers</string>
-    <string name="setup_hosts_note">Tap one to open it. Touch and hold to forget it.</string>
+    <string name="setup_hosts_note">Tap one to open it. Touch and hold to rename or forget it.</string>
     <string name="setup_host_current">%1$s · open now</string>
     <string name="forget_host_title">Forget %1$s?</string>
     <string name="forget_host_message">Its link is removed from this phone. Paste it again to come back.</string>
     <string name="forget">Forget</string>
+    <string name="rename">Rename</string>
+    <string name="rename_host_hint">Name, or empty for the address</string>
+    <string name="save">Save</string>
     <string name="cancel">Cancel</string>
     <string name="setup_keyboard">Keyboard</string>
     <string name="setup_keyboard_terminal">Terminal: no suggestions or auto spacing</string>

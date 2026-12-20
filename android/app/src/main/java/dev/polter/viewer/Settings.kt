@@ -28,6 +28,8 @@ class Settings(context: Context) {
             return listOfNotNull(prefs.getString(KEY_HOST, null)?.let(::SavedHost))
         }
 
+    fun renameHost(key: String, name: String?) = prefs.edit { putString(KEY_HOSTS, SavedHosts.store(SavedHosts.renamed(hosts, key, name))) }
+
     fun forgetHost(key: String) = prefs.edit { putString(KEY_HOSTS, SavedHosts.store(SavedHosts.without(hosts, key))) }
 
     var keyboardMode: KeyboardMode

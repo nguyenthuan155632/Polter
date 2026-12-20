@@ -106,19 +106,51 @@ class SetupActivity : Activity() {
             row.setOnClickListener { openHost(host.url) }
             row.setOnLongClickListener {
                 AlertDialog.Builder(this)
-                    .setTitle(getString(R.string.forget_host_title, host.label))
-                    .setMessage(R.string.forget_host_message)
-                    .setPositiveButton(R.string.forget) { _, _ ->
-                        settings.forgetHost(host.key)
-                        publishShortcuts()
-                        showHosts()
+                    .setTitle(host.label)
+                    .setItems(arrayOf(getString(R.string.rename), getString(R.string.forget))) { _, which ->
+                        if (which == 0) renameHost(host) else forgetHost(host)
                     }
-                    .setNegativeButton(R.string.cancel, null)
                     .show()
                 true
             }
             list.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         }
+    }
+
+    private fun renameHost(host: SavedHost) {
+        val density = resources.displayMetrics.density
+        val field = EditText(this)
+        field.setText(host.name.orEmpty())
+        field.hint = getString(R.string.rename_host_hint)
+        field.setSingleLine()
+        field.filters = arrayOf(android.text.InputFilter.LengthFilter(SavedHosts.NAME_LIMIT))
+        field.setSelection(field.text.length)
+        val box = android.widget.FrameLayout(this)
+        box.setPadding((20 * density).toInt(), (8 * density).toInt(), (20 * density).toInt(), 0)
+        box.addView(field)
+        AlertDialog.Builder(this)
+            .setTitle(host.address)
+            .setView(box)
+            .setPositiveButton(R.string.save) { _, _ ->
+                settings.renameHost(host.key, field.text.toString())
+                publishShortcuts()
+                showHosts()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun forgetHost(host: SavedHost) {
+        AlertDialog.Builder(this)
+            .setTitle(getString(R.string.forget_host_title, host.label))
+            .setMessage(R.string.forget_host_message)
+            .setPositiveButton(R.string.forget) { _, _ ->
+                settings.forgetHost(host.key)
+                publishShortcuts()
+                showHosts()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
     }
 
     private fun openHost(url: String) {
