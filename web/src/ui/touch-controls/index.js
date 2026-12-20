@@ -146,6 +146,8 @@ export function installTouchControls(deps) {
         getDisplay: deps.getDisplay,
         selectWindow: deps.selectWindow,
         selectDisplay: deps.selectDisplay,
+        pickWindow: deps.pickWindow,
+        isPickingWindow: deps.isPickingWindow,
         input: deps.input,
         stage: deps.stage,
       })

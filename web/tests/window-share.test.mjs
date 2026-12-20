@@ -185,6 +185,8 @@ pageTest('hostile window titles become one plain line of bounded length', () => 
   const record = share.readWindow({ id: '7', app: 'Ghostty', title: { toString: () => 'boom' }, width: -3, height: '9' });
   assert.deepEqual(record, { id: '7', app: 'Ghostty', title: '', width: 0, height: 0 });
   assert.equal(share.readWindow({ id: 7 }), null);
+  assert.equal(share.readWindow({ id: '7', pointer: false }).pointer, false);
+  assert.equal('pointer' in share.readWindow({ id: '7', pointer: true }), false);
   assert.deepEqual(share.readWindowList({ windows: [{ id: '1', displayId: '2' }, null, { id: '' }] }).map((w) => w.id), ['1']);
   assert.deepEqual(share.readWindowList({ windows: 'nope' }), []);
 });
@@ -312,6 +314,7 @@ function pickerHarness({ status, windows = [GHOSTTY], touchUi = true, windowText
     const size = fit ? { width: Math.floor(fit.width * shrink), height: Math.floor(fit.height * shrink) } : item;
     const report = { id, app: item.app, title: item.title, width: size.width, height: size.height, resized: Boolean(fit) };
     if (status.windowRoom === true) report.virtualDisplay = false;
+    if (item.pointer === false) report.pointer = false;
     return fit && usable ? { ...report, usable } : report;
   };
   routes = {
@@ -452,6 +455,17 @@ pageTest('picking a window shares it in place with this screen\'s fit, and the l
   assert.equal(document.getElementById('display-button').textContent, 'Ghostty');
   assert.ok(document.title.includes('Ghostty'));
   assert.ok(!document.title.includes('~/work'), 'the title of the window stays out of the tab name');
+});
+
+pageTest('a window the host cannot aim the pointer at is said to take keys only', async () => {
+  resetPage();
+  const page = pickerHarness({ status: macStatus(), windows: [{ ...GHOSTTY, pointer: false }] });
+  await page.picker.load();
+  await settle();
+  await page.picker.selectWindow(share.readWindow(GHOSTTY));
+  await settle();
+  assert.equal(page.view.window.pointer, false);
+  assert.deepEqual(page.toasts.at(-1), ['toast', t('windows.keysOnly')]);
 });
 
 pageTest('rotation refits once it settles', async (t2) => {
@@ -1573,6 +1587,49 @@ pageTest('the Windows section offers Sharp and Large text on touch screens, with
   assert.equal(desktop.some((node) => node.textContent === 'Sharp'), false, 'but fit none to their screen');
 });
 
+pageTest('a window on a virtual display shows where it is and a way back', async () => {
+  resetPage();
+  routes = { 'GET /api/windows': () => [200, { windows: [GHOSTTY] }], 'GET /api/status': () => [200, macStatus()] };
+  let back = 0;
+  let closed = 0;
+  const popover = { body: fakeElement(), open: () => true, close: () => closed++, untilRetired() {} };
+  const panel = (shared) => {
+    popover.body = fakeElement();
+    mountDisplayPanel(popover, {
+      touchUi: true,
+      phoneUi: true,
+      viewport: { setViewMode() {} },
+      getHost: () => macStatus({ displayModes: false }),
+      setHost() {},
+      getDisplay: () => DISPLAYS[0],
+      setDisplay() {},
+      getPrefs: () => ({ view: 'fit' }),
+      getSession: () => null,
+      getWindow: () => shared,
+      getSelectionGeneration: () => 1,
+      isSelectionCurrent: () => true,
+      getWindowText: () => 'sharp',
+      setWindowText() {},
+      bringWindowBack: () => back++,
+      refreshBadges() {},
+    });
+    document.getElementById('display-button').onclick();
+    return popover.body;
+  };
+  panel({ ...share.readWindow(GHOSTTY), virtualDisplay: true });
+  await settle();
+  const nodes = allNodes(popover.body);
+  assert.ok(nodes.some((node) => node.textContent === t('windows.inRoom')), 'says where the window is');
+  const button = nodes.find((node) => node.tagName === 'BUTTON' && node.textContent === t('windows.bringBack'));
+  assert.ok(button, 'offers the way back');
+  button.onclick();
+  assert.equal(back, 1);
+  assert.equal(closed, 1, 'the panel closes');
+  panel({ ...share.readWindow(GHOSTTY), virtualDisplay: false });
+  await settle();
+  assert.equal(allNodes(popover.body).some((node) => node.textContent === t('windows.bringBack')), false, 'not offered at home');
+});
+
 // ---- The window shared last ------------------------------------------------------------------
 
 const LAST_WINDOW = 'polter.lastWindow';
@@ -1804,4 +1861,245 @@ pageTest('extra room is not asked from a host without it, nor with Large text', 
   context.mock.timers.reset();
   const large = await sharpOnPhone(context, { windowRoom: true, hostRoom: true, windowText: 'large' });
   assert.equal(large.switches.at(-1).windowRoom, undefined);
+});
+
+pageTest('turning extra room off is sent even when the size asked stays the same', async (context) => {
+  // At DPR 2 Sharp asks the screen's own size with or without room.
+  const page = await sharpOnPhone(context, { density: 2, windowRoom: true, hostRoom: true });
+  const asked = page.switches.at(-1);
+  assert.equal(asked.windowRoom, true);
+  assert.equal(page.view.window.virtualDisplay, true);
+  const sent = page.switches.length;
+  page.view.windowRoom = false;
+  page.picker.windowTextChanged();
+  await flush();
+  assert.equal(page.switches.length, sent + 1, 'the host is told');
+  const back = page.switches.at(-1);
+  assert.equal(back.windowRoom, undefined);
+  assert.deepEqual(back.windowFit, asked.windowFit);
+  assert.equal(page.view.window.virtualDisplay, false);
+  // On again, then Data Saver, which never asks for room.
+  page.view.windowRoom = true;
+  page.picker.windowTextChanged();
+  await flush();
+  assert.equal(page.switches.at(-1).windowRoom, true);
+  page.view.prefs.dataSaver = true;
+  page.picker.windowTextChanged();
+  await flush();
+  assert.equal(page.switches.at(-1).windowRoom, undefined);
+  const settled = page.switches.length;
+  page.picker.windowTextChanged();
+  await flush();
+  assert.equal(page.switches.length, settled, 'no change, no request');
+});
+
+// ---- A window chosen at the computer (GNOME and KDE on Wayland) ------------------------------
+
+const PICKED = { id: 'portal-3', app: '', title: '', width: 1280, height: 720 };
+const pickerStatus = () => macStatus({ platform: 'linux', windowPicker: true });
+
+/**
+ * A picker on a host that has the window chosen at the computer: POST /api/windows/pick
+ * waits for `answer()`, a promise of [status, body] (by default the window, `viewOnly` as
+ * given). The host describes the shared window as picked in its switch answers too.
+ */
+async function pickHarness({ viewOnly = false, touchUi = true, answer } = {}) {
+  resetPage();
+  const page = pickerHarness({ status: pickerStatus(), windows: [PICKED], touchUi });
+  const picks = [];
+  routes['POST /api/windows/pick'] = (body) => {
+    picks.push(body);
+    return answer ? answer() : [200, { window: { ...PICKED, picked: true, viewOnly } }];
+  };
+  const switched = routes['POST /api/sessions/s1/display'];
+  routes['POST /api/sessions/s1/display'] = async (body) => {
+    const [status, reply] = await switched(body);
+    if (reply.window) reply.window = { ...reply.window, picked: true, viewOnly };
+    return [status, reply];
+  };
+  await page.picker.load();
+  await settle();
+  return { ...page, picks };
+}
+
+pageTest('picked windows keep their flags, and only a view-only one refuses input', () => {
+  const record = share.readWindow({ ...PICKED, picked: true, viewOnly: true });
+  assert.equal(record.picked, true);
+  assert.equal(record.viewOnly, true);
+  const plain = share.readWindow({ ...PICKED, picked: 'yes', viewOnly: 1 });
+  assert.equal('picked' in plain, false);
+  assert.equal('viewOnly' in plain, false);
+  assert.equal(share.takesInput(record), false);
+  assert.equal(share.takesInput({ ...record, viewOnly: false }), true);
+  assert.equal(share.takesInput(share.readWindow(GHOSTTY)), true);
+  assert.equal(share.takesInput(null), true, 'a whole display takes input');
+});
+
+pageTest('a window chosen at the computer is shared like one from the list, without a fit', async () => {
+  let release;
+  const page = await pickHarness({ answer: () => new Promise((resolve) => (release = resolve)) });
+  assert.equal(page.picker.isPickingWindow(), false);
+  const first = page.picker.pickWindow();
+  const again = page.picker.pickWindow();
+  await settle();
+  assert.equal(page.picker.isPickingWindow(), true);
+  assert.equal(page.picks.length, 1, 'one dialog at a time: a second call joins the first');
+  assert.deepEqual(page.picks[0], {});
+  assert.equal(page.switches.length, 0, 'nothing changes while the person at the computer chooses');
+
+  release([200, { window: { ...PICKED, picked: true, viewOnly: false } }]);
+  assert.equal(await first, true);
+  assert.equal(await again, true);
+  assert.equal(page.picker.isPickingWindow(), false);
+  assert.equal(page.switches.length, 1);
+  assert.equal(page.switches[0].windowId, 'portal-3');
+  assert.equal(page.switches[0].displayId, '1');
+  assert.equal('windowFit' in page.switches[0], false, 'the host cannot size a picked window');
+  assert.equal(page.view.window.picked, true);
+  assert.equal(location.pathname, '/display/1/window/portal-3');
+  assert.equal(document.getElementById('display-button').textContent, t('windows.picked'));
+  assert.ok(document.title.includes(t('windows.picked')));
+  assert.equal(share.takesInput(page.view.window), true);
+  assert.equal(page.toasts.length, 0);
+
+  // Turning the phone asks for nothing: the window keeps its own size.
+  stageBox = { left: 0, top: 0, width: 844, height: 390 };
+  emitWindow('resize');
+  await new Promise((resolve) => setTimeout(resolve, share.REFIT_DELAY_MS + 20));
+  assert.equal(page.switches.length, 1);
+  // The host follows the real window's size.
+  page.picker.followWindow(live.session)({ type: 'window', state: 'resized', width: 1000, height: 600 });
+  assert.deepEqual([page.view.window.width, page.view.window.height], [1000, 600]);
+});
+
+pageTest('a view-only window says so where it is named and takes no input', async () => {
+  const page = await pickHarness({ viewOnly: true });
+  assert.equal(await page.picker.pickWindow(), true);
+  assert.equal(page.view.window.viewOnly, true);
+  assert.equal(share.takesInput(page.view.window), false);
+  assert.deepEqual(page.toasts, [['toast', t('windows.viewOnlyNote')]]);
+  const button = document.getElementById('display-button');
+  assert.equal(button.textContent, `${t('windows.picked')} · ${t('windows.viewOnly')}`);
+  assert.equal(button.title, t('windows.viewOnlyNote'));
+  // Back to the whole display, as for any shared window.
+  await page.picker.selectDisplay(DISPLAYS[0], true);
+  await settle();
+  assert.equal(page.view.window, null);
+  assert.equal(page.switches.at(-1).windowId, undefined);
+  assert.equal(location.pathname, '/display/1');
+  assert.equal(button.textContent, 'Built-in');
+  assert.equal(button.title, t('bar.displayHint'));
+});
+
+for (const [status, error] of [[403, 'Sharing was refused at the computer.'], [408, 'Nobody chose a window in time.'], [409, 'A window is already being chosen.']]) {
+  pageTest(`a pick answered ${status} shows the host's reason and changes nothing`, async () => {
+    const page = await pickHarness({ answer: () => [status, { error }] });
+    assert.equal(await page.picker.pickWindow(), false);
+    assert.deepEqual(page.toasts, [['toast', error]]);
+    assert.equal(page.view.window, null);
+    assert.equal(page.switches.length, 0);
+    assert.equal(page.picker.isPickingWindow(), false, 'a new choice may start');
+  });
+}
+
+pageTest('a pick answer without a window is a failure', async () => {
+  const page = await pickHarness({ answer: () => [200, {}] });
+  assert.equal(await page.picker.pickWindow(), false);
+  assert.deepEqual(page.toasts, [['toast', t('windows.pickFailed')]]);
+  assert.equal(page.view.window, null);
+});
+
+pageTest('a picked window closed at the computer gives back the whole display', async () => {
+  const page = await pickHarness();
+  await page.picker.pickWindow();
+  live.session.switchedAt = -Infinity;
+  page.picker.followWindow(live.session)({ type: 'window', state: 'closed' });
+  assert.equal(page.view.window, null);
+  assert.equal(page.toasts.at(-1)[1], t('windows.closed'));
+  assert.equal(location.pathname, '/display/1');
+});
+
+/** The display popover of a picker host, with `pickWindow` and the window shown given. */
+function pickerPanel({ pickWindow, isPickingWindow = () => false, shown = null }) {
+  const closed = [];
+  const popover = { body: fakeElement(), open: () => true, close: () => closed.push(true), untilRetired() {} };
+  mountDisplayPanel(popover, {
+    touchUi: true,
+    phoneUi: true,
+    viewport: { setViewMode() {} },
+    getHost: () => pickerStatus(),
+    setHost() {},
+    getDisplay: () => DISPLAYS[0],
+    setDisplay() {},
+    getPrefs: () => ({ view: 'fit' }),
+    getSession: () => null,
+    getWindow: () => shown,
+    getSelectionGeneration: () => 1,
+    isSelectionCurrent: () => true,
+    getWindowText: () => 'sharp',
+    setWindowText() {},
+    pickWindow,
+    isPickingWindow,
+    refreshBadges() {},
+  });
+  document.getElementById('display-button').onclick();
+  return { body: popover.body, closed };
+}
+
+const windowBoxOf = (body) => body.children.find((node) => node.className === 'window-list');
+const textsOf = (node) => allNodes(node).map((item) => item.textContent).filter(Boolean);
+
+pageTest('the popover of a picker host offers one row to choose at the computer, never an empty list', async () => {
+  resetPage();
+  routes = { 'GET /api/status': () => [200, pickerStatus()] };
+  let release;
+  let picking = false;
+  const pickWindow = () => {
+    picking = true;
+    return new Promise((resolve) => (release = (shown) => {
+      picking = false;
+      resolve(shown);
+    }));
+  };
+  const { body, closed } = pickerPanel({ pickWindow, isPickingWindow: () => picking });
+  await settle();
+  assert.equal(windowListRequests(), 0, 'the host lists no windows');
+  const box = windowBoxOf(body);
+  assert.deepEqual(textsOf(box), [t('windows.heading'), t('windows.pick'), t('windows.pickNote')]);
+  assert.equal(textsOf(box).includes(t('windows.none')), false);
+  assert.equal(textsOf(box).includes('Sharp'), false, 'a picked window is not sized here');
+
+  const pick = () => allNodes(windowBoxOf(body)).find((node) => node.tagName === 'BUTTON');
+  pick().onclick();
+  assert.deepEqual(textsOf(box), [t('windows.heading'), t('windows.picking'), t('windows.pickNote')]);
+  assert.equal(pick().disabled, true, 'no second dialog while one waits');
+  release(false);
+  await settle();
+  assert.equal(pick().disabled, false, 'refused: the row is offered again');
+  assert.equal(closed.length, 0);
+  pick().onclick();
+  release(true);
+  await settle();
+  assert.equal(closed.length, 1, 'shared: the popover closes');
+});
+
+pageTest('the popover marks a picked window as shown, with its view-only note, above the row', async () => {
+  resetPage();
+  routes = { 'GET /api/status': () => [200, pickerStatus()] };
+  const shown = share.readWindow({ ...PICKED, picked: true, viewOnly: true });
+  const { body } = pickerPanel({ pickWindow: async () => true, shown });
+  await settle();
+  const box = windowBoxOf(body);
+  const texts = textsOf(box);
+  assert.deepEqual(texts.slice(0, 5), [t('windows.heading'), '✓', t('windows.picked'), t('windows.viewOnly'), '1280 × 720']);
+  assert.ok(texts.includes(t('windows.pick')));
+  // A pick still waiting when the popover opens shows as waiting, and closes it once shared.
+  let joined = 0;
+  const waiting = pickerPanel({ pickWindow: async () => ++joined > 0, isPickingWindow: () => joined === 0 });
+  const row = allNodes(windowBoxOf(waiting.body)).find((node) => node.tagName === 'BUTTON');
+  assert.equal(row.disabled, true);
+  assert.ok(textsOf(row).includes(t('windows.picking')));
+  await settle();
+  assert.equal(joined, 1, 'it joins the waiting choice');
+  assert.equal(waiting.closed.length, 1);
 });

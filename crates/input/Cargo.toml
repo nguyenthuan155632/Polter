@@ -36,6 +36,7 @@ x11rb = { version = "0.13", default-features = false, features = ["xtest", "xkb"
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 polter-desktop = { path = "../desktop" }

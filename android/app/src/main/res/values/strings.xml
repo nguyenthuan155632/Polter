@@ -3,7 +3,7 @@
     <string name="app_name">Polter</string>
     <string name="setup_title">Connect to your host</string>
     <string name="setup_intro">Paste the link Polter shows on your computer: the Tailscale address, or the LAN / VPN link with its token.</string>
-    <string name="setup_hint">https://my-mac.tailnet.ts.net/</string>
+    <string name="setup_hint">https://my-computer.tailnet.ts.net/</string>
     <string name="setup_paste">Paste</string>
     <string name="setup_open">Open</string>
     <string name="setup_bad_link">That does not look like an http:// or https:// link.</string>

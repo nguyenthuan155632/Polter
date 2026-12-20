@@ -11,7 +11,10 @@
 //! - `fps:N`          change the frame rate
 //! - `count:MS`       like `idle`, but for counting pictures while something animates
 //!
-//! Usage: `capture_probe [--display ID] [--cursor] [--fps N] STEP...`
+//! Usage: `capture_probe [--display ID] [--virtual WxH] [--hidpi] [--cursor] [--fps N] STEP...`
+//!
+//! `--virtual` first makes the virtual display at that size and captures it; on GNOME it lives
+//! only as long as this process. `--hidpi` makes it at scale 2.
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -124,11 +127,24 @@ mod probe {
         let mut display = None;
         let mut show_cursor = false;
         let mut fps = 60;
+        let mut virtual_size = None;
+        let mut hidpi = false;
         while let Some(first) = args.first().cloned() {
             match first.as_str() {
                 "--display" => {
                     display = args.get(1).and_then(|v| v.parse().ok());
                     args.drain(..2);
+                }
+                "--virtual" => {
+                    virtual_size = args.get(1).and_then(|v| {
+                        let (w, h) = v.split_once('x')?;
+                        Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+                    });
+                    args.drain(..2);
+                }
+                "--hidpi" => {
+                    hidpi = true;
+                    args.remove(0);
                 }
                 "--cursor" => {
                     show_cursor = true;
@@ -142,6 +158,18 @@ mod probe {
             }
         }
         let desktop = polter_desktop::detect();
+        if let Some((w, h)) = virtual_size {
+            let made = polter_desktop::add_virtual(
+                &desktop,
+                polter_desktop::VirtualSlot::Display,
+                w,
+                h,
+                hidpi,
+            )
+            .expect("virtual display");
+            println!("virtual display {made}");
+            display = Some(made);
+        }
         let outputs = polter_desktop::outputs_of(&desktop).expect("outputs");
         println!("desktop {desktop:?}");
         for o in &outputs {

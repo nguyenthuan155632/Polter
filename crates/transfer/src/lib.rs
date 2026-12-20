@@ -6,8 +6,8 @@
 //! - [`clipboard`]: clipboard text, HTML and file read/write and change notices.
 //! - [`drag`]: synthesized native file drags into the app under the cursor (macOS; on Linux
 //!   and Windows every drop takes the caller's clipboard fallback).
-//! - [`probe`]: finding the drop target under the cursor, and paste-at-point (macOS; on Linux
-//!   and Windows the probe answers Downloads and paste-at-point is refused).
+//! - [`probe`]: finding the drop target under the cursor, and paste-at-point (macOS and X11; on
+//!   Wayland and Windows the probe answers Downloads and paste-at-point is refused).
 //!
 //! Windows shares the Linux clipboard sync (`src/linux/clipboard.rs`) over a clipboard backend
 //! of `polter-win-system` (`src/windows.rs`) and the Linux probe.

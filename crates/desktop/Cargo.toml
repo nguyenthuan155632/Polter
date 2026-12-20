@@ -5,7 +5,12 @@ edition = "2021"
 license = "AGPL-3.0-only"
 description = "Display server detection and output list shared by the host crates (Linux and Windows)"
 
+[dependencies]
+polter-brand = { path = "../brand" }
+
 [target.'cfg(target_os = "linux")'.dependencies]
+polter-json = { path = "../json" }
+polter-portal = { path = "../portal" }
 x11rb = { version = "0.13", default-features = false, features = ["randr"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }

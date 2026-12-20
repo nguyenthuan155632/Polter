@@ -151,6 +151,33 @@ pub fn starts_at_login() -> bool {
         .any(|wants| units.join(wants).join(SERVICE_UNIT).exists())
 }
 
+/// Why starting with the session cannot be turned on or off: the user service is not
+/// installed.
+#[cfg(target_os = "linux")]
+pub fn login_problem() -> Option<String> {
+    (!crate::linux::service_installed()).then(|| {
+        format!(
+            "the {SERVICE_UNIT} user service is not installed (it comes with the {} package)",
+            polter_brand::APP_NAME
+        )
+    })
+}
+
+/// Turns starting with the session on or off by enabling or disabling the user service; an
+/// error when the service is not installed or systemctl refuses.
+#[cfg(target_os = "linux")]
+pub fn set_starts_at_login(enabled: bool) -> Result<(), String> {
+    if let Some(why) = login_problem() {
+        return Err(why);
+    }
+    let verb = if enabled { "enable" } else { "disable" };
+    let out = crate::linux::systemctl(&[verb, SERVICE_UNIT]).ok_or("systemctl could not be run")?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

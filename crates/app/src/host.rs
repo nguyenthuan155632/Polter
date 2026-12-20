@@ -134,6 +134,9 @@ pub struct HostSystem {
     pub permissions: Arc<dyn Fn() -> (bool, bool) + Send + Sync>,
     /// Login item enabled.
     pub starts_at_login: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Changes start at login for the hub page; `None` where the hub cannot (macOS, whose app
+    /// has its own switch).
+    pub login_switch: Option<LoginSwitch>,
     /// Lock Screen input helper enabled.
     pub unlock_helper: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Wakes the display.
@@ -162,9 +165,53 @@ pub struct HostSystem {
     pub blackout: Option<Arc<dyn Blackout>>,
 }
 
+/// Turns start at login on and off from the hub page.
+#[derive(Clone)]
+pub struct LoginSwitch {
+    /// Why it cannot be changed here, if it cannot (on Linux: no user service installed).
+    pub problem: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    /// Turns it on or off; the error says why that failed.
+    pub set: Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>,
+}
+
+/// The live switch of this system.
+#[cfg(target_os = "linux")]
+fn live_login_switch() -> Option<LoginSwitch> {
+    Some(LoginSwitch {
+        problem: Arc::new(crate::system::login_problem),
+        set: Arc::new(crate::system::set_starts_at_login),
+    })
+}
+
+/// The live switch of this system.
+#[cfg(target_os = "windows")]
+fn live_login_switch() -> Option<LoginSwitch> {
+    Some(LoginSwitch {
+        problem: Arc::new(|| None),
+        set: Arc::new(|on| {
+            polter_win_system::run::set_starts_at_logon(on).map_err(|e| e.to_string())
+        }),
+    })
+}
+
+/// The macOS app has its own switch.
+#[cfg(target_os = "macos")]
+fn live_login_switch() -> Option<LoginSwitch> {
+    None
+}
+
 impl HostSystem {
     /// The live services.
     pub fn live(settings_path: PathBuf) -> HostSystem {
+        #[cfg(target_os = "linux")]
+        let probe = Arc::new(
+            polter_transfer::DropTargetProbe::new().with_paster(Arc::new(
+                |x, y, display, terminal| {
+                    polter_input::PlatformInputSession::new(display).click_and_paste(x, y, terminal)
+                },
+            )),
+        );
+        #[cfg(not(target_os = "linux"))]
         let probe = Arc::new(polter_transfer::DropTargetProbe::new());
         let paste_probe = probe.clone();
         let drag = Arc::new(polter_transfer::NativeFileDrag::new());
@@ -178,6 +225,7 @@ impl HostSystem {
                 (s.screen, s.control)
             }),
             starts_at_login: Arc::new(crate::system::starts_at_login),
+            login_switch: live_login_switch(),
             unlock_helper: Arc::new(polter_input::PrivilegedDaemonService::is_enabled),
             rouse_display: Arc::new(polter_platform::power::rouse_display),
             lan_interfaces: Arc::new(wol::lan_segments),
@@ -276,9 +324,9 @@ impl RoomDisplays for MainRoom {
     }
 
     fn largest_side(&self, hidpi: bool) -> u32 {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let pixels = polter_platform::LARGEST_PIXELS;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let pixels = 0;
         if hidpi {
             pixels / 2
@@ -404,8 +452,8 @@ impl Host {
                 activity_reason: format!("{} remote session", polter_brand::APP_NAME),
             },
         );
-        // Room on a virtual display is a macOS feature.
-        let room = cfg!(target_os = "macos")
+        // Room on a virtual display: macOS, and Linux desktops that make virtual displays.
+        let room = cfg!(any(target_os = "macos", target_os = "linux"))
             .then(|| Arc::new(MainRoom { main: main.clone() }) as Arc<dyn RoomDisplays>);
         let windows = system
             .windows
@@ -413,13 +461,21 @@ impl Host {
             .map(|windows| WindowShares::with_room(windows, crate::window::RESTORE_GRACE, room));
         if let Some(shares) = &windows {
             let released = shares.clone();
-            media.set_on_window_released(Some(Arc::new(move |window| released.release(window))));
+            media.set_on_window_released(Some(Arc::new(move |window| {
+                released.release(window);
+                #[cfg(target_os = "linux")]
+                crate::window_portal::release_later(
+                    window,
+                    Arc::downgrade(&released),
+                    crate::window::RESTORE_GRACE,
+                );
+            })));
             let moved = shares.clone();
             media.set_on_window_moved(Some(Arc::new(move |from, to| moved.moved(from, to))));
             let follower = shares.clone();
             media.set_window_follower(Some(Arc::new(move |window| follower.lookup(window))));
             // Under the lock screen or screen saver a shared window gives way to its display.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             media.set_screen_cover_probe(Some(Arc::new(polter_platform::screen_covered)));
         }
         let tabs = windows
@@ -779,6 +835,17 @@ impl Host {
 
     /// Answers one API request.
     pub fn handle(&self, req: ApiCall) -> Response {
+        if req.method == "GET" && req.path == "/api/qr" {
+            return match qr_image(&req) {
+                Ok(svg) => Response::with_type(
+                    200,
+                    "image/svg+xml",
+                    svg.into_bytes(),
+                    &[("Cache-Control", "no-store")],
+                ),
+                Err(e) => e.response(),
+            };
+        }
         if let Some(window) = thumbnail_window(&req) {
             return match self.window_thumbnail(window, &req) {
                 Ok(jpeg) => {
@@ -998,6 +1065,7 @@ impl Host {
             "colours" => Value::Array(colours),
             "windowSharing" => self.windows.is_some(),
             "windowRoom" => self.windows.as_ref().is_some_and(|w| w.offers_room()),
+            "windowPicker" => self.windows.as_ref().is_some_and(|w| w.system().picks_at_computer()),
             "privacyScreen" => self.privacy.is_some(),
             "localSettings" => req.local,
             "update" => update_payload(&self.system.version),
@@ -1142,6 +1210,47 @@ impl Host {
         Ok(polter_json::object! { "windows" => Value::Array(rows) })
     }
 
+    /// Asks the user at the computer to pick a window in the desktop's own dialog (GNOME and
+    /// KDE Plasma, which give no window list), and answers once they did: `{"window":{...}}`
+    /// to share like a listed one. 403 when refused, 408 when nobody answered, 409 while
+    /// another pick is asking, 404 where windows are not picked at the computer.
+    fn pick_window(&self, _req: &ApiCall) -> HostResult<Object> {
+        let shares = self.window_shares()?;
+        if !shares.system().picks_at_computer() {
+            return Err(HostError::new(
+                "Windows are not picked at the computer here.",
+                404,
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use polter_portal::Error;
+            let picked = crate::window_portal::pick(shares).map_err(|e| {
+                let status = match &e {
+                    Error::Denied => 403,
+                    Error::NotApproved => 408,
+                    Error::Portal(why) if why.contains("already showing") => 409,
+                    _ => 503,
+                };
+                HostError::new(e.to_string(), status)
+            })?;
+            let window = shares.system().window(picked.id).ok_or_else(window_gone)?;
+            Ok(polter_json::object! {
+                "window" => polter_json::object! {
+                    "id" => picked.id.to_string(),
+                    "app" => window.app.as_str(),
+                    "title" => window.title.as_str(),
+                    "width" => window.frame.width.round() as i64,
+                    "height" => window.frame.height.round() as i64,
+                    "picked" => true,
+                    "viewOnly" => !picked.controllable,
+                },
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(window_gone())
+    }
+
     /// A JPEG of one window `/api/windows` lists (`raw` is the id in the path): 404 when it is
     /// not listed or gone, 503 without Screen Recording or when no still came in time.
     fn window_thumbnail(&self, raw: &str, req: &ApiCall) -> HostResult<Vec<u8>> {
@@ -1213,7 +1322,7 @@ impl Host {
             self.window_shares()?;
         }
         if req.direct {
-            request.local_ips = vec![self.gate_host_ip(req)?];
+            request.local_ips = self.gate_host_ips(req)?;
         } else {
             let link = self.tailnet_link(req.client_ip.as_deref())?;
             let node = link.viewer;
@@ -1234,27 +1343,32 @@ impl Host {
         let (session, answer) = self.media.answer(request).map_err(window_error)?;
         let mut reply = polter_json::object! { "sessionID" => session.as_str(), "sdp" => answer };
         if let Some(shared) = shared {
-            let mut window = shared.to_json();
+            let mut window =
+                crate::window::report_json(self.window_shares()?.system().as_ref(), &shared);
             self.watch_tabs(&session, &shared, &mut window);
             reply.insert("window", window);
         }
         Ok(reply)
     }
 
-    /// The address a gate viewer reached this Mac on, once its token is confirmed current.
-    fn gate_host_ip(&self, req: &ApiCall) -> HostResult<String> {
+    /// The addresses a gate viewer reaches this host on, once its token is confirmed current:
+    /// those `POLTER_RTC_ADVERTISE` names, else the detected one.
+    fn gate_host_ips(&self, req: &ApiCall) -> HostResult<Vec<String>> {
         let settings = self.gate_settings();
         if !settings.enabled || req.gate_token.as_deref() != Some(settings.token.as_str()) {
             return Err(HostError::new("This direct link is no longer valid.", 401));
         }
-        direct::advertised_ip(req.host_header.as_deref(), req.client_ip.as_deref()).ok_or_else(
-            || {
+        if let Some(ips) = advertise_override() {
+            return Ok(ips.to_vec());
+        }
+        direct::advertised_ip(req.host_header.as_deref(), req.client_ip.as_deref())
+            .map(|ip| vec![ip])
+            .ok_or_else(|| {
                 HostError::new(
                     "Direct Network needs a network interface with an IPv4 address.",
                     500,
                 )
-            },
-        )
+            })
     }
 
     /// The tailnet link to the viewer at `viewer_ip`: the cached one, or a fresh lookup.
@@ -1390,7 +1504,8 @@ impl Host {
         }
         let mut reply = Object::new();
         if let Some(shared) = shared {
-            let mut window = shared.to_json();
+            let mut window =
+                crate::window::report_json(self.window_shares()?.system().as_ref(), &shared);
             self.watch_tabs(session, &shared, &mut window);
             reply.insert("window", window);
         }
@@ -1598,7 +1713,7 @@ impl Host {
 }
 
 /// The endpoints with a fixed path: method, path and handler.
-const ENDPOINTS: [(&str, &str, Endpoint); 15] = [
+const ENDPOINTS: [(&str, &str, Endpoint); 19] = [
     ("GET", "/api/device", Host::describe_device),
     ("GET", "/api/control-state", Host::viewing_state),
     ("POST", "/api/control-state", Host::stop_viewing),
@@ -1614,7 +1729,82 @@ const ENDPOINTS: [(&str, &str, Endpoint); 15] = [
     ("POST", "/api/clipboard", Host::clipboard),
     ("POST", "/api/displays", Host::add_display),
     ("GET", "/api/windows", Host::list_windows),
+    ("POST", "/api/windows/pick", Host::pick_window),
+    ("GET", "/api/peers", Host::list_peers),
+    ("GET", "/api/autostart", Host::autostart),
+    ("POST", "/api/autostart", Host::autostart),
 ];
+
+impl Host {
+    /// The tailnet's other computers as Tailscale last reported them, for the hub page of
+    /// this computer: name, system, whether online, and the link of each.
+    fn list_peers(&self, req: &ApiCall) -> HostResult<Object> {
+        local_only(req)?;
+        let peers: Vec<Value> = self
+            .access()
+            .map(|access| access.peers)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|node| {
+                let url = node.url()?;
+                let name = node.node_fqdn.trim_matches('.').split('.').next()?;
+                Some(Value::Object(polter_json::object! {
+                    "name" => name,
+                    "os" => node.os.as_str(),
+                    "online" => node.online,
+                    "url" => url,
+                }))
+            })
+            .collect();
+        Ok(polter_json::object! { "peers" => Value::Array(peers) })
+    }
+}
+
+impl Host {
+    /// Start at login for the hub page of this computer: `GET` reads it, `POST {"enabled":
+    /// bool}` turns it on or off. Both answer `{"enabled", "available"}` and, when it cannot be
+    /// changed, `reason`.
+    fn autostart(&self, req: &ApiCall) -> HostResult<Object> {
+        local_only(req)?;
+        let Some(switch) = self.system.login_switch.clone() else {
+            return Err(HostError::new("Start at login is set in the app.", 404));
+        };
+        if req.method == "POST" {
+            let enabled = decode(&req.body)?
+                .opt_bool("enabled")?
+                .ok_or_else(|| HostError::new("Send enabled: true or false.", 400))?;
+            if let Some(why) = (switch.problem)() {
+                return Err(HostError::new(why, 409));
+            }
+            (switch.set)(enabled).map_err(|e| HostError::new(e, 500))?;
+        }
+        let mut state = polter_json::object! {
+            "enabled" => (self.system.starts_at_login)(),
+        };
+        match (switch.problem)() {
+            Some(why) => {
+                state.insert("available", false);
+                state.insert("reason", why);
+            }
+            None => {
+                state.insert("available", true);
+            }
+        }
+        Ok(state)
+    }
+}
+
+/// The SVG QR code of `GET /api/qr?text=...`, for this computer only.
+fn qr_image(req: &ApiCall) -> HostResult<String> {
+    local_only(req)?;
+    let text = req.query.get("text").map(String::as_str).unwrap_or("");
+    crate::web::qr_svg(text).ok_or_else(|| {
+        HostError::new(
+            format!("Send text of 1 to {} bytes.", crate::web::QR_TEXT_LIMIT),
+            400,
+        )
+    })
+}
 
 /// Handles one API call.
 type Endpoint = fn(&Host, &ApiCall) -> HostResult<Object>;
@@ -1707,6 +1897,32 @@ pub fn parse_double(raw: &str) -> Option<f64> {
     raw.parse::<f64>().ok()
 }
 
+/// Addresses read once from `POLTER_RTC_ADVERTISE` that direct sessions advertise in place of
+/// the detected one, for a host behind NAT or a published container port.
+fn advertise_override() -> Option<&'static [String]> {
+    static IPS: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    IPS.get_or_init(|| {
+        let text = std::env::var("POLTER_RTC_ADVERTISE").ok()?;
+        let ips = parse_advertise(&text);
+        if ips.is_none() {
+            eprintln!("polter: ignoring POLTER_RTC_ADVERTISE={text:?}: expected IP addresses");
+        }
+        ips
+    })
+    .as_deref()
+}
+
+/// Comma-separated IP literals; `None` when any is not one or none is given.
+fn parse_advertise(text: &str) -> Option<Vec<String>> {
+    let ips: Vec<String> = text
+        .split(',')
+        .map(str::trim)
+        .filter(|ip| !ip.is_empty())
+        .map(|ip| ip.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string()))
+        .collect::<Option<_>>()?;
+    (!ips.is_empty()).then_some(ips)
+}
+
 fn lan_json(lans: &[LanSegment]) -> Value {
     Value::Array(lans.iter().map(|l| Value::Object(l.to_object())).collect())
 }
@@ -1714,6 +1930,22 @@ fn lan_json(lans: &[LanSegment]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advertised_addresses_are_ip_literals() {
+        assert_eq!(
+            parse_advertise("203.0.113.7"),
+            Some(vec!["203.0.113.7".to_string()])
+        );
+        assert_eq!(
+            parse_advertise(" 192.168.1.20 , fd00::1,"),
+            Some(vec!["192.168.1.20".to_string(), "fd00::1".to_string()])
+        );
+        assert_eq!(parse_advertise(""), None);
+        assert_eq!(parse_advertise(" , "), None);
+        assert_eq!(parse_advertise("192.168.1.20,host.local"), None);
+        assert_eq!(parse_advertise("192.168.1.300"), None);
+    }
 
     #[test]
     fn frame_rates_outside_the_choices_are_refused() {

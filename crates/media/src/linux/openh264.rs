@@ -402,6 +402,17 @@ fn thread_count(width: u32, height: u32) -> u16 {
     by_size.clamp(1, 4).min(cores as u64) as u16
 }
 
+/// Highest QP of H.264 (no cap).
+const UNCAPPED_QP: c_int = 51;
+/// Lowest QP the rate control may choose.
+const MIN_QP: c_int = 12;
+
+/// The library's highest QP for a cap (`None`: uncapped), within the rate control's range.
+fn qp_cap(qp: Option<u32>) -> c_int {
+    qp.map_or(UNCAPPED_QP, |q| q.min(UNCAPPED_QP as u32) as c_int)
+        .max(MIN_QP)
+}
+
 /// The highest bitrate the rate control may reach over a short window (as the 1.5x data-rate
 /// limit on macOS).
 fn max_bitrate(bps: u32) -> c_int {
@@ -422,6 +433,15 @@ struct OpenH264 {
     fps: u32,
     /// Target bitrate in force, so a change knows whether it raises or lowers it.
     bitrate_bps: u32,
+    /// The parameters the encoder was initialised with, kept up to date with the bitrate and
+    /// rate so it can be initialised again with another QP cap.
+    params: Box<EncParamStorage>,
+    /// Highest frame QP in force.
+    max_qp: c_int,
+    /// Highest frame QP asked for; applied at the next key frame (see `set_max_qp`).
+    wanted_qp: c_int,
+    /// Full range (0-255) pictures, signalled in the VUI.
+    full_range: bool,
     name: String,
 }
 
@@ -459,7 +479,7 @@ impl OpenH264 {
             return Err(failed("WelsCreateSVCEncoder", rc));
         }
         let (profile_idc, level_idc) = profile_and_level(p.profile, width, height, p.fps);
-        let this = OpenH264 {
+        let mut this = OpenH264 {
             lib,
             encoder,
             width,
@@ -472,6 +492,12 @@ impl OpenH264 {
             clock_ms: 0.0,
             fps: p.fps.max(1),
             bitrate_bps: p.bitrate_bps,
+            // SAFETY: an all-zero EncParamStorage is valid plain bytes; it is boxed so it never
+            // moves between `GetDefaultParams` and `InitializeExt`.
+            params: unsafe { Box::new_zeroed().assume_init() },
+            max_qp: qp_cap(p.max_qp),
+            wanted_qp: qp_cap(p.max_qp),
+            full_range: p.full_range,
             name: format!("openh264 {}", version().unwrap_or_default()),
         };
         let mut log_level = WELS_LOG_ERROR;
@@ -483,17 +509,13 @@ impl OpenH264 {
                 (&mut log_level as *mut c_int).cast(),
             )
         };
-        // SAFETY: an all-zero EncParamStorage is valid plain bytes; it is boxed so it never
-        // moves between `GetDefaultParams` and `InitializeExt`.
-        let mut storage: Box<EncParamStorage> = unsafe { Box::new_zeroed().assume_init() };
-        let param = storage.0.as_mut_ptr().cast::<EncParamExt>();
+        let param = this.params.0.as_mut_ptr().cast::<EncParamExt>();
         // SAFETY: the storage is larger than the library's SEncParamExt of any release.
         let rc = unsafe { (this.vtbl().get_default_params)(encoder, param) };
         if rc != 0 {
             return Err(failed("GetDefaultParams", rc));
         }
-        // SAFETY: `param` points to the initialised prefix inside the boxed storage.
-        let e = unsafe { &mut *param };
+        let e = this.param();
         let threads = thread_count(width, height);
         e.usage_type = SCREEN_CONTENT_REAL_TIME;
         e.pic_width = width as c_int;
@@ -519,8 +541,8 @@ impl OpenH264 {
         e.max_bitrate = max_bitrate(p.bitrate_bps);
         // Both bounds must be set: with either left at 0, screen content mode narrows the range
         // to 26..35 and the bitrate can then neither fall nor rise far.
-        e.max_qp = 51;
-        e.min_qp = 12;
+        e.max_qp = qp_cap(p.max_qp);
+        e.min_qp = MIN_QP;
         e.max_nal_size = 0;
         e.enable_long_term_reference = false;
         e.multiple_thread_idc = threads;
@@ -541,10 +563,11 @@ impl OpenH264 {
             SM_SINGLE_SLICE
         };
         layer.slice_argument.slice_num = c_uint::from(threads);
-        // BT.709, limited range: what the converter produces and macOS announces.
+        // BT.709, limited range unless asked for full range: what the converter produces and
+        // macOS announces.
         layer.video_signal_type_present = true;
         layer.video_format = 5;
-        layer.full_range = false;
+        layer.full_range = p.full_range;
         layer.color_description_present = true;
         layer.color_primaries = 1;
         layer.transfer_characteristics = 1;
@@ -555,6 +578,32 @@ impl OpenH264 {
             return Err(failed("InitializeExt", rc));
         }
         Ok(this)
+    }
+
+    /// The kept parameters (the prefix every release shares).
+    fn param(&mut self) -> &mut EncParamExt {
+        // SAFETY: the storage holds an initialised SEncParamExt from `GetDefaultParams`, and is
+        // larger than the declared prefix.
+        unsafe { &mut *self.params.0.as_mut_ptr().cast::<EncParamExt>() }
+    }
+
+    /// Initialises the encoder again with the kept parameters and the wanted QP cap; the next
+    /// frame is then an IDR. The library reads its QP range only at initialisation: a cap
+    /// changed through `SetOption` is accepted but not applied.
+    fn reinitialize(&mut self) -> Result<(), BackendError> {
+        let qp = self.wanted_qp;
+        self.param().max_qp = qp;
+        let param = self.params.0.as_mut_ptr().cast::<EncParamExt>();
+        // SAFETY: live encoder, initialised; the parameters stay in the boxed storage.
+        let rc = unsafe {
+            (self.vtbl().uninitialize)(self.encoder);
+            (self.vtbl().initialize_ext)(self.encoder, param)
+        };
+        if rc != 0 {
+            return Err(failed("InitializeExt", rc));
+        }
+        self.max_qp = qp;
+        Ok(())
     }
 
     fn layers(&self) -> Vec<(*const u8, usize)> {
@@ -622,7 +671,7 @@ impl EncoderBackend for OpenH264 {
         force_idr: bool,
         out: &mut EncodedUnit,
     ) -> Result<bool, BackendError> {
-        self.picture.convert_from(frame);
+        self.picture.convert_from(frame, self.full_range);
         if (self.picture.width as u32, self.picture.height as u32) != (self.width, self.height) {
             return Err(BackendError::Unsupported(format!(
                 "frame is {}x{}, encoder opened for {}x{}",
@@ -631,6 +680,9 @@ impl EncoderBackend for OpenH264 {
                 self.width,
                 self.height
             )));
+        }
+        if force_idr && self.wanted_qp != self.max_qp {
+            self.reinitialize()?;
         }
         if force_idr {
             // SAFETY: live encoder; -1 applies to all layers.
@@ -726,6 +778,11 @@ impl EncoderBackend for OpenH264 {
             }
         }
         self.bitrate_bps = bps;
+        let e = self.param();
+        e.target_bitrate = target;
+        e.max_bitrate = ceiling;
+        e.spatial_layers[0].spatial_bitrate = target;
+        e.spatial_layers[0].max_spatial_bitrate = ceiling;
         Ok(())
     }
 
@@ -743,7 +800,22 @@ impl EncoderBackend for OpenH264 {
             return Err(failed("SetOption(frame rate)", rc));
         }
         self.fps = fps.max(1);
+        let e = self.param();
+        e.max_frame_rate = rate;
+        e.spatial_layers[0].frame_rate = rate;
         Ok(())
+    }
+
+    /// Kept until the next key frame, where the encoder is initialised again with it: the
+    /// library applies a QP range only at initialisation, and a key frame costs nothing extra
+    /// there.
+    fn set_max_qp(&mut self, qp: Option<u32>) -> Result<(), BackendError> {
+        self.wanted_qp = qp_cap(qp);
+        Ok(())
+    }
+
+    fn full_range(&self) -> bool {
+        self.full_range
     }
 }
 
@@ -830,6 +902,9 @@ mod tests {
             fps: 30,
             bitrate_bps: 3_200_000,
             profile: ProfileLevel::H264(H264Profile::High, H264Level::Auto),
+            full_range: false,
+            chroma444: false,
+            max_qp: None,
         };
         let mut enc = OpenH264::open(&params).expect("open");
         for bps in [
@@ -837,6 +912,145 @@ mod tests {
         ] {
             enc.set_bitrate(bps)
                 .unwrap_or_else(|e| panic!("{bps}: {e:?}"));
+        }
+    }
+
+    /// A 640x360 picture of fixed noise with a 320x180 block of noise that changes with
+    /// `seed`: too busy for a low bitrate, but no scene change.
+    fn noise(seed: u32) -> PixelBuffer {
+        let (w, h) = (640, 360);
+        let mut fixed = 0x9e37_79b9u32;
+        let mut moving = seed.wrapping_mul(2_654_435_761) | 1;
+        let next = |state: &mut u32| {
+            *state ^= *state << 13;
+            *state ^= *state >> 17;
+            *state ^= *state << 5;
+            *state as u8
+        };
+        let mut px = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 4;
+                let state = if x < w / 2 && y < h / 2 {
+                    &mut moving
+                } else {
+                    &mut fixed
+                };
+                px[o] = next(state);
+                px[o + 1] = next(state);
+                px[o + 2] = next(state);
+            }
+        }
+        PixelBuffer::from_bgrx(w, h, w * 4, std::sync::Arc::new(px))
+    }
+
+    /// Slice QP of every frame and whether it was a key frame.
+    fn encode_frames(
+        enc: &mut OpenH264,
+        reader: &mut crate::slice_qp::SliceQpReader,
+        seeds: std::ops::Range<u32>,
+        idr: &[u32],
+    ) -> Vec<(i32, bool)> {
+        let mut out = EncodedUnit::default();
+        seeds
+            .map(|seed| {
+                out.data.clear();
+                assert!(enc
+                    .encode(&noise(seed), idr.contains(&seed), &mut out)
+                    .expect("encode"));
+                let mut qp = None;
+                for nal in crate::slice_qp::annex_b_units(&out.data) {
+                    reader.parameter_set(false, nal);
+                    qp = qp.or_else(|| reader.slice(false, nal));
+                }
+                (qp.expect("slice QP"), out.key_frame)
+            })
+            .collect()
+    }
+
+    /// A QP cap asked for mid-stream applies from the next key frame on, and can be lifted
+    /// again. Needs libopenh264.
+    #[test]
+    fn max_qp_applies_at_the_next_key_frame() {
+        if library().is_err() {
+            eprintln!("libopenh264 not installed: skipped");
+            return;
+        }
+        let params = OpenParams {
+            width: 640,
+            height: 360,
+            codec: Codec::H264,
+            fps: 30,
+            bitrate_bps: 200_000,
+            profile: ProfileLevel::H264(H264Profile::High, H264Level::Auto),
+            full_range: false,
+            chroma444: false,
+            max_qp: None,
+        };
+        let mut enc = OpenH264::open(&params).expect("open");
+        let mut reader = crate::slice_qp::SliceQpReader::new();
+        let free = encode_frames(&mut enc, &mut reader, 0..20, &[0]);
+        // Asked for mid-stream, the cap waits for the next key frame.
+        enc.set_max_qp(Some(30)).expect("cap");
+        enc.set_bitrate(150_000).expect("bitrate");
+        let waiting = encode_frames(&mut enc, &mut reader, 20..25, &[]);
+        let capped = encode_frames(&mut enc, &mut reader, 25..45, &[25]);
+        enc.set_max_qp(None).expect("lift");
+        let lifted = encode_frames(&mut enc, &mut reader, 45..65, &[45]);
+        eprintln!("uncapped {free:?}\ncapped {capped:?}\nlifted {lifted:?}");
+        let keys = |frames: &[(i32, bool)]| -> Vec<usize> {
+            (0..frames.len()).filter(|&i| frames[i].1).collect()
+        };
+        assert_eq!(keys(&free), [0]);
+        assert!(free[10..].iter().all(|f| f.0 > 30), "{free:?}");
+        assert!(waiting.iter().all(|f| f.0 > 30 && !f.1), "{waiting:?}");
+        assert_eq!(keys(&capped), [0]);
+        assert!(capped.iter().all(|f| f.0 <= 30), "{capped:?}");
+        assert_eq!(keys(&lifted), [0]);
+        assert!(lifted[10..].iter().all(|f| f.0 > 30), "{lifted:?}");
+    }
+
+    /// A full-range session says so in its VUI (checked with FFmpeg's header parser when it
+    /// is installed). Needs libopenh264.
+    #[test]
+    fn full_range_is_signalled() {
+        if library().is_err() {
+            eprintln!("libopenh264 not installed: skipped");
+            return;
+        }
+        for full_range in [false, true] {
+            let params = OpenParams {
+                width: 640,
+                height: 360,
+                codec: Codec::H264,
+                fps: 30,
+                bitrate_bps: 2_000_000,
+                profile: ProfileLevel::H264(H264Profile::High, H264Level::Auto),
+                full_range,
+                chroma444: false,
+                max_qp: None,
+            };
+            let mut enc = OpenH264::open(&params).expect("open");
+            assert_eq!(enc.full_range(), full_range);
+            let mut out = EncodedUnit::default();
+            assert!(enc.encode(&noise(1), true, &mut out).expect("encode"));
+            let path = std::env::temp_dir().join(format!(
+                "polter-openh264-{}-{full_range}.h264",
+                std::process::id()
+            ));
+            std::fs::write(&path, &out.data).expect("write");
+            let trace = super::super::vaapi_fake::trace_headers(&path, "h264");
+            let _ = std::fs::remove_file(&path);
+            let Some(trace) = trace else {
+                eprintln!("ffmpeg not found: header parse skipped");
+                return;
+            };
+            let flag = super::super::vaapi_fake::traced(&trace, "video_full_range_flag");
+            assert_eq!(flag, Some(i64::from(full_range)), "{trace}");
+            assert_eq!(
+                super::super::vaapi_fake::traced(&trace, "matrix_coefficients"),
+                Some(1)
+            );
         }
     }
 

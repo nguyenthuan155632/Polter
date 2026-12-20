@@ -1,5 +1,5 @@
 //! The interface every Linux video encoder backend implements (NVENC, VA-API, openh264), and
-//! the list `VideoEncoder` walks to pick one. Windows implements it too, with the Media
+//! the list `VideoEncoder` picks one from per session. Windows implements it too, with the Media
 //! Foundation encoders of `polter-win-media` (hardware first, then the software H.264 one).
 //!
 //! Contract for implementations:
@@ -41,6 +41,14 @@ pub(crate) struct OpenParams {
     pub bitrate_bps: u32,
     /// Negotiated profile and level (`HevcMainAuto` for HEVC).
     pub profile: ProfileLevel,
+    /// Encode full range (0-255) instead of video range, when the backend can; see
+    /// [`EncoderBackend::full_range`].
+    pub full_range: bool,
+    /// Encode HEVC Main 4:4:4 10 (10-bit, chroma at full resolution) instead of 4:2:0, when
+    /// the backend can; see [`EncoderBackend::chroma444`]. Never asked of H.264.
+    pub chroma444: bool,
+    /// Highest frame QP to start with (`None`: uncapped); see [`EncoderBackend::set_max_qp`].
+    pub max_qp: Option<u32>,
 }
 
 /// What a backend can do on this machine, as found by its probe.
@@ -118,6 +126,32 @@ pub(crate) trait EncoderBackend: Send {
 
     /// Changes the expected frame rate in place.
     fn set_fps(&mut self, fps: u32) -> Result<(), BackendError>;
+
+    /// Caps the QP of the next frames (`None` lifts the cap). Backends without a cap ignore it.
+    fn set_max_qp(&mut self, _qp: Option<u32>) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    /// Whether the session encodes full range (and says so in its VUI); `false` when it was
+    /// not asked to or cannot.
+    fn full_range(&self) -> bool {
+        false
+    }
+
+    /// Whether the session encodes HEVC Main 4:4:4 10 (and its SPS says so); `false` when it
+    /// was not asked to or cannot, and then it encodes 8-bit 4:2:0.
+    fn chroma444(&self) -> bool {
+        false
+    }
+
+    /// Whether `encode` takes this picture as it is when it is in GPU memory (a DMA-BUF on
+    /// Linux). Backends that say no get it read back into memory, or not at all (then the
+    /// capture is told to go back to memory). A backend that says yes and then fails to import
+    /// the picture refuses the picture's route itself, skips or reads it back, and makes the
+    /// next picture it encodes a key frame.
+    fn takes_gpu_picture(&self, _frame: &PixelBuffer) -> bool {
+        false
+    }
 }
 
 /// A kind of backend: how to probe it and how to open it.
@@ -138,7 +172,9 @@ pub(crate) fn gpu_backends() -> Vec<BackendKind> {
     super::gpu::backends()
 }
 
-/// All backends in the order `VideoEncoder` tries them.
+/// All backends in preference order. A session tries first those found able to encode its
+/// codec in its colour format (a second GPU may encode HEVC 4:4:4 where the first cannot),
+/// then the rest, each in this order.
 #[cfg(target_os = "linux")]
 pub(crate) fn all_backends() -> Vec<BackendKind> {
     let mut list = gpu_backends();
@@ -199,10 +235,10 @@ const THREADED_PIXELS: usize = 1280 * 720;
 
 #[cfg(target_os = "linux")]
 impl I420 {
-    /// Converts a BGRX picture: BT.709 matrix, limited (video) range, chroma sited at the
-    /// centre of each 2x2 block, which is what the SPS colour description announces. Odd sizes
-    /// are padded by repeating the last column or row.
-    pub fn convert_from(&mut self, frame: &PixelBuffer) {
+    /// Converts a BGRX picture: BT.709 matrix, limited (video) range or full range, chroma
+    /// sited at the centre of each 2x2 block, which is what the SPS colour description
+    /// announces. Odd sizes are padded by repeating the last column or row.
+    pub fn convert_from(&mut self, frame: &PixelBuffer, full_range: bool) {
         let (w, h) = (frame.width(), frame.height());
         let (cw, ch) = (w + (w & 1), h + (h & 1));
         if (self.width, self.height) != (cw, ch) {
@@ -238,7 +274,11 @@ impl I420 {
             {
                 let top = first_row + pair * 2;
                 let (y0, y1) = y_rows.split_at_mut(cw);
-                convert_row_pair(row(top), row(top + 1), y0, y1, u_row, v_row);
+                if full_range {
+                    convert_row_pair::<true>(row(top), row(top + 1), y0, y1, u_row, v_row);
+                } else {
+                    convert_row_pair::<false>(row(top), row(top + 1), y0, y1, u_row, v_row);
+                }
             }
         };
         if cw * ch < THREADED_PIXELS {
@@ -280,10 +320,51 @@ fn chroma(b4: i32, g4: i32, r4: i32) -> (u8, u8) {
     (u as u8, v as u8)
 }
 
+/// Full-range BT.709 luma of one pixel (B, G, R order), 16-bit fixed point:
+/// (0.2126, 0.7152, 0.0722) x 65536.
+#[cfg(target_os = "linux")]
+#[inline(always)]
+pub(crate) fn luma_full(b: u8, g: u8, r: u8) -> u8 {
+    ((13_933 * u32::from(r) + 46_871 * u32::from(g) + 4_732 * u32::from(b) + 32_768) >> 16) as u8
+}
+
+/// Full-range BT.709 Cb and Cr from the sums of a 2x2 block's channels, 16-bit fixed point:
+/// the BT.709 colour-difference weights x 65536, divided by 4 for the sums. Pure blue and red
+/// reach 128 + 128, so the result is clamped.
+#[cfg(target_os = "linux")]
+#[inline(always)]
+pub(crate) fn chroma_full(b4: i32, g4: i32, r4: i32) -> (u8, u8) {
+    let u = ((-7_509 * r4 - 25_259 * g4 + 32_768 * b4 + (1 << 17)) >> 18) + 128;
+    let v = ((32_768 * r4 - 29_764 * g4 - 3_004 * b4 + (1 << 17)) >> 18) + 128;
+    (u.clamp(0, 255) as u8, v.clamp(0, 255) as u8)
+}
+
+/// Luma of one pixel in the chosen range.
+#[cfg(target_os = "linux")]
+#[inline(always)]
+fn luma_in<const FULL: bool>(b: u8, g: u8, r: u8) -> u8 {
+    if FULL {
+        luma_full(b, g, r)
+    } else {
+        luma(b, g, r)
+    }
+}
+
+/// Cb and Cr of a 2x2 block's channel sums in the chosen range.
+#[cfg(target_os = "linux")]
+#[inline(always)]
+fn chroma_in<const FULL: bool>(b4: i32, g4: i32, r4: i32) -> (u8, u8) {
+    if FULL {
+        chroma_full(b4, g4, r4)
+    } else {
+        chroma(b4, g4, r4)
+    }
+}
+
 /// Converts two source rows of BGRX into two luma rows and one row of each chroma plane.
 /// Written as a plain loop over 2-pixel chunks so the compiler vectorizes it.
 #[cfg(target_os = "linux")]
-fn convert_row_pair(
+fn convert_row_pair<const FULL: bool>(
     top: &[u8],
     bottom: &[u8],
     y0: &mut [u8],
@@ -302,23 +383,26 @@ fn convert_row_pair(
         .zip(u.iter_mut())
         .zip(v.iter_mut())
     {
-        y0[0] = luma(t[0], t[1], t[2]);
-        y0[1] = luma(t[4], t[5], t[6]);
-        y1[0] = luma(b[0], b[1], b[2]);
-        y1[1] = luma(b[4], b[5], b[6]);
+        y0[0] = luma_in::<FULL>(t[0], t[1], t[2]);
+        y0[1] = luma_in::<FULL>(t[4], t[5], t[6]);
+        y1[0] = luma_in::<FULL>(b[0], b[1], b[2]);
+        y1[1] = luma_in::<FULL>(b[4], b[5], b[6]);
         let sum = |i: usize| {
             i32::from(t[i]) + i32::from(t[i + 4]) + i32::from(b[i]) + i32::from(b[i + 4])
         };
-        (*u, *v) = chroma(sum(0), sum(1), sum(2));
+        (*u, *v) = chroma_in::<FULL>(sum(0), sum(1), sum(2));
     }
     // An odd width leaves one pixel per row; it is repeated into the padding column.
     if top.len() % 8 == 4 {
         let (t, b) = (&top[pairs * 8..], &bottom[pairs * 8..]);
         let at = pairs * 2;
-        let (yt, yb) = (luma(t[0], t[1], t[2]), luma(b[0], b[1], b[2]));
+        let (yt, yb) = (
+            luma_in::<FULL>(t[0], t[1], t[2]),
+            luma_in::<FULL>(b[0], b[1], b[2]),
+        );
         y0[at..at + 2].fill(yt);
         y1[at..at + 2].fill(yb);
         let sum = |i: usize| 2 * (i32::from(t[i]) + i32::from(b[i]));
-        (u[pairs], v[pairs]) = chroma(sum(0), sum(1), sum(2));
+        (u[pairs], v[pairs]) = chroma_in::<FULL>(sum(0), sum(1), sum(2));
     }
 }

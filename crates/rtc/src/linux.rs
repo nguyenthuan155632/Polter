@@ -130,11 +130,11 @@ pub(super) fn datagram_socket(family: c_int) -> RawFd {
     unsafe { socket(family, DATAGRAM | CLOSE_ON_EXEC, 0) }
 }
 
-/// Binds `fd` to `[::]:0`; the bound port.
-pub(super) fn bind_v6_any(fd: RawFd) -> Option<u16> {
+/// Binds `fd` to `[::]:port` (0 for any free port); the bound port.
+pub(super) fn bind_v6_any(fd: RawFd, port: u16) -> Option<u16> {
     let mut b6 = V6Endpoint {
         family: V6_FAMILY as u16,
-        port: 0,
+        port: port.to_be(),
         flow: 0,
         addr: [0; 16],
         scope: 0,
@@ -152,11 +152,11 @@ pub(super) fn bind_v6_any(fd: RawFd) -> Option<u16> {
     Some(u16::from_be(b6.port))
 }
 
-/// Binds `fd` to `0.0.0.0:0`; the bound port.
-pub(super) fn bind_v4_any(fd: RawFd) -> Option<u16> {
+/// Binds `fd` to `0.0.0.0:port` (0 for any free port); the bound port.
+pub(super) fn bind_v4_any(fd: RawFd, port: u16) -> Option<u16> {
     let mut b4 = V4Endpoint {
         family: V4_FAMILY as u16,
-        port: 0,
+        port: port.to_be(),
         addr: [0; 4],
         pad: [0; 8],
     };

@@ -223,6 +223,9 @@ version = "0.1.0"
 name = "polter-desktop"
 version = "0.1.0"
 dependencies = [
+ "polter-brand",
+ "polter-json",
+ "polter-portal",
  "polter-win-media",
  "wayland-client",
  "wayland-protocols",
@@ -238,10 +241,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "polter-json"
+version = "0.1.0"
+
+[[package]]
 name = "polter-portal"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "wayland-client",
+ "wayland-protocols-plasma",
 ]
 
 [[package]]
@@ -260,6 +269,7 @@ dependencies = [
  "polter-brand",
  "polter-desktop",
  "polter-http",
+ "polter-json",
  "polter-portal",
  "polter-win-system",
  "wayland-client",
@@ -406,6 +416,19 @@ dependencies = [
  "bitflags",
  "wayland-backend",
  "wayland-client",
+ "wayland-scanner",
+]
+
+[[package]]
+name = "wayland-protocols-plasma"
+version = "0.3.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b6d8cf1eb2c1c31ed1f5643c88a6e53538129d4af80030c8cabd1f9fa884d91"
+dependencies = [
+ "bitflags",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "wayland-scanner",
 ]
 

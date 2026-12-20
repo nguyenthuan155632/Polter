@@ -87,3 +87,6 @@ polter-desktop = { path = "../desktop" }
 polter-win-system = { path = "../win-system" }
 
 [workspace]
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+polter-json = { path = "../json" }

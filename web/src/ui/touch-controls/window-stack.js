@@ -2,7 +2,8 @@
 // on-screen mouse opens a stack of cards rising from the bottom, one per host window (the
 // front window nearest the thumb) and, last, one per display for the whole display. A tap on
 // a card shows it; a tap outside, on the button or Escape closes the stack, and nothing of
-// that tap reaches the host.
+// that tap reaches the host. Where the window is chosen at the computer (GNOME and KDE on
+// Wayland) one card starts that choice in place of the windows.
 import { sameChoice } from '../../app/window-share.js';
 import { byId, make } from '../../core/dom.js';
 import { t } from '../../i18n/translate.js';
@@ -60,7 +61,9 @@ function shownMark() {
 
 /**
  * Installs the switcher. `getHost()`, `getWindow()` and `getDisplay()` describe what is
- * shown; `selectWindow(row)` and `selectDisplay(display, push)` switch; `input.releaseAll()`
+ * shown; `selectWindow(row)` and `selectDisplay(display, push)` switch; `pickWindow()` has
+ * the window chosen at the computer, resolving to true once shared, and `isPickingWindow()`
+ * tells whether that choice is awaited; `input.releaseAll()`
  * lets go of anything held before the stack takes the focus; `stage` gets the focus back.
  * `listWindows`, `newLoader` and `observe` stand in for the host and the browser in tests.
  * Answers { open(), close(), toggle(), isOpen(), refresh(wanted) }.
@@ -71,6 +74,8 @@ export function mountWindowStack({
   getDisplay,
   selectWindow,
   selectDisplay,
+  pickWindow,
+  isPickingWindow = () => false,
   input,
   stage,
   listWindows = fetchWindows,
@@ -195,16 +200,60 @@ export function mountWindowStack({
     });
   }
 
+  // The card that has the window chosen at the computer: waiting while the host does. The
+  // stack stays open meanwhile and closes once the window is shown; after a refusal, which
+  // the picker shows, the card is offered again.
+  function pickCard() {
+    const waiting = isPickingWindow();
+    const pick = card('stack-card stack-window stack-pick', false, async () => {
+      if (isPickingWindow()) return;
+      const picked = pickWindow();
+      showPicker();
+      const shown = await picked;
+      // The stack may have been closed meanwhile, or opened again on the waiting card.
+      if (!isOpen()) return;
+      if (shown) close();
+      else showPicker();
+    });
+    pick.disabled = waiting;
+    pick.setAttribute('aria-busy', String(waiting));
+    const text = make('span', null, 'screen-text');
+    text.append(
+      make('span', t(waiting ? 'windows.picking' : 'windows.pick'), 'screen-name'),
+      make('span', t('windows.pickNote'), 'screen-title'),
+    );
+    pick.append(text);
+    return pick;
+  }
+
+  // The window shared now when it was chosen at the computer, the card to choose one, and the
+  // displays.
+  function showPicker() {
+    const shared = getWindow();
+    const cards = shared?.picked ? [windowCard(shared, false)] : [];
+    const pick = pickCard();
+    list.replaceChildren(...cards, pick, ...displayCards());
+    if (isOpen()) (list.querySelector('.current') || pick).focus?.({ preventScroll: true });
+  }
+
+  const choosesAtComputer = () => getHost()?.windowPicker === true && typeof pickWindow === 'function';
+
   async function open() {
     if (isOpen()) return;
     input?.releaseAll?.();
     const asked = ++opening;
     sheet.setAttribute('aria-label', t('stack.label'));
-    list.replaceChildren(note(t('windows.loading')), ...displayCards());
+    const picker = choosesAtComputer();
+    if (picker) showPicker();
+    else list.replaceChildren(note(t('windows.loading')), ...displayCards());
     sheet.hidden = false;
     scrim.hidden = false;
     shell.classList.add('stack-open');
     button.setAttribute('aria-expanded', 'true');
+    if (picker) {
+      (list.querySelector('.current') || list.querySelector('.stack-pick'))?.focus?.({ preventScroll: true });
+      return;
+    }
     list.querySelector('button')?.focus?.({ preventScroll: true });
     let windows;
     try {

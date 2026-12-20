@@ -8,8 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::backend::{BackendError, Codec, EncodedUnit, EncoderBackend, OpenParams};
+use super::dmabuf::{self, DmaBufFrame, Route, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888};
+use super::encoder::encodes_chroma444;
+use super::gbm::GbmDevice;
+use super::gbm_fake::FakeGbm;
 use super::gpu::{self, Library};
-use super::vaapi::{probe_system, VaEncoder, VaSystem};
+use super::vaapi::{import_caps_with, probe_system, VaEncoder, VaSystem};
 use super::vaapi_sys::*;
 use crate::limits::{H264Level, H264Profile, ProfileLevel};
 use crate::pixel::PixelBuffer;
@@ -22,6 +26,9 @@ const FAKE_VA_C: &str = r#"
 #include <stdarg.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <stddef.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 typedef int VAStatus;
 #define OK 0
@@ -38,7 +45,19 @@ struct obj {
   /* surface */ uint32_t rt, fourcc; int sw, sh;
   /* buffer */ uint32_t context; int type; uint8_t *data; size_t size; int mapped; void *segment;
   /* image */ uint32_t image_buf, img_fourcc, surface; int derived;
+  /* imported surface */ int imported, import_fd; uint64_t import_mod;
 };
+/* VADRMPRIMESurfaceDescriptor, checked against the Rust struct. */
+struct drm_obj { int fd; uint32_t size; uint64_t modifier; };
+struct drm_layer { uint32_t drm_format, num_planes, object_index[4], offset[4], pitch[4]; };
+struct drm_desc { uint32_t fourcc, width, height, num_objects; struct drm_obj objects[4]; uint32_t num_layers; struct drm_layer layers[4]; };
+_Static_assert(sizeof(struct drm_desc) == SZ_DRM_DESC, "descriptor size");
+_Static_assert(offsetof(struct drm_desc, num_layers) == OFF_DRM_NUM_LAYERS, "descriptor layers");
+_Static_assert(offsetof(struct drm_desc, layers) == OFF_DRM_LAYERS, "descriptor layers");
+struct rect { int16_t x, y; uint16_t w, h; };
+#define BGRX 0x58524742u
+#define DRM_XR24 0x34325258u
+#define DRM_XB24 0x34324258u
 static struct obj objs[MAXOBJ];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static char logbuf[1 << 20]; static size_t loglen;
@@ -47,7 +66,8 @@ static char cfg_vendor[256] = "Intel iHD driver for Intel(R) Gen Graphics - fake
 static int cfg_profiles[16] = {7, 6, 13, 17}; static int cfg_nprofiles = 4;
 static int cfg_eps[4] = {8, 6}; static int cfg_neps = 2;
 static uint32_t cfg_rc = 2 | 4 | 16, cfg_packed = 1 | 2 | 4 | 8, cfg_maxw = 4096, cfg_maxh = 4096;
-static int cfg_vpp = 1, cfg_derive = 1, cfg_emit_ps = 0, cfg_vpp_fails = 0;
+static int cfg_vpp = 1, cfg_derive = 1, cfg_emit_ps = 0, cfg_vpp_fails = 0, cfg_full = 0;
+static uint8_t last_rc[4 + SZ_RC];
 static uint32_t cfg_features = NOT_SUPPORTED, cfg_blocks = NOT_SUPPORTED, cfg_pred = NOT_SUPPORTED;
 static char fail_fn[64]; static int fail_nth; static char hang_fn[64]; static volatile int hang_release;
 static int calls_seen[64]; static char call_names[64][48]; static int ncall_names;
@@ -57,6 +77,10 @@ static int dpy_ids[16];
 static uint32_t pic_target; static int in_picture; static uint32_t pic_context;
 static uint32_t pic_bufs[64]; static int npic_bufs;
 static uint32_t last_curr = INVALID; static int pictures_done; static int idr_done;
+/* DMA-BUF imports: modifiers the driver refuses, failing conversions, counters. */
+static uint64_t cfg_reject_mods[16]; static int cfg_nreject; static int cfg_import_vpp_fails;
+static int stat_imports, stat_import_fds, stat_image_maps, stat_put_images, stat_import_vpp;
+static int last_vpp[8];
 static uint8_t out[1 << 20]; static size_t outlen;
 
 static void err(const char *f, ...) {
@@ -98,9 +122,13 @@ static uint32_t rd32(const uint8_t *p, size_t off) { uint32_t v; memcpy(&v, p + 
 static void parse_list(const char *v, int *list, int *n, int max) {
   *n = 0; while (*v && *n < max) { list[(*n)++] = (int)strtol(v, (char **)&v, 0); if (*v == ',') v++; else break; }
 }
+void fake_va_config(const char *spec);
 void fake_va_reset(const char *spec) {
   pthread_mutex_lock(&lock);
-  for (int i = 0; i < MAXOBJ; i++) { free(objs[i].data); free(objs[i].segment); }
+  for (int i = 0; i < MAXOBJ; i++) {
+    free(objs[i].data); free(objs[i].segment);
+    if (objs[i].alive && objs[i].imported) close(objs[i].import_fd);
+  }
   memset(objs, 0, sizeof objs);
   loglen = 0; logbuf[0] = 0; errlen = 0; errbuf[0] = 0;
   fail_fn[0] = 0; fail_nth = 0; hang_fn[0] = 0; hang_release = 0; ncall_names = 0;
@@ -109,7 +137,17 @@ void fake_va_reset(const char *spec) {
   cfg_profiles[0] = 7; cfg_profiles[1] = 6; cfg_profiles[2] = 13; cfg_profiles[3] = 17; cfg_nprofiles = 4;
   cfg_eps[0] = 8; cfg_eps[1] = 6; cfg_neps = 2; cfg_rc = 2 | 4 | 16; cfg_packed = 1 | 2 | 4 | 8;
   cfg_maxw = 4096; cfg_maxh = 4096; cfg_vpp = 1; cfg_derive = 1; cfg_emit_ps = 0; cfg_vpp_fails = 0;
+  cfg_full = 0; memset(last_rc, 0, sizeof last_rc);
   cfg_features = cfg_blocks = cfg_pred = NOT_SUPPORTED;
+  cfg_nreject = 0; cfg_import_vpp_fails = 0;
+  stat_imports = stat_import_fds = stat_image_maps = stat_put_images = stat_import_vpp = 0;
+  memset(last_vpp, 0, sizeof last_vpp);
+  pthread_mutex_unlock(&lock);
+  fake_va_config(spec);
+}
+/* Changes settings without resetting anything else. */
+void fake_va_config(const char *spec) {
+  pthread_mutex_lock(&lock);
   char buf[1024]; snprintf(buf, sizeof buf, "%s", spec ? spec : "");
   for (char *save = NULL, *tok = strtok_r(buf, ";", &save); tok; tok = strtok_r(NULL, ";", &save)) {
     char *eq = strchr(tok, '='); if (!eq) continue; *eq = 0; const char *k = tok, *v = eq + 1;
@@ -124,9 +162,15 @@ void fake_va_reset(const char *spec) {
     else if (!strcmp(k, "derive")) cfg_derive = atoi(v);
     else if (!strcmp(k, "emit_ps")) cfg_emit_ps = atoi(v);
     else if (!strcmp(k, "vpp_fails")) cfg_vpp_fails = atoi(v);
+    else if (!strcmp(k, "full")) cfg_full = atoi(v);
     else if (!strcmp(k, "features")) cfg_features = strtoul(v, 0, 0);
     else if (!strcmp(k, "blocks")) cfg_blocks = strtoul(v, 0, 0);
     else if (!strcmp(k, "pred")) cfg_pred = strtoul(v, 0, 0);
+    else if (!strcmp(k, "import_vpp_fails")) cfg_import_vpp_fails = atoi(v);
+    else if (!strcmp(k, "reject_mods")) {
+      cfg_nreject = 0;
+      while (*v && cfg_nreject < 16) { cfg_reject_mods[cfg_nreject++] = strtoull(v, (char **)&v, 0); if (*v == ',') v++; else break; }
+    }
   }
   pthread_mutex_unlock(&lock);
 }
@@ -135,6 +179,17 @@ void fake_va_hang(const char *fn) { snprintf(hang_fn, sizeof hang_fn, "%s", fn);
 void fake_va_release_hang(void) { hang_release = 1; }
 const char *fake_va_log(void) { return logbuf; }
 const char *fake_va_errors(void) { return errbuf; }
+const uint8_t *fake_va_last_rc(void) { return last_rc; }
+int fake_va_stat(const char *k) {
+  if (!strcmp(k, "imports")) return stat_imports;
+  if (!strcmp(k, "import_fds")) return stat_import_fds;
+  if (!strcmp(k, "image_maps")) return stat_image_maps;
+  if (!strcmp(k, "put_images")) return stat_put_images;
+  if (!strcmp(k, "import_vpp")) return stat_import_vpp;
+  static const char *names[8] = {"src_w", "src_h", "out_w", "out_h", "filter", "src_fourcc", "src_imported", "out_range"};
+  for (int i = 0; i < 8; i++) if (!strcmp(k, names[i])) return last_vpp[i];
+  return -1;
+}
 int fake_va_live(void) {
   int n = displays_alive;
   for (int i = 1; i < MAXOBJ; i++) if (objs[i].alive) n++;
@@ -202,13 +257,13 @@ VAStatus vaGetConfigAttributes(void *dpy, int profile, int ep, struct attrib *a,
   (void)ep;
   for (int i = 0; i < n; i++) {
     switch (a[i].type) {
-      case 0: a[i].value = 1 | 0x20000; break;
+      case 0: a[i].value = profile == 27 ? 0x400 | 0x4 : 1 | 0x20000; break;
       case 5: a[i].value = cfg_rc; break;
       case 10: a[i].value = cfg_packed; break;
       case 18: a[i].value = cfg_maxw; break;
       case 19: a[i].value = cfg_maxh; break;
-      case 50: a[i].value = profile == 17 ? cfg_features : NOT_SUPPORTED; break;
-      case 51: a[i].value = profile == 17 ? cfg_blocks : NOT_SUPPORTED; break;
+      case 50: a[i].value = profile == 17 || profile == 27 ? cfg_features : NOT_SUPPORTED; break;
+      case 51: a[i].value = profile == 17 || profile == 27 ? cfg_blocks : NOT_SUPPORTED; break;
       case 39: a[i].value = cfg_pred; break;
       default: a[i].value = NOT_SUPPORTED;
     }
@@ -221,7 +276,7 @@ VAStatus vaCreateConfig(void *dpy, int profile, int ep, struct attrib *a, int n,
   if (!has_profile(profile)) { err("vaCreateConfig: profile %d not offered", profile); END(FAIL); }
   if (profile == -1 ? ep != 10 : (ep != cfg_eps[0] && (cfg_neps < 2 || ep != cfg_eps[1]))) { err("vaCreateConfig: entrypoint %d", ep); END(FAIL); }
   for (int i = 0; i < n; i++) {
-    if (a[i].type == 0 && a[i].value != 1) err("vaCreateConfig: RT format %u", a[i].value);
+    if (a[i].type == 0 && a[i].value != (profile == 27 ? 0x400u : 1u)) err("vaCreateConfig: RT format %u for profile %d", a[i].value, profile);
     if (a[i].type == 5 && (a[i].value & ~cfg_rc || __builtin_popcount(a[i].value) != 1)) err("vaCreateConfig: rate control %u", a[i].value);
     if (a[i].type == 10 && (a[i].value & ~cfg_packed)) err("vaCreateConfig: packed headers %u not offered", a[i].value);
   }
@@ -238,12 +293,42 @@ VAStatus vaCreateSurfaces(void *dpy, unsigned rt, unsigned w, unsigned h, uint32
   BEGIN("vaCreateSurfaces"); NEED_INIT("vaCreateSurfaces");
   if (failing) END(FAIL);
   if (w > cfg_maxw || h > cfg_maxh || w == 0 || h == 0) { err("vaCreateSurfaces: size %ux%u", w, h); END(FAIL); }
-  uint32_t fourcc = rt == 1 ? 0x3231564e : 0x58524742;
-  for (unsigned i = 0; i < na; i++) if (a[i].type == 1) {
-    fourcc = (uint32_t)a[i].v.i;
-    if (a[i].flags != 2 || a[i].vtype != 1) err("vaCreateSurfaces: attribute flags %u type %d", a[i].flags, a[i].vtype);
+  uint32_t fourcc = rt == 1 ? 0x3231564e : rt == 0x400 ? Y410 : 0x58524742;
+  uint32_t memtype = 0; struct drm_desc *desc = NULL; int has_fourcc = 0;
+  for (unsigned i = 0; i < na; i++) {
+    int vtype = a[i].type == 7 ? 3 : 1;
+    if (a[i].type != 1 && a[i].type != 6 && a[i].type != 7) err("vaCreateSurfaces: attribute type %d", a[i].type);
+    if (a[i].flags != 2 || a[i].vtype != vtype) err("vaCreateSurfaces: attribute %d flags %u type %d", a[i].type, a[i].flags, a[i].vtype);
+    if (a[i].type == 1) { fourcc = (uint32_t)a[i].v.i; has_fourcc = 1; }
+    if (a[i].type == 6) memtype = (uint32_t)a[i].v.i;
+    if (a[i].type == 7) desc = a[i].v.p;
   }
-  if ((rt == 1) != (fourcc == 0x3231564e)) err("vaCreateSurfaces: rt %u with fourcc %x", rt, fourcc);
+  if (memtype == 0x40000000) {
+    /* Import of one DMA-BUF RGB picture: one object, one layer, one plane. */
+    if (!desc) { err("vaCreateSurfaces: import without a descriptor"); END(FAIL); }
+    if (n != 1) err("vaCreateSurfaces: import of %u surfaces", n);
+    if (rt != 0x20000) err("vaCreateSurfaces: import with rt %u", rt);
+    if (desc->fourcc != BGRX && desc->fourcc != RGBX) { err("vaCreateSurfaces: import fourcc %x", desc->fourcc); END(FAIL); }
+    if (has_fourcc && fourcc != desc->fourcc) err("vaCreateSurfaces: import pixel format %x, descriptor %x", fourcc, desc->fourcc);
+    if (desc->width != w || desc->height != h) err("vaCreateSurfaces: import %ux%u, descriptor %ux%u", w, h, desc->width, desc->height);
+    struct drm_layer *l = &desc->layers[0];
+    if (desc->num_objects != 1 || desc->num_layers != 1 || l->num_planes != 1 || l->object_index[0] != 0) {
+      err("vaCreateSurfaces: import of %u objects, %u layers, %u planes", desc->num_objects, desc->num_layers, l->num_planes); END(FAIL); }
+    if (l->drm_format != (desc->fourcc == BGRX ? DRM_XR24 : DRM_XB24)) err("vaCreateSurfaces: DRM format %x for %x", l->drm_format, desc->fourcc);
+    int fd = desc->objects[0].fd; struct stat st;
+    if (fd < 0 || fcntl(fd, F_GETFD) == -1 || fstat(fd, &st) != 0) { err("vaCreateSurfaces: import descriptor %d is not open", fd); END(FAIL); }
+    uint64_t need = (uint64_t)l->offset[0] + (uint64_t)l->pitch[0] * h;
+    if (l->pitch[0] < w * 4 || need > desc->objects[0].size || desc->objects[0].size > (uint64_t)st.st_size)
+      err("vaCreateSurfaces: import pitch %u, object %u bytes, file %lld bytes", l->pitch[0], desc->objects[0].size, (long long)st.st_size);
+    uint64_t mod = desc->objects[0].modifier;
+    for (int i = 0; i < cfg_nreject; i++) if (cfg_reject_mods[i] == mod) END(FAIL);
+    uint32_t o = new_obj(K_SURFACE, di); objs[o].rt = rt; objs[o].fourcc = desc->fourcc; objs[o].sw = w; objs[o].sh = h;
+    objs[o].imported = 1; objs[o].import_fd = dup(fd); objs[o].import_mod = mod;
+    stat_imports++; stat_import_fds++; ids[0] = o;
+    END(OK);
+  }
+  if (memtype || desc) err("vaCreateSurfaces: memory type %x", memtype);
+  if ((rt == 1) != (fourcc == 0x3231564e) || (rt == 0x400) != (fourcc == Y410)) err("vaCreateSurfaces: rt %u with fourcc %x", rt, fourcc);
   for (unsigned i = 0; i < n; i++) {
     uint32_t o = new_obj(K_SURFACE, di); objs[o].rt = rt; objs[o].fourcc = fourcc; objs[o].sw = w; objs[o].sh = h; ids[i] = o; }
   END(OK);
@@ -255,6 +340,7 @@ VAStatus vaDestroySurfaces(void *dpy, uint32_t *ids, int n) {
     for (int i = 1; i < MAXOBJ; i++) if (objs[i].alive && objs[i].kind == K_CONTEXT)
       for (int t = 0; t < objs[i].ntargets; t++) if (objs[i].targets[t] == ids[k]) err("vaDestroySurfaces: context %d still renders to %u", i, ids[k]);
     for (int i = 1; i < MAXOBJ; i++) if (objs[i].alive && objs[i].kind == K_IMAGE && objs[i].derived && objs[i].surface == ids[k]) err("vaDestroySurfaces: derived image %d alive", i);
+    if (o->imported) { close(o->import_fd); stat_import_fds--; }
     o->alive = 0;
   }
   END(OK);
@@ -277,7 +363,7 @@ VAStatus vaDestroyContext(void *dpy, uint32_t id) {
   o->alive = 0; END(OK);
 }
 static size_t expected_size(int profile, int type, const uint8_t *data) {
-  int hevc = profile == 17;
+  int hevc = profile == 17 || profile == 27;
   switch (type) {
     case 22: return hevc ? SZ_SEQ_HEVC : SZ_SEQ_H264;
     case 23: return hevc ? SZ_PIC_HEVC : SZ_PIC_H264;
@@ -302,6 +388,7 @@ VAStatus vaCreateBuffer(void *dpy, uint32_t ctx, int type, unsigned size, unsign
     else if (want != size) err("vaCreateBuffer: type %d size %u, header size %zu", type, size, want);
   }
   if ((type == 41) != (profile == -1)) err("vaCreateBuffer: type %d on a %s context", type, profile == -1 ? "video processing" : "encode");
+  if (type == 27 && data && size == 4 + SZ_RC && rd32(data, 0) == 1) memcpy(last_rc, data, size);
   uint32_t o = new_obj(K_BUFFER, di); objs[o].context = ctx; objs[o].type = type; objs[o].size = size;
   objs[o].data = calloc(1, size ? size : 1); if (data) memcpy(objs[o].data, data, size);
   *id = o; END(OK);
@@ -319,6 +406,7 @@ VAStatus vaMapBuffer(void *dpy, uint32_t id, void **p) {
   struct obj *o = get(id, K_BUFFER, "vaMapBuffer"); if (!o) END(FAIL);
   if (o->mapped) err("vaMapBuffer: %u mapped twice", id);
   o->mapped = 1;
+  if (o->type == 1000) stat_image_maps++;
   if (o->type == 21) {
     free(o->segment); o->segment = calloc(1, SZ_SEGMENT);
     uint8_t *s = o->segment; uint32_t sz = (uint32_t)outlen; memcpy(s, &sz, 4);
@@ -331,6 +419,12 @@ VAStatus vaUnmapBuffer(void *dpy, uint32_t id) {
   BEGIN("vaUnmapBuffer");
   struct obj *o = get(id, K_BUFFER, "vaUnmapBuffer"); if (!o) END(FAIL);
   if (!o->mapped) err("vaUnmapBuffer: %u not mapped", id);
+  /* A Y410 upload must have written every pixel of the picture: alpha is opaque everywhere. */
+  for (int i = 1; i < MAXOBJ; i++) if (objs[i].alive && objs[i].kind == K_IMAGE && objs[i].image_buf == id && objs[i].img_fourcc == Y410) {
+    uint32_t pitch = ((uint32_t)objs[i].sw * 4 + 63) & ~63u;
+    for (int y = 0; y < objs[i].sh; y++) for (int x = 0; x < objs[i].sw; x++)
+      if ((rd32(o->data, (size_t)y * pitch + (size_t)x * 4) >> 30) != 3) { err("Y410 pixel %d,%d not written", x, y); y = objs[i].sh; break; }
+  }
   o->mapped = 0;
   END(failing ? FAIL : OK);
 }
@@ -356,7 +450,7 @@ VAStatus vaRenderPicture(void *dpy, uint32_t ctx, uint32_t *ids, int n) {
 }
 static void emit(const uint8_t *p, size_t n) { if (outlen + n < sizeof out) { memcpy(out + outlen, p, n); outlen += n; } }
 static void check_encode(struct obj *c) {
-  int profile = objs[c->config].profile, hevc = profile == 17;
+  int profile = objs[c->config].profile, hevc = profile == 17 || profile == 27;
   const uint8_t *seq = 0, *pic = 0, *slice = 0, *packed_param = 0;
   int nslices = 0, idr, has_rc = 0, has_hrd = 0;
   uint8_t sets[4096]; size_t setlen = 0; uint8_t sh[512]; size_t shlen = 0;
@@ -409,6 +503,13 @@ static void check_encode(struct obj *c) {
     if (ref != INVALID) err("IDR with a reference");
     if (stype != 2) err("IDR slice type %d", stype);
     if (hevc ? rd32(seq, OFF_SEQ_HEVC_W) & 0xffff : rd32(seq, OFF_SEQ_H264_WMBS) & 0xffff) {} else err("sequence without size");
+    if (hevc && seq) {
+      /* Main: 8-bit 4:2:0; Main 4:4:4 10: range extensions profile, 10-bit 4:4:4. */
+      int c444 = profile == 27; uint32_t f = rd32(seq, OFF_SEQ_HEVC_FIELDS);
+      uint32_t chroma = (f >> S_SEQ_CHROMA) & 3, luma = (f >> S_SEQ_LUMA_DEPTH) & 7, cdepth = (f >> S_SEQ_CHROMA_DEPTH) & 7;
+      if (seq[0] != (c444 ? 4 : 1)) err("HEVC profile %d for VA profile %d", seq[0], profile);
+      if (chroma != (c444 ? 3u : 1u) || luma != (c444 ? 2u : 0u) || cdepth != luma) err("HEVC chroma %u depths %u/%u for VA profile %d", chroma, luma, cdepth, profile);
+    }
   } else {
     if (ref != last_curr || lref != last_curr) err("P picture references %u/%u, previous was %u", ref, lref, last_curr);
     if (curr == last_curr) err("P picture overwrites its reference");
@@ -416,6 +517,8 @@ static void check_encode(struct obj *c) {
       if (stype == 0 && rd32(slice, OFF_SLICE_HEVC_L1) != last_curr) err("GPB list 1 differs"); }
     else if (stype != 0) err("H.264 P slice type %d", stype);
   }
+  struct obj *in = get(pic_target, K_SURFACE, "input");
+  if (in && in->fourcc != (profile == 27 ? Y410 : 0x3231564e)) err("input surface %x for VA profile %d", in->fourcc, profile);
   last_curr = curr; pictures_done++;
   /* What a driver writes: parameter sets, then the slice. */
   if (idr) {
@@ -433,26 +536,44 @@ static void check_encode(struct obj *c) {
   static const uint8_t data[16] = {0x88, 0x84, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x80};
   emit(data, sizeof data);
 }
-static void check_vpp(void) {
+/* Checks a video processing picture; nonzero when it must fail. */
+static int check_vpp(void) {
+  int bad = 0;
+  struct obj *t = get(pic_target, K_SURFACE, "pipeline target");
   for (int i = 0; i < npic_bufs; i++) {
     struct obj *b = &objs[pic_bufs[i]];
     if (!b->alive || b->type != 41) { err("video processing picture with buffer type %d", b->type); continue; }
     uint32_t src = rd32(b->data, 0);
     struct obj *s = get(src, K_SURFACE, "pipeline surface");
-    if (s && s->fourcc != 0x58524742) err("pipeline source is not BGRX");
-    void *region; memcpy(&region, b->data + OFF_PIPE_REGION, sizeof region);
-    if (!region) err("pipeline without a source region");
+    if (s && s->fourcc != BGRX && !(s->imported && s->fourcc == RGBX)) err("pipeline source %x is not BGRX (or imported RGBX)", s->fourcc);
+    const struct rect *sr, *orr;
+    memcpy(&sr, b->data + OFF_PIPE_REGION, sizeof sr); memcpy(&orr, b->data + OFF_PIPE_OUT_REGION, sizeof orr);
+    if (!sr || !orr) { err("pipeline without a source or output region"); continue; }
+    if (s && (sr->x < 0 || sr->y < 0 || sr->x + sr->w > s->sw || sr->y + sr->h > s->sh || !sr->w || !sr->h))
+      err("source region %ux%u at %d,%d outside the %dx%d source", sr->w, sr->h, sr->x, sr->y, s->sw, s->sh);
+    if (t && (orr->x < 0 || orr->y < 0 || orr->x + orr->w > t->sw || orr->y + orr->h > t->sh || !orr->w || !orr->h))
+      err("output region %ux%u at %d,%d outside the %dx%d target", orr->w, orr->h, orr->x, orr->y, t->sw, t->sh);
+    if (rd32(b->data, OFF_PIPE_IN_STD) != 8) err("pipeline input is not sRGB");
+    if (b->data[OFF_PIPE_IN_RANGE] != 2) err("pipeline input range is %d", b->data[OFF_PIPE_IN_RANGE]);
     if (rd32(b->data, OFF_PIPE_OUT_STD) != 2) err("pipeline output is not BT.709");
-    if (b->data[OFF_PIPE_OUT_RANGE] != 1) err("pipeline output is not limited range");
+    if (b->data[OFF_PIPE_OUT_RANGE] != (cfg_full ? 2 : 1)) err("pipeline output range is %d", b->data[OFF_PIPE_OUT_RANGE]);
+    uint32_t filter = rd32(b->data, OFF_PIPE_FILTER);
+    int scaled = sr->w != orr->w || sr->h != orr->h;
+    if (filter != (scaled ? 0x200u : 0u)) err("pipeline filter flags %x for %ux%u to %ux%u", filter, sr->w, sr->h, orr->w, orr->h);
+    int rec[8] = {sr->w, sr->h, orr->w, orr->h, (int)filter, s ? (int)s->fourcc : 0, s ? s->imported : 0, b->data[OFF_PIPE_OUT_RANGE]};
+    memcpy(last_vpp, rec, sizeof rec);
+    if (s && s->imported) { stat_import_vpp++; if (cfg_import_vpp_fails) bad = 1; }
   }
+  return bad;
 }
 VAStatus vaEndPicture(void *dpy, uint32_t ctx) {
   BEGIN("vaEndPicture");
   if (!in_picture || ctx != pic_context) err("vaEndPicture without vaBeginPicture");
   struct obj *c = get(ctx, K_CONTEXT, "vaEndPicture");
-  if (c && !failing) { if (objs[c->config].profile == -1) check_vpp(); else check_encode(c); }
+  int bad = 0;
+  if (c && !failing) { if (objs[c->config].profile == -1) bad = check_vpp(); else check_encode(c); }
   in_picture = 0;
-  END(failing ? FAIL : OK);
+  END(failing || bad ? FAIL : OK);
 }
 VAStatus vaSyncSurface(void *dpy, uint32_t s) {
   BEGIN("vaSyncSurface");
@@ -463,13 +584,13 @@ struct image_format { uint32_t fourcc, byte_order, bpp, depth, r, g, b, a, res[4
 VAStatus vaQueryImageFormats(void *dpy, struct image_format *f, int *n) {
   BEGIN("vaQueryImageFormats");
   if (failing) END(FAIL);
-  memset(f, 0, 2 * sizeof *f); f[0].fourcc = 0x3231564e; f[1].fourcc = 0x58524742; *n = 2; END(OK);
+  memset(f, 0, 3 * sizeof *f); f[0].fourcc = 0x3231564e; f[1].fourcc = 0x58524742; f[2].fourcc = Y410; *n = 3; END(OK);
 }
 static void fill_image(uint8_t *img, uint32_t id, uint32_t fourcc, int w, int h, uint32_t buf) {
   memset(img, 0, SZ_IMAGE);
   memcpy(img + 0, &id, 4); memcpy(img + 4, &fourcc, 4); memcpy(img + OFF_IMG_BUF, &buf, 4);
   uint16_t w16 = w, h16 = h; memcpy(img + OFF_IMG_W, &w16, 2); memcpy(img + OFF_IMG_W + 2, &h16, 2);
-  int nv12 = fourcc == 0x3231564e; uint32_t pitch = ((nv12 ? w : w * 4) + 63) & ~63u;
+  int nv12 = fourcc == 0x3231564e; uint32_t pitch = ((nv12 ? w : w * 4) + 63) & ~63u; /* BGRX and Y410: 4 bytes */
   uint32_t planes = nv12 ? 2 : 1, off1 = pitch * h, size = nv12 ? pitch * h * 3 / 2 : pitch * h;
   memcpy(img + OFF_IMG_DATA_SIZE, &size, 4); memcpy(img + OFF_IMG_PLANES, &planes, 4);
   memcpy(img + OFF_IMG_PITCHES, &pitch, 4); memcpy(img + OFF_IMG_PITCHES + 4, &pitch, 4);
@@ -493,7 +614,7 @@ VAStatus vaDeriveImage(void *dpy, uint32_t surface, uint8_t *img) {
 VAStatus vaCreateImage(void *dpy, struct image_format *f, int w, int h, uint8_t *img) {
   BEGIN("vaCreateImage");
   if (failing) END(FAIL);
-  if (f->fourcc != 0x3231564e && f->fourcc != 0x58524742) { err("vaCreateImage fourcc %x", f->fourcc); END(FAIL); }
+  if (f->fourcc != 0x3231564e && f->fourcc != 0x58524742 && f->fourcc != Y410) { err("vaCreateImage fourcc %x", f->fourcc); END(FAIL); }
   END(make_image(di, f->fourcc, w, h, img, INVALID, 0));
 }
 VAStatus vaDestroyImage(void *dpy, uint32_t id) {
@@ -508,6 +629,7 @@ VAStatus vaPutImage(void *dpy, uint32_t surface, uint32_t image, int sx, int sy,
   if (failing) END(FAIL);
   struct obj *s = get(surface, K_SURFACE, "vaPutImage"); struct obj *i = get(image, K_IMAGE, "vaPutImage image");
   if (!s || !i) END(FAIL);
+  stat_put_images++;
   if (s->fourcc != i->img_fourcc) err("vaPutImage: image %x into surface %x", i->img_fourcc, s->fourcc);
   if (sx || sy || dx || dy || sw != dw || sh != dh || (int)sw > i->sw || (int)sh > i->sh || (int)dw > s->sw || (int)dh > s->sh)
     err("vaPutImage: rectangle %ux%u into %dx%d", sw, sh, s->sw, s->sh);
@@ -515,8 +637,16 @@ VAStatus vaPutImage(void *dpy, uint32_t surface, uint32_t image, int sx, int sy,
 }
 "#;
 
+/// First bit of a bit field.
+fn shift(bits: gpu::Bits) -> usize {
+    let mut word = 0;
+    bits.set(&mut word, 1);
+    word.trailing_zeros() as usize
+}
+
 /// Byte offsets and sizes the stand-in reads, from the structs checked against the headers.
 fn layout_defines() -> Vec<String> {
+    use VAEncSequenceParameterBufferHEVC_seq_fields as seq_fields;
     let d = |name: &str, value: usize| format!("-D{name}={value}");
     vec![
         d("SZ_SEQ_H264", size_of::<VAEncSequenceParameterBufferH264>()),
@@ -588,6 +718,17 @@ fn layout_defines() -> Vec<String> {
             "OFF_SEQ_HEVC_W",
             offset_of!(VAEncSequenceParameterBufferHEVC, pic_width_in_luma_samples),
         ),
+        d(
+            "OFF_SEQ_HEVC_FIELDS",
+            offset_of!(VAEncSequenceParameterBufferHEVC, seq_fields),
+        ),
+        d("S_SEQ_CHROMA", shift(seq_fields::chroma_format_idc)),
+        d("S_SEQ_LUMA_DEPTH", shift(seq_fields::bit_depth_luma_minus8)),
+        d(
+            "S_SEQ_CHROMA_DEPTH",
+            shift(seq_fields::bit_depth_chroma_minus8),
+        ),
+        d("Y410", VA_FOURCC_Y410 as usize),
         d("OFF_IMG_BUF", offset_of!(VAImage, buf)),
         d("OFF_IMG_W", offset_of!(VAImage, width)),
         d("OFF_IMG_DATA_SIZE", offset_of!(VAImage, data_size)),
@@ -598,6 +739,33 @@ fn layout_defines() -> Vec<String> {
             "OFF_PIPE_REGION",
             offset_of!(VAProcPipelineParameterBuffer, surface_region),
         ),
+        d(
+            "OFF_PIPE_OUT_REGION",
+            offset_of!(VAProcPipelineParameterBuffer, output_region),
+        ),
+        d(
+            "OFF_PIPE_IN_STD",
+            offset_of!(VAProcPipelineParameterBuffer, surface_color_standard),
+        ),
+        d(
+            "OFF_PIPE_FILTER",
+            offset_of!(VAProcPipelineParameterBuffer, filter_flags),
+        ),
+        d(
+            "OFF_PIPE_IN_RANGE",
+            offset_of!(VAProcPipelineParameterBuffer, input_color_properties)
+                + offset_of!(VAProcColorProperties, color_range),
+        ),
+        d("SZ_DRM_DESC", size_of::<VADRMPRIMESurfaceDescriptor>()),
+        d(
+            "OFF_DRM_NUM_LAYERS",
+            offset_of!(VADRMPRIMESurfaceDescriptor, num_layers),
+        ),
+        d(
+            "OFF_DRM_LAYERS",
+            offset_of!(VADRMPRIMESurfaceDescriptor, layers),
+        ),
+        d("RGBX", VA_FOURCC_RGBX as usize),
         d(
             "OFF_PIPE_OUT_STD",
             offset_of!(VAProcPipelineParameterBuffer, output_color_standard),
@@ -663,7 +831,7 @@ fn text(lib: &Library, f: &str) -> String {
 }
 
 impl FakeVa {
-    fn get() -> (MutexGuard<'static, ()>, FakeVa) {
+    pub(crate) fn get() -> (MutexGuard<'static, ()>, FakeVa) {
         static SERIAL: Mutex<()> = Mutex::new(());
         static PATH: OnceLock<PathBuf> = OnceLock::new();
         let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -674,9 +842,30 @@ impl FakeVa {
         (guard, FakeVa { lib, path })
     }
 
-    fn reset(&self, spec: &str) {
+    pub(crate) fn reset(&self, spec: &str) {
         // SAFETY: control function of the stand-in.
         unsafe { self.lib.function::<FnSpec>("fake_va_reset").unwrap()(cstr(spec).as_ptr()) }
+    }
+
+    /// Changes settings of the stand-in (keys as in [`Self::reset`]) without resetting it.
+    pub(crate) fn config(&self, spec: &str) {
+        // SAFETY: control function of the stand-in.
+        unsafe { self.lib.function::<FnSpec>("fake_va_config").unwrap()(cstr(spec).as_ptr()) }
+    }
+
+    /// A counter or a value of the last video-processing picture: `imports`, `import_fds`
+    /// (open descriptors of imported surfaces), `image_maps`, `put_images`, `import_vpp`
+    /// (pictures converted from imported surfaces), `src_w`, `src_h`, `out_w`, `out_h`,
+    /// `filter`, `src_fourcc`, `src_imported`, `out_range`.
+    pub(crate) fn stat(&self, name: &str) -> i32 {
+        // SAFETY: control function of the stand-in.
+        unsafe {
+            self.lib
+                .function::<unsafe extern "C" fn(*const std::ffi::c_char) -> std::ffi::c_int>(
+                    "fake_va_stat",
+                )
+                .unwrap()(cstr(name).as_ptr())
+        }
     }
 
     fn fail(&self, f: &str, nth: i32) {
@@ -698,17 +887,29 @@ impl FakeVa {
         text(&self.lib, "fake_va_log")
     }
 
-    fn errors(&self) -> String {
+    pub(crate) fn errors(&self) -> String {
         text(&self.lib, "fake_va_errors")
     }
 
-    fn live(&self) -> i32 {
+    pub(crate) fn live(&self) -> i32 {
         // SAFETY: control function of the stand-in.
         unsafe { self.lib.function::<FnCount>("fake_va_live").unwrap()() }
     }
 
+    /// The last rate-control parameters the backend sent.
+    fn last_rate_control(&self) -> VAMisc<VAEncMiscParameterRateControl> {
+        // SAFETY: the stand-in keeps a copy of exactly this struct, as this code sent it.
+        unsafe {
+            let f = self
+                .lib
+                .function::<unsafe extern "C" fn() -> *const u8>("fake_va_last_rc")
+                .unwrap();
+            std::ptr::read_unaligned(f().cast())
+        }
+    }
+
     /// A system with this library as libva and libva-drm and `nodes` stand-in render nodes.
-    fn system(&self, nodes: usize) -> VaSystem {
+    pub(crate) fn system(&self, nodes: usize) -> VaSystem {
         let dir = self.path.parent().unwrap().join("dri");
         std::fs::create_dir_all(&dir).unwrap();
         let nodes = (0..nodes)
@@ -734,6 +935,9 @@ fn params(codec: Codec, profile: ProfileLevel, width: u32, height: u32) -> OpenP
         fps: 30,
         bitrate_bps: 4_000_000,
         profile,
+        full_range: false,
+        chroma444: false,
+        max_qp: None,
     }
 }
 
@@ -1134,20 +1338,154 @@ fn video_processor_failure_falls_back_to_cpu_upload() {
     assert_eq!(fake.live(), 0);
 }
 
+#[test]
+fn full_range_and_qp_cap() {
+    let (_g, fake) = FakeVa::get();
+    for spec in ["full=1", "full=1;vpp=0"] {
+        fake.reset(spec);
+        let mut p = params(Codec::H264, high(), 640, 480);
+        p.full_range = true;
+        p.max_qp = Some(44);
+        let mut enc = VaEncoder::open(&fake.system(1), &p).unwrap();
+        assert!(enc.full_range());
+        let f = frame(640, 480);
+        let mut units = Vec::new();
+        let mut encode = |enc: &mut VaEncoder, idr: bool| {
+            let mut unit = EncodedUnit::default();
+            assert!(enc.encode(&f, idr, &mut unit).unwrap());
+            units.push(unit);
+        };
+        encode(&mut enc, true);
+        assert_eq!(fake.last_rate_control().param.max_qp, 44, "{spec}");
+        enc.set_max_qp(None).unwrap();
+        encode(&mut enc, false);
+        assert_eq!(fake.last_rate_control().param.max_qp, 0, "{spec}");
+        enc.set_max_qp(Some(30)).unwrap();
+        encode(&mut enc, false);
+        assert_eq!(fake.last_rate_control().param.max_qp, 30, "{spec}");
+        drop(enc);
+        assert_eq!(fake.errors(), "", "{spec}");
+        assert_eq!(fake.live(), 0);
+        let path = write_stream("va_full.h264", &units);
+        if let Some(trace) = trace_headers(&path, "h264") {
+            assert_eq!(traced(&trace, "video_full_range_flag"), Some(1), "{trace}");
+            assert_eq!(traced(&trace, "matrix_coefficients"), Some(1));
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
+fn hevc_444_10_bit_where_the_driver_lists_it() {
+    let (_g, fake) = FakeVa::get();
+    for spec in [
+        "profiles=27,17",
+        "profiles=27;derive=0",
+        "profiles=27;eps=6;pred=5",
+    ] {
+        fake.reset(spec);
+        let mut p = params(Codec::Hevc, ProfileLevel::HevcMainAuto, 1279, 719);
+        p.chroma444 = true;
+        let mut enc = VaEncoder::open(&fake.system(1), &p).unwrap();
+        assert!(enc.chroma444() && !enc.full_range(), "{spec}");
+        let units = run(&mut enc, 6, &[3], 1278, 718).unwrap();
+        assert!(encodes_chroma444(&mut enc), "{spec}");
+        drop(enc);
+        assert_eq!(fake.errors(), "", "{spec}");
+        assert_eq!(fake.live(), 0, "{spec}: leaked objects\n{}", fake.log());
+        // The CPU converts: no video processor for 4:4:4.
+        assert!(!fake.log().contains("vaCreateSurfaces#2"), "{spec}");
+        let keys: Vec<bool> = units.iter().map(|u| u.key_frame).collect();
+        assert_eq!(keys, [true, false, false, true, false, false]);
+        // The SPS this backend wrote reads back as 10-bit 4:4:4, video range.
+        let sps = gpu::nal_units(Codec::Hevc, &units[0].data)
+            .into_iter()
+            .find(|n| n.0 == 33)
+            .map(|(_, begin, end)| units[0].data[begin + 4..end].to_vec())
+            .unwrap();
+        assert_eq!(
+            crate::colour::hevc_sps_format(&sps),
+            Some(crate::colour::StreamFormat::new(10, 3, Some(false)))
+        );
+        let path = write_stream("va444.hevc", &units);
+        if let Some(trace) = trace_headers(&path, "hevc") {
+            assert_eq!(traced(&trace, "general_profile_idc"), Some(4), "{trace}");
+            assert_eq!(
+                traced(&trace, "general_profile_compatibility_flag[4]"),
+                Some(1)
+            );
+            assert_eq!(traced(&trace, "general_max_12bit_constraint_flag"), Some(1));
+            assert_eq!(traced(&trace, "general_max_10bit_constraint_flag"), Some(1));
+            assert_eq!(traced(&trace, "general_max_8bit_constraint_flag"), Some(0));
+            assert_eq!(
+                traced(&trace, "general_max_420chroma_constraint_flag"),
+                Some(0)
+            );
+            assert_eq!(
+                traced(&trace, "general_lower_bit_rate_constraint_flag"),
+                Some(1)
+            );
+            assert_eq!(traced(&trace, "chroma_format_idc"), Some(3));
+            assert_eq!(traced(&trace, "separate_colour_plane_flag"), Some(0));
+            assert_eq!(traced(&trace, "bit_depth_luma_minus8"), Some(2));
+            assert_eq!(traced(&trace, "bit_depth_chroma_minus8"), Some(2));
+            assert_eq!(traced(&trace, "pic_width_in_luma_samples"), Some(1280));
+            assert_eq!(traced(&trace, "conf_win_right_offset"), Some(1));
+            assert_eq!(traced(&trace, "video_full_range_flag"), Some(0));
+            assert_eq!(traced(&trace, "matrix_coefficients"), Some(1));
+            assert!(trace.contains("Slice Segment Header"), "{trace}");
+            assert!(
+                !trace.contains("Failed to read") && !trace.contains("Invalid"),
+                "{trace}"
+            );
+        } else {
+            eprintln!("ffmpeg not found: header parse skipped");
+        }
+        let _ = std::fs::remove_file(path);
+    }
+    // A driver without Main 4:4:4 10 encodes Main 4:2:0, and the probe says no.
+    fake.reset("profiles=17");
+    let mut p = params(Codec::Hevc, ProfileLevel::HevcMainAuto, 640, 360);
+    p.chroma444 = true;
+    let mut enc = VaEncoder::open(&fake.system(1), &p).unwrap();
+    assert!(!enc.chroma444());
+    assert!(!encodes_chroma444(&mut enc));
+    drop(enc);
+    assert_eq!(fake.errors(), "");
+    assert_eq!(fake.live(), 0);
+    // Nor is it used when not asked for, even where the driver has it.
+    fake.reset("profiles=27,17");
+    let enc = VaEncoder::open(
+        &fake.system(1),
+        &params(Codec::Hevc, ProfileLevel::HevcMainAuto, 640, 360),
+    )
+    .unwrap();
+    assert!(!enc.chroma444());
+    drop(enc);
+    assert_eq!(fake.errors(), "");
+}
+
 /// Fails every call of a full session in turn: the backend must return an error (or carry on
 /// where a fallback exists), never crash, and free everything.
 #[test]
 fn every_failing_call_is_survived_without_leaks() {
     let (_g, fake) = FakeVa::get();
-    for spec in ["", "vpp=0;derive=0", "profiles=17;eps=8;pred=4"] {
-        let codec = if spec.contains("17") {
+    for spec in [
+        "",
+        "vpp=0;derive=0",
+        "profiles=17;eps=8;pred=4",
+        "profiles=27;derive=0",
+    ] {
+        let codec = if spec.contains("17") || spec.contains("27") {
             Codec::Hevc
         } else {
             Codec::H264
         };
         fake.reset(spec);
         let session = |fake: &FakeVa| -> Result<(), BackendError> {
-            let mut enc = VaEncoder::open(&fake.system(1), &params(codec, high(), 320, 240))?;
+            let mut p = params(codec, high(), 320, 240);
+            p.chroma444 = spec.contains("27");
+            let mut enc = VaEncoder::open(&fake.system(1), &p)?;
             let r = run(&mut enc, 4, &[2], 320, 240);
             drop(enc);
             let _ = fake;
@@ -1176,4 +1514,392 @@ fn every_failing_call_is_survived_without_leaks() {
             assert_eq!(fake.errors(), "", "{spec}: failing {f}#{n}: {r:?}");
         }
     }
+}
+
+const MOD_4_TILED: u64 = 0x0100_0000_0000_0009;
+const MOD_Y_TILED: u64 = 0x0100_0000_0000_0002;
+
+/// Clears the process-wide DMA-BUF failures when made and when dropped (made after the
+/// stand-ins' guards, so dropped before them).
+struct CleanFailures;
+
+impl CleanFailures {
+    fn new() -> CleanFailures {
+        dmabuf::clear_failures();
+        CleanFailures
+    }
+}
+
+impl Drop for CleanFailures {
+    fn drop(&mut self) {
+        dmabuf::clear_failures();
+    }
+}
+
+/// A DMA-BUF picture in a new buffer of the stand-in GBM, and its route.
+fn gpu_frame(
+    gbm: &Arc<GbmDevice>,
+    (width, height): (u32, u32),
+    fourcc: u32,
+    modifier: u64,
+    device: Option<u64>,
+) -> (PixelBuffer, Arc<Route>) {
+    let buffer = gbm.allocate(width, height, fourcc, &[modifier]).unwrap();
+    assert_eq!(buffer.modifier, modifier);
+    let planes = buffer.export().unwrap();
+    let route = Route::new();
+    let frame = DmaBufFrame {
+        width,
+        height,
+        fourcc,
+        modifier,
+        planes,
+        device,
+        route: Arc::clone(&route),
+        hold: Some(Box::new(buffer)),
+    };
+    (PixelBuffer::from_dmabuf(Arc::new(frame)), route)
+}
+
+/// Checks that nothing of the session or the probe is left in either stand-in.
+fn all_freed(fake: &FakeVa, gbm: &FakeGbm, what: &str) {
+    assert_eq!(fake.errors(), "", "{what}");
+    assert_eq!(fake.live(), 0, "{what}: leaked objects\n{}", fake.log());
+    assert_eq!(
+        fake.stat("import_fds"),
+        0,
+        "{what}: imported buffers left open"
+    );
+    assert_eq!(gbm.live(), 0, "{what}: {}", gbm.log());
+}
+
+#[test]
+fn dmabuf_probe_keeps_the_layouts_that_import() {
+    let (_g, fake) = FakeVa::get();
+    let (_gg, gbm) = FakeGbm::get();
+    let _clean = CleanFailures::new();
+    // GBM cannot make X tiling; the driver refuses Y tiling.
+    gbm.reset(&format!("mods={MOD_4_TILED:#x},{MOD_Y_TILED:#x},0"));
+    fake.reset(&format!("reject_mods={MOD_Y_TILED:#x}"));
+    let sys = fake.system(2);
+    let caps = import_caps_with(&sys, gbm.library()).unwrap();
+    assert_eq!(caps.node, sys.nodes[0].0);
+    assert_eq!(Some(caps.device), dmabuf::device_of(&sys.nodes[0].0));
+    assert_eq!(
+        caps.formats,
+        [
+            (DRM_FORMAT_XRGB8888, vec![MOD_4_TILED, 0]),
+            (DRM_FORMAT_XBGR8888, vec![MOD_4_TILED, 0])
+        ]
+    );
+    assert!(!caps.only_gpu, "two render nodes");
+    assert_eq!(fake.stat("imports"), 4);
+    assert_eq!(fake.stat("import_vpp"), 4);
+    all_freed(&fake, &gbm, "probe");
+
+    // One node, not Intel: linear buffers only.
+    fake.reset("");
+    let mut sys = fake.system(1);
+    sys.nodes[0].1 = Some(0x1002);
+    let caps = import_caps_with(&sys, gbm.library()).unwrap();
+    assert!(caps.only_gpu);
+    assert_eq!(
+        caps.formats,
+        [
+            (DRM_FORMAT_XRGB8888, vec![0]),
+            (DRM_FORMAT_XBGR8888, vec![0])
+        ]
+    );
+    all_freed(&fake, &gbm, "linear probe");
+
+    // Nothing to offer: no video processor, every layout refused, conversions that fail,
+    // no GBM.
+    for (va, gbm_spec, why) in [
+        ("vpp=0", "", "video processor"),
+        ("vpp_fails=1", "", "vaCreateContext"),
+        (
+            &format!("reject_mods={MOD_4_TILED:#x},{MOD_Y_TILED:#x},0") as &str,
+            "",
+            "imports no",
+        ),
+        ("import_vpp_fails=1", "", "imports no"),
+        ("", "fail_device=1", "gbm_create_device"),
+    ] {
+        fake.reset(va);
+        gbm.reset(&format!(
+            "mods={MOD_4_TILED:#x},{MOD_Y_TILED:#x},0;{gbm_spec}"
+        ));
+        let e = import_caps_with(&fake.system(1), gbm.library()).unwrap_err();
+        assert!(e.contains(why), "{va}: {e}");
+        all_freed(&fake, &gbm, va);
+    }
+}
+
+#[test]
+fn dmabuf_pictures_are_imported_converted_and_scaled_on_the_gpu() {
+    let (_g, fake) = FakeVa::get();
+    let (_gg, gbm) = FakeGbm::get();
+    let _clean = CleanFailures::new();
+    gbm.reset(&format!("mods={MOD_4_TILED:#x},0"));
+    for (full, fourcc, size) in [
+        (false, DRM_FORMAT_XRGB8888, (1280, 720)),
+        (true, DRM_FORMAT_XBGR8888, (1280, 720)),
+        (false, DRM_FORMAT_XRGB8888, (640, 360)),
+    ] {
+        let what = format!("full {full}, {fourcc:08x}, {size:?}");
+        fake.reset(if full { "full=1" } else { "" });
+        let dev = gbm.device();
+        let (full_size, route) = gpu_frame(&dev, (1280, 720), fourcc, MOD_4_TILED, None);
+        // The size ladder: the encoder scales the picture to the session size.
+        let picture = full_size.sized(size.0 as usize, size.1 as usize);
+        drop(full_size);
+        let mut p = params(Codec::H264, high(), size.0, size.1);
+        p.full_range = full;
+        let mut enc = VaEncoder::open(&fake.system(1), &p).unwrap();
+        assert!(enc.takes_gpu_picture(&picture), "{what}");
+        let mut units = Vec::new();
+        for i in 0..4 {
+            let mut unit = EncodedUnit::default();
+            assert!(enc.encode(&picture, i == 2, &mut unit).unwrap(), "{what}");
+            units.push(unit);
+        }
+        let keys: Vec<bool> = units.iter().map(|u| u.key_frame).collect();
+        assert_eq!(keys, [true, false, true, false], "{what}");
+        assert_eq!(
+            fake.stat("imports"),
+            1,
+            "{what}: the same buffer imports once"
+        );
+        assert_eq!(fake.stat("import_vpp"), 4, "{what}");
+        // No copy through the CPU.
+        assert_eq!(fake.stat("image_maps"), 0, "{what}");
+        assert_eq!(fake.stat("put_images"), 0, "{what}");
+        let scaled = size != (1280, 720);
+        assert_eq!(
+            [fake.stat("src_w"), fake.stat("src_h")],
+            [1280, 720],
+            "{what}"
+        );
+        assert_eq!(
+            [fake.stat("out_w"), fake.stat("out_h")],
+            [size.0 as i32, size.1 as i32],
+            "{what}"
+        );
+        assert_eq!(
+            fake.stat("filter"),
+            if scaled { 0x200 } else { 0 },
+            "{what}"
+        );
+        let va_fourcc = if fourcc == DRM_FORMAT_XRGB8888 {
+            VA_FOURCC_BGRX
+        } else {
+            VA_FOURCC_RGBX
+        };
+        assert_eq!(fake.stat("src_fourcc") as u32, va_fourcc, "{what}");
+        assert_eq!(fake.stat("src_imported"), 1);
+        assert_eq!(fake.stat("out_range"), if full { 2 } else { 1 }, "{what}");
+        assert!(!route.refused(), "{what}: {:?}", route.reason());
+        assert_eq!(fake.stat("import_fds"), 1);
+        drop(enc);
+        drop((picture, dev));
+        all_freed(&fake, &gbm, &what);
+        let path = write_stream("va-dmabuf.h264", &units);
+        if let Some(trace) = trace_headers(&path, "h264") {
+            assert_eq!(
+                traced(&trace, "video_full_range_flag"),
+                Some(i64::from(full)),
+                "{trace}"
+            );
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
+fn imported_buffers_are_kept_for_a_capture_cycling_through_them() {
+    let (_g, fake) = FakeVa::get();
+    let (_gg, gbm) = FakeGbm::get();
+    let _clean = CleanFailures::new();
+    gbm.reset("mods=0");
+    fake.reset("");
+    let dev = gbm.device();
+    let pictures: Vec<PixelBuffer> = (0..9)
+        .map(|_| gpu_frame(&dev, (320, 240), DRM_FORMAT_XRGB8888, 0, None).0)
+        .collect();
+    let mut enc = VaEncoder::open(&fake.system(1), &params(Codec::H264, high(), 320, 240)).unwrap();
+    let mut unit = EncodedUnit::default();
+    for _ in 0..3 {
+        for p in &pictures[..8] {
+            assert!(enc.encode(p, false, &mut unit).unwrap());
+        }
+    }
+    assert_eq!(fake.stat("imports"), 8);
+    // A ninth buffer pushes out the least recently used one.
+    assert!(enc.encode(&pictures[8], false, &mut unit).unwrap());
+    assert!(enc.encode(&pictures[1], false, &mut unit).unwrap());
+    assert_eq!(fake.stat("imports"), 9);
+    assert_eq!(fake.stat("import_fds"), 8);
+    assert!(enc.encode(&pictures[0], false, &mut unit).unwrap());
+    assert_eq!(fake.stat("imports"), 10);
+    assert_eq!(fake.stat("import_fds"), 8);
+    drop(enc);
+    drop((pictures, dev));
+    all_freed(&fake, &gbm, "cache");
+}
+
+#[test]
+fn gpu_pictures_the_session_cannot_import_are_not_taken() {
+    let (_g, fake) = FakeVa::get();
+    let (_gg, gbm) = FakeGbm::get();
+    let _clean = CleanFailures::new();
+    gbm.reset("mods=0");
+    fake.reset("");
+    let dev = gbm.device();
+    let one = fake.system(1);
+    let ours = dmabuf::device_of(&one.nodes[0].0);
+    let size = (640, 480);
+    let (same, _) = gpu_frame(&dev, size, DRM_FORMAT_XRGB8888, 0, ours);
+    let (other, _) = gpu_frame(&dev, size, DRM_FORMAT_XRGB8888, 0, Some(0xfff0_0001));
+    let (unknown, _) = gpu_frame(&dev, size, DRM_FORMAT_XRGB8888, 0, None);
+    let p = params(Codec::H264, high(), 640, 480);
+    let enc = VaEncoder::open(&one, &p).unwrap();
+    assert!(enc.takes_gpu_picture(&same));
+    assert!(!enc.takes_gpu_picture(&other), "another GPU's buffer");
+    assert!(enc.takes_gpu_picture(&unknown), "the only GPU");
+    assert!(
+        !enc.takes_gpu_picture(&frame(640, 480)),
+        "a picture in memory"
+    );
+    // A layout that failed before is not imported again.
+    dmabuf::forbid_layout(DRM_FORMAT_XRGB8888, 0);
+    assert!(!enc.takes_gpu_picture(&same));
+    dmabuf::clear_failures();
+    drop(enc);
+    // With two GPUs, a buffer that does not say where it comes from stays in memory.
+    let enc = VaEncoder::open(&fake.system(2), &p).unwrap();
+    assert!(!enc.takes_gpu_picture(&unknown));
+    assert!(enc.takes_gpu_picture(&same));
+    drop(enc);
+    // No video processor, or a 4:4:4 session: the CPU converts.
+    fake.reset("vpp=0");
+    let enc = VaEncoder::open(&one, &p).unwrap();
+    assert!(!enc.takes_gpu_picture(&same));
+    drop(enc);
+    fake.reset("profiles=27,17");
+    let mut p444 = params(Codec::Hevc, ProfileLevel::HevcMainAuto, 640, 480);
+    p444.chroma444 = true;
+    let enc = VaEncoder::open(&one, &p444).unwrap();
+    assert!(enc.chroma444() && !enc.takes_gpu_picture(&same));
+    drop(enc);
+    drop((same, other, unknown, dev));
+    all_freed(&fake, &gbm, "not taken");
+}
+
+#[test]
+fn a_failed_import_goes_back_to_memory_and_keeps_the_session() {
+    let (_g, fake) = FakeVa::get();
+    let (_gg, gbm) = FakeGbm::get();
+    let _clean = CleanFailures::new();
+    gbm.reset(&format!("mods={MOD_4_TILED:#x},0"));
+    let dev = gbm.device();
+    let p = params(Codec::H264, high(), 640, 480);
+    let size = (640, 480);
+
+    // The conversion of a linear buffer fails mid-stream: it is read back and the picture is
+    // a key frame.
+    fake.reset("");
+    let (linear, route) = gpu_frame(&dev, size, DRM_FORMAT_XRGB8888, 0, None);
+    let mut enc = VaEncoder::open(&fake.system(1), &p).unwrap();
+    let mut unit = EncodedUnit::default();
+    assert!(enc.encode(&linear, false, &mut unit).unwrap() && unit.key_frame);
+    assert!(enc.encode(&linear, false, &mut unit).unwrap() && !unit.key_frame);
+    fake.config("import_vpp_fails=1");
+    assert!(enc.encode(&linear, false, &mut unit).unwrap());
+    assert!(unit.key_frame, "the read-back picture starts over");
+    assert!(route.refused());
+    assert!(!dmabuf::layout_allowed(DRM_FORMAT_XRGB8888, 0));
+    assert!(dmabuf::layout_allowed(DRM_FORMAT_XRGB8888, MOD_4_TILED));
+    assert!(
+        !enc.takes_gpu_picture(&linear),
+        "no more imports in this session"
+    );
+    assert!(fake.stat("image_maps") > 0, "read back and uploaded");
+    assert_eq!(fake.stat("import_fds"), 0, "imports dropped");
+    assert!(enc.encode(&frame(640, 480), false, &mut unit).unwrap() && !unit.key_frame);
+    drop(enc);
+    assert_eq!(fake.errors(), "");
+    assert_eq!(fake.live(), 0);
+    dmabuf::clear_failures();
+
+    // A tiled buffer the driver refuses cannot be read back: it is skipped and the next
+    // picture (from memory) is a key frame.
+    fake.reset("");
+    let (first, _) = gpu_frame(&dev, size, DRM_FORMAT_XRGB8888, MOD_4_TILED, None);
+    let (second, route) = gpu_frame(&dev, size, DRM_FORMAT_XRGB8888, MOD_4_TILED, None);
+    let mut enc = VaEncoder::open(&fake.system(1), &p).unwrap();
+    assert!(enc.encode(&first, false, &mut unit).unwrap());
+    assert!(enc.encode(&first, false, &mut unit).unwrap());
+    fake.config(&format!("reject_mods={MOD_4_TILED:#x}"));
+    assert!(enc.takes_gpu_picture(&second));
+    assert!(!enc.encode(&second, false, &mut unit).unwrap(), "skipped");
+    assert!(route.refused());
+    assert!(!dmabuf::layout_allowed(DRM_FORMAT_XRGB8888, MOD_4_TILED));
+    assert!(enc.encode(&frame(640, 480), false, &mut unit).unwrap() && unit.key_frame);
+    assert!(enc.encode(&frame(640, 480), false, &mut unit).unwrap() && !unit.key_frame);
+    drop(enc);
+    drop((linear, first, second, dev));
+    all_freed(&fake, &gbm, "failed import");
+}
+
+/// As `every_failing_call_is_survived_without_leaks`, for a session fed DMA-BUF pictures: no
+/// failure of an import is an error of the session, and nothing is left open.
+#[test]
+fn every_failing_call_of_a_gpu_picture_session_is_survived_without_leaks() {
+    let (_g, fake) = FakeVa::get();
+    let (_gg, gbm) = FakeGbm::get();
+    let _clean = CleanFailures::new();
+    gbm.reset(&format!("mods={MOD_4_TILED:#x},0"));
+    let dev = gbm.device();
+    let pictures = [
+        gpu_frame(&dev, (640, 480), DRM_FORMAT_XRGB8888, MOD_4_TILED, None).0,
+        gpu_frame(&dev, (640, 480), DRM_FORMAT_XRGB8888, 0, None).0,
+    ];
+    let session = |fake: &FakeVa| -> Result<(), BackendError> {
+        let mut enc = VaEncoder::open(&fake.system(1), &params(Codec::H264, high(), 320, 240))?;
+        let mut unit = EncodedUnit::default();
+        for i in 0..4 {
+            let picture = pictures[i % 2].sized(320, 240);
+            if !enc.takes_gpu_picture(&picture) {
+                continue;
+            }
+            enc.encode(&picture, i == 2, &mut unit)?;
+        }
+        Ok(())
+    };
+    fake.reset("");
+    session(&fake).unwrap();
+    assert_eq!(fake.stat("imports"), 2);
+    let calls: Vec<(String, i32)> = fake
+        .log()
+        .lines()
+        .filter_map(|l| {
+            let (f, n) = l.split_once('#')?;
+            Some((f.to_string(), n.parse().ok()?))
+        })
+        .collect();
+    for (f, n) in calls {
+        dmabuf::clear_failures();
+        fake.reset("");
+        fake.fail(&f, n);
+        let r = session(&fake);
+        assert_eq!(fake.live(), 0, "failing {f}#{n} leaked\n{}", fake.log());
+        assert_eq!(fake.stat("import_fds"), 0, "failing {f}#{n}");
+        assert_eq!(fake.errors(), "", "failing {f}#{n}: {r:?}");
+        // An import failure is never an error of the session.
+        if f == "vaCreateSurfaces" && n > 2 {
+            assert!(r.is_ok(), "failing {f}#{n}: {r:?}");
+        }
+    }
+    drop((pictures, dev));
+    assert_eq!(gbm.live(), 0);
 }

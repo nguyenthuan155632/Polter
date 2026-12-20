@@ -17,10 +17,13 @@ use objc2_core_graphics::{
 
 use crate::cg::{connected_screens, CGDirectDisplayID};
 
-/// Whether this system can black out its displays.
-pub const BLACKOUT_OFFERED: bool = true;
 /// Vendor and product number of the host's virtual display (see `VirtualMonitor::new`).
 const OWN_VIRTUAL_DISPLAY: (u32, u32) = (0x5456, 1);
+
+/// Whether this system can black out its displays; always on macOS.
+pub fn blackout_offered() -> bool {
+    true
+}
 
 /// Turns every physical display black; the number of displays that took it.
 pub fn black_out() -> usize {

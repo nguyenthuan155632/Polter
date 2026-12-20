@@ -1,16 +1,11 @@
-//! Virtual displays need compositor support that Linux desktops do not offer to other programs,
-//! and an indirect display driver on Windows that the host does not ship, so creating one always
-//! fails with [`VirtualMonitorError::Unsupported`].
+//! Virtual displays need an indirect display driver on Windows that the host does not ship, so
+//! creating one always fails with [`VirtualMonitorError::Unsupported`].
 
 use std::fmt;
 
 use crate::screens::CGDirectDisplayID;
 
 /// Name of the system in messages.
-#[cfg(target_os = "linux")]
-pub(crate) const SYSTEM_NAME: &str = "Linux";
-/// Name of the system in messages.
-#[cfg(target_os = "windows")]
 pub(crate) const SYSTEM_NAME: &str = "Windows";
 
 /// Why the virtual display could not be created or configured.

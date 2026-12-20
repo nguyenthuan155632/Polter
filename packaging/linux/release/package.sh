@@ -25,7 +25,7 @@ for arch in x86_64 aarch64; do
   mkdir -p "$work/$name/share"
   cp "$work/polter-$arch" "$work/$name/polter"
   cp $release/install.sh "$work/$name/"
-  cp $release/polter.service.in $release/polter.desktop.in "$work/$name/share/"
+  cp $release/polter.service.in $release/polter.desktop.in $release/polter-host.desktop.in "$work/$name/share/"
   cp web/assets/polter-icon-512.png "$work/$name/share/polter.png"
   cp LICENSE "$work/$name/"
   tar -C "$work" --owner=0 --group=0 -czf "$out/$name.tar.gz" "$name"
@@ -38,6 +38,7 @@ for arch in x86_64 aarch64; do
   install -m 755 "$work/polter-$arch" "$pkg/usr/bin/polter"
   sed 's|@BIN@|/usr/bin/polter|g' $release/polter.service.in >"$pkg/usr/lib/systemd/user/polter.service"
   sed 's|@BIN@|/usr/bin/polter|g' $release/polter.desktop.in >"$pkg/usr/share/applications/polter.desktop"
+  sed 's|@BIN@|/usr/bin/polter|g' $release/polter-host.desktop.in >"$pkg/usr/share/applications/polter-host.desktop"
   cp web/assets/polter-icon-512.png "$pkg/usr/share/icons/hicolor/512x512/apps/polter.png"
   cp LICENSE "$pkg/usr/share/doc/polter/copyright"
   size=$(du -sk "$pkg/usr" | cut -f1)

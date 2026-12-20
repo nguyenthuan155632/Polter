@@ -279,11 +279,42 @@ pub fn cursor_shape_message(shape: &str) -> String {
     format!("{{\"type\":\"cursor-shape\",\"cursor\":\"{shape}\"}}")
 }
 
+/// [`CursorImage::scale`] of a picture with one pixel per host point.
+pub const CURSOR_SCALE_ONE: u32 = 120;
+
+/// A cursor picture the viewer draws as its own cursor: a PNG (base64) with its hot spot,
+/// named by a hash of its content and scale so each picture goes to a viewer once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorImage {
+    /// Content hash of the picture, hot spot and scale.
+    pub id: u64,
+    /// Hot spot column in picture pixels.
+    pub hot_x: u32,
+    /// Hot spot row in picture pixels.
+    pub hot_y: u32,
+    /// The picture as a base64 PNG.
+    pub png_base64: String,
+    /// Picture pixels per host point, in 120ths ([`CURSOR_SCALE_ONE`] on a scale 1 display,
+    /// 240 at scale 2): the viewer shows the picture at its size in host points.
+    pub scale: u32,
+}
+
+/// A cursor picture scale in 120ths as JSON: `2`, `1.5`.
+fn scale_json(scale: u32) -> String {
+    if scale.is_multiple_of(CURSOR_SCALE_ONE) {
+        (scale / CURSOR_SCALE_ONE).to_string()
+    } else {
+        format!("{}", f64::from(scale) / f64::from(CURSOR_SCALE_ONE))
+    }
+}
+
 /// What the viewer should do about the host cursor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CursorReport {
     /// Show the local cursor with this CSS cursor name.
     Shape(&'static str),
+    /// Show the local cursor with this picture.
+    Image(std::sync::Arc<CursorImage>),
     /// The video carries the cursor already: hide the local cursor.
     InVideo,
 }
@@ -291,30 +322,84 @@ pub enum CursorReport {
 /// Cursor state recorded once "the video carries the cursor" was sent.
 const CURSOR_IN_VIDEO: &str = "@video";
 
+/// Cursor pictures a viewer is assumed to keep; the viewer keeps more than this.
+const CURSOR_IMAGES_KEPT: usize = 32;
+
 /// `{"type":"cursor-embedded","embedded":…}`.
 pub fn cursor_embedded_message(embedded: bool) -> String {
     format!("{{\"type\":\"cursor-embedded\",\"embedded\":{embedded}}}")
 }
 
-/// Messages that move the viewer from the last sent cursor state `sent` to `report`, and the
-/// new state to remember. The initial state is `"default"`.
-pub fn cursor_messages(sent: &str, report: CursorReport) -> (Vec<String>, String) {
+/// `{"type":"cursor-image","id":…}`, with the picture and hot spot (both in picture pixels)
+/// when `full`, and its scale (picture pixels per host point) when that is not 1.
+pub fn cursor_image_message(image: &CursorImage, full: bool) -> String {
+    if full {
+        let scale = if image.scale == CURSOR_SCALE_ONE || image.scale == 0 {
+            String::new()
+        } else {
+            format!(",\"scale\":{}", scale_json(image.scale))
+        };
+        format!(
+            "{{\"type\":\"cursor-image\",\"id\":\"{:016x}\",\"x\":{},\"y\":{},\"png\":\"{}\"{scale}}}",
+            image.id, image.hot_x, image.hot_y, image.png_base64
+        )
+    } else {
+        format!("{{\"type\":\"cursor-image\",\"id\":\"{:016x}\"}}", image.id)
+    }
+}
+
+/// The cursor state last sent to one viewer, and the cursor pictures it was sent.
+#[derive(Debug, Clone)]
+pub struct CursorSent {
+    state: String,
+    images: std::collections::VecDeque<u64>,
+}
+
+impl Default for CursorSent {
+    fn default() -> CursorSent {
+        CursorSent {
+            state: "default".to_string(),
+            images: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+/// Messages that move the viewer from the last sent cursor state `sent` to `report`; `sent`
+/// becomes the new state. The initial state is the `default` cursor.
+pub fn cursor_messages(sent: &mut CursorSent, report: CursorReport) -> Vec<String> {
+    let mut messages = Vec::new();
+    let state = match &report {
+        CursorReport::InVideo => CURSOR_IN_VIDEO.to_string(),
+        CursorReport::Shape(shape) => (*shape).to_string(),
+        CursorReport::Image(image) => format!("@image:{:016x}", image.id),
+    };
+    if state == sent.state {
+        return messages;
+    }
     match report {
-        CursorReport::InVideo if sent == CURSOR_IN_VIDEO => (Vec::new(), sent.to_string()),
-        CursorReport::InVideo => (
-            vec![cursor_embedded_message(true)],
-            CURSOR_IN_VIDEO.to_string(),
-        ),
-        CursorReport::Shape(shape) if shape == sent => (Vec::new(), sent.to_string()),
+        CursorReport::InVideo => messages.push(cursor_embedded_message(true)),
         CursorReport::Shape(shape) => {
-            let mut messages = Vec::new();
-            if sent == CURSOR_IN_VIDEO {
+            if sent.state == CURSOR_IN_VIDEO {
                 messages.push(cursor_embedded_message(false));
             }
             messages.push(cursor_shape_message(shape));
-            (messages, shape.to_string())
+        }
+        CursorReport::Image(image) => {
+            if sent.state == CURSOR_IN_VIDEO {
+                messages.push(cursor_embedded_message(false));
+            }
+            let known = sent.images.iter().position(|id| *id == image.id);
+            if let Some(at) = known {
+                sent.images.remove(at);
+            } else if sent.images.len() >= CURSOR_IMAGES_KEPT {
+                sent.images.pop_front();
+            }
+            sent.images.push_back(image.id);
+            messages.push(cursor_image_message(&image, known.is_none()));
         }
     }
+    sent.state = state;
+    messages
 }
 
 /// `kCGDisplayBeginConfigurationFlag`.

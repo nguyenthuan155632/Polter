@@ -42,9 +42,10 @@ impl Blackout for LiveBlackout {
     }
 }
 
-/// The live displays; `None` where they cannot be blacked out.
+/// The live displays; `None` where they cannot be blacked out (on Linux that depends on the
+/// desktop).
 pub fn live() -> Option<Arc<dyn Blackout>> {
-    polter_platform::BLACKOUT_OFFERED.then(|| Arc::new(LiveBlackout) as Arc<dyn Blackout>)
+    polter_platform::blackout_offered().then(|| Arc::new(LiveBlackout) as Arc<dyn Blackout>)
 }
 
 /// Whether the displays should be dark: some live session wants it and nothing covers the

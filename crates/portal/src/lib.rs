@@ -23,6 +23,10 @@
 //!   [`Session::key`] (evdev key codes), [`Session::keysym`] and [`Session::type_text`]
 //!   (exact Unicode text: ASCII as keysyms, everything else pasted through the clipboard with
 //!   Ctrl+V, because GNOME drops keysyms missing from the keyboard layout).
+//! - On GNOME the session's input goes through EIS (the portal's `ConnectToEIS`), which tells
+//!   the keymap and the lock state: [`Session::caps_lock`] and [`Session::set_caps_lock`]
+//!   follow Caps Lock there, and [`Session::type_text`] types every character the layout has
+//!   on its key. Where the portal has no EIS, and on KDE Plasma, the Notify methods stay.
 //! - The capture callback can also run on the bus thread once, with `Ended`, when the session
 //!   closes. Never drop the [`Capture`] or the [`Session`] from inside it.
 //! - Clipboard (when [`Session::clipboard_available`]): [`Session::set_clipboard`],
@@ -32,13 +36,22 @@
 //! - [`Event::Closed`] when the desktop or the user ends the session; later calls fail with
 //!   [`Error::SessionClosed`].
 //! - Every error is an [`Error`] whose `Display` text is meant for the user.
+//! - [`mutter`]: GNOME's display configuration (modes) and its virtual monitors, which the
+//!   portal does not offer.
+//! - [`window_picker()`]: single windows the user at the computer picks in the desktop's
+//!   sharing dialog, each in a session of its own ([`Session::open_window`]).
+//! - [`kwin`]: virtual outputs of KDE Plasma made through KWin's own Wayland protocols, which
+//!   the portal offers only behind a question at the computer.
 //! - [`shared()`]: the one session of the process that capture, input and the clipboard use
 //!   together; it saves restore tokens through a [`TokenStore`] and reports a [`Status`].
 #![cfg(target_os = "linux")]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod clipboard;
+mod ei;
 mod input;
+pub mod kwin;
+pub mod mutter;
 mod session;
 pub mod shared;
 // Internal building blocks; public only for this crate's tests and test tools.
@@ -51,9 +64,12 @@ pub mod pod;
 
 use std::time::Duration;
 
-pub use pipewire::Capture;
+pub use pipewire::{Capture, GpuOffer, GpuSwitch};
 pub use session::Session;
-pub use shared::{shared, SharedSession, Status, TokenStore};
+pub use shared::{
+    shared, window_control_offered, window_picker, SharedSession, Status, TokenStore, WindowPick,
+    WindowPicker,
+};
 
 /// Left, right and middle mouse buttons (evdev codes).
 pub const BTN_LEFT: u32 = 0x110;
@@ -145,6 +161,58 @@ pub struct Frame {
     pub timestamp_ns: i64,
 }
 
+/// One plane of a [`GpuFrame`].
+#[derive(Debug)]
+pub struct GpuPlane {
+    /// The DMA-BUF; a descriptor of its own.
+    pub fd: std::os::fd::OwnedFd,
+    /// Where the plane starts in the buffer, in bytes.
+    pub offset: u32,
+    /// Bytes from one row to the next.
+    pub stride: u32,
+}
+
+/// One captured picture in GPU memory (DMA-BUF), from a capture started with
+/// [`Capture::start_gpu`]. The producer does not touch the buffer until this is dropped.
+pub struct GpuFrame {
+    pub stream: u32,
+    pub width: u32,
+    pub height: u32,
+    /// DRM format (`drm_fourcc.h`).
+    pub fourcc: u32,
+    /// DRM format modifier (`DRM_FORMAT_MOD_INVALID`: implicit).
+    pub modifier: u64,
+    pub planes: Vec<GpuPlane>,
+    /// CLOCK_MONOTONIC nanoseconds.
+    pub timestamp_ns: i64,
+    /// Gives the buffer back to PipeWire when dropped; safe to drop on any thread, also after
+    /// the capture is gone.
+    pub hold: Box<dyn Send + Sync>,
+}
+
+impl std::fmt::Debug for GpuFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GpuFrame({}x{} {:08x} mod {:#x}, {} plane(s))",
+            self.width,
+            self.height,
+            self.fourcc,
+            self.modifier,
+            self.planes.len()
+        )
+    }
+}
+
+/// Frames are equal only to themselves (each holds a buffer of its own).
+impl PartialEq for GpuFrame {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for GpuFrame {}
+
 /// Cursor position and, when it changed, its shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorUpdate {
@@ -171,6 +239,9 @@ pub struct CursorShape {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureEvent {
     Frame(Frame),
+    /// A picture in GPU memory; only from [`Capture::start_gpu`]. Shared so that the event
+    /// can be cloned; the buffer goes back when the last clone is dropped.
+    GpuFrame(std::sync::Arc<GpuFrame>),
     Cursor(CursorUpdate),
     /// The stream's picture size changed (also sent once at the start).
     Resized {

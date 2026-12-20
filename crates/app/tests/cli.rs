@@ -34,7 +34,44 @@ fn help_variants_print_help_and_exit_zero() {
         assert!(output.stderr.is_empty(), "{flag}");
     }
     assert!(expected.starts_with("Polter - Remote desktop over Tailscale\n\nUsage:\n"));
+    // Linux: the commands the macOS menu offers, and the `display` rows only where this
+    // desktop (or the running host) offers virtual displays.
+    #[cfg(target_os = "linux")]
+    {
+        assert!(expected.contains("\n  polter open <peer>  "));
+        assert!(expected.contains("\n  polter status [--brief]  "));
+        assert!(expected.contains("\n  polter url [--qr]  "));
+        let offered = expected.contains("polter display add --width");
+        assert_ne!(offered, expected.contains("polter display add|remove"));
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert!(!expected.contains("polter open"));
     assert!(!settings.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn open_needs_one_peer_name() {
+    let dir = common::temp_dir("cli-open");
+    let settings = dir.join("settings.json");
+    let cases: [(&[&str], i32, &str, &str); 4] = [
+        (&["open"], 1, "", "Error: Usage: polter open <peer>\n"),
+        (
+            &["open", "a", "b"],
+            1,
+            "",
+            "Error: Usage: polter open <peer>\n",
+        ),
+        (&["open", "-x"], 1, "", "Error: Usage: polter open <peer>\n"),
+        (&["open", "--help"], 0, "Usage: polter open <peer>\n", ""),
+    ];
+    for (argv, code, stdout, stderr) in cases {
+        let output = run(&settings, argv);
+        assert_eq!(output.status.code(), Some(code), "{argv:?}");
+        assert_eq!(text(&output.stdout), stdout, "{argv:?}");
+        assert_eq!(text(&output.stderr), stderr, "{argv:?}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -61,6 +98,38 @@ fn usage_errors_exit_one_without_contacting_the_host() {
         assert_eq!(text(&output.stdout), stdout, "{argv:?}");
         assert_eq!(text(&output.stderr), stderr, "{argv:?}");
     }
+    assert!(!settings.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn autostart_without_a_choice_reports_the_user_service_state() {
+    let dir = common::temp_dir("cli-autostart");
+    let settings = dir.join("settings.json");
+    let config = dir.join("config");
+    let state = || {
+        let output = Command::new(BIN)
+            .arg("autostart")
+            .env("POLTER_SETTINGS_PATH", &settings)
+            .env("XDG_CONFIG_HOME", &config)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stderr.is_empty());
+        text(&output.stdout)
+    };
+    assert_eq!(
+        state(),
+        "Start at sign-in is off. Usage: polter autostart on|off\n"
+    );
+    let wants = config.join("systemd/user/graphical-session.target.wants");
+    std::fs::create_dir_all(&wants).unwrap();
+    std::fs::write(wants.join("polter.service"), "").unwrap();
+    assert_eq!(
+        state(),
+        "Start at sign-in is on. Usage: polter autostart on|off\n"
+    );
     assert!(!settings.exists());
     let _ = std::fs::remove_dir_all(dir);
 }

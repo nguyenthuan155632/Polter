@@ -280,7 +280,85 @@ pub(crate) fn hevc_level_idc(width: u32, height: u32, fps: u32) -> u8 {
         .unwrap_or(186)
 }
 
-/// Converts a BGRX frame to NV12, BT.709 limited range (the colour the encoders signal).
+/// Rows per band when a conversion is split across threads (even, so NV12 bands hold whole
+/// chroma rows).
+const BAND_ROWS: usize = 64;
+/// Pictures below this many pixels are converted on the calling thread only.
+const THREADED_PIXELS: usize = 1280 * 720;
+
+/// Runs `fill(first_row, parts)` once per band of [`BAND_ROWS`] picture rows, where `parts`
+/// holds that band's piece of every plane (`(plane, bytes per band)`). Large pictures are
+/// converted on up to four threads.
+fn in_bands<F>(rows: usize, pixels: usize, planes: Vec<(&mut [u8], usize)>, fill: F)
+where
+    F: Fn(usize, &mut [&mut [u8]]) + Sync,
+{
+    let count = rows.div_ceil(BAND_ROWS);
+    let mut bands: Vec<Vec<&mut [u8]>> = (0..count).map(|_| Vec::new()).collect();
+    for (plane, per_band) in planes {
+        for (band, part) in bands.iter_mut().zip(plane.chunks_mut(per_band.max(1))) {
+            band.push(part);
+        }
+    }
+    let run = |(i, mut parts): (usize, Vec<&mut [u8]>)| fill(i * BAND_ROWS, &mut parts);
+    if pixels < THREADED_PIXELS {
+        bands.into_iter().enumerate().for_each(run);
+        return;
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 4);
+    let per_worker = count.div_ceil(workers).max(1);
+    let mut all = bands.into_iter().enumerate();
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            let chunk: Vec<_> = all.by_ref().take(per_worker).collect();
+            let run = &run;
+            scope.spawn(move || chunk.into_iter().for_each(run));
+        }
+        all.for_each(run);
+    });
+}
+
+/// Where the pixels of a `width` x `height` picture come from in a frame of another size
+/// (nearest pixel), with the padding up to `pad_width` x `pad_height` repeating the edge.
+struct Sampler<'a> {
+    src: &'a [u8],
+    stride: usize,
+    /// Source column of every output column.
+    cols: Vec<usize>,
+    src_h: usize,
+    height: usize,
+}
+
+impl<'a> Sampler<'a> {
+    fn new(frame: &'a PixelBuffer, width: usize, height: usize, pad_width: usize) -> Sampler<'a> {
+        let (src_w, src_h) = (frame.width(), frame.height());
+        Sampler {
+            src: frame.bytes(),
+            stride: frame.stride(),
+            cols: (0..pad_width)
+                .map(|x| (x.min(width - 1) * src_w / width).min(src_w - 1))
+                .collect(),
+            src_h,
+            height,
+        }
+    }
+
+    /// Source row of output row `y`.
+    fn row(&self, y: usize) -> usize {
+        (y.min(self.height - 1) * self.src_h / self.height).min(self.src_h - 1)
+    }
+
+    /// B, G, R of output column `x` in source row `row`.
+    fn pixel(&self, row: usize, x: usize) -> [u8; 3] {
+        let at = row * self.stride + self.cols[x] * 4;
+        [self.src[at], self.src[at + 1], self.src[at + 2]]
+    }
+}
+
+/// Converts a BGRX frame to NV12, BT.709 limited range or full range (the colour the encoders
+/// signal).
 ///
 /// The picture is `width` x `height` (even); a frame of another size is scaled to it (nearest
 /// pixel). Rows and columns past the picture up to `pad_width` x `pad_height` repeat the edge so
@@ -296,10 +374,9 @@ pub(crate) fn bgrx_to_nv12(
     luma_pitch: usize,
     chroma: &mut [u8],
     chroma_pitch: usize,
+    full_range: bool,
 ) -> Result<(), String> {
-    let (src_w, src_h, stride) = (frame.width(), frame.height(), frame.stride());
-    let src = frame.bytes();
-    if src_w == 0 || src_h == 0 || width < 2 || height < 2 {
+    if frame.width() == 0 || frame.height() == 0 || width < 2 || height < 2 {
         return Err("empty frame".into());
     }
     let pad_width = pad_width.max(width) & !1;
@@ -311,45 +388,193 @@ pub(crate) fn bgrx_to_nv12(
     {
         return Err("NV12 planes are smaller than the picture".into());
     }
-    // Source column of every output column (scaled, then edge-repeated into the padding).
-    let cols: Vec<usize> = (0..pad_width)
-        .map(|x| (x.min(width - 1) * src_w / width).min(src_w - 1))
-        .collect();
-    let row_of = |y: usize| (y.min(height - 1) * src_h / height).min(src_h - 1);
-    let pixel = |row: usize, col: usize| -> [u8; 3] {
-        let at = row * stride + col * 4;
-        [src[at], src[at + 1], src[at + 2]]
-    };
-    for y in (0..pad_height).step_by(2) {
-        let (r0, r1) = (row_of(y), row_of(y + 1));
-        let (l0, rest) = luma[y * luma_pitch..].split_at_mut(luma_pitch);
-        let l1 = &mut rest[..pad_width];
-        let uv = &mut chroma[(y / 2) * chroma_pitch..(y / 2) * chroma_pitch + pad_width];
-        for x in (0..pad_width).step_by(2) {
-            let (c0, c1) = (cols[x], cols[x + 1]);
-            let p = [pixel(r0, c0), pixel(r0, c1), pixel(r1, c0), pixel(r1, c1)];
-            l0[x] = luma_of(p[0]);
-            l0[x + 1] = luma_of(p[1]);
-            l1[x] = luma_of(p[2]);
-            l1[x + 1] = luma_of(p[3]);
-            let sum = |i: usize| p.iter().map(|q| i32::from(q[i])).sum::<i32>();
-            let (u, v) = chroma_of(sum(0), sum(1), sum(2));
-            uv[x] = u;
-            uv[x + 1] = v;
-        }
-    }
+    let sampler = Sampler::new(frame, width, height, pad_width);
+    let luma = &mut luma[..luma_pitch * (pad_height - 1) + pad_width];
+    let chroma = &mut chroma[..chroma_pitch * (pad_height / 2 - 1) + pad_width];
+    let planes = vec![
+        (luma, luma_pitch * BAND_ROWS),
+        (chroma, chroma_pitch * BAND_ROWS / 2),
+    ];
+    in_bands(
+        pad_height,
+        pad_width * pad_height,
+        planes,
+        |first, parts| {
+            let [luma, chroma] = parts else { return };
+            let rows = (pad_height - first).min(BAND_ROWS);
+            for pair in 0..rows / 2 {
+                let y = first + pair * 2;
+                let (r0, r1) = (sampler.row(y), sampler.row(y + 1));
+                let (l0, rest) = luma[pair * 2 * luma_pitch..].split_at_mut(luma_pitch);
+                let l1 = &mut rest[..pad_width];
+                let uv = &mut chroma[pair * chroma_pitch..pair * chroma_pitch + pad_width];
+                for x in (0..pad_width).step_by(2) {
+                    let p = [
+                        sampler.pixel(r0, x),
+                        sampler.pixel(r0, x + 1),
+                        sampler.pixel(r1, x),
+                        sampler.pixel(r1, x + 1),
+                    ];
+                    l0[x] = luma_of(p[0], full_range);
+                    l0[x + 1] = luma_of(p[1], full_range);
+                    l1[x] = luma_of(p[2], full_range);
+                    l1[x + 1] = luma_of(p[3], full_range);
+                    let sum = |i: usize| p.iter().map(|q| i32::from(q[i])).sum::<i32>();
+                    let (u, v) = chroma_of(sum(0), sum(1), sum(2), full_range);
+                    uv[x] = u;
+                    uv[x + 1] = v;
+                }
+            }
+        },
+    );
     Ok(())
 }
 
-/// Limited-range BT.709 luma of a B, G, R pixel; the same fixed-point weights as the software
-/// encoder's converter, so every backend produces the same picture.
-fn luma_of(p: [u8; 3]) -> u8 {
-    super::backend::luma(p[0], p[1], p[2])
+/// 10-bit BT.709 Y, Cb and Cr of a B, G, R pixel, limited (64-940, 64-960) or full range
+/// (0-1023), rounded as H.273 defines the quantization.
+pub(crate) fn yuv444_10(p: [u8; 3], full_range: bool) -> [u16; 3] {
+    const KR: f32 = 0.2126;
+    const KB: f32 = 0.0722;
+    let (b, g, r) = (
+        f32::from(p[0]) / 255.0,
+        f32::from(p[1]) / 255.0,
+        f32::from(p[2]) / 255.0,
+    );
+    let y = KR * r + (1.0 - KR - KB) * g + KB * b;
+    let cb = (b - y) / (2.0 * (1.0 - KB));
+    let cr = (r - y) / (2.0 * (1.0 - KR));
+    let (ys, cs, y0) = if full_range {
+        (1023.0, 1023.0, 0.0)
+    } else {
+        (876.0, 896.0, 64.0)
+    };
+    let q = |v: f32| v.round().clamp(0.0, 1023.0) as u16;
+    [q(ys * y + y0), q(cs * cb + 512.0), q(cs * cr + 512.0)]
 }
 
-/// Limited-range BT.709 Cb and Cr from the channel sums of a 2x2 block (same weights as the
-/// software encoder's converter).
-fn chroma_of(b4: i32, g4: i32, r4: i32) -> (u8, u8) {
+/// Converts a BGRX frame to planar 10-bit 4:4:4 (the NVENC `YUV444_10BIT` layout): three
+/// planes of `plane_rows` rows of `pitch` bytes, Y then Cb then Cr, each sample a little-endian
+/// 16-bit word with the value in its 10 high bits. Scaling and edge padding as
+/// [`bgrx_to_nv12`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bgrx_to_yuv444_10(
+    frame: &PixelBuffer,
+    width: usize,
+    height: usize,
+    pad_width: usize,
+    pad_height: usize,
+    out: &mut [u8],
+    pitch: usize,
+    plane_rows: usize,
+    full_range: bool,
+) -> Result<(), String> {
+    if frame.width() == 0 || frame.height() == 0 || width == 0 || height == 0 {
+        return Err("empty frame".into());
+    }
+    let pad_width = pad_width.max(width);
+    let pad_height = pad_height.max(height);
+    if pitch < pad_width * 2 || plane_rows < pad_height || out.len() < pitch * plane_rows * 3 {
+        return Err("4:4:4 planes are smaller than the picture".into());
+    }
+    let sampler = Sampler::new(frame, width, height, pad_width);
+    let (y_plane, rest) = out.split_at_mut(pitch * plane_rows);
+    let (u_plane, v_plane) = rest.split_at_mut(pitch * plane_rows);
+    let used = pitch * pad_height;
+    let planes = vec![
+        (&mut y_plane[..used], pitch * BAND_ROWS),
+        (&mut u_plane[..used], pitch * BAND_ROWS),
+        (&mut v_plane[..used], pitch * BAND_ROWS),
+    ];
+    in_bands(
+        pad_height,
+        pad_width * pad_height,
+        planes,
+        |first, parts| {
+            let [y_part, u_part, v_part] = parts else {
+                return;
+            };
+            let rows = (pad_height - first).min(BAND_ROWS);
+            for i in 0..rows {
+                let row = sampler.row(first + i);
+                let at = i * pitch;
+                for x in 0..pad_width {
+                    let s = yuv444_10(sampler.pixel(row, x), full_range);
+                    for (plane, value) in [&mut *y_part, &mut *u_part, &mut *v_part]
+                        .into_iter()
+                        .zip(s)
+                    {
+                        plane[at + x * 2..at + x * 2 + 2]
+                            .copy_from_slice(&(value << 6).to_le_bytes());
+                    }
+                }
+            }
+        },
+    );
+    Ok(())
+}
+
+/// Converts a BGRX frame to packed 10-bit 4:4:4 (`Y410`, the VA-API `YUV444_10` surface
+/// format): one little-endian 32-bit word per pixel with Cb in bits 0-9, Y in 10-19, Cr in
+/// 20-29 and alpha (opaque) in 30-31. Scaling and edge padding as [`bgrx_to_nv12`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bgrx_to_y410(
+    frame: &PixelBuffer,
+    width: usize,
+    height: usize,
+    pad_width: usize,
+    pad_height: usize,
+    out: &mut [u8],
+    pitch: usize,
+    full_range: bool,
+) -> Result<(), String> {
+    if frame.width() == 0 || frame.height() == 0 || width == 0 || height == 0 {
+        return Err("empty frame".into());
+    }
+    let pad_width = pad_width.max(width);
+    let pad_height = pad_height.max(height);
+    if pitch < pad_width * 4 || out.len() < pitch * (pad_height - 1) + pad_width * 4 {
+        return Err("Y410 plane is smaller than the picture".into());
+    }
+    let sampler = Sampler::new(frame, width, height, pad_width);
+    let out = &mut out[..pitch * (pad_height - 1) + pad_width * 4];
+    let planes = vec![(out, pitch * BAND_ROWS)];
+    in_bands(
+        pad_height,
+        pad_width * pad_height,
+        planes,
+        |first, parts| {
+            let [part] = parts else { return };
+            let rows = (pad_height - first).min(BAND_ROWS);
+            for i in 0..rows {
+                let row = sampler.row(first + i);
+                let line = &mut part[i * pitch..i * pitch + pad_width * 4];
+                for (x, px) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let [y, u, v] = yuv444_10(sampler.pixel(row, x), full_range);
+                    let word = u32::from(u) | u32::from(y) << 10 | u32::from(v) << 20 | 3 << 30;
+                    px.copy_from_slice(&word.to_le_bytes());
+                }
+            }
+        },
+    );
+    Ok(())
+}
+
+/// BT.709 luma of a B, G, R pixel; the same fixed-point weights as the software encoder's
+/// converter, so every backend produces the same picture.
+fn luma_of(p: [u8; 3], full_range: bool) -> u8 {
+    if full_range {
+        super::backend::luma_full(p[0], p[1], p[2])
+    } else {
+        super::backend::luma(p[0], p[1], p[2])
+    }
+}
+
+/// BT.709 Cb and Cr from the channel sums of a 2x2 block (same weights as the software
+/// encoder's converter).
+fn chroma_of(b4: i32, g4: i32, r4: i32, full_range: bool) -> (u8, u8) {
+    if full_range {
+        return super::backend::chroma_full(b4, g4, r4);
+    }
     let u = ((-6_596 * r4 - 22_189 * g4 + 28_785 * b4 + (1 << 17)) >> 18) + 128;
     let v = ((28_785 * r4 - 26_145 * g4 - 2_640 * b4 + (1 << 17)) >> 18) + 128;
     (u.clamp(0, 255) as u8, v.clamp(0, 255) as u8)
@@ -510,8 +735,28 @@ mod tests {
             let frame = PixelBuffer::from_bgrx(2, 2, 8, Arc::new(bytes));
             let mut luma = [0u8; 4];
             let mut chroma = [0u8; 2];
-            bgrx_to_nv12(&frame, 2, 2, 2, 2, &mut luma, 2, &mut chroma, 2).unwrap();
+            bgrx_to_nv12(&frame, 2, 2, 2, 2, &mut luma, 2, &mut chroma, 2, false).unwrap();
             assert_eq!(luma, [y; 4]);
+            assert_eq!(chroma, [u, v], "{bgrx:?}");
+        }
+    }
+
+    #[test]
+    fn nv12_colours_are_bt709_full_range() {
+        // White, black, red, green, blue 2x2 blocks.
+        for (bgrx, y, u, v) in [
+            ([255u8, 255, 255, 0], 255u8, 128u8, 128u8),
+            ([0, 0, 0, 0], 0, 128, 128),
+            ([0, 0, 255, 0], 54, 99, 255),
+            ([0, 255, 0, 0], 182, 30, 12),
+            ([255, 0, 0, 0], 18, 255, 116),
+        ] {
+            let bytes: Vec<u8> = bgrx.iter().cycle().take(16).copied().collect();
+            let frame = PixelBuffer::from_bgrx(2, 2, 8, Arc::new(bytes));
+            let mut luma = [0u8; 4];
+            let mut chroma = [0u8; 2];
+            bgrx_to_nv12(&frame, 2, 2, 2, 2, &mut luma, 2, &mut chroma, 2, true).unwrap();
+            assert_eq!(luma, [y; 4], "{bgrx:?}");
             assert_eq!(chroma, [u, v], "{bgrx:?}");
         }
     }
@@ -523,14 +768,146 @@ mod tests {
         let frame = PixelBuffer::from_bgrx(4, 2, 16, Arc::new(bytes));
         let mut luma = vec![0u8; 8 * 6];
         let mut chroma = vec![0u8; 8 * 3];
-        bgrx_to_nv12(&frame, 4, 2, 8, 6, &mut luma, 8, &mut chroma, 8).unwrap();
+        bgrx_to_nv12(&frame, 4, 2, 8, 6, &mut luma, 8, &mut chroma, 8, false).unwrap();
         assert!(luma[..8].iter().all(|v| *v == 16));
         assert!(luma[8..].iter().all(|v| *v == 235));
         // Scaled down to 2x2 from 4x2.
         let mut small = vec![0u8; 4];
-        bgrx_to_nv12(&frame, 2, 2, 2, 2, &mut small, 2, &mut chroma, 2).unwrap();
+        bgrx_to_nv12(&frame, 2, 2, 2, 2, &mut small, 2, &mut chroma, 2, false).unwrap();
         assert_eq!(small, [16, 16, 235, 235]);
-        assert!(bgrx_to_nv12(&frame, 4, 2, 8, 6, &mut luma[..10], 8, &mut chroma, 8).is_err());
+        assert!(bgrx_to_nv12(
+            &frame,
+            4,
+            2,
+            8,
+            6,
+            &mut luma[..10],
+            8,
+            &mut chroma,
+            8,
+            false
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn yuv444_10_colours_are_bt709() {
+        // White, black, red, green, blue, worked out from H.273 (BT.709 weights, 10 bits).
+        for (bgr, limited, full) in [
+            ([255u8, 255, 255], [940u16, 512, 512], [1023u16, 512, 512]),
+            ([0, 0, 0], [64, 512, 512], [0, 512, 512]),
+            ([0, 0, 255], [250, 409, 960], [217, 395, 1023]),
+            ([0, 255, 0], [691, 167, 105], [732, 118, 47]),
+            ([255, 0, 0], [127, 960, 471], [74, 1023, 465]),
+        ] {
+            assert_eq!(yuv444_10(bgr, false), limited, "{bgr:?}");
+            assert_eq!(yuv444_10(bgr, true), full, "{bgr:?}");
+        }
+        // Grey keeps neutral chroma in both ranges.
+        assert_eq!(yuv444_10([128, 128, 128], false), [504, 512, 512]);
+        assert_eq!(yuv444_10([128, 128, 128], true), [514, 512, 512]);
+    }
+
+    #[test]
+    fn planar_444_layout_padding_and_scaling() {
+        // 3x2 picture: red, green, blue on the first row; white on the second.
+        let mut bytes = vec![0u8; 16 * 2];
+        bytes[..12].copy_from_slice(&[0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0]);
+        bytes[16..28].fill(255);
+        let frame = PixelBuffer::from_bgrx(3, 2, 16, Arc::new(bytes));
+        // Padded to 4x3 in planes of 4 rows, 10-byte pitch.
+        let (pitch, rows) = (10, 4);
+        let mut out = vec![0xaau8; pitch * rows * 3];
+        bgrx_to_yuv444_10(&frame, 3, 2, 4, 3, &mut out, pitch, rows, false).unwrap();
+        let at = |plane: usize, y: usize, x: usize| {
+            let o = plane * pitch * rows + y * pitch + x * 2;
+            u16::from_le_bytes([out[o], out[o + 1]])
+        };
+        let red = yuv444_10([0, 0, 255], false);
+        let blue = yuv444_10([255, 0, 0], false);
+        for (plane, value) in red.iter().enumerate() {
+            assert_eq!(at(plane, 0, 0), value << 6);
+        }
+        assert_eq!(at(0, 0, 2) >> 6, blue[0]);
+        // The padding column repeats blue, the padding row repeats white.
+        assert_eq!(at(2, 0, 3) >> 6, blue[2]);
+        assert_eq!(at(0, 2, 1) >> 6, 940);
+        assert_eq!(at(1, 2, 3) >> 6, 512);
+        // The low six bits are zero, and nothing past the padded picture is written.
+        assert_eq!(at(0, 1, 0) & 0x3f, 0);
+        assert_eq!(out[8], 0xaa);
+        assert_eq!(out[pitch * 3], 0xaa);
+        // Scaled from 3x2 to 6x4, full range.
+        let mut big = vec![0u8; 12 * 4 * 3];
+        bgrx_to_yuv444_10(&frame, 6, 4, 6, 4, &mut big, 12, 4, true).unwrap();
+        assert_eq!(u16::from_le_bytes([big[2], big[3]]) >> 6, 217);
+        assert_eq!(
+            u16::from_le_bytes([big[12 * 3], big[12 * 3 + 1]]) >> 6,
+            1023
+        );
+        assert!(bgrx_to_yuv444_10(&frame, 3, 2, 4, 3, &mut out, 6, rows, false).is_err());
+        assert!(bgrx_to_yuv444_10(&frame, 3, 2, 4, 3, &mut out[..50], pitch, rows, false).is_err());
+    }
+
+    #[test]
+    fn y410_packs_cb_y_cr_and_alpha() {
+        let bytes = [0u8, 0, 255, 0, 255, 255, 255, 0];
+        let frame = PixelBuffer::from_bgrx(2, 1, 8, Arc::new(bytes.to_vec()));
+        let mut out = vec![0u8; 16 * 2];
+        bgrx_to_y410(&frame, 2, 1, 3, 2, &mut out, 16, true).unwrap();
+        let word = |i: usize| u32::from_le_bytes(out[i * 4..i * 4 + 4].try_into().unwrap());
+        let [y, u, v] = yuv444_10([0, 0, 255], true);
+        let red = u32::from(u) | u32::from(y) << 10 | u32::from(v) << 20 | 3 << 30;
+        assert_eq!(word(0), red);
+        assert_eq!(word(1), 1023 << 10 | 512 | 512 << 20 | 3 << 30);
+        // Padding repeats the last column and row.
+        assert_eq!(word(2), word(1));
+        assert_eq!(word(4), red);
+        assert_eq!(word(3), 0, "past the padded width");
+        assert!(bgrx_to_y410(&frame, 2, 1, 3, 2, &mut out, 8, true).is_err());
+    }
+
+    #[test]
+    fn large_pictures_convert_the_same_on_several_threads() {
+        // Above the threaded size, with an odd number of bands and odd padding.
+        let (w, h) = (1922usize, 1090usize);
+        let stride = w * 4;
+        let bytes: Vec<u8> = (0..stride * h).map(|i| (i * 7 % 251) as u8).collect();
+        let frame = PixelBuffer::from_bgrx(w, h, stride, Arc::new(bytes));
+        let (pw, ph) = (1936, 1104);
+        let mut luma = vec![0u8; pw * ph];
+        let mut chroma = vec![0u8; pw * ph / 2];
+        bgrx_to_nv12(&frame, w, h, pw, ph, &mut luma, pw, &mut chroma, pw, false).unwrap();
+        for (x, y) in [(0, 0), (1921, 1089), (5, 700), (1935, 1103), (1000, 64)] {
+            let (r, c) = (y.min(h - 1), x.min(w - 1));
+            let at = r * stride + c * 4;
+            let src = frame.bytes();
+            assert_eq!(
+                luma[y * pw + x],
+                super::super::backend::luma(src[at], src[at + 1], src[at + 2]),
+                "{x},{y}"
+            );
+        }
+        let mut planes = vec![0u8; pw * 2 * ph * 3];
+        bgrx_to_yuv444_10(&frame, w, h, pw, ph, &mut planes, pw * 2, ph, false).unwrap();
+        let mut packed = vec![0u8; pw * 4 * ph];
+        bgrx_to_y410(&frame, w, h, pw, ph, &mut packed, pw * 4, false).unwrap();
+        for (x, y) in [(0, 0), (1921, 1089), (5, 700), (1935, 1103), (1000, 64)] {
+            let (r, c) = (y.min(h - 1), x.min(w - 1));
+            let at = r * stride + c * 4;
+            let src = frame.bytes();
+            let want = yuv444_10([src[at], src[at + 1], src[at + 2]], false);
+            let o = y * pw * 2 + x * 2;
+            let cr = 2 * pw * 2 * ph + o;
+            assert_eq!(u16::from_le_bytes([planes[o], planes[o + 1]]) >> 6, want[0]);
+            assert_eq!(
+                u16::from_le_bytes([planes[cr], planes[cr + 1]]) >> 6,
+                want[2]
+            );
+            let p = y * pw * 4 + x * 4;
+            let word = u32::from_le_bytes(packed[p..p + 4].try_into().unwrap());
+            assert_eq!((word >> 10) & 1023, u32::from(want[0]), "{x},{y}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // Messages the host sends on the control channel: JSON objects with a `type`, and one
 // plain-text signal.
 import { t } from '../i18n/translate.js';
-import { HOST_CURSOR_NAMES } from '../ui/remote-cursor.js';
+import { createCursorPictures, HOST_CURSOR_NAMES } from '../ui/remote-cursor.js';
 
 /**
  * Returns the control channel's message handler for one session. JSON messages without a
@@ -21,6 +21,9 @@ export function createControlRouter({
   onScreenSharing = () => {},
   onWindow = () => {},
 }) {
+  const cursorPictures = createCursorPictures();
+  // Counts cursor changes, so a cursor picture still being redrawn does not undo a later one.
+  let cursorChanges = 0;
   // A handler that returns false leaves the message to the transfer hub.
   const byType = new Map([
     ['encoder-failed', () => {
@@ -46,9 +49,18 @@ export function createControlRouter({
     }],
     ['cursor-shape', ({ cursor }) => {
       if (typeof cursor !== 'string') return false;
+      cursorChanges += 1;
       const shape = HOST_CURSOR_NAMES.has(cursor) ? cursor : null;
       stage.style.cursor = shape ?? '';
       overlay.setTouchCursorShape(shape ?? 'default');
+      return undefined;
+    }],
+    // The host's own cursor picture (Wayland desktops), drawn as the local cursor.
+    ['cursor-image', async (message) => {
+      const change = ++cursorChanges;
+      overlay.setTouchCursorShape('default');
+      const css = await cursorPictures.css(message);
+      if (change === cursorChanges) stage.style.cursor = css ?? '';
       return undefined;
     }],
   ]);
@@ -57,7 +69,7 @@ export function createControlRouter({
     try {
       const message = JSON.parse(text);
       const handle = byType.get(message?.type);
-      if (handle && handle(message) !== false) return;
+      if (handle && (await handle(message)) !== false) return;
       await getTransfer().handleRemoteMessage(message);
     } catch {
       // Malformed control messages are ignored.

@@ -269,3 +269,212 @@ impl SharedSession {
         drop(taken);
     }
 }
+
+/// A window picked at the computer: its own portal session ([`Session::open_window`]) and
+/// the one stream showing it.
+pub struct WindowPick {
+    /// The number the host shares it under.
+    pub id: u32,
+    session: Arc<Session>,
+    stream: u32,
+    /// Picture size in pixels, as the capture last saw it.
+    size: Mutex<(u32, u32)>,
+    ended: AtomicBool,
+}
+
+impl WindowPick {
+    /// The window's session.
+    pub fn session(&self) -> &Arc<Session> {
+        &self.session
+    }
+
+    /// The window's stream in that session.
+    pub fn stream(&self) -> u32 {
+        self.stream
+    }
+
+    /// Picture size in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        *lock(&self.size)
+    }
+
+    /// A picture of the window had this size (the stream's format size is not the window's).
+    pub fn set_size(&self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            *lock(&self.size) = (width, height);
+        }
+    }
+
+    /// The pointer can be moved on the window (else it may only be watched).
+    pub fn controllable(&self) -> bool {
+        self.session.input_allowed()
+    }
+
+    /// The window is still shown: not closed, its stream not ended.
+    pub fn alive(&self) -> bool {
+        !self.ended.load(Ordering::SeqCst) && !self.session.is_closed()
+    }
+
+    /// The window's stream ended (the window closed).
+    pub fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+
+    /// Moves the pointer to `(x, y)` in the window's picture pixels; mutter maps the stream's
+    /// coordinates into the window wherever it is.
+    pub fn pointer_move(&self, x: f64, y: f64) -> Result<(), Error> {
+        if !self.alive() {
+            return Err(Error::SessionClosed);
+        }
+        let (w, h) = self.size();
+        let x = x.clamp(0.0, f64::from(w.max(1) - 1));
+        let y = y.clamp(0.0, f64::from(h.max(1) - 1));
+        self.session.pointer_move(self.stream, x, y)
+    }
+}
+
+/// Size of the first picture of a window stream. Mutter's window streams negotiate a buffer of
+/// the monitor's size and send pictures cropped to the window, so the format's size says
+/// nothing about the window.
+fn first_picture_size(session: &Session, stream: u32) -> Option<(u32, u32)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = Mutex::new(tx);
+    let capture = session
+        .capture(stream, move |event| {
+            if let crate::CaptureEvent::Frame(f) = event {
+                let _ = lock(&tx).send((f.width, f.height));
+            }
+        })
+        .ok()?;
+    let size = rx.recv_timeout(std::time::Duration::from_secs(3)).ok();
+    drop(capture);
+    size
+}
+
+/// Numbers of picked windows carry this tag, so they never meet another window system's.
+const PICK_TAG: u32 = 0x7E00_0000;
+
+/// The windows picked at the computer; see [`window_picker`].
+pub struct WindowPicker {
+    picks: Mutex<Vec<Arc<WindowPick>>>,
+    next: AtomicU64,
+    /// Held while the desktop's dialog is up: one question at a time.
+    asking: Mutex<()>,
+    offered: OnceLock<bool>,
+}
+
+/// The process-wide picker of single windows (GNOME and KDE Plasma, whose portals let the user
+/// at the computer choose one window, but give an app no window list).
+pub fn window_picker() -> &'static WindowPicker {
+    static PICKER: OnceLock<WindowPicker> = OnceLock::new();
+    PICKER.get_or_init(|| WindowPicker {
+        picks: Mutex::new(Vec::new()),
+        next: AtomicU64::new(1),
+        asking: Mutex::new(()),
+        offered: OnceLock::new(),
+    })
+}
+
+/// Whether a window session can take the pointer here: GNOME's portal starts window streams in
+/// RemoteDesktop sessions and mutter maps pointer motion on them into the window; KDE's starts
+/// window streams only in plain ScreenCast sessions, so a picked window is view only there.
+pub fn window_control_offered(current_desktop: &str) -> bool {
+    current_desktop
+        .split(':')
+        .any(|d| d.eq_ignore_ascii_case("gnome"))
+}
+
+impl WindowPicker {
+    /// Whether the portal can share single windows (asked once).
+    pub fn offered(&self) -> bool {
+        *self
+            .offered
+            .get_or_init(crate::session::window_sources_offered)
+    }
+
+    /// Shows the desktop's dialog and waits until the user at the computer picked a window
+    /// or refused; `waiting` hears the seconds the question has been up (return `false` to
+    /// give up). Fails with [`Error::Portal`] while another pick is asking.
+    pub fn pick(&self, mut waiting: impl FnMut(u32) -> bool) -> Result<Arc<WindowPick>, Error> {
+        let Ok(_asking) = self.asking.try_lock() else {
+            return Err(Error::Portal(
+                "the computer is already showing a window choice".into(),
+            ));
+        };
+        let id = PICK_TAG | (self.next.fetch_add(1, Ordering::SeqCst) as u32 & 0x00FF_FFFF);
+        let control =
+            window_control_offered(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default());
+        let options = Options {
+            clipboard: false,
+            ..lock(&shared().options).clone()
+        };
+        let session = Session::open_window(
+            &options,
+            control,
+            move |event| {
+                if event == Event::Closed {
+                    window_picker().ended(id);
+                }
+            },
+            |Progress::WaitingForApproval { seconds }| waiting(seconds),
+        )?;
+        let stream = session.streams()[0].clone();
+        let size = first_picture_size(&session, stream.id)
+            .unwrap_or((stream.pixel_width, stream.pixel_height));
+        let pick = Arc::new(WindowPick {
+            id,
+            session: Arc::new(session),
+            stream: stream.id,
+            size: Mutex::new(size),
+            ended: AtomicBool::new(false),
+        });
+        let mut picks = lock(&self.picks);
+        picks.retain(|p| p.alive());
+        picks.push(Arc::clone(&pick));
+        Ok(pick)
+    }
+
+    /// The picked window `id`, while it is shown.
+    pub fn get(&self, id: u32) -> Option<Arc<WindowPick>> {
+        lock(&self.picks)
+            .iter()
+            .find(|p| p.id == id && p.alive())
+            .cloned()
+    }
+
+    /// Whether `id` is the number of a picked window (shown or not).
+    pub fn is_pick(id: u32) -> bool {
+        id & 0xFF00_0000 == PICK_TAG
+    }
+
+    /// Window `id` closed (its session or stream ended).
+    pub fn ended(&self, id: u32) {
+        if let Some(pick) = lock(&self.picks).iter().find(|p| p.id == id) {
+            pick.end();
+        }
+    }
+
+    /// Nobody shares window `id` any more: its session closes once the last user drops it.
+    pub fn release(&self, id: u32) {
+        lock(&self.picks).retain(|p| p.id != id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_gnome_lets_a_picked_window_take_the_pointer() {
+        assert!(window_control_offered("GNOME"));
+        assert!(window_control_offered("ubuntu:GNOME"));
+        assert!(!window_control_offered("KDE"));
+        assert!(!window_control_offered(""));
+    }
+
+    #[test]
+    fn picked_window_numbers_are_tagged() {
+        assert!(WindowPicker::is_pick(PICK_TAG | 5));
+        assert!(!WindowPicker::is_pick(0x0040_0007));
+    }
+}

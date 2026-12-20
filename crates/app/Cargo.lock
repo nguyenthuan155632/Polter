@@ -726,6 +726,9 @@ version = "0.1.0"
 name = "polter-desktop"
 version = "0.1.0"
 dependencies = [
+ "polter-brand",
+ "polter-json",
+ "polter-portal",
  "polter-win-media",
  "wayland-client",
  "wayland-protocols",
@@ -765,6 +768,7 @@ dependencies = [
  "polter-win-system",
  "wayland-client",
  "wayland-protocols-misc",
+ "wayland-protocols-plasma",
  "wayland-protocols-wlr",
  "x11rb",
 ]
@@ -813,6 +817,7 @@ name = "polter-platform"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",
@@ -821,6 +826,7 @@ dependencies = [
  "objc2-screen-capture-kit",
  "polter-brand",
  "polter-desktop",
+ "polter-portal",
  "polter-win-media",
  "wayland-client",
  "wayland-protocols-wlr",
@@ -832,6 +838,8 @@ name = "polter-portal"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "wayland-client",
+ "wayland-protocols-plasma",
 ]
 
 [[package]]
@@ -1187,6 +1195,19 @@ name = "wayland-protocols-misc"
 version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e9567599ef23e09b8dad6e429e5738d4509dfc46b3b21f32841a304d16b29c8"
+dependencies = [
+ "bitflags",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-scanner",
+]
+
+[[package]]
+name = "wayland-protocols-plasma"
+version = "0.3.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b6d8cf1eb2c1c31ed1f5643c88a6e53538129d4af80030c8cabd1f9fa884d91"
 dependencies = [
  "bitflags",
  "wayland-backend",

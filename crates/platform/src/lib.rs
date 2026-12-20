@@ -5,21 +5,22 @@
 //!
 //! macOS uses CoreGraphics, AppKit and IOKit. Linux and Windows list their displays and modes
 //! through `polter-desktop` (RandR on X11, the output list of Wayland compositors, the display
-//! list of `polter-win-media` on Windows); the display service, permission report and virtual
-//! display stub they share are in the crate root. Power control lives in `src/linux/` and
-//! `src/windows/`. Everything is re-exported under the same names.
+//! list of `polter-win-media` on Windows); the display service and permission report they share
+//! are in the crate root, with the virtual displays of Linux and the stub of Windows. Power
+//! control lives in `src/linux/` and `src/windows/`. Everything is re-exported under the same
+//! names.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(target_os = "macos")]
 mod blackout;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[path = "blackout_none.rs"]
 mod blackout;
 #[cfg(target_os = "macos")]
 mod cg;
 #[cfg(target_os = "macos")]
 mod cover;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[path = "cover_none.rs"]
 mod cover;
 #[cfg(target_os = "macos")]
@@ -39,16 +40,23 @@ pub mod power;
 #[cfg(not(target_os = "macos"))]
 mod screens;
 mod settings;
+#[cfg(target_os = "linux")]
+mod virtual_display;
 #[cfg(target_os = "macos")]
 mod virtual_monitor;
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
 mod virtual_none;
 #[cfg(target_os = "windows")]
 mod windows;
 
 use std::fmt;
 
-pub use blackout::{black_out, light_up, BLACKOUT_OFFERED};
+#[cfg(target_os = "linux")]
+use linux::{blackout, cover};
+
+pub use blackout::{black_out, blackout_offered, light_up};
+#[cfg(target_os = "linux")]
+pub use blackout::{run_gamma_guard, GAMMA_GUARD_FLAG};
 #[cfg(target_os = "macos")]
 pub use cg::{connected_screens, CGDirectDisplayID};
 pub use cover::screen_covered;
@@ -63,9 +71,11 @@ pub use settings::{
     DisplayRow, DisplaySettings, DisplaySettingsStore, MemorySettingsStore, VirtualSize,
     VIRTUAL_DISPLAY_KEY,
 };
+#[cfg(target_os = "linux")]
+pub use virtual_display::{VirtualMonitor, VirtualMonitorError, LARGEST_PIXELS};
 #[cfg(target_os = "macos")]
 pub use virtual_monitor::{VirtualMonitor, VirtualMonitorError, LARGEST_PIXELS};
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
 pub use virtual_none::{VirtualMonitor, VirtualMonitorError};
 #[cfg(target_os = "windows")]
 pub use windows::power;

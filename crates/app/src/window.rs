@@ -50,6 +50,13 @@ pub const ROOM_MARGIN: f64 = 96.0;
 const ROOM_STEP: u32 = 16;
 /// Menu bar height assumed on a display whose visible area the system does not tell yet.
 const MENU_BAR_GUESS: f64 = 40.0;
+/// Tries at moving a window onto a virtual display, and the wait between them (a display made
+/// a moment ago may not take windows yet).
+const ROOM_LAND_TRIES: u32 = 3;
+const ROOM_LAND_PAUSE: Duration = Duration::from_millis(100);
+/// Tries at removing the room display, one grace period apart (it is not removed while the
+/// displays are being changed).
+const ROOM_DROP_TRIES: u32 = 5;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -204,6 +211,27 @@ pub trait WindowSystem: Send + Sync {
     fn display_scale(&self, _display: u32) -> Option<f64> {
         None
     }
+    /// Whether window `id` was picked at the computer in the desktop's sharing dialog and is
+    /// shown by a stream of its own: `Some(true)` when input is aimed at that stream,
+    /// `Some(false)` when it may only be watched; `None` for every other window.
+    fn picked(&self, _id: u32) -> Option<bool> {
+        None
+    }
+    /// Windows are picked at the computer (`window_portal.rs`) instead of from [`Self::list`].
+    fn picks_at_computer(&self) -> bool {
+        false
+    }
+}
+
+/// [`WindowReport::to_json`], with `"picked":true` and `"viewOnly"` for a window picked at the
+/// computer.
+pub fn report_json(system: &dyn WindowSystem, report: &WindowReport) -> Object {
+    let mut json = report.to_json();
+    if let Some(control) = system.picked(report.window.id) {
+        json.insert("picked", true);
+        json.insert("viewOnly", !control);
+    }
+    json
 }
 
 /// Virtual displays a shared window can be given room on: the one the user made, never
@@ -482,6 +510,9 @@ impl WindowReport {
     /// `{"id","app","title","width","height","resized","virtualDisplay"}`,
     /// `"usable":{"width","height"}` when known: a larger fit is shrunk to it, keeping its
     /// shape, unless the window is on a virtual display, whose area is `"room"`.
+    /// `"pointer": false` when the system does not say where the window is (a Wayland
+    /// compositor without a way to ask), so the pointer cannot be aimed inside it: only keys
+    /// reach it.
     pub fn to_json(&self) -> Object {
         let mut json = polter_json::object! {
             "id" => self.window.id.to_string(),
@@ -500,6 +531,9 @@ impl WindowReport {
                     "height" => height.floor() as i64,
                 },
             );
+        }
+        if !(self.window.frame.width > 0.0 && self.window.frame.height > 0.0) {
+            json.insert("pointer", false);
         }
         if let Some((width, height)) = self.usable {
             json.insert(
@@ -573,6 +607,9 @@ pub struct WindowShares {
     grace: Duration,
     /// Virtual displays windows can be given room on; `None` where that is not offered.
     room: Option<Arc<dyn RoomDisplays>>,
+    /// Windows no longer shared that would not leave the room display when restored, with
+    /// the frame they had before: moved home again before the display is removed.
+    left_behind: Mutex<HashMap<u32, Rect>>,
     /// Held while a window is fitted or restored and while the room display is made or
     /// removed, so that it is never removed between being made and a window landing on it.
     arranging: Mutex<()>,
@@ -598,6 +635,7 @@ impl WindowShares {
             seen: Mutex::new(HashMap::new()),
             grace,
             room,
+            left_behind: Mutex::new(HashMap::new()),
             arranging: Mutex::new(()),
         })
     }
@@ -799,7 +837,17 @@ impl WindowShares {
         let Some(fit) = fit else {
             return unchanged(window);
         };
+        if !room {
+            // Taken back before anything else, so that a window that cannot be arranged now
+            // still lets the room display go (see `drop_unused_room`).
+            if let Some(share) = lock(&self.shares).get_mut(&window.id) {
+                share.room_wanted = false;
+            }
+        }
         if !self.system.can_arrange() || self.system.is_full_screen(&window) {
+            if !room && placed.is_some_and(|p| p.ours) {
+                self.drop_room_later();
+            }
             return unchanged(window);
         }
         let Some(home_area) = visible else {
@@ -833,7 +881,14 @@ impl WindowShares {
                 false => Rect::new(area.x, area.y, 0.0, 0.0),
             };
             let target = fit_frame(fit, area, from);
-            if let Some(mut after) = self.system.set_frame(&window, target) {
+            // A display made a moment ago may not take windows yet: a few tries.
+            for attempt in 0..ROOM_LAND_TRIES {
+                if attempt > 0 {
+                    std::thread::sleep(ROOM_LAND_PAUSE);
+                }
+                let Some(mut after) = self.system.set_frame(&window, target) else {
+                    continue;
+                };
                 // A window that crosses to the room is still held to its old display's size
                 // by the system; once it is there, the size is asked for again.
                 let short = after.width + 1.0 < target.width || after.height + 1.0 < target.height;
@@ -842,12 +897,9 @@ impl WindowShares {
                         after = again;
                     }
                 }
-                let there = self
-                    .system
-                    .window(window.id)
-                    .is_some_and(|w| w.display == place.display);
-                if there {
+                if self.is_on(window.id, place.display) {
                     landed = Some((place, area, target, after));
+                    break;
                 }
             }
         }
@@ -860,7 +912,36 @@ impl WindowShares {
                     false => original,
                 };
                 let target = fit_frame(fit, home_area, from);
-                match self.system.set_frame(&window, target) {
+                let mut after = self.system.set_frame(&window, target);
+                // Leaving a virtual display, the system may keep the window there at the
+                // first try; it is asked again.
+                let held = |shares: &Self| placed.filter(|p| shares.is_on(window.id, p.display));
+                if held(self).is_some() {
+                    after = self.system.set_frame(&window, target).or(after);
+                }
+                if let Some(place) = held(self) {
+                    // Still there: it stays placed there, so that the display is not removed
+                    // under it before the next try (`drop_unused_room` makes the last one).
+                    if place.ours && !room {
+                        self.drop_room_later();
+                    }
+                    let now = self.system.window(window.id).unwrap_or(window);
+                    return WindowReport {
+                        width: now.frame.width,
+                        height: now.frame.height,
+                        window: now,
+                        resized: false,
+                        usable,
+                        on_virtual: true,
+                        room: None,
+                    };
+                }
+                // A window that left the virtual display although its size was refused is
+                // no longer there all the same.
+                let after = after.or_else(|| {
+                    placed.and_then(|_| self.system.window(window.id).map(|w| w.frame))
+                });
+                match after {
                     Some(after) => (None, None, target, after),
                     None => return unchanged(window),
                 }
@@ -972,29 +1053,96 @@ impl WindowShares {
         })
     }
 
-    /// Removes the room display when no share has a window on it; `arranging` is held.
-    fn drop_unused_room(&self) {
-        let Some(rooms) = &self.room else {
-            return;
-        };
-        let used = lock(&self.shares)
-            .values()
-            .any(|share| share.placed.is_some_and(|p| p.ours));
-        if !used && rooms.room_display().is_some() {
-            rooms.remove_room();
+    /// Whether window `id` is on `display` now.
+    fn is_on(&self, id: u32, display: u32) -> bool {
+        self.system.window(id).is_some_and(|w| w.display == display)
+    }
+
+    /// Moves window `id` off `display` to `frame`, asking twice (the system may keep a window
+    /// on the display it leaves at the first try); true when it is off it, or gone.
+    fn take_off(&self, id: u32, display: u32, frame: Rect) -> bool {
+        for _ in 0..2 {
+            match self.system.window(id) {
+                Some(window) if window.display == display => {
+                    let _ = self.system.set_frame(&window, frame);
+                }
+                _ => return true,
+            }
         }
+        !self.is_on(id, display)
+    }
+
+    /// Removes the room display when no share wants a window on it any more; `arranging` is
+    /// held. A window still there although its viewer no longer wants the room, or left
+    /// there by a restore, is moved home first: removing the display would leave it wherever
+    /// the system puts it, at a size too large for that display.
+    fn drop_unused_room(&self) -> bool {
+        let Some(rooms) = &self.room else {
+            return true;
+        };
+        let Some(display) = rooms.room_display() else {
+            lock(&self.left_behind).clear();
+            return true;
+        };
+        type Unwanted = (u32, Option<u32>, Option<(f64, f64)>, Option<Saved>);
+        let unwanted: Vec<Unwanted> = {
+            let shares = lock(&self.shares);
+            let ours = |share: &Share| share.placed.is_some_and(|p| p.ours);
+            if shares
+                .values()
+                .any(|share| ours(share) && share.room_wanted)
+            {
+                return true;
+            }
+            shares
+                .iter()
+                .filter(|(_, share)| ours(share))
+                .map(|(&id, share)| (id, share.home, share.fit, share.saved))
+                .collect()
+        };
+        // Fitted at home as a refit would, from the frame it had there.
+        let unwanted = unwanted.into_iter().map(|(id, home, fit, saved)| {
+            let area = home.and_then(|home| self.system.visible_area(home));
+            let frame = saved.map(|saved| match (fit, area) {
+                (Some(fit), Some(area)) => fit_frame(fit, area, saved.original),
+                _ => saved.original,
+            });
+            (id, frame)
+        });
+        for (id, frame) in unwanted {
+            let after = frame
+                .filter(|&frame| self.take_off(id, display, frame))
+                .and_then(|_| self.system.window(id));
+            if let Some(share) = lock(&self.shares).get_mut(&id) {
+                share.placed = None;
+                if let (Some(saved), Some(after)) = (share.saved.as_mut(), after) {
+                    saved.fitted = after.frame;
+                }
+            }
+        }
+        let stranded: Vec<(u32, Rect)> = lock(&self.left_behind).drain().collect();
+        for (id, original) in stranded {
+            self.take_off(id, display, original);
+        }
+        rooms.remove_room();
+        rooms.room_display().is_none()
     }
 
     /// [`Self::drop_unused_room`] after the grace period, so that a window that comes straight
-    /// back finds the room display still there.
+    /// back finds the room display still there; tried again while the display stays.
     fn drop_room_later(&self) {
         let weak = self.me.clone();
         let grace = self.grace;
         std::thread::spawn(move || {
-            std::thread::sleep(grace);
-            if let Some(shares) = weak.upgrade() {
+            for _ in 0..ROOM_DROP_TRIES {
+                std::thread::sleep(grace);
+                let Some(shares) = weak.upgrade() else {
+                    return;
+                };
                 let _arranging = lock(&shares.arranging);
-                shares.drop_unused_room();
+                if shares.drop_unused_room() {
+                    return;
+                }
             }
         });
     }
@@ -1043,11 +1191,14 @@ impl WindowShares {
             }
         };
         if let Some(saved) = saved {
-            self.restore(id, saved, placed);
+            let ours = placed.is_some_and(|p| p.ours);
+            if !self.restore(id, saved, placed) && ours {
+                lock(&self.left_behind).insert(id, saved.original);
+            }
         }
         // Also when the window was closed on it.
-        if placed.is_some_and(|p| p.ours) {
-            self.drop_unused_room();
+        if placed.is_some_and(|p| p.ours) && !self.drop_unused_room() {
+            self.drop_room_later();
         }
     }
 
@@ -1059,7 +1210,7 @@ impl WindowShares {
             .filter_map(|(id, share)| share.saved.map(|saved| (id, saved, share.placed)))
             .collect();
         for (id, saved, placed) in saved {
-            self.restore(id, saved, placed);
+            let _ = self.restore(id, saved, placed);
         }
     }
 
@@ -1068,24 +1219,29 @@ impl WindowShares {
     /// moved to a virtual display (`placed`) gets its whole original frame back: while it is
     /// still there, whatever happened to it there, since nobody at the Mac sees it there; once
     /// the system moved it off (the display went away), while it has its fitted size. Taken
-    /// off and resized by the user, it is left alone.
-    fn restore(&self, id: u32, saved: Saved, placed: Option<Placed>) {
+    /// off and resized by the user, it is left alone. False when it is still on the virtual
+    /// display after two tries.
+    fn restore(&self, id: u32, saved: Saved, placed: Option<Placed>) -> bool {
         // Through whichever tab of the group shows now.
         let Some(window) = self.current(id) else {
-            return;
+            return true;
         };
+        let there = placed.is_some_and(|p| p.display == window.display);
         if !self.system.can_arrange() || self.system.is_full_screen(&window) {
-            return;
+            return !there;
         }
         let fitted = window.frame.same_size(&saved.fitted, USER_RESIZE_SLOP);
         if let Some(place) = placed {
-            if window.display == place.display || fitted {
+            if there {
+                return self.take_off(window.id, place.display, saved.original);
+            }
+            if fitted {
                 let _ = self.system.set_frame(&window, saved.original);
             }
-            return;
+            return true;
         }
         if !fitted {
-            return;
+            return true;
         }
         let (x, y) = if window.frame.same_origin(&saved.fitted, SIZE_SLOP) {
             (saved.original.x, saved.original.y)
@@ -1094,6 +1250,7 @@ impl WindowShares {
         };
         let frame = Rect::new(x, y, saved.original.width, saved.original.height);
         let _ = self.system.set_frame(&window, frame);
+        true
     }
 }
 
@@ -1154,6 +1311,10 @@ impl WindowAim {
     /// that left the screen for another tab is followed first, so the old tab is never raised
     /// over the new one.
     pub fn bring_forward(&mut self) -> bool {
+        // A picked window cannot be raised; input lands on it wherever it is shown.
+        if let Some(control) = self.system.picked(self.id) {
+            return control;
+        }
         if self
             .in_front_at
             .is_some_and(|at| at.elapsed() < FOCUS_CACHE)
@@ -1217,6 +1378,10 @@ impl polter_input::WindowTarget for WindowAim {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 impl polter_input::WindowTarget for WindowAim {
     fn frame(&mut self, fresh: bool) -> Option<polter_input::WindowFrame> {
+        // A window that may only be watched takes no pointer.
+        if self.system.picked(self.id) == Some(false) {
+            return None;
+        }
         let frame = self.window(fresh)?.frame;
         Some(polter_input::WindowFrame {
             x: frame.x,
@@ -1229,6 +1394,17 @@ impl polter_input::WindowTarget for WindowAim {
     fn bring_forward(&mut self) -> bool {
         WindowAim::bring_forward(self)
     }
+
+    /// Asked at every event, so the password typed at a lock screen never waits for the
+    /// window, even before the window watch has moved the session to the display.
+    fn covered(&self) -> bool {
+        polter_platform::screen_covered()
+    }
+
+    /// A window picked at the computer takes positions on its own stream, in its pixels.
+    fn own_stream(&self) -> Option<u32> {
+        (self.system.picked(self.id) == Some(true)).then_some(self.id)
+    }
 }
 
 /// The live window system of this computer, when it has one.
@@ -1239,19 +1415,23 @@ pub fn live() -> Option<Arc<dyn WindowSystem>> {
 }
 
 /// The live window system of this computer, when it has one: an X11 session whose window
-/// manager keeps the EWMH client list. Wayland and portal sessions have none.
+/// manager keeps the EWMH client list, or a wlroots compositor that lists and copies its
+/// toplevels (`window_wayland.rs`; whole on Sway), or on GNOME and KDE Plasma a portal that
+/// lets the user at the computer pick single windows (`window_portal.rs`; no list).
 #[cfg(target_os = "linux")]
 pub fn live() -> Option<Arc<dyn WindowSystem>> {
     static LIVE: std::sync::OnceLock<Arc<dyn WindowSystem>> = std::sync::OnceLock::new();
     if let Some(live) = LIVE.get() {
         return Some(live.clone());
     }
-    if polter_desktop::detect() != polter_desktop::Desktop::X11 {
-        return None;
-    }
     // Not kept when it fails: a window manager started after the host is found next time.
-    let system = crate::window_x11::X11Windows::connect(None)?;
-    Some(LIVE.get_or_init(|| Arc::new(system)).clone())
+    let system: Arc<dyn WindowSystem> = match polter_desktop::detect() {
+        polter_desktop::Desktop::X11 => Arc::new(crate::window_x11::X11Windows::connect(None)?),
+        polter_desktop::Desktop::Wlroots => crate::window_wayland::connect()?,
+        polter_desktop::Desktop::Portal => crate::window_portal::connect()?,
+        _ => return None,
+    };
+    Some(LIVE.get_or_init(|| system).clone())
 }
 
 /// The live window system of this computer, when it has one.
@@ -1617,6 +1797,10 @@ mod tests {
         screens: Mutex<Vec<(u32, Rect, Rect)>>,
         /// A display windows refuse to be moved onto.
         refused: Mutex<Option<u32>>,
+        /// How many moves onto `refused` are refused; `None`: all.
+        refusals: Mutex<Option<usize>>,
+        /// A display windows stay on for this many moves off it.
+        held: Mutex<Option<(u32, usize)>>,
     }
 
     impl FakeWindows {
@@ -1800,7 +1984,28 @@ mod tests {
                 frame.height.max(self.smallest.1),
             );
             let display = self.screen_at(taken);
-            if display.is_some() && display == *lock(&self.refused) {
+            let on = self.window(window.id)?.display;
+            if let Some((held, times)) = lock(&self.held).as_mut() {
+                if on == *held && display != Some(*held) && *times > 0 {
+                    // The system keeps the window where it is.
+                    *times -= 1;
+                    let now = self.window(window.id)?.frame;
+                    lock(&self.sets).push(now);
+                    return Some(now);
+                }
+            }
+            let refuse = |refusals: &mut Option<usize>| match refusals {
+                None => true,
+                Some(0) => false,
+                Some(left) => {
+                    *left -= 1;
+                    true
+                }
+            };
+            if display.is_some()
+                && display == *lock(&self.refused)
+                && refuse(&mut lock(&self.refusals))
+            {
                 // The app keeps the window where it is, taking only the size.
                 let now = self.window(window.id)?.frame;
                 taken = Rect::new(now.x, now.y, taken.width, taken.height);
@@ -2175,6 +2380,23 @@ mod tests {
     }
 
     #[test]
+    fn a_window_without_a_frame_is_reported_as_taking_keys_only() {
+        let report = WindowReport {
+            window: WindowInfo {
+                frame: Rect::default(),
+                ..terminal()
+            },
+            width: 0.0,
+            height: 0.0,
+            resized: false,
+            usable: None,
+            on_virtual: false,
+            room: None,
+        };
+        assert_eq!(report.to_json().bool("pointer"), Some(false));
+    }
+
+    #[test]
     fn a_large_fit_reports_the_usable_size_and_restores_the_original() {
         let system = Arc::new(FakeWindows::with(terminal()));
         let shares = WindowShares::new(system.clone(), Duration::from_millis(30));
@@ -2190,6 +2412,11 @@ mod tests {
         assert!(report.resized);
         // No fit asked: nothing said about the screen.
         assert_eq!(shares.refit(7, None).unwrap().to_json().get("usable"), None);
+        assert_eq!(
+            json.get("pointer"),
+            None,
+            "a window with a frame takes the pointer"
+        );
         shares.release(7);
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(system.frame(7), terminal().frame);
@@ -2461,6 +2688,8 @@ mod tests {
         made: AtomicUsize,
         grown: AtomicUsize,
         removed: AtomicUsize,
+        /// Removals ignored, as while the displays are being changed.
+        kept: Mutex<usize>,
     }
 
     const ROOM_ID: u32 = 50;
@@ -2475,6 +2704,7 @@ mod tests {
                 made: AtomicUsize::new(0),
                 grown: AtomicUsize::new(0),
                 removed: AtomicUsize::new(0),
+                kept: Mutex::new(0),
             })
         }
 
@@ -2512,6 +2742,15 @@ mod tests {
             Ok(ROOM_ID)
         }
         fn remove_room(&self) {
+            let kept = {
+                let mut kept = lock(&self.kept);
+                let keep = *kept > 0;
+                *kept = kept.saturating_sub(1);
+                keep
+            };
+            if kept {
+                return;
+            }
             self.removed.fetch_add(1, Ordering::SeqCst);
             *lock(&self.side) = None;
             lock(&self.system.screens).retain(|(id, _, _)| *id != ROOM_ID);
@@ -2921,5 +3160,82 @@ mod tests {
             "the fake raise does not bring it forward"
         );
         assert_eq!(*lock(&system.raised), vec![7, 7]);
+    }
+
+    #[test]
+    fn turning_the_choice_off_asks_again_when_the_window_is_held_on_the_room() {
+        let (system, room, shares) = roomy(Duration::from_millis(40));
+        shares.share_with(7, Some(PHONE), true).unwrap();
+        // The system keeps the window on the room display at the first try.
+        *lock(&system.held) = Some((ROOM_ID, 1));
+        let report = shares.refit_with(7, Some(PHONE), false).unwrap();
+        assert!(!report.on_virtual);
+        assert_eq!(system.display_of(7), 1, "home at the second try");
+        assert_eq!(report.window.display, 1);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(room.removed.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_window_that_will_not_leave_the_room_is_reported_there_and_taken_home_before_it_goes() {
+        let (system, room, shares) = roomy(Duration::from_millis(40));
+        shares.share_with(7, Some(PHONE), true).unwrap();
+        *lock(&system.held) = Some((ROOM_ID, 3));
+        let report = shares.refit_with(7, Some(PHONE), false).unwrap();
+        // Still there: the viewer is told so, and the display is not removed under it.
+        assert!(report.on_virtual);
+        assert_eq!(report.window.display, ROOM_ID);
+        assert_eq!(room.removed.load(Ordering::SeqCst), 0);
+        // After the grace the window is asked home once more, then the display goes.
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(room.removed.load(Ordering::SeqCst), 1);
+        assert_eq!(system.display_of(7), 1);
+        let frame = system.frame(7);
+        assert!(
+            frame.height <= 920.0,
+            "fitted at home, not thrown there: {frame:?}"
+        );
+        assert_ne!((frame.x, frame.y), (40.0, 30.0));
+        // The viewer leaves: the window gets its frame back.
+        let original = Rect::new(300.0, 100.0, 1200.0, 800.0);
+        shares.release(7);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(system.frame(7), original);
+    }
+
+    #[test]
+    fn a_window_restored_off_the_room_at_the_last_try_keeps_its_frame() {
+        let (system, room, shares) = roomy(Duration::from_millis(30));
+        let original = system.frame(7);
+        shares.share_with(7, Some(PHONE), true).unwrap();
+        // Both tries of the restore leave it there; it is moved home before the display goes.
+        *lock(&system.held) = Some((ROOM_ID, 2));
+        shares.release(7);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(room.removed.load(Ordering::SeqCst), 1);
+        assert_eq!(system.frame(7), original);
+        assert_eq!(system.display_of(7), 1);
+    }
+
+    #[test]
+    fn a_room_display_slow_to_take_windows_is_tried_again() {
+        let (system, room, shares) = roomy(Duration::from_millis(30));
+        *lock(&system.refused) = Some(ROOM_ID);
+        *lock(&system.refusals) = Some(1);
+        let report = shares.share_with(7, Some(PHONE), true).unwrap();
+        assert!(report.on_virtual);
+        assert_eq!(system.display_of(7), ROOM_ID);
+        assert_eq!(room.removed.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_room_display_kept_at_the_first_removal_is_removed_later() {
+        let (system, room, shares) = roomy(Duration::from_millis(30));
+        shares.share_with(7, Some(PHONE), true).unwrap();
+        *lock(&room.kept) = 1;
+        shares.refit_with(7, Some(PHONE), false).unwrap();
+        assert_eq!(system.display_of(7), 1);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(room.side(), None, "the room display never outlives its use");
     }
 }

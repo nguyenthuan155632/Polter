@@ -1,18 +1,18 @@
 // What the viewer is looking at: the host's status, the chosen display (and the one window
 // of it that is shared instead of the whole display, if any) and its preferences.
 import { frameRateChoices, streamProfile, touchFrameRateLimit } from '../display/refresh-rate.js';
-import { measureWindowFit } from '../display/resolution.js';
+import { PIXEL_MODE_HOSTS, measureWindowFit } from '../display/resolution.js';
 import { inNativeShell } from './native-shell.js';
 import { readStoredPrefs, resolvePrefs, storePrefs } from './preferences.js';
 import { readUsable, readWindowRoom, readWindowText, scaleFit, sharpFactor, storeUsable, windowFields } from './window-share.js';
 
 /**
  * A display's current mode in the units of the host's mode API: physical pixels on
- * Windows, points plus a HiDPI flag elsewhere.
+ * Windows and Linux, points plus a HiDPI flag on macOS.
  */
 export function modeOf(display, platform) {
   const pixelWidth = display.pixelWidth || display.width;
-  if (platform === 'windows') {
+  if (PIXEL_MODE_HOSTS.includes(platform)) {
     return { width: pixelWidth, height: display.pixelHeight || display.height, hiDPI: false };
   }
   return { width: display.width, height: display.height, hiDPI: pixelWidth > display.width };
@@ -33,6 +33,8 @@ export function createView(stage, { touchUi }) {
     window: null,
     /** The window size last asked for on this touch screen, or null. */
     sentFit: null,
+    /** Whether extra room was asked with sentFit (see roomAsked), or null before any fit. */
+    sentRoom: null,
     /**
      * The stage as it is with the on-screen keyboard closed ({ width, height }), or null for
      * the stage as it is now; the touch viewport supplies it.
@@ -70,6 +72,7 @@ export function createView(stage, { touchUi }) {
     setWindow(next) {
       if (next?.id !== view.window?.id) {
         view.sentFit = null;
+        view.sentRoom = null;
         view.windowLocked = false;
       }
       view.window = next || null;
@@ -85,12 +88,13 @@ export function createView(stage, { touchUi }) {
     },
 
     /**
-     * The size a shared window should take on this touch screen (null on desktops): the stage
-     * with the keyboard closed, in points, made larger by the Sharp factor when chosen. The
-     * keyboard never changes it: opening it only slides the picture up.
+     * The size a shared window should take on this touch screen (null on desktops and for a
+     * window chosen at the computer): the stage with the keyboard closed, in points, made
+     * larger by the Sharp factor when chosen. The keyboard never changes it: opening it only
+     * slides the picture up.
      */
     windowFit() {
-      if (!touchUi) return null;
+      if (!touchUi || view.window?.picked) return null;
       const fit = measureWindowFit(stage, view.closedStage(), { edgeToEdge: inNativeShell() });
       if (!fit || view.windowText !== 'sharp') return fit;
       const density = globalThis.window?.devicePixelRatio;
@@ -115,14 +119,28 @@ export function createView(stage, { touchUi }) {
     },
 
     /**
+     * Whether the extra room choice now differs from the one sent with the last fit: the
+     * host moves the window on or off the virtual display only when told, even when the
+     * size asked stays the same.
+     */
+    roomChanged() {
+      return view.sentRoom !== null && view.sentRoom !== view.roomAsked();
+    },
+
+    /**
      * Fields that ask the host for the shared window: its id and, on touch screens, the size
-     * it should take here (remembered as sentFit). Empty while a whole display is shown.
+     * it should take here (remembered as sentFit, the room choice as sentRoom). Empty while
+     * a whole display is shown.
      */
     windowFields() {
       if (!view.window) return {};
       const fit = view.windowFit();
-      if (fit) view.sentFit = fit;
-      return windowFields(view.window.id, fit, view.roomAsked());
+      const room = view.roomAsked();
+      if (fit) {
+        view.sentFit = fit;
+        view.sentRoom = room;
+      }
+      return windowFields(view.window.id, fit, room);
     },
 
     clear() {

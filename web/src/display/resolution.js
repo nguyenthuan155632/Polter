@@ -32,14 +32,17 @@ export function measureViewerScreen() {
   return whole(screen);
 }
 
+/** Hosts whose display modes are in device pixels, with no HiDPI scaling of their own. */
+export const PIXEL_MODE_HOSTS = ['windows', 'linux'];
+
 /**
- * Display mode that matches the viewer: device pixels with hiDPI off for Windows hosts,
- * points with hiDPI (default: devicePixelRatio >= 1.5) for macOS hosts.
+ * Display mode that matches the viewer: device pixels with hiDPI off for Windows and Linux
+ * hosts, points with hiDPI (default: devicePixelRatio >= 1.5) for macOS hosts.
  */
 export function matchTargetFor(platform, { hiDPI } = {}) {
   const points = measureViewerScreen();
   const density = Math.max(1, globalThis.window?.devicePixelRatio || 1);
-  if (platform !== 'windows') return { ...points, hiDPI: hiDPI ?? density >= 1.5 };
+  if (!PIXEL_MODE_HOSTS.includes(platform)) return { ...points, hiDPI: hiDPI ?? density >= 1.5 };
   return { ...whole({ width: points.width * density, height: points.height * density }), hiDPI: false };
 }
 

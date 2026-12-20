@@ -3,19 +3,27 @@
 //! libva and libva-drm are loaded at run time and every DRM render node is tried in turn; the
 //! first one whose driver can encode the codec at the size wins. Frames are BGRX in memory:
 //! they are copied into an RGB surface and converted to NV12 by the GPU video processor when
-//! the driver has one, otherwise converted on the CPU and uploaded as NV12. The stream has no
+//! the driver has one, otherwise converted on the CPU and uploaded as NV12. HEVC Main 4:4:4 10,
+//! where the driver lists it, is converted on the CPU and uploaded as packed 10-bit 4:4:4
+//! (Y410). Pictures in GPU memory (DMA-BUF) are imported as RGB surfaces and converted and
+//! scaled by the video processor, without a copy through the CPU. The stream has no
 //! B-frames and a single reference picture, runs in CBR (VBR as a fallback) and carries
 //! parameter sets written here (packed headers) whenever the driver takes them, so profile,
 //! level and colour signalling match the SDP and the other backends.
 
-use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock};
 
 use super::backend::{
     BackendError, BackendKind, Capabilities, Codec, EncodedUnit, EncoderBackend, OpenParams,
 };
+use super::dmabuf::{
+    self, DmaBufFrame, ImportCaps, Plane, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888,
+    DRM_FORMAT_XRGB8888,
+};
+use super::gbm::GbmDevice;
 use super::gpu::{self, AvcProfile, Library, ParameterSets};
 use super::vaapi_headers::{self as headers, AvcStream, HevcStream, HevcTools};
 use super::vaapi_sys::*;
@@ -362,6 +370,10 @@ struct Target {
     entrypoint: i32,
     /// Stream profile written in the headers (H.264 only).
     avc: AvcProfile,
+    /// HEVC Main 4:4:4 10 (10-bit 4:4:4 surfaces) instead of 8-bit 4:2:0.
+    chroma444: bool,
+    /// Render target format of the surfaces.
+    rt_format: u32,
     rate_control: u32,
     packed: u32,
     max_width: u32,
@@ -425,10 +437,15 @@ fn hevc_tools(features: u32, block_sizes: u32, gpb: bool) -> Option<HevcTools> {
 }
 
 /// Every way `display` can encode `codec`, best first. H.264 lists only the asked profile and
-/// lower ones a decoder of the asked profile also takes.
-fn targets(display: &Display, codec: Codec, avc: AvcProfile) -> Vec<Target> {
+/// lower ones a decoder of the asked profile also takes; HEVC lists Main 4:4:4 10 first when
+/// `chroma444` asks for it, then Main.
+fn targets(display: &Display, codec: Codec, avc: AvcProfile, chroma444: bool) -> Vec<Target> {
     let have = display.profiles();
     let wanted: Vec<(i32, AvcProfile)> = match codec {
+        Codec::Hevc if chroma444 => vec![
+            (VAProfileHEVCMain444_10, AvcProfile::High),
+            (VAProfileHEVCMain, AvcProfile::High),
+        ],
         Codec::Hevc => vec![(VAProfileHEVCMain, AvcProfile::High)],
         Codec::H264 => {
             let order = match avc {
@@ -463,6 +480,12 @@ fn targets(display: &Display, codec: Codec, avc: AvcProfile) -> Vec<Target> {
         if !have.contains(&va_profile) {
             continue;
         }
+        let chroma444 = va_profile == VAProfileHEVCMain444_10;
+        let rt_format = if chroma444 {
+            VA_RT_FORMAT_YUV444_10
+        } else {
+            VA_RT_FORMAT_YUV420
+        };
         let eps = display.entrypoints(va_profile);
         // Low-power (fixed function) first: faster and what newer Intel GPUs have.
         for ep in [VAEntrypointEncSliceLP, VAEntrypointEncSlice] {
@@ -486,7 +509,7 @@ fn targets(display: &Display, codec: Codec, avc: AvcProfile) -> Vec<Target> {
                 continue;
             };
             let supported = |v: u32| v != VA_ATTRIB_NOT_SUPPORTED;
-            if !supported(a[0]) || a[0] & VA_RT_FORMAT_YUV420 == 0 {
+            if !supported(a[0]) || a[0] & rt_format == 0 {
                 continue;
             }
             // Constant bitrate, else variable; a constant-QP-only encoder cannot follow the
@@ -537,6 +560,8 @@ fn targets(display: &Display, codec: Codec, avc: AvcProfile) -> Vec<Target> {
                 va_profile,
                 entrypoint: ep,
                 avc: stream_profile,
+                chroma444,
+                rt_format,
                 rate_control,
                 packed,
                 max_width: size(a[3]),
@@ -585,7 +610,7 @@ pub(crate) fn probe_system(sys: &VaSystem) -> Result<Capabilities, String> {
     };
     for d in &displays {
         for (codec, t) in [Codec::H264, Codec::Hevc].into_iter().flat_map(|c| {
-            targets(d, c, AvcProfile::High)
+            targets(d, c, AvcProfile::High, false)
                 .into_iter()
                 .map(move |t| (c, t))
         }) {
@@ -692,6 +717,230 @@ fn invalid_hevc_picture() -> VAPictureHEVC {
     p
 }
 
+/// vaBeginPicture, vaRenderPicture and vaEndPicture on `context` into `target`.
+fn run_picture(
+    display: &Display,
+    context: u32,
+    target: u32,
+    ids: &mut [u32],
+) -> Result<(), String> {
+    let (dpy, libs) = (display.dpy, &display.libs);
+    // SAFETY: context, target and the buffers belong to dpy; ids is a live array.
+    unsafe {
+        libs.check((libs.begin_picture)(dpy, context, target), "vaBeginPicture")?;
+        let rendered = libs.check(
+            (libs.render_picture)(dpy, context, ids.as_mut_ptr(), ids.len() as c_int),
+            "vaRenderPicture",
+        );
+        let ended = libs.check((libs.end_picture)(dpy, context), "vaEndPicture");
+        rendered.and(ended)
+    }
+}
+
+/// One video-processing picture on `context`: the whole of `source` (`src` pixels, RGB, full
+/// range) into the top left `out` pixels of `target` as BT.709 NV12 in the session's range,
+/// scaled with the better filter when the sizes differ.
+fn vpp_blit(
+    display: &Display,
+    context: u32,
+    source: u32,
+    src: (u32, u32),
+    target: u32,
+    out: (u32, u32),
+    full_range: bool,
+) -> Result<(), String> {
+    let rect = |(w, h): (u32, u32)| -> Result<VARectangle, String> {
+        Ok(VARectangle {
+            x: 0,
+            y: 0,
+            width: u16::try_from(w).map_err(|_| format!("width {w} is too large"))?,
+            height: u16::try_from(h).map_err(|_| format!("height {h} is too large"))?,
+        })
+    };
+    // Read by the driver through the pointers below until the picture ends.
+    let (surface_region, output_region) = (rect(src)?, rect(out)?);
+    let mut pipeline: VAProcPipelineParameterBuffer = zeroed();
+    pipeline.surface = source;
+    pipeline.surface_region = &surface_region;
+    pipeline.output_region = &output_region;
+    pipeline.surface_color_standard = VAProcColorStandardSRGB;
+    pipeline.output_color_standard = VAProcColorStandardBT709;
+    pipeline.filter_flags = if src == out {
+        VA_FILTER_SCALING_DEFAULT
+    } else {
+        VA_FILTER_SCALING_HQ
+    };
+    pipeline.processing_mode = VAProcPerformanceMode;
+    pipeline.input_color_properties.color_range = VA_SOURCE_RANGE_FULL;
+    pipeline.output_color_properties.color_range = if full_range {
+        VA_SOURCE_RANGE_FULL
+    } else {
+        VA_SOURCE_RANGE_REDUCED
+    };
+    pipeline.output_color_properties.colour_primaries = 1;
+    pipeline.output_color_properties.transfer_characteristics = 1;
+    pipeline.output_color_properties.matrix_coefficients = 1;
+    let mut buffers = Buffers {
+        libs: &display.libs,
+        dpy: display.dpy,
+        ids: Vec::new(),
+    };
+    buffers.add(context, VAProcPipelineParameterBufferType, &pipeline)?;
+    run_picture(display, context, target, &mut buffers.ids)
+}
+
+/// Device and inode of an open file, and its size in bytes (a DMA-BUF's size, 0 when the
+/// kernel does not say).
+fn file_id(fd: c_int) -> Option<((u64, u64), u64)> {
+    // SAFETY: fstat writes into a live, zeroed stat struct.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: as above; a bad descriptor only fails.
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return None;
+    }
+    Some((
+        (st.st_dev as u64, st.st_ino as u64),
+        st.st_size.max(0) as u64,
+    ))
+}
+
+/// Imports a DMA-BUF picture (a 32-bit RGB DRM format) as an RGB surface of `display`. The
+/// driver keeps its own reference to the buffer: the planes' descriptors may be closed after.
+fn import_dmabuf(
+    display: &Display,
+    width: u32,
+    height: u32,
+    fourcc: u32,
+    modifier: u64,
+    planes: &[Plane],
+) -> Result<u32, String> {
+    let (drm_format, va_fourcc) = match dmabuf::rgb_swapped(fourcc) {
+        Some(false) => (DRM_FORMAT_XRGB8888, VA_FOURCC_BGRX),
+        Some(true) => (DRM_FORMAT_XBGR8888, VA_FOURCC_RGBX),
+        None => return Err(format!("DRM format {fourcc:08x} is not 32-bit RGB")),
+    };
+    if planes.is_empty() || planes.len() > 4 {
+        return Err(format!("{} planes", planes.len()));
+    }
+    let mut desc: VADRMPRIMESurfaceDescriptor = zeroed();
+    desc.fourcc = va_fourcc;
+    desc.width = width;
+    desc.height = height;
+    desc.num_layers = 1;
+    desc.layers[0].drm_format = drm_format;
+    desc.layers[0].num_planes = planes.len() as u32;
+    // Planes in the same buffer (compressed layouts) share one object.
+    let mut files: Vec<(u64, u64)> = Vec::new();
+    for (i, plane) in planes.iter().enumerate() {
+        let fd = plane.fd.as_raw_fd();
+        let (file, size) = file_id(fd).ok_or("a plane's descriptor is not open")?;
+        let index = match files.iter().position(|f| *f == file) {
+            Some(k) => k,
+            None => {
+                let k = files.len();
+                files.push(file);
+                let size = if size > 0 {
+                    size
+                } else {
+                    u64::from(plane.offset) + u64::from(plane.pitch) * u64::from(height)
+                };
+                desc.objects[k] = VADRMPRIMEObject {
+                    fd,
+                    size: size.min(u64::from(u32::MAX)) as u32,
+                    drm_format_modifier: modifier,
+                };
+                k
+            }
+        };
+        desc.layers[0].object_index[i] = index as u32;
+        desc.layers[0].offset[i] = plane.offset;
+        desc.layers[0].pitch[i] = plane.pitch;
+    }
+    desc.num_objects = files.len() as u32;
+    let int = |r#type: i32, i: i32| VASurfaceAttrib {
+        r#type,
+        flags: VA_SURFACE_ATTRIB_SETTABLE,
+        value: VAGenericValue {
+            r#type: VAGenericValueTypeInteger,
+            value: VAGenericValueUnion { i },
+        },
+    };
+    let mut attribs = [
+        int(VASurfaceAttribPixelFormat, va_fourcc as i32),
+        int(
+            VASurfaceAttribMemoryType,
+            VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 as i32,
+        ),
+        VASurfaceAttrib {
+            r#type: VASurfaceAttribExternalBufferDescriptor,
+            flags: VA_SURFACE_ATTRIB_SETTABLE,
+            value: VAGenericValue {
+                r#type: VAGenericValueTypePointer,
+                value: VAGenericValueUnion {
+                    p: (&mut desc as *mut VADRMPRIMESurfaceDescriptor).cast(),
+                },
+            },
+        },
+    ];
+    let mut surface = VA_INVALID_ID;
+    let libs = &display.libs;
+    // SAFETY: one surface id out; the attributes and the descriptor they point to are live.
+    let st = unsafe {
+        (libs.create_surfaces)(
+            display.dpy,
+            VA_RT_FORMAT_RGB32,
+            width,
+            height,
+            &mut surface,
+            1,
+            attribs.as_mut_ptr(),
+            attribs.len() as c_uint,
+        )
+    };
+    libs.check(st, "vaCreateSurfaces(DMA-BUF)")?;
+    Ok(surface)
+}
+
+/// What identifies an imported buffer: the same buffer in the same layout imports once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImportKey {
+    /// Device and inode of the first plane's buffer.
+    file: (u64, u64),
+    fourcc: u32,
+    modifier: u64,
+    width: u32,
+    height: u32,
+    /// Offset and pitch of each plane.
+    layout: Vec<(u32, u32)>,
+}
+
+impl ImportKey {
+    fn of(frame: &DmaBufFrame) -> Option<ImportKey> {
+        let (file, _) = file_id(frame.planes.first()?.fd.as_raw_fd())?;
+        Some(ImportKey {
+            file,
+            fourcc: frame.fourcc,
+            modifier: frame.modifier,
+            width: frame.width,
+            height: frame.height,
+            layout: frame.planes.iter().map(|p| (p.offset, p.pitch)).collect(),
+        })
+    }
+}
+
+/// Imported surfaces a session keeps: a capture cycles through a few buffers.
+const IMPORT_CACHE: usize = 8;
+
+/// Why a DMA-BUF picture was not encoded from the GPU.
+enum ImportFailure {
+    /// This session does not take the picture (another GPU, a layout that failed before).
+    NotTaken,
+    /// The driver could not import or convert this layout.
+    Layout(String),
+    /// Something that does not depend on the layout.
+    Other(String),
+}
+
 /// An open VA-API encode session.
 pub(crate) struct VaEncoder {
     name: String,
@@ -703,17 +952,33 @@ pub(crate) struct VaEncoder {
     fps: u32,
     bitrate: u32,
     level_idc: u8,
+    /// Highest frame QP, or `None` for the driver's own limit.
+    max_qp: Option<u32>,
+    /// Full range (0-255) pictures, signalled in the VUI.
+    full_range: bool,
     rc_dirty: bool,
 
     config: u32,
     context: u32,
-    /// NV12 picture fed to the encoder.
+    /// Picture fed to the encoder: NV12, or Y410 for 4:4:4.
     input: u32,
     /// Reconstructed pictures: the one being coded and the reference.
     recon: [u32; 2],
     coded: u32,
-    nv12_upload: Option<Upload>,
+    /// Image the CPU converts into: NV12, or Y410 for 4:4:4.
+    cpu_upload: Option<Upload>,
     vpp: Option<Vpp>,
+    /// DMA-BUF pictures imported as surfaces, least recently used first.
+    imports: Vec<(ImportKey, u32)>,
+    /// Device number of the display's render node.
+    node_device: Option<u64>,
+    /// Whether the display's node is the only render node (trusted for pictures that do not
+    /// say which GPU they come from).
+    only_gpu: bool,
+    /// An import failed in this session: no more GPU pictures.
+    import_failed: bool,
+    /// The next picture encoded is an IDR (a picture was skipped).
+    idr_next: bool,
 
     current: usize,
     has_reference: bool,
@@ -756,7 +1021,8 @@ impl VaEncoder {
             // encoder as a whole moves between threads (see its `Send`).
             #[allow(clippy::arc_with_non_send_sync)]
             let display = Arc::new(display);
-            let fitting = targets(&display, params.codec, avc)
+            let chroma444 = params.chroma444 && params.codec == Codec::Hevc;
+            let fitting = targets(&display, params.codec, avc, chroma444)
                 .into_iter()
                 .filter(|t| width <= t.max_width && height <= t.max_height);
             for target in fitting {
@@ -764,9 +1030,9 @@ impl VaEncoder {
                     Arc::clone(&display),
                     target,
                     params,
-                    width,
-                    height,
+                    (width, height),
                     negotiated_level,
+                    sys.nodes.len() == 1,
                 ) {
                     Ok(encoder) => return Ok(encoder),
                     Err(e) => errors.push(e),
@@ -788,9 +1054,9 @@ impl VaEncoder {
         display: Arc<Display>,
         target: Target,
         params: &OpenParams,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
         negotiated_level: Option<u8>,
+        only_gpu: bool,
     ) -> Result<VaEncoder, String> {
         let align = match target.codec {
             Codec::H264 => 16,
@@ -812,14 +1078,21 @@ impl VaEncoder {
             fps,
             bitrate: params.bitrate_bps.max(1),
             level_idc,
+            max_qp: params.max_qp,
+            full_range: params.full_range,
             rc_dirty: false,
             config: VA_INVALID_ID,
             context: VA_INVALID_ID,
             input: VA_INVALID_ID,
             recon: [VA_INVALID_ID; 2],
             coded: VA_INVALID_ID,
-            nv12_upload: None,
+            cpu_upload: None,
             vpp: None,
+            imports: Vec::new(),
+            node_device: dmabuf::device_of(&display.node),
+            only_gpu,
+            import_failed: false,
+            idr_next: false,
             current: 0,
             has_reference: false,
             frame_num: 0,
@@ -848,7 +1121,7 @@ impl VaEncoder {
         let mut attribs = vec![
             VAConfigAttrib {
                 r#type: VAConfigAttribRTFormat,
-                value: VA_RT_FORMAT_YUV420,
+                value: t.rt_format,
             },
             VAConfigAttrib {
                 r#type: VAConfigAttribRateControl,
@@ -894,23 +1167,22 @@ impl VaEncoder {
         libs.check(st, "vaCreateConfig")?;
         self.config = config;
 
-        // Input and two reconstructed pictures, NV12.
+        // Input and two reconstructed pictures, NV12 (or Y410).
+        let fourcc = self.input_fourcc();
         let mut surfaces = [VA_INVALID_ID; 3];
         let mut attrib = VASurfaceAttrib {
             r#type: VASurfaceAttribPixelFormat,
             flags: VA_SURFACE_ATTRIB_SETTABLE,
             value: VAGenericValue {
                 r#type: VAGenericValueTypeInteger,
-                value: VAGenericValueUnion {
-                    i: VA_FOURCC_NV12 as i32,
-                },
+                value: VAGenericValueUnion { i: fourcc as i32 },
             },
         };
         // SAFETY: surfaces has room for 3 ids; attrib is live.
         let mut st = unsafe {
             (libs.create_surfaces)(
                 dpy,
-                VA_RT_FORMAT_YUV420,
+                t.rt_format,
                 self.coded_width,
                 self.coded_height,
                 surfaces.as_mut_ptr(),
@@ -924,7 +1196,7 @@ impl VaEncoder {
             st = unsafe {
                 (libs.create_surfaces)(
                     dpy,
-                    VA_RT_FORMAT_YUV420,
+                    t.rt_format,
                     self.coded_width,
                     self.coded_height,
                     surfaces.as_mut_ptr(),
@@ -934,7 +1206,7 @@ impl VaEncoder {
                 )
             };
         }
-        libs.check(st, "vaCreateSurfaces(NV12)")?;
+        libs.check(st, "vaCreateSurfaces(input)")?;
         self.input = surfaces[0];
         self.recon = [surfaces[1], surfaces[2]];
 
@@ -955,7 +1227,14 @@ impl VaEncoder {
         libs.check(st, "vaCreateContext")?;
         self.context = context;
 
-        let coded_size = (self.coded_width * self.coded_height * 3 / 2).max(1 << 20);
+        // Room for a picture as large as its raw samples: 1.5 per pixel in 4:2:0, 3 in 4:4:4.
+        let pixels = self.coded_width * self.coded_height;
+        let raw = if t.chroma444 {
+            pixels * 3
+        } else {
+            pixels * 3 / 2
+        };
+        let coded_size = raw.max(1 << 20);
         let mut coded = VA_INVALID_ID;
         // SAFETY: no initial data; the id is an out pointer.
         let st = unsafe {
@@ -972,19 +1251,30 @@ impl VaEncoder {
         libs.check(st, "vaCreateBuffer(coded)")?;
         self.coded = coded;
 
-        // GPU colour conversion when there is a video processor; the CPU path otherwise.
-        if self
-            .display
-            .entrypoints(VAProfileNone)
-            .contains(&VAEntrypointVideoProc)
+        // GPU colour conversion to NV12 when there is a video processor; the CPU path otherwise
+        // (always for 4:4:4).
+        if !t.chroma444
+            && self
+                .display
+                .entrypoints(VAProfileNone)
+                .contains(&VAEntrypointVideoProc)
             && self.create_vpp().is_err()
         {
             self.drop_vpp();
         }
         if self.vpp.is_none() {
-            self.nv12_upload = Some(self.create_upload(self.input, VA_FOURCC_NV12)?);
+            self.cpu_upload = Some(self.create_upload(self.input, fourcc)?);
         }
         Ok(())
+    }
+
+    /// Pixel format of the input and reconstructed surfaces.
+    fn input_fourcc(&self) -> u32 {
+        if self.target.chroma444 {
+            VA_FOURCC_Y410
+        } else {
+            VA_FOURCC_NV12
+        }
     }
 
     fn create_vpp(&mut self) -> Result<(), String> {
@@ -1095,7 +1385,7 @@ impl VaEncoder {
         let Some(format) = formats.iter_mut().find(|f| f.fourcc == fourcc) else {
             return Err("the driver has no image format for the upload".into());
         };
-        let (w, h) = if fourcc == VA_FOURCC_NV12 {
+        let (w, h) = if fourcc != VA_FOURCC_BGRX {
             (self.coded_width, self.coded_height)
         } else {
             (self.width, self.height)
@@ -1134,13 +1424,14 @@ impl VaEncoder {
 
     /// Frees every VA object of the session (not the display).
     fn release(&mut self) {
+        self.drop_imports();
         self.drop_vpp();
         let dpy = self.display.dpy;
         let libs = Arc::clone(&self.display.libs);
         // SAFETY: each object was created on dpy and is destroyed once: images, buffers and
         // the context before the surfaces and config they use.
         unsafe {
-            if let Some(u) = self.nv12_upload.take() {
+            if let Some(u) = self.cpu_upload.take() {
                 (libs.destroy_image)(dpy, u.image.image_id);
             }
             if self.coded != VA_INVALID_ID {
@@ -1218,17 +1509,20 @@ impl VaEncoder {
         Ok(())
     }
 
-    fn upload_nv12(&mut self, frame: &PixelBuffer) -> Result<(), String> {
-        if self.nv12_upload.is_none() {
-            self.nv12_upload = Some(self.create_upload(self.input, VA_FOURCC_NV12)?);
+    /// Converts on the CPU into the input surface: NV12, or Y410 for 4:4:4.
+    fn upload_cpu(&mut self, frame: &PixelBuffer) -> Result<(), String> {
+        if self.cpu_upload.is_none() {
+            self.cpu_upload = Some(self.create_upload(self.input, self.input_fourcc())?);
         }
-        let upload = self.nv12_upload.as_ref().ok_or("no NV12 upload image")?;
+        let upload = self.cpu_upload.as_ref().ok_or("no upload image")?;
         let (w, h, cw, ch) = (
             self.width as usize,
             self.height as usize,
             self.coded_width as usize,
             self.coded_height as usize,
         );
+        let full = self.full_range;
+        let chroma444 = self.target.chroma444;
         self.write_image(
             upload,
             self.input,
@@ -1237,11 +1531,17 @@ impl VaEncoder {
             |bytes, image| {
                 let (p0, p1) = (image.pitches[0] as usize, image.pitches[1] as usize);
                 let (o0, o1) = (image.offsets[0] as usize, image.offsets[1] as usize);
+                if chroma444 {
+                    if image.num_planes < 1 || o0 > bytes.len() {
+                        return Err("Y410 image layout is not usable".into());
+                    }
+                    return gpu::bgrx_to_y410(frame, w, h, cw, ch, &mut bytes[o0..], p0, full);
+                }
                 if image.num_planes < 2 || o1 > bytes.len() || o1 < o0 + p0 * ch {
                     return Err("NV12 image layout is not usable".into());
                 }
                 let (luma, chroma) = bytes.split_at_mut(o1);
-                gpu::bgrx_to_nv12(frame, w, h, cw, ch, &mut luma[o0..], p0, chroma, p1)
+                gpu::bgrx_to_nv12(frame, w, h, cw, ch, &mut luma[o0..], p0, chroma, p1, full)
             },
         )
     }
@@ -1263,50 +1563,119 @@ impl VaEncoder {
                 gpu::copy_bgrx(frame, w, h, &mut bytes[at..], image.pitches[0] as usize)
             },
         )?;
-        let dpy = self.display.dpy;
-        let libs = self.libs();
-        let region = VARectangle {
-            x: 0,
-            y: 0,
-            width: self.width as u16,
-            height: self.height as u16,
+        let size = (self.width, self.height);
+        vpp_blit(
+            &self.display,
+            vpp.context,
+            vpp.surface,
+            size,
+            self.input,
+            size,
+            self.full_range,
+        )
+    }
+
+    /// Destroys the imported surfaces.
+    fn drop_imports(&mut self) {
+        let mut surfaces: Vec<u32> = self.imports.drain(..).map(|(_, s)| s).collect();
+        if !surfaces.is_empty() {
+            let libs = self.libs();
+            // SAFETY: each surface was imported on dpy, is no context's target and is
+            // destroyed once.
+            unsafe {
+                (libs.destroy_surfaces)(
+                    self.display.dpy,
+                    surfaces.as_mut_ptr(),
+                    surfaces.len() as c_int,
+                )
+            };
+        }
+    }
+
+    /// The surface of a DMA-BUF picture: imported before, or now.
+    fn imported_surface(&mut self, frame: &DmaBufFrame) -> Result<u32, String> {
+        let key = ImportKey::of(frame).ok_or("the picture's buffer is not open")?;
+        if let Some(at) = self.imports.iter().position(|(k, _)| *k == key) {
+            let entry = self.imports.remove(at);
+            let surface = entry.1;
+            self.imports.push(entry);
+            return Ok(surface);
+        }
+        let surface = import_dmabuf(
+            &self.display,
+            frame.width,
+            frame.height,
+            frame.fourcc,
+            frame.modifier,
+            &frame.planes,
+        )?;
+        if self.imports.len() >= IMPORT_CACHE {
+            let (_, mut old) = self.imports.remove(0);
+            let libs = self.libs();
+            // SAFETY: imported on dpy, no context's target, destroyed once; the pictures that
+            // read it are done (each frame waits for its encode).
+            unsafe { (libs.destroy_surfaces)(self.display.dpy, &mut old, 1) };
+        }
+        self.imports.push((key, surface));
+        Ok(surface)
+    }
+
+    /// Imports a DMA-BUF picture and converts and scales it into the input surface on the GPU.
+    fn upload_dmabuf(
+        &mut self,
+        frame: &PixelBuffer,
+        gpu: &DmaBufFrame,
+    ) -> Result<(), ImportFailure> {
+        if !self.takes_gpu_picture(frame) {
+            return Err(ImportFailure::NotTaken);
+        }
+        let surface = self.imported_surface(gpu).map_err(ImportFailure::Layout)?;
+        let vpp = self
+            .vpp
+            .as_ref()
+            .ok_or_else(|| ImportFailure::Other("the video processor stopped".into()))?;
+        vpp_blit(
+            &self.display,
+            vpp.context,
+            surface,
+            (gpu.width, gpu.height),
+            self.input,
+            (self.width, self.height),
+            self.full_range,
+        )
+        .map_err(ImportFailure::Layout)
+    }
+
+    /// A DMA-BUF picture could not be encoded from the GPU: its layout (or the route as a
+    /// whole) is not offered again and the stream goes back to shared memory.
+    fn import_failed(&mut self, gpu: &DmaBufFrame, failure: ImportFailure) {
+        let why = match failure {
+            ImportFailure::NotTaken => {
+                gpu.route
+                    .refuse(&format!("{} cannot import this picture", self.name));
+                return;
+            }
+            ImportFailure::Layout(why) => {
+                dmabuf::forbid_layout(gpu.fourcc, gpu.modifier);
+                format!(
+                    "{} cannot import {:08x} with modifier {:#x}: {why}",
+                    self.name, gpu.fourcc, gpu.modifier
+                )
+            }
+            ImportFailure::Other(why) => {
+                let why = format!("{}: {why}", self.name);
+                dmabuf::forbid_all(&why);
+                why
+            }
         };
-        let mut pipeline: VAProcPipelineParameterBuffer = zeroed();
-        pipeline.surface = vpp.surface;
-        pipeline.surface_region = &region;
-        pipeline.output_region = &region;
-        pipeline.surface_color_standard = VAProcColorStandardSRGB;
-        pipeline.output_color_standard = VAProcColorStandardBT709;
-        pipeline.filter_flags = VA_FILTER_SCALING_DEFAULT;
-        pipeline.processing_mode = VAProcPerformanceMode;
-        pipeline.input_color_properties.color_range = VA_SOURCE_RANGE_FULL;
-        pipeline.output_color_properties.color_range = VA_SOURCE_RANGE_REDUCED;
-        pipeline.output_color_properties.colour_primaries = 1;
-        pipeline.output_color_properties.transfer_characteristics = 1;
-        pipeline.output_color_properties.matrix_coefficients = 1;
-        let mut buffers = Buffers {
-            libs,
-            dpy,
-            ids: Vec::new(),
-        };
-        buffers.add(vpp.context, VAProcPipelineParameterBufferType, &pipeline)?;
-        self.run_picture(vpp.context, self.input, &mut buffers.ids)
+        gpu.route.refuse(&why);
+        self.import_failed = true;
+        self.drop_imports();
     }
 
     /// vaBeginPicture, vaRenderPicture and vaEndPicture on `context` into `target`.
     fn run_picture(&self, context: u32, target: u32, ids: &mut [u32]) -> Result<(), String> {
-        let dpy = self.display.dpy;
-        let libs = self.libs();
-        // SAFETY: context, target and the buffers belong to dpy; ids is a live array.
-        unsafe {
-            libs.check((libs.begin_picture)(dpy, context, target), "vaBeginPicture")?;
-            let rendered = libs.check(
-                (libs.render_picture)(dpy, context, ids.as_mut_ptr(), ids.len() as c_int),
-                "vaRenderPicture",
-            );
-            let ended = libs.check((libs.end_picture)(dpy, context), "vaEndPicture");
-            rendered.and(ended)
-        }
+        run_picture(&self.display, context, target, ids)
     }
 
     fn avc_stream(&self) -> AvcStream {
@@ -1318,6 +1687,7 @@ impl VaEncoder {
             coded_width: self.coded_width,
             coded_height: self.coded_height,
             fps: self.fps,
+            full_range: self.full_range,
         }
     }
 
@@ -1330,6 +1700,8 @@ impl VaEncoder {
             coded_height: self.coded_height,
             fps: self.fps,
             tools: self.target.tools,
+            full_range: self.full_range,
+            chroma444: self.target.chroma444,
         }
     }
 
@@ -1343,6 +1715,8 @@ impl VaEncoder {
             90
         };
         rc.param.window_size = 1000;
+        // 0 leaves the driver's own limit.
+        rc.param.max_qp = self.max_qp.unwrap_or(0);
         VAEncMiscParameterRateControl_rc_flags::disable_frame_skip.set(&mut rc.param.rc_flags, 1);
         buffers.add(self.context, VAEncMiscParameterBufferType, &rc)?;
         let vbv = gpu::vbv_bits(self.bitrate, self.fps);
@@ -1478,7 +1852,8 @@ impl VaEncoder {
         let reference = self.recon[self.current ^ 1];
         if idr {
             let mut seq: VAEncSequenceParameterBufferHEVC = zeroed();
-            seq.general_profile_idc = 1;
+            // Main, or format range extensions (Main 4:4:4 10).
+            seq.general_profile_idc = if self.target.chroma444 { 4 } else { 1 };
             seq.general_level_idc = self.level_idc;
             seq.intra_period = INTRA_PERIOD;
             seq.intra_idr_period = INTRA_PERIOD;
@@ -1489,7 +1864,14 @@ impl VaEncoder {
             {
                 use VAEncSequenceParameterBufferHEVC_seq_fields as f;
                 let w = &mut seq.seq_fields;
-                f::chroma_format_idc.set(w, 1);
+                let (chroma, depth) = if self.target.chroma444 {
+                    (3, 2)
+                } else {
+                    (1, 0)
+                };
+                f::chroma_format_idc.set(w, chroma);
+                f::bit_depth_luma_minus8.set(w, depth);
+                f::bit_depth_chroma_minus8.set(w, depth);
                 f::amp_enabled_flag.set(w, u32::from(tools.amp));
                 f::sample_adaptive_offset_enabled_flag.set(w, u32::from(tools.sao));
                 f::sps_temporal_mvp_enabled_flag.set(w, u32::from(tools.temporal_mvp));
@@ -1585,20 +1967,43 @@ impl VaEncoder {
         buffers.add(ctx, VAEncSliceParameterBufferType, &slice)
     }
 
+    /// Encodes one picture; `Ok(false)` when it was skipped (a GPU picture that could neither
+    /// be imported nor read back).
     fn encode_frame(
         &mut self,
         frame: &PixelBuffer,
         force_idr: bool,
         out: &mut EncodedUnit,
-    ) -> Result<(), String> {
-        // Pixels into the NV12 input surface: GPU conversion, or the CPU if that fails.
-        if self.vpp.is_some() {
-            if self.upload_vpp(frame).is_err() {
-                self.drop_vpp();
-                self.upload_nv12(frame)?;
+    ) -> Result<bool, String> {
+        let mut force_idr = force_idr || self.idr_next;
+        let read_back;
+        let mut frame = frame;
+        let mut uploaded = false;
+        if let Some(gpu) = frame.dmabuf() {
+            let gpu = Arc::clone(gpu);
+            match self.upload_dmabuf(frame, &gpu) {
+                Ok(()) => uploaded = true,
+                Err(failure) => {
+                    // Back to memory; the picture starts over from a key frame.
+                    self.import_failed(&gpu, failure);
+                    force_idr = true;
+                    match frame.to_memory() {
+                        Some(memory) => {
+                            read_back = memory;
+                            frame = &read_back;
+                        }
+                        None => {
+                            self.idr_next = true;
+                            return Ok(false);
+                        }
+                    }
+                }
             }
-        } else {
-            self.upload_nv12(frame)?;
+        }
+        // Pixels from memory into the input surface: GPU conversion, or the CPU if that fails.
+        if !uploaded && (self.vpp.is_none() || self.upload_vpp(frame).is_err()) {
+            self.drop_vpp();
+            self.upload_cpu(frame)?;
         }
 
         let idr = force_idr || !self.has_reference;
@@ -1665,6 +2070,7 @@ impl VaEncoder {
         out.key_frame = idr;
 
         self.rc_dirty = false;
+        self.idr_next = false;
         self.has_reference = true;
         self.current ^= 1;
         self.frame_num = (self.frame_num + 1) & 255;
@@ -1672,7 +2078,7 @@ impl VaEncoder {
             Codec::H264 => (self.poc + 2) & 255,
             Codec::Hevc => (self.poc + 1) & 255,
         };
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1696,7 +2102,7 @@ impl EncoderBackend for VaEncoder {
         out: &mut EncodedUnit,
     ) -> Result<bool, BackendError> {
         match self.encode_frame(frame, force_idr, out) {
-            Ok(()) => Ok(true),
+            Ok(produced) => Ok(produced),
             Err(e) => {
                 // The next frame (if any) must not reference a picture that failed.
                 self.has_reference = false;
@@ -1720,10 +2126,280 @@ impl EncoderBackend for VaEncoder {
         }
         Ok(())
     }
+
+    fn set_max_qp(&mut self, qp: Option<u32>) -> Result<(), BackendError> {
+        if qp != self.max_qp {
+            self.max_qp = qp;
+            self.rc_dirty = true;
+        }
+        Ok(())
+    }
+
+    fn full_range(&self) -> bool {
+        self.full_range
+    }
+
+    fn chroma444(&self) -> bool {
+        self.target.chroma444
+    }
+
+    fn takes_gpu_picture(&self, frame: &PixelBuffer) -> bool {
+        let Some(gpu) = frame.dmabuf() else {
+            return false;
+        };
+        let on_this_gpu = match (gpu.device, self.node_device) {
+            (Some(theirs), Some(ours)) => dmabuf::same_gpu(theirs, ours),
+            (Some(_), None) => false,
+            (None, _) => self.only_gpu,
+        };
+        !self.import_failed
+            && self.vpp.is_some()
+            && !self.target.chroma444
+            && dmabuf::rgb_swapped(gpu.fourcc).is_some()
+            && dmabuf::layout_allowed(gpu.fourcc, gpu.modifier)
+            && on_this_gpu
+    }
 }
 
 impl Drop for VaEncoder {
     fn drop(&mut self) {
         self.release();
     }
+}
+
+/// What the VA-API side imports as DMA-BUF pictures; see `dmabuf::import_caps`. Waits at most
+/// the probe timeout for a driver that hangs.
+pub(crate) fn dmabuf_import_caps() -> Result<ImportCaps, String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("va-dmabuf-probe".into())
+        .spawn(move || {
+            let _ = tx.send(import_caps_with(&VaSystem::host(), "libgbm.so.1"));
+        })
+        .map_err(|e| format!("VA-API DMA-BUF probe: {e}"))?;
+    rx.recv_timeout(gpu::PROBE_TIMEOUT)
+        .unwrap_or_else(|_| Err("VA-API did not answer the DMA-BUF import probe".into()))
+}
+
+/// DRM format modifiers of Intel (i915) layouts, best first.
+const I915_FORMAT_MOD_4_TILED: u64 = 0x0100_0000_0000_0009;
+const I915_FORMAT_MOD_Y_TILED: u64 = 0x0100_0000_0000_0002;
+const I915_FORMAT_MOD_X_TILED: u64 = 0x0100_0000_0000_0001;
+/// PCI vendor id of Intel.
+const INTEL_PCI_VENDOR: u32 = 0x8086;
+
+/// Size of the test pictures the probe imports.
+const PROBE_SIZE: u32 = 64;
+
+/// A video processor writing a small NV12 surface, for the import probe.
+struct ProbeVpp<'a> {
+    display: &'a Display,
+    config: u32,
+    target: u32,
+    context: u32,
+}
+
+impl<'a> ProbeVpp<'a> {
+    fn new(display: &'a Display) -> Result<ProbeVpp<'a>, String> {
+        let libs = &display.libs;
+        let dpy = display.dpy;
+        let mut p = ProbeVpp {
+            display,
+            config: VA_INVALID_ID,
+            target: VA_INVALID_ID,
+            context: VA_INVALID_ID,
+        };
+        // SAFETY: no attributes; config is an out pointer.
+        let st = unsafe {
+            (libs.create_config)(
+                dpy,
+                VAProfileNone,
+                VAEntrypointVideoProc,
+                std::ptr::null_mut(),
+                0,
+                &mut p.config,
+            )
+        };
+        libs.check(st, "vaCreateConfig(VideoProc)")?;
+        let mut attrib = VASurfaceAttrib {
+            r#type: VASurfaceAttribPixelFormat,
+            flags: VA_SURFACE_ATTRIB_SETTABLE,
+            value: VAGenericValue {
+                r#type: VAGenericValueTypeInteger,
+                value: VAGenericValueUnion {
+                    i: VA_FOURCC_NV12 as i32,
+                },
+            },
+        };
+        // SAFETY: one surface id out; attrib is live.
+        let st = unsafe {
+            (libs.create_surfaces)(
+                dpy,
+                VA_RT_FORMAT_YUV420,
+                PROBE_SIZE,
+                PROBE_SIZE,
+                &mut p.target,
+                1,
+                &mut attrib,
+                1,
+            )
+        };
+        libs.check(st, "vaCreateSurfaces(NV12)")?;
+        let mut targets = [p.target];
+        // SAFETY: the render target list is live.
+        let st = unsafe {
+            (libs.create_context)(
+                dpy,
+                p.config,
+                PROBE_SIZE as c_int,
+                PROBE_SIZE as c_int,
+                VA_PROGRESSIVE as c_int,
+                targets.as_mut_ptr(),
+                1,
+                &mut p.context,
+            )
+        };
+        libs.check(st, "vaCreateContext(VideoProc)")?;
+        Ok(p)
+    }
+
+    /// Whether a buffer of this layout imports and converts.
+    fn imports(&self, gbm: &Arc<GbmDevice>, fourcc: u32, modifier: u64) -> bool {
+        let Ok(buffer) = gbm.allocate(PROBE_SIZE, PROBE_SIZE, fourcc, &[modifier]) else {
+            return false;
+        };
+        if buffer.modifier != modifier {
+            return false;
+        }
+        let Ok(planes) = buffer.export() else {
+            return false;
+        };
+        let display = self.display;
+        let size = (PROBE_SIZE, PROBE_SIZE);
+        let Ok(mut surface) =
+            import_dmabuf(display, PROBE_SIZE, PROBE_SIZE, fourcc, modifier, &planes)
+        else {
+            return false;
+        };
+        let libs = &display.libs;
+        let converted = vpp_blit(
+            display,
+            self.context,
+            surface,
+            size,
+            self.target,
+            size,
+            false,
+        )
+        .and_then(|()| {
+            // SAFETY: the target belongs to the display.
+            let st = unsafe { (libs.sync_surface)(display.dpy, self.target) };
+            libs.check(st, "vaSyncSurface")
+        });
+        // SAFETY: imported above, no context's target, destroyed once.
+        unsafe { (libs.destroy_surfaces)(display.dpy, &mut surface, 1) };
+        converted.is_ok()
+    }
+}
+
+impl Drop for ProbeVpp<'_> {
+    fn drop(&mut self) {
+        let libs = &self.display.libs;
+        let dpy = self.display.dpy;
+        // SAFETY: each object was created on dpy and is destroyed once, the context first.
+        unsafe {
+            if self.context != VA_INVALID_ID {
+                (libs.destroy_context)(dpy, self.context);
+            }
+            if self.target != VA_INVALID_ID {
+                (libs.destroy_surfaces)(dpy, &mut self.target, 1);
+            }
+            if self.config != VA_INVALID_ID {
+                (libs.destroy_config)(dpy, self.config);
+            }
+        }
+    }
+}
+
+/// [`dmabuf_import_caps`] on `sys` with the GBM library `gbm_library`: the first display that
+/// encodes and has a video processor, and the layouts a test buffer allocated by GBM on its
+/// node imports in and converts from.
+pub(crate) fn import_caps_with(sys: &VaSystem, gbm_library: &str) -> Result<ImportCaps, String> {
+    if sys.nodes.is_empty() {
+        return Err("VA-API: no GPU render node (/dev/dri/renderD*)".into());
+    }
+    let libs = Arc::new(VaLibs::load(sys).map_err(|e| format!("VA-API: {e}"))?);
+    let (displays, _) = displays(&libs, sys);
+    let encodes = |d: &Display| {
+        [Codec::H264, Codec::Hevc]
+            .into_iter()
+            .any(|c| !targets(d, c, AvcProfile::High, false).is_empty())
+    };
+    let display = displays
+        .into_iter()
+        .find(|d| {
+            encodes(d)
+                && d.entrypoints(VAProfileNone)
+                    .contains(&VAEntrypointVideoProc)
+        })
+        .ok_or("VA-API: no render node both encodes and has a video processor")?;
+    let node = display.node.clone();
+    let vendor = sys
+        .nodes
+        .iter()
+        .find(|(p, _)| *p == node)
+        .and_then(|(_, v)| *v);
+    let candidates: &[u64] = if vendor == Some(INTEL_PCI_VENDOR) {
+        &[
+            I915_FORMAT_MOD_4_TILED,
+            I915_FORMAT_MOD_Y_TILED,
+            I915_FORMAT_MOD_X_TILED,
+            DRM_FORMAT_MOD_LINEAR,
+        ]
+    } else {
+        &[DRM_FORMAT_MOD_LINEAR]
+    };
+    let gbm = GbmDevice::open_with(gbm_library, &node)
+        .map_err(|e| format!("VA-API DMA-BUF import: {e}"))?;
+    let vpp = ProbeVpp::new(&display).map_err(|e| format!("VA-API DMA-BUF import: {e}"))?;
+    let mut formats = Vec::new();
+    for fourcc in [DRM_FORMAT_XRGB8888, DRM_FORMAT_XBGR8888] {
+        let mods: Vec<u64> = candidates
+            .iter()
+            .copied()
+            .filter(|m| vpp.imports(&gbm, fourcc, *m))
+            .collect();
+        if !mods.is_empty() {
+            formats.push((fourcc, mods));
+        }
+    }
+    drop(vpp);
+    if formats.is_empty() {
+        return Err(format!(
+            "VA-API on {} imports no DMA-BUF layout it was offered",
+            node.display()
+        ));
+    }
+    let device = dmabuf::device_of(&node)
+        .ok_or_else(|| format!("VA-API: {} has no device number", node.display()))?;
+    let list: Vec<String> = formats
+        .iter()
+        .map(|(f, mods)| {
+            let mods: Vec<String> = mods.iter().map(|m| format!("{m:#x}")).collect();
+            let name = String::from_utf8_lossy(&f.to_le_bytes()).into_owned();
+            format!("{name} [{}]", mods.join(", "))
+        })
+        .collect();
+    eprintln!(
+        "VA-API ({}) imports DMA-BUF pictures on {}: {}",
+        display.short_vendor(),
+        node.display(),
+        list.join(", ")
+    );
+    Ok(ImportCaps {
+        node,
+        device,
+        formats,
+        only_gpu: sys.nodes.len() == 1,
+    })
 }

@@ -14,3 +14,5 @@ pub const SETTINGS_DIR_NAME: &str = "Polter";
 pub const CONFIG_DIR_NAME: &str = "polter";
 /// TCP port of the web viewer and API.
 pub const DEFAULT_PORT: u16 = 7443;
+
+pub mod icon;

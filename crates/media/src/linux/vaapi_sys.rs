@@ -29,6 +29,7 @@ pub(crate) const VAProfileH264ConstrainedBaseline: i32 = 13;
 pub(crate) const VAProfileH264Main: i32 = 6;
 pub(crate) const VAProfileH264High: i32 = 7;
 pub(crate) const VAProfileHEVCMain: i32 = 17;
+pub(crate) const VAProfileHEVCMain444_10: i32 = 27;
 pub(crate) const VAEntrypointEncSlice: i32 = 6;
 pub(crate) const VAEntrypointEncSliceLP: i32 = 8;
 pub(crate) const VAEntrypointVideoProc: i32 = 10;
@@ -41,6 +42,7 @@ pub(crate) const VAConfigAttribMaxPictureHeight: i32 = 19;
 pub(crate) const VAConfigAttribEncHEVCFeatures: i32 = 50;
 pub(crate) const VAConfigAttribEncHEVCBlockSizes: i32 = 51;
 pub(crate) const VA_RT_FORMAT_YUV420: u32 = 1;
+pub(crate) const VA_RT_FORMAT_YUV444_10: u32 = 0x400;
 pub(crate) const VA_RT_FORMAT_RGB32: u32 = 0x20000;
 pub(crate) const VA_RC_CBR: u32 = 2;
 pub(crate) const VA_RC_VBR: u32 = 4;
@@ -53,8 +55,17 @@ pub(crate) const VAGenericValueTypeInteger: i32 = 1;
 pub(crate) const VASurfaceAttribPixelFormat: i32 = 1;
 pub(crate) const VA_SURFACE_ATTRIB_SETTABLE: u32 = 2;
 pub(crate) const VA_FOURCC_NV12: u32 = 0x3231564e;
+/// Packed 10-bit 4:4:4: Cb, Y, Cr and alpha in bits 0-9, 10-19, 20-29 and 30-31.
+pub(crate) const VA_FOURCC_Y410: u32 = 0x30313459;
 pub(crate) const VA_FOURCC_BGRX: u32 = 0x58524742;
 pub(crate) const VA_FOURCC_BGRA: u32 = 0x41524742;
+/// 32-bit pixels R, G, B, X in memory.
+pub(crate) const VA_FOURCC_RGBX: u32 = 0x58424752;
+pub(crate) const VAGenericValueTypePointer: i32 = 3;
+pub(crate) const VASurfaceAttribMemoryType: i32 = 6;
+pub(crate) const VASurfaceAttribExternalBufferDescriptor: i32 = 7;
+/// Memory type of a surface imported from DMA-BUF descriptors ([`VADRMPRIMESurfaceDescriptor`]).
+pub(crate) const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: u32 = 0x40000000;
 pub(crate) const VA_PROGRESSIVE: u32 = 1;
 pub(crate) const VAEncCodedBufferType: i32 = 21;
 pub(crate) const VAEncSequenceParameterBufferType: i32 = 22;
@@ -79,6 +90,7 @@ pub(crate) const VAProcColorStandardSRGB: i32 = 8;
 pub(crate) const VA_SOURCE_RANGE_REDUCED: u8 = 1;
 pub(crate) const VA_SOURCE_RANGE_FULL: u8 = 2;
 pub(crate) const VA_FILTER_SCALING_DEFAULT: u32 = 0;
+pub(crate) const VA_FILTER_SCALING_HQ: u32 = 0x200;
 pub(crate) const VAProcPerformanceMode: i32 = 2;
 pub(crate) const VAConfigAttribPredictionDirection: i32 = 39;
 pub(crate) const VA_PREDICTION_DIRECTION_PREVIOUS: u32 = 1;
@@ -190,6 +202,40 @@ pub(crate) struct VASurfaceAttrib {
     pub r#type: i32,
     pub flags: u32,
     pub value: VAGenericValue,
+}
+
+/// One buffer object of a [`VADRMPRIMESurfaceDescriptor`] (`va_drmcommon.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct VADRMPRIMEObject {
+    pub fd: c_int,
+    pub size: u32,
+    pub drm_format_modifier: u64,
+}
+
+/// One layer of a [`VADRMPRIMESurfaceDescriptor`]: a DRM format and its planes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct VADRMPRIMELayer {
+    pub drm_format: u32,
+    pub num_planes: u32,
+    pub object_index: [u32; 4],
+    pub offset: [u32; 4],
+    pub pitch: [u32; 4],
+}
+
+/// `VADRMPRIMESurfaceDescriptor`: a surface made of DMA-BUF objects (memory type
+/// [`VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2`]).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct VADRMPRIMESurfaceDescriptor {
+    pub fourcc: u32,
+    pub width: u32,
+    pub height: u32,
+    pub num_objects: u32,
+    pub objects: [VADRMPRIMEObject; 4],
+    pub num_layers: u32,
+    pub layers: [VADRMPRIMELayer; 4],
 }
 
 #[repr(C)]
@@ -793,6 +839,27 @@ const _: () = {
     assert!(offset_of!(VASurfaceAttrib, r#type) == 0);
     assert!(offset_of!(VASurfaceAttrib, flags) == 4);
     assert!(offset_of!(VASurfaceAttrib, value) == 8);
+    assert!(size_of::<VADRMPRIMEObject>() == 16);
+    assert!(align_of::<VADRMPRIMEObject>() == 8);
+    assert!(offset_of!(VADRMPRIMEObject, fd) == 0);
+    assert!(offset_of!(VADRMPRIMEObject, size) == 4);
+    assert!(offset_of!(VADRMPRIMEObject, drm_format_modifier) == 8);
+    assert!(size_of::<VADRMPRIMELayer>() == 56);
+    assert!(align_of::<VADRMPRIMELayer>() == 4);
+    assert!(offset_of!(VADRMPRIMELayer, drm_format) == 0);
+    assert!(offset_of!(VADRMPRIMELayer, num_planes) == 4);
+    assert!(offset_of!(VADRMPRIMELayer, object_index) == 8);
+    assert!(offset_of!(VADRMPRIMELayer, offset) == 24);
+    assert!(offset_of!(VADRMPRIMELayer, pitch) == 40);
+    assert!(size_of::<VADRMPRIMESurfaceDescriptor>() == 312);
+    assert!(align_of::<VADRMPRIMESurfaceDescriptor>() == 8);
+    assert!(offset_of!(VADRMPRIMESurfaceDescriptor, fourcc) == 0);
+    assert!(offset_of!(VADRMPRIMESurfaceDescriptor, width) == 4);
+    assert!(offset_of!(VADRMPRIMESurfaceDescriptor, height) == 8);
+    assert!(offset_of!(VADRMPRIMESurfaceDescriptor, num_objects) == 12);
+    assert!(offset_of!(VADRMPRIMESurfaceDescriptor, objects) == 16);
+    assert!(offset_of!(VADRMPRIMESurfaceDescriptor, num_layers) == 80);
+    assert!(offset_of!(VADRMPRIMESurfaceDescriptor, layers) == 84);
     assert!(size_of::<VAImageFormat>() == 48);
     assert!(align_of::<VAImageFormat>() == 4);
     assert!(offset_of!(VAImageFormat, fourcc) == 0);

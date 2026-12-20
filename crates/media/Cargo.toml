@@ -24,7 +24,7 @@ polter-portal = { path = "../portal" }
 libc = "0.2"
 x11rb = { version = "0.13", default-features = false, features = ["shm", "damage", "xfixes", "randr", "composite"] }
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

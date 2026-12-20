@@ -6,10 +6,10 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 
 use crate::pod;
-use crate::{CaptureEvent, CursorShape, CursorUpdate, Error, Frame};
+use crate::{CaptureEvent, CursorShape, CursorUpdate, Error, Frame, GpuFrame, GpuPlane};
 
 const LIBRARY: &str = "libpipewire-0.3.so.0";
 
@@ -18,6 +18,7 @@ const FLAG_AUTOCONNECT: u32 = 1 << 0;
 const FLAG_MAP_BUFFERS: u32 = 1 << 2;
 const STATE_ERROR: c_int = -1;
 const STATE_UNCONNECTED: c_int = 0;
+const STATE_PAUSED: c_int = 2;
 const STATE_STREAMING: c_int = 3;
 const VERSION_STREAM_EVENTS: u32 = 2;
 const CHUNK_FLAG_CORRUPTED: i32 = 1;
@@ -199,6 +200,22 @@ fn load() -> Result<Lib, String> {
     })
 }
 
+/// A connection to the session's PipeWire daemon (`$PIPEWIRE_REMOTE`, else `pipewire-0` in
+/// `$XDG_RUNTIME_DIR`), for streams a compositor offers outside the portal.
+pub(crate) fn daemon_socket() -> Result<OwnedFd, Error> {
+    let remote = std::env::var("PIPEWIRE_REMOTE").unwrap_or_else(|_| "pipewire-0".into());
+    let path = if remote.starts_with('/') {
+        remote
+    } else {
+        let dir = std::env::var("XDG_RUNTIME_DIR")
+            .map_err(|_| Error::PipeWire("XDG_RUNTIME_DIR is not set".into()))?;
+        format!("{dir}/{remote}")
+    };
+    std::os::unix::net::UnixStream::connect(&path)
+        .map(OwnedFd::from)
+        .map_err(|e| Error::PipeWire(format!("cannot reach PipeWire at {path}: {e}")))
+}
+
 /// Monotonic clock in nanoseconds.
 pub fn monotonic_ns() -> i64 {
     let mut ts = libc::timespec {
@@ -225,6 +242,10 @@ struct State {
     streaming: bool,
     cursor_meta: bool,
     last_cursor: Option<(bool, i32, i32)>,
+    /// GPU buffers, for a capture started with [`Capture::start_gpu`].
+    gpu: Option<Box<Gpu>>,
+    /// A pause after streaming ends the capture ([`Capture::end_when_unlinked`]).
+    end_on_pause: bool,
 }
 
 impl State {
@@ -252,9 +273,54 @@ impl Capture {
     /// for cursor metadata when `cursor_meta`.
     /// `sink` runs on PipeWire's thread; it must not block for long or drop this capture.
     pub fn start(fd: OwnedFd, node: u32, cursor_meta: bool, sink: Sink) -> Result<Capture, Error> {
-        Inner::start(fd, node, cursor_meta, sink).map(|inner| Capture {
+        Self::start_sized(fd, node, cursor_meta, None, sink)
+    }
+
+    /// As [`Capture::start`], asking for pictures of `size` when given; the stream of a
+    /// virtual monitor takes its size from this.
+    pub fn start_sized(
+        fd: OwnedFd,
+        node: u32,
+        cursor_meta: bool,
+        size: Option<(u32, u32)>,
+        sink: Sink,
+    ) -> Result<Capture, Error> {
+        Inner::start(fd, node, cursor_meta, size, sink).map(|inner| Capture {
             inner: Arc::new(inner),
         })
+    }
+
+    /// Asks for pictures of a new size; a virtual monitor's stream renegotiates and the monitor
+    /// takes the size.
+    pub fn resize(&self, width: u32, height: u32) {
+        let inner = &self.inner;
+        let (words, offsets) = pod::enum_formats_sized(Some((width, height)));
+        let base = words.as_ptr().cast::<u8>();
+        // SAFETY: the stream is used under the loop lock; the offsets point at whole pods
+        // inside `words`, which lives across the call (libpipewire copies the params).
+        unsafe {
+            (inner.lib.thread_loop_lock)(inner.thread_loop);
+            let stream = (*inner.state).stream;
+            if !stream.is_null() {
+                let mut params: Vec<*const c_void> =
+                    offsets.iter().map(|&o| base.add(o).cast()).collect();
+                (inner.lib.stream_update_params)(stream, params.as_mut_ptr(), params.len() as u32);
+            }
+            (inner.lib.thread_loop_unlock)(inner.thread_loop);
+        }
+    }
+
+    /// Ends the capture when its stream pauses after streaming: the source node went away.
+    /// Mutter removes a window stream's node when the window closes but keeps the session
+    /// open, so this is the only sign of it. Monitor streams do not need it.
+    pub fn end_when_unlinked(&self) {
+        let inner = &self.inner;
+        // SAFETY: the state is only touched under the loop lock, and lives until Drop.
+        unsafe {
+            (inner.lib.thread_loop_lock)(inner.thread_loop);
+            (*inner.state).end_on_pause = true;
+            (inner.lib.thread_loop_unlock)(inner.thread_loop);
+        }
     }
 
     /// A handle that can end the capture from outside (when the session closes).
@@ -289,7 +355,13 @@ impl Inner {
         }
     }
 
-    fn start(fd: OwnedFd, node: u32, cursor_meta: bool, sink: Sink) -> Result<Inner, Error> {
+    fn start(
+        fd: OwnedFd,
+        node: u32,
+        cursor_meta: bool,
+        size: Option<(u32, u32)>,
+        sink: Sink,
+    ) -> Result<Inner, Error> {
         let lib = lib()?;
         let fail = |what: &str| Error::PipeWire(format!("{what} failed"));
         let name = c"polter-portal";
@@ -326,7 +398,7 @@ impl Inner {
                     io_changed: None,
                     param_changed: Some(on_param_changed),
                     add_buffer: None,
-                    remove_buffer: None,
+                    remove_buffer: Some(on_remove_buffer),
                     process: Some(on_process),
                     drained: None,
                     command: None,
@@ -341,6 +413,8 @@ impl Inner {
                 streaming: false,
                 cursor_meta,
                 last_cursor: None,
+                gpu: None,
+                end_on_pause: false,
             })),
         };
         if context.is_null() {
@@ -382,7 +456,7 @@ impl Inner {
                     &(*state).events,
                     state.cast(),
                 );
-                let (words, offsets) = pod::enum_formats();
+                let (words, offsets) = pod::enum_formats_sized(size);
                 let base = words.as_ptr().cast::<u8>();
                 let mut params: Vec<*const c_void> =
                     offsets.iter().map(|&o| base.add(o).cast()).collect();
@@ -410,6 +484,7 @@ impl Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        close_gpu(self);
         let lib = self.lib;
         // SAFETY: tear-down in the order libpipewire requires: stream and core under the lock,
         // then the loop thread is stopped before the context and loop are freed. After
@@ -456,6 +531,9 @@ unsafe extern "C" fn on_state_changed(data: Data, _old: c_int, state: c_int, err
             st.end(Error::PipeWire(format!("screen stream failed: {why}")));
         }
         STATE_UNCONNECTED if st.streaming => st.end(Error::SessionClosed),
+        STATE_PAUSED if st.streaming && st.end_on_pause => {
+            st.end(Error::PipeWire("the shared window was closed".into()))
+        }
         _ => {}
     }
 }
@@ -477,6 +555,9 @@ unsafe extern "C" fn on_param_changed(data: Data, id: u32, param: *const c_void)
         ));
         return;
     };
+    if gpu_format_changed(st, fmt, bytes) {
+        return;
+    }
     if fmt.modifier {
         st.end(Error::PipeWire(
             "the screen stream insists on GPU buffers (DMA-BUF), which are not supported".into(),
@@ -502,6 +583,10 @@ unsafe extern "C" fn on_param_changed(data: Data, id: u32, param: *const c_void)
 unsafe extern "C" fn on_process(data: Data) {
     // SAFETY: data is the State registered with the listener.
     let st = unsafe { &mut *data.cast::<State>() };
+    if st.gpu.as_ref().is_some_and(|g| g.format.is_some()) {
+        // SAFETY: called on the loop thread with a live stream.
+        return unsafe { gpu_process(st) };
+    }
     let mut best: *mut PwBuffer = std::ptr::null_mut();
     loop {
         // SAFETY: called on the loop thread with a live stream.
@@ -767,6 +852,519 @@ pub fn convert(
         stride: w as u32 * 4,
         bytes: out,
         timestamp_ns,
+    })
+}
+
+// GPU buffers (DMA-BUF).
+//
+// A capture started with `Capture::start_gpu` offers, before the shared-memory formats, one
+// format per DRM format the caller imports, with its modifiers. Following PipeWire's DMA-BUF
+// negotiation the producer (mutter, KWin) fixates the modifier: a Format whose modifier is
+// still a choice is only waited on. Each picture is handed out with its buffer still
+// dequeued; the buffer goes back to PipeWire when the frame's `hold` is dropped.
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The GPU buffer layouts a capture may take: DRM format and its modifiers, best first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GpuOffer {
+    pub formats: Vec<(u32, Vec<u64>)>,
+}
+
+/// GPU state of a capture; used under the thread loop lock.
+struct Gpu {
+    offer: GpuOffer,
+    size: Option<(u32, u32)>,
+    /// The GPU formats are offered (else only shared memory).
+    wanted: bool,
+    /// The producer's buffers cannot be used as GPU pictures: shared memory for good.
+    blocked: bool,
+    /// The negotiated DMA-BUF layout: DRM format, modifier, width, height.
+    format: Option<(u32, u64, u32, u32)>,
+    lender: Arc<Lender>,
+}
+
+/// The buffers handed out with frames, shared with the frames' guards.
+struct Lender {
+    lib: &'static Lib,
+    thread_loop: P,
+    stream: P,
+    leases: Mutex<Leases>,
+    idle: Condvar,
+}
+
+// SAFETY: the loop and stream are used only under the thread loop lock, and only while
+// `leases.open` (the capture clears it, and waits for users, before destroying them).
+unsafe impl Send for Lender {}
+// SAFETY: as above.
+unsafe impl Sync for Lender {}
+
+#[derive(Default)]
+struct Leases {
+    open: bool,
+    /// Guards between their check of `open` and the end of their return of a buffer.
+    users: u32,
+    /// Buffers out with a frame, and the lease number of that frame; a buffer PipeWire
+    /// removed is taken off the list, so its guard does not queue it.
+    out: Vec<(usize, u64)>,
+    next: u64,
+}
+
+/// Returns its buffer to PipeWire when dropped (a [`GpuFrame`]'s `hold`).
+struct Lease {
+    lender: Arc<Lender>,
+    buf: usize,
+    id: u64,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let l = &self.lender;
+        {
+            let mut leases = lock(&l.leases);
+            if !leases.open {
+                return;
+            }
+            leases.users += 1;
+        }
+        // SAFETY: the loop and stream live while `open` was seen with `users` counted (the
+        // capture waits for users before tearing down); the buffer is queued only if PipeWire
+        // has not removed it since. The loop lock is recursive, so this also works on the
+        // loop thread inside a callback.
+        unsafe {
+            (l.lib.thread_loop_lock)(l.thread_loop);
+            let held = {
+                let mut leases = lock(&l.leases);
+                let at = leases
+                    .out
+                    .iter()
+                    .position(|&(b, id)| b == self.buf && id == self.id);
+                at.map(|at| leases.out.swap_remove(at)).is_some()
+            };
+            if held {
+                (l.lib.stream_queue_buffer)(l.stream, self.buf as *mut PwBuffer);
+            }
+            (l.lib.thread_loop_unlock)(l.thread_loop);
+        }
+        let mut leases = lock(&l.leases);
+        leases.users -= 1;
+        if leases.users == 0 {
+            l.idle.notify_all();
+        }
+    }
+}
+
+/// Switches a GPU capture between GPU buffers and shared memory from another thread; does
+/// nothing once the capture is gone.
+#[derive(Clone)]
+pub struct GpuSwitch(Weak<Inner>);
+
+impl GpuSwitch {
+    /// Shared memory for the rest of the capture, or until [`GpuSwitch::use_gpu`].
+    pub fn use_memory(&self) {
+        self.with(use_memory);
+    }
+
+    /// GPU buffers again, unless the producer's buffers turned out unusable.
+    pub fn use_gpu(&self) {
+        self.with(use_gpu);
+    }
+
+    fn with(&self, f: fn(&mut State)) {
+        let Some(inner) = self.0.upgrade() else {
+            return;
+        };
+        // SAFETY: the state is used under the loop lock and lives until Inner's Drop.
+        unsafe {
+            (inner.lib.thread_loop_lock)(inner.thread_loop);
+            f(&mut *inner.state);
+            (inner.lib.thread_loop_unlock)(inner.thread_loop);
+        }
+    }
+}
+
+impl Capture {
+    /// As [`Capture::start_sized`], also offering GPU buffers in the layouts of `offer`; their
+    /// pictures arrive as [`CaptureEvent::GpuFrame`]. Shared-memory pictures arrive as
+    /// [`CaptureEvent::Frame`] when the producer cannot share GPU buffers, or after
+    /// [`Capture::use_memory`].
+    pub fn start_gpu(
+        fd: OwnedFd,
+        node: u32,
+        cursor_meta: bool,
+        size: Option<(u32, u32)>,
+        offer: GpuOffer,
+        sink: Sink,
+    ) -> Result<Capture, Error> {
+        let inner = Inner::start(fd, node, cursor_meta, size, sink)?;
+        let lib = inner.lib;
+        // SAFETY: the state is used under the loop lock. The stream connected with the
+        // shared-memory formats moments ago; the GPU formats replace them before or after the
+        // first negotiation (a renegotiation then).
+        unsafe {
+            (lib.thread_loop_lock)(inner.thread_loop);
+            let st = &mut *inner.state;
+            st.gpu = Some(Box::new(Gpu {
+                offer,
+                size,
+                wanted: false,
+                blocked: false,
+                format: None,
+                lender: Arc::new(Lender {
+                    lib,
+                    thread_loop: inner.thread_loop,
+                    stream: st.stream,
+                    leases: Mutex::new(Leases {
+                        open: true,
+                        ..Leases::default()
+                    }),
+                    idle: Condvar::new(),
+                }),
+            }));
+            use_gpu(st);
+            (lib.thread_loop_unlock)(inner.thread_loop);
+        }
+        Ok(Capture {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Renegotiates to shared memory (see [`GpuSwitch::use_memory`]).
+    pub fn use_memory(&self) {
+        self.gpu_switch().use_memory();
+    }
+
+    /// Renegotiates to GPU buffers (see [`GpuSwitch::use_gpu`]).
+    pub fn use_gpu(&self) {
+        self.gpu_switch().use_gpu();
+    }
+
+    /// A handle that switches buffers from another thread.
+    pub fn gpu_switch(&self) -> GpuSwitch {
+        GpuSwitch(Arc::downgrade(&self.inner))
+    }
+}
+
+/// Replaces the stream's EnumFormat or buffer params.
+///
+/// # Safety
+/// Under the loop lock with a live stream.
+unsafe fn update_params(st: &State, (words, offsets): (Vec<u64>, Vec<usize>)) {
+    let base = words.as_ptr().cast::<u8>();
+    // SAFETY: offsets point at whole pods inside `words`, which lives across the call
+    // (libpipewire copies the params).
+    unsafe {
+        let mut params: Vec<*const c_void> = offsets.iter().map(|&o| base.add(o).cast()).collect();
+        (st.lib.stream_update_params)(st.stream, params.as_mut_ptr(), params.len() as u32);
+    }
+}
+
+fn use_memory(st: &mut State) {
+    let Some(gpu) = st.gpu.as_mut() else {
+        return;
+    };
+    if !gpu.wanted {
+        return;
+    }
+    gpu.wanted = false;
+    // GPU pictures keep coming (and are handed out) until the new format arrives: a DMA-BUF
+    // must not be read as memory.
+    let params = pod::enum_formats_sized(gpu.size);
+    if !st.stream.is_null() {
+        // SAFETY: called under the loop lock.
+        unsafe { update_params(st, params) };
+    }
+}
+
+fn use_gpu(st: &mut State) {
+    let Some(gpu) = st.gpu.as_mut() else {
+        return;
+    };
+    if gpu.wanted || gpu.blocked {
+        return;
+    }
+    gpu.wanted = true;
+    let params = pod::enum_formats_gpu(gpu.size, &gpu.offer.formats);
+    if !st.stream.is_null() {
+        // SAFETY: called under the loop lock.
+        unsafe { update_params(st, params) };
+    }
+}
+
+/// The producer's GPU buffers cannot be used: shared memory for the rest of the capture.
+fn give_up_gpu(st: &mut State, why: &str) {
+    if let Some(gpu) = st.gpu.as_mut() {
+        if !gpu.blocked {
+            eprintln!("Screen capture leaves GPU buffers for shared memory: {why}");
+        }
+        gpu.blocked = true;
+    }
+    use_memory(st);
+}
+
+/// Handles a new Format of a GPU capture; true when it was a DMA-BUF format (handled here),
+/// false for shared memory (handled as before).
+fn gpu_format_changed(st: &mut State, fmt: pod::VideoFormat, bytes: &[u8]) -> bool {
+    let Some(gpu) = st.gpu.as_mut() else {
+        return false;
+    };
+    gpu.format = None;
+    if !fmt.modifier {
+        return false;
+    }
+    if !gpu.wanted {
+        // Shared memory was asked for; its format follows.
+        return true;
+    }
+    let Some(modifiers) = pod::parse_modifiers(bytes) else {
+        give_up_gpu(st, "the screen stream's modifier cannot be read");
+        return true;
+    };
+    if modifiers.needs_fixation() {
+        // The producer picks one and sends the Format again.
+        return true;
+    }
+    let (Some(modifier), Some(fourcc)) = (modifiers.fixed(), pod::drm_of_video_format(fmt.format))
+    else {
+        give_up_gpu(st, "the screen stream chose no single GPU buffer layout");
+        return true;
+    };
+    let offered = gpu
+        .offer
+        .formats
+        .iter()
+        .any(|(f, m)| *f == fourcc && m.contains(&modifier));
+    if !offered {
+        give_up_gpu(
+            st,
+            &format!("the screen stream chose a layout not offered ({fourcc:08x}, {modifier:#x})"),
+        );
+        return true;
+    }
+    gpu.format = Some((fourcc, modifier, fmt.width, fmt.height));
+    st.format = Some(fmt);
+    st.emit(CaptureEvent::Resized {
+        stream: st.stream_id,
+        width: fmt.width,
+        height: fmt.height,
+    });
+    // SAFETY: param_changed runs on the loop thread with a live stream.
+    unsafe { update_params(st, pod::buffer_params_gpu(st.cursor_meta)) };
+    true
+}
+
+unsafe extern "C" fn on_remove_buffer(data: Data, buf: *mut c_void) {
+    // SAFETY: data is the State registered with the listener.
+    let st = unsafe { &mut *data.cast::<State>() };
+    if let Some(gpu) = &st.gpu {
+        lock(&gpu.lender.leases)
+            .out
+            .retain(|&(b, _)| b != buf as usize);
+    }
+}
+
+/// Stops the guards of handed-out buffers from touching the stream, waiting for any guard that
+/// is returning a buffer right now. Runs before the stream is destroyed.
+fn close_gpu(inner: &Inner) {
+    // SAFETY: the state is read under the loop lock.
+    let lender = unsafe {
+        (inner.lib.thread_loop_lock)(inner.thread_loop);
+        let lender = (*inner.state).gpu.as_ref().map(|g| Arc::clone(&g.lender));
+        (inner.lib.thread_loop_unlock)(inner.thread_loop);
+        lender
+    };
+    if let Some(l) = lender {
+        let mut leases = lock(&l.leases);
+        leases.open = false;
+        leases.out.clear();
+        while leases.users > 0 {
+            leases = l.idle.wait(leases).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Whether a dequeued buffer carries a picture (mutter marks cursor-only buffers as empty
+/// and corrupted).
+///
+/// # Safety
+/// `buf` must be a dequeued buffer.
+unsafe fn has_picture(buf: *mut PwBuffer) -> bool {
+    // SAFETY: per the contract, datas and chunk are valid while held.
+    unsafe {
+        let sb = (*buf).buffer;
+        if sb.is_null() || (*sb).n_datas == 0 || (*sb).datas.is_null() {
+            return false;
+        }
+        let d = &*(*sb).datas;
+        if d.chunk.is_null() {
+            return false;
+        }
+        let c = &*d.chunk;
+        c.size > 0 && c.flags & CHUNK_FLAG_CORRUPTED == 0
+    }
+}
+
+/// What a GPU buffer holds.
+enum GpuPicture {
+    Frame(GpuFrame),
+    /// Nothing to show (marked corrupted).
+    Skip,
+    /// The buffers cannot be used as GPU pictures.
+    Unusable(&'static str),
+}
+
+/// The process callback of a negotiated DMA-BUF stream: the newest picture goes out with its
+/// buffer; older ones and cursor-only buffers go back at once.
+///
+/// # Safety
+/// On the loop thread with a live stream.
+unsafe fn gpu_process(st: &mut State) {
+    let mut best: *mut PwBuffer = std::ptr::null_mut();
+    loop {
+        // SAFETY: per the contract.
+        let b = unsafe { (st.lib.stream_dequeue_buffer)(st.stream) };
+        if b.is_null() {
+            break;
+        }
+        // SAFETY: a dequeued buffer stays valid until it is queued again.
+        unsafe {
+            read_cursor(st, b);
+            if has_picture(b) {
+                if !best.is_null() {
+                    (st.lib.stream_queue_buffer)(st.stream, best);
+                }
+                best = b;
+            } else {
+                (st.lib.stream_queue_buffer)(st.stream, b);
+            }
+        }
+    }
+    if best.is_null() {
+        return;
+    }
+    // SAFETY: `best` is held.
+    match unsafe { read_gpu_frame(st, best) } {
+        GpuPicture::Frame(mut frame) => {
+            let Some(gpu) = &st.gpu else {
+                return;
+            };
+            let lender = Arc::clone(&gpu.lender);
+            let id = {
+                let mut leases = lock(&lender.leases);
+                leases.next += 1;
+                let id = leases.next;
+                leases.out.push((best as usize, id));
+                id
+            };
+            frame.hold = Box::new(Lease {
+                lender,
+                buf: best as usize,
+                id,
+            });
+            st.emit(CaptureEvent::GpuFrame(Arc::new(frame)));
+        }
+        GpuPicture::Skip => {
+            // SAFETY: returning the buffer we hold.
+            unsafe { (st.lib.stream_queue_buffer)(st.stream, best) };
+        }
+        GpuPicture::Unusable(why) => {
+            // SAFETY: returning the buffer we hold.
+            unsafe { (st.lib.stream_queue_buffer)(st.stream, best) };
+            give_up_gpu(st, why);
+        }
+    }
+}
+
+/// A duplicate of a descriptor PipeWire owns.
+fn dup_fd(fd: i64) -> Option<OwnedFd> {
+    use std::os::fd::FromRawFd;
+    let fd = i32::try_from(fd).ok().filter(|fd| *fd >= 0)?;
+    // SAFETY: duplicates a descriptor without taking it; the copy is checked.
+    let new = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    // SAFETY: a new descriptor that nothing else owns.
+    (new >= 0).then(|| unsafe { OwnedFd::from_raw_fd(new) })
+}
+
+/// The time of a picture: the producer's when it is on our clock, else now; `None` when the
+/// header marks it corrupted.
+///
+/// # Safety
+/// `buf` must be a dequeued buffer.
+unsafe fn picture_time(buf: *mut PwBuffer) -> Option<i64> {
+    let now = monotonic_ns();
+    // SAFETY: per the contract.
+    let Some(h) = (unsafe { meta(buf, pod::META_HEADER) }) else {
+        return Some(now);
+    };
+    if u32_at(h, 0).unwrap_or(0) & HEADER_FLAG_CORRUPTED != 0 {
+        return None;
+    }
+    let pts = match (u32_at(h, 8), u32_at(h, 12)) {
+        (Some(lo), Some(hi)) => i64::from(lo) | (i64::from(hi) << 32),
+        _ => return Some(now),
+    };
+    Some(if pts > 0 && (pts - now).abs() < 1_000_000_000 {
+        pts
+    } else {
+        now
+    })
+}
+
+/// Reads the planes of a DMA-BUF buffer (descriptors duplicated).
+///
+/// # Safety
+/// `buf` must be a dequeued buffer of the negotiated DMA-BUF format.
+unsafe fn read_gpu_frame(st: &State, buf: *mut PwBuffer) -> GpuPicture {
+    let Some((fourcc, modifier, width, height)) = st.gpu.as_ref().and_then(|g| g.format) else {
+        return GpuPicture::Skip;
+    };
+    // SAFETY: per the contract.
+    let Some(timestamp_ns) = (unsafe { picture_time(buf) }) else {
+        return GpuPicture::Skip;
+    };
+    // SAFETY: per the contract.
+    let crop = unsafe { meta(buf, pod::META_VIDEO_CROP) }
+        .and_then(|m| Some((i32_at(m, 0)?, i32_at(m, 4)?, u32_at(m, 8)?, u32_at(m, 12)?)));
+    if let Some((x, y, w, h)) = crop {
+        if w > 0 && h > 0 && (x, y, w, h) != (0, 0, width, height) {
+            return GpuPicture::Unusable("the screen stream crops its GPU pictures");
+        }
+    }
+    // SAFETY: per the contract, the data array has n_datas entries with valid chunks.
+    let datas = unsafe {
+        let sb = (*buf).buffer;
+        std::slice::from_raw_parts((*sb).datas, (*sb).n_datas as usize)
+    };
+    let mut planes = Vec::with_capacity(datas.len());
+    for d in datas {
+        if d.kind != pod::DATA_DMA_BUF || d.chunk.is_null() {
+            return GpuPicture::Unusable("the screen stream sent no DMA-BUF for a GPU format");
+        }
+        // SAFETY: checked non-null; valid while the buffer is held.
+        let c = unsafe { &*d.chunk };
+        let Some(fd) = dup_fd(d.fd) else {
+            return GpuPicture::Unusable("a GPU buffer's descriptor cannot be duplicated");
+        };
+        if c.stride <= 0 {
+            return GpuPicture::Unusable("a GPU buffer has no row pitch");
+        }
+        planes.push(GpuPlane {
+            fd,
+            offset: c.offset,
+            stride: c.stride as u32,
+        });
+    }
+    GpuPicture::Frame(GpuFrame {
+        stream: st.stream_id,
+        width,
+        height,
+        fourcc,
+        modifier,
+        planes,
+        timestamp_ns,
+        hold: Box::new(()),
     })
 }
 

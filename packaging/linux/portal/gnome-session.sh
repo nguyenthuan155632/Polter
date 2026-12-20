@@ -11,6 +11,11 @@ mkdir -p "$logs"
 # A private stand-in for the system bus: gnome-shell gives up without one.
 dbus-daemon --config-file=/usr/share/dbus-1/session.conf --fork --address="unix:path=$XDG_RUNTIME_DIR/system_bus"
 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/system_bus"
+# PORTAL_GDM=1: a stand-in GDM, so that gnome-shell offers its lock screen (gnome-lock-test.sh).
+if [ -n "${PORTAL_GDM:-}" ]; then
+  python3 "$(dirname "$0")/gdm-stand-in.py" >"$logs/gdm-stand-in.log" 2>&1 &
+  for _ in $(seq 50); do grep -q READY "$logs/gdm-stand-in.log" 2>/dev/null && break; sleep 0.1; done
+fi
 dbus-daemon --session --fork --address="unix:path=$XDG_RUNTIME_DIR/bus"
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
 pipewire >"$logs/pipewire.log" 2>&1 &

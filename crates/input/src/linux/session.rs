@@ -23,8 +23,14 @@ const OUTPUTS_LIFETIME: Duration = Duration::from_secs(3);
 const LINES_PER_NOTCH: f64 = 3.0;
 /// Magnification that makes one zoom step (Control and a wheel notch).
 const MAGNIFY_PER_STEP: f64 = 0.1;
+/// The modifier bit of Caps Lock in the viewer's messages.
+const CAPS_LOCK_BIT: i64 = 16;
+/// Rest between the click and the paste shortcut of [`PlatformInputSession::click_and_paste`],
+/// for the window manager to give the clicked window the keyboard.
+const PASTE_SETTLE: Duration = Duration::from_millis(150);
 
-/// A window's place in global pixels, top-left origin.
+/// A window's place in the desktop's global coordinates, top-left origin: pixels on X11,
+/// logical points on Wayland (see [`frames_in_points`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowFrame {
     /// Left edge.
@@ -39,14 +45,29 @@ pub struct WindowFrame {
 
 /// The one window a session's input is aimed at while the session shares a window.
 pub trait WindowTarget: Send {
-    /// The window's frame in global pixels (on X11 the client window's area in root window
-    /// coordinates); `fresh` reads it again instead of using a recent reading. `None` when the
+    /// The window's frame in global coordinates (on X11 the client window's area in root window
+    /// pixels, on Wayland the compositor's layout points); `fresh` reads it again instead of using a recent reading. `None` when the
     /// window is gone.
     fn frame(&mut self, fresh: bool) -> Option<WindowFrame>;
     /// Makes sure the window receives the next press or key, bringing it forward when it is
     /// not; false when it cannot be brought forward.
     fn bring_forward(&mut self) -> bool;
+    /// Whether the lock screen or screen saver covers the window. Input then goes to the whole
+    /// output, where the lock screen is: the window cannot come forward, and the password must
+    /// not wait for it.
+    fn covered(&self) -> bool {
+        false
+    }
+    /// The number of a window the desktop streams on its own (a window picked in the portal's
+    /// dialog): positions go to its stream, in the pixels of its frame (`0, 0, width,
+    /// height`), wherever the window is, instead of onto an output.
+    fn own_stream(&self) -> Option<u32> {
+        None
+    }
 }
+
+/// The output index of a spot on a window's own stream ([`WindowTarget::own_stream`]).
+const OWN_STREAM: usize = usize::MAX;
 
 /// One viewer's input on one display or window. Coordinates are normalized within the
 /// captured output or window.
@@ -54,6 +75,8 @@ pub struct PlatformInputSession {
     session_id: String,
     display: u32,
     window: Option<Box<dyn WindowTarget>>,
+    /// The window's frame is in logical points rather than pixels.
+    frame_in_points: bool,
     outputs: Vec<Output>,
     outputs_read: Option<Instant>,
     /// Tests fix the output list instead of reading the desktop's.
@@ -72,6 +95,10 @@ pub struct PlatformInputSession {
     last_press: Option<(Button, Instant, f64, f64)>,
     line_rest: (f64, f64),
     pinch: Option<f64>,
+    /// A smooth scroll went out and has not been ended.
+    scrolling: bool,
+    /// The Caps Lock state the viewer reported with its last key press.
+    caps_seen: Option<bool>,
 }
 
 impl PlatformInputSession {
@@ -81,6 +108,7 @@ impl PlatformInputSession {
             session_id: new_session_id(),
             display,
             window: None,
+            frame_in_points: false,
             outputs: Vec::new(),
             outputs_read: None,
             #[cfg(test)]
@@ -96,6 +124,8 @@ impl PlatformInputSession {
             last_press: None,
             line_rest: (0.0, 0.0),
             pinch: None,
+            scrolling: false,
+            caps_seen: None,
         }
     }
 
@@ -134,6 +164,9 @@ impl PlatformInputSession {
     /// or, with `None`, back at the display; releases anything held first.
     pub fn set_window(&mut self, window: Option<Box<dyn WindowTarget>>) {
         self.release_held();
+        if window.is_some() {
+            self.frame_in_points = frames_in_points();
+        }
         self.window = window;
         self.pointer_spot = None;
     }
@@ -141,6 +174,7 @@ impl PlatformInputSession {
     /// Aims input at the window that took the shared window's place (a tab), keeping held keys
     /// and buttons: a shortcut that switched tabs may still be held.
     pub fn follow_window(&mut self, window: Box<dyn WindowTarget>) {
+        self.frame_in_points = frames_in_points();
         self.window = Some(window);
     }
 
@@ -184,6 +218,14 @@ impl PlatformInputSession {
 
     /// Injects one decoded message.
     pub fn handle_event(&mut self, event: InputEvent) {
+        let wheel = matches!(
+            event,
+            InputEvent::Binary(PackedInput::Wheel { .. })
+                | InputEvent::Json(JsonInputMessage::Wheel { .. })
+        );
+        if !wheel {
+            self.end_scroll();
+        }
         match event {
             InputEvent::Binary(frame) => self.apply_packed(frame),
             InputEvent::Json(message) => self.handle_json(message),
@@ -267,10 +309,13 @@ impl PlatformInputSession {
     /// Output and logical point inside it for a normalized position: within the shared
     /// window's frame (read again when `fresh`), else within the session's output.
     fn point(&mut self, x: f64, y: f64, fresh: bool) -> Option<(usize, f64, f64)> {
-        if let Some(window) = self.window.as_mut() {
+        if let Some(window) = self.window_in_reach() {
             let frame = window.frame(fresh)?;
+            if window.own_stream().is_some() {
+                return stream_spot(frame, x, y);
+            }
             self.refresh_outputs();
-            return window_spot(&self.outputs, frame, x, y);
+            return window_spot(&self.outputs, frame, x, y, self.frame_in_points);
         }
         let index = self.output_index()?;
         let output = &self.outputs[index];
@@ -284,14 +329,28 @@ impl PlatformInputSession {
 
     /// Whether a press or key may go out: always on a display; on a window once it is in front.
     fn may_press(&mut self) -> bool {
-        self.window
-            .as_mut()
+        self.window_in_reach()
             .is_none_or(|window| window.bring_forward())
+    }
+
+    /// The shared window input is aimed at, unless the lock screen covers it (input then goes
+    /// to the output, as with no window).
+    fn window_in_reach(&mut self) -> Option<&mut Box<dyn WindowTarget>> {
+        match self.window.as_mut() {
+            Some(window) if !window.covered() => Some(window),
+            _ => None,
+        }
     }
 
     fn move_to(&mut self, spot: (usize, f64, f64)) {
         self.pointer_spot = Some(spot);
         let (index, x, y) = spot;
+        if index == OWN_STREAM {
+            if let Some(id) = self.window.as_ref().and_then(|w| w.own_stream()) {
+                self.with_injector(|inj| inj.move_in_window(id, x, y));
+            }
+            return;
+        }
         let Some(output) = self.outputs.get(index).cloned() else {
             return;
         };
@@ -401,6 +460,60 @@ impl PlatformInputSession {
         let borrowed = self.borrow_modifiers(modifiers);
         self.with_injector(|inj| inj.scroll(scroll));
         self.return_modifiers(borrowed);
+        self.scrolling = matches!(scroll, Scroll::Smooth { .. });
+    }
+
+    /// Ends a smooth scroll: something other than the wheel came in. The injector also ends one
+    /// that went quiet.
+    fn end_scroll(&mut self) {
+        if std::mem::take(&mut self.scrolling) {
+            self.with_injector(|inj| inj.scroll_stop());
+        }
+    }
+
+    /// Clicks the left button at normalized `(x, y)` and presses the paste shortcut there:
+    /// Control+V, or Control+Shift+V for a terminal (whose Control+V reaches the program
+    /// inside). `false` when the point is off every output or input cannot be injected.
+    pub fn click_and_paste(&mut self, x: f64, y: f64, terminal: bool) -> bool {
+        self.end_scroll();
+        let Some(spot) = self.point(x, y, true) else {
+            return false;
+        };
+        self.move_to(spot);
+        self.with_injector(|inj| {
+            inj.button(Button::Left, true)?;
+            inj.button(Button::Left, false)
+        });
+        if self.problem.is_some() {
+            return false;
+        }
+        std::thread::sleep(PASTE_SETTLE);
+        let Some(v) = evdev_code("KeyV") else {
+            return false;
+        };
+        let chord: &[u32] = if terminal {
+            &[keys::KEY_LEFTCTRL, keys::KEY_LEFTSHIFT, v]
+        } else {
+            &[keys::KEY_LEFTCTRL, v]
+        };
+        self.with_injector(|inj| {
+            chord.iter().try_for_each(|&k| inj.key(k, true))?;
+            chord.iter().rev().try_for_each(|&k| inj.key(k, false))
+        });
+        self.problem.is_none()
+    }
+
+    /// Brings Caps Lock to the state the viewer reports with a key press, when that state
+    /// changed since its last press (or is the first one heard). A press of Caps Lock itself
+    /// toggles it as usual, so a viewer that cannot tell the state (a phone's key strip) does
+    /// not undo it.
+    fn follow_caps_lock(&mut self, modifiers: i64) {
+        let on = modifiers & CAPS_LOCK_BIT != 0;
+        if self.caps_seen == Some(on) {
+            return;
+        }
+        self.caps_seen = Some(on);
+        self.with_injector(|inj| inj.set_caps_lock(on));
     }
 
     /// Whole notches for line deltas, keeping the remainder for the next message.
@@ -606,6 +719,9 @@ impl PlatformInputSession {
             // A release of a key this session never pressed still goes out: it may be stuck.
             self.keys_pressed.retain(|&k| k != key);
         }
+        if down && !is_modifier && key != keys::KEY_CAPSLOCK {
+            self.follow_caps_lock(modifiers);
+        }
         let borrowed = if down && !is_modifier {
             self.borrow_modifiers(modifiers)
         } else {
@@ -616,15 +732,42 @@ impl PlatformInputSession {
     }
 }
 
+/// Whether shared windows' frames are in logical points: on a wlroots compositor, whose layout
+/// places windows and outputs in points; X11 frames count pixels.
+#[cfg(target_os = "linux")]
+fn frames_in_points() -> bool {
+    polter_desktop::detect() == polter_desktop::Desktop::Wlroots
+}
+
+#[cfg(not(target_os = "linux"))]
+fn frames_in_points() -> bool {
+    false
+}
+
+/// A normalized position within a window shown by its own stream, as a spot on that stream.
+fn stream_spot(frame: WindowFrame, x: f64, y: f64) -> Option<(usize, f64, f64)> {
+    let finite = [x, y, frame.width, frame.height];
+    if finite.iter().any(|v| !v.is_finite()) || frame.width <= 0.0 || frame.height <= 0.0 {
+        return None;
+    }
+    Some((
+        OWN_STREAM,
+        x.clamp(0.0, 1.0) * (frame.width - 1.0).max(0.0),
+        y.clamp(0.0, 1.0) * (frame.height - 1.0).max(0.0),
+    ))
+}
+
 /// Output and logical point inside it for a normalized position within a window's frame. The
 /// frame is in the desktop's global coordinates, the space of the outputs' origins, where an
-/// offset from an output's origin counts its pixels (on X11 a pixel is a logical point). A
-/// position off every output goes to the nearest one, clamped to its edge.
+/// offset from an output's origin counts its pixels (on X11 a pixel is a logical point), or
+/// its logical points when `in_points` (Wayland). A position off every output goes to the
+/// nearest one, clamped to its edge.
 fn window_spot(
     outputs: &[Output],
     frame: WindowFrame,
     x: f64,
     y: f64,
+    in_points: bool,
 ) -> Option<(usize, f64, f64)> {
     let finite = [x, y, frame.x, frame.y, frame.width, frame.height];
     if finite.iter().any(|v| !v.is_finite()) || frame.width <= 0.0 || frame.height <= 0.0 {
@@ -633,6 +776,11 @@ fn window_spot(
     let gx = frame.x + x.clamp(0.0, 1.0) * (frame.width - 1.0).max(0.0);
     let gy = frame.y + y.clamp(0.0, 1.0) * (frame.height - 1.0).max(0.0);
     // How far a coordinate lies outside an output's span along one axis.
+    // How far the frame's units reach across an output.
+    let spans = |o: &Output| match in_points {
+        true => (o.width, o.height),
+        false => (o.pixel_width, o.pixel_height),
+    };
     let outside = |v: f64, start: i32, pixels: u32| -> f64 {
         let start = f64::from(start);
         let end = start + f64::from(pixels) - 1.0;
@@ -643,27 +791,29 @@ fn window_spot(
         .enumerate()
         .filter(|(_, o)| o.pixel_width > 0 && o.pixel_height > 0 && o.width > 0 && o.height > 0)
         .map(|(i, o)| {
-            let dx = outside(gx, o.x, o.pixel_width);
-            let dy = outside(gy, o.y, o.pixel_height);
+            let (w, h) = spans(o);
+            let dx = outside(gx, o.x, w);
+            let dy = outside(gy, o.y, h);
             (i, dx.hypot(dy))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))?
         .0;
     let output = &outputs[index];
+    let (span_x, span_y) = spans(output);
     // A pixel offset from the output's origin as a logical coordinate, the inverse of what the
     // backends do with a logical point.
     let along = |v: f64, start: i32, pixels: u32, logical: u32| -> f64 {
         let last_pixel = f64::from(pixels.saturating_sub(1));
         let offset = (v - f64::from(start)).clamp(0.0, last_pixel);
-        if last_pixel == 0.0 {
-            return 0.0;
+        if last_pixel == 0.0 || pixels == logical {
+            return offset;
         }
         offset / last_pixel * f64::from(logical.saturating_sub(1))
     };
     Some((
         index,
-        along(gx, output.x, output.pixel_width, output.width),
-        along(gy, output.y, output.pixel_height, output.height),
+        along(gx, output.x, span_x, output.width),
+        along(gy, output.y, span_y, output.height),
     ))
 }
 
@@ -711,15 +861,20 @@ mod tests {
     #[derive(Clone, Debug, PartialEq)]
     enum Call {
         Move(f64, f64),
+        WindowMove(u32, f64, f64),
         Button(Button, bool),
         Scroll,
+        ScrollStop,
+        Caps(bool),
         Key(u32, bool),
         Text(String),
     }
 
     type Log = Arc<Mutex<Vec<Call>>>;
 
-    struct FakeInjector(Log);
+    /// Logs what it is asked; Caps Lock changes are logged only when they change its state,
+    /// which starts off.
+    struct FakeInjector(Log, bool);
 
     impl Injector for FakeInjector {
         fn move_pointer(
@@ -733,12 +888,27 @@ mod tests {
             self.0.lock().unwrap().push(call);
             Ok(())
         }
+        fn move_in_window(&mut self, window: u32, x: f64, y: f64) -> Result<(), String> {
+            self.0.lock().unwrap().push(Call::WindowMove(window, x, y));
+            Ok(())
+        }
         fn button(&mut self, button: Button, down: bool) -> Result<(), String> {
             self.0.lock().unwrap().push(Call::Button(button, down));
             Ok(())
         }
         fn scroll(&mut self, _scroll: Scroll) -> Result<(), String> {
             self.0.lock().unwrap().push(Call::Scroll);
+            Ok(())
+        }
+        fn scroll_stop(&mut self) -> Result<(), String> {
+            self.0.lock().unwrap().push(Call::ScrollStop);
+            Ok(())
+        }
+        fn set_caps_lock(&mut self, on: bool) -> Result<(), String> {
+            if self.1 != on {
+                self.1 = on;
+                self.0.lock().unwrap().push(Call::Caps(on));
+            }
             Ok(())
         }
         fn key(&mut self, evdev: u32, down: bool) -> Result<(), String> {
@@ -778,7 +948,7 @@ mod tests {
             output(2, 1920, 0, 2560, 1440, 1),
         ];
         s.outputs_fixed = true;
-        let injector: Box<dyn Injector> = Box::new(FakeInjector(log.clone()));
+        let injector: Box<dyn Injector> = Box::new(FakeInjector(log.clone(), false));
         s.injector = Some(Arc::new(Mutex::new(injector)));
         (s, log)
     }
@@ -798,6 +968,8 @@ mod tests {
         frame: Option<WindowFrame>,
         cached: Option<WindowFrame>,
         can_focus: bool,
+        covered: bool,
+        own_stream: Option<u32>,
         fresh_reads: usize,
         focus_asks: usize,
     }
@@ -816,6 +988,14 @@ mod tests {
             let mut state = self.state.lock().unwrap();
             state.focus_asks += 1;
             state.can_focus
+        }
+
+        fn covered(&self) -> bool {
+            self.state.lock().unwrap().covered
+        }
+
+        fn own_stream(&self) -> Option<u32> {
+            self.state.lock().unwrap().own_stream
         }
     }
 
@@ -861,16 +1041,50 @@ mod tests {
     }
 
     fn key(down: bool, code: &str) -> InputEvent {
+        key_with(down, code, 0)
+    }
+
+    fn key_with(down: bool, code: &str, modifiers: u8) -> InputEvent {
         InputEvent::Binary(PackedInput::Key {
             down,
-            modifiers: 0,
+            modifiers,
             auto_repeat: false,
             code: code.into(),
         })
     }
 
+    fn wheel(pixel_units: bool, dy: f32) -> InputEvent {
+        InputEvent::Binary(PackedInput::Wheel {
+            modifiers: 0,
+            pixel_units,
+            has_position: false,
+            x: 0,
+            y: 0,
+            dx: 0.0,
+            dy,
+        })
+    }
+
     fn json(text: &str) -> InputEvent {
         InputEvent::Json(crate::message::decode_json_input(text.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn a_window_with_its_own_stream_takes_positions_in_its_pixels() {
+        let (mut s, log) = session();
+        let window = FakeWindow::at(rect(0.0, 0.0, 801.0, 501.0), true);
+        window.state.lock().unwrap().own_stream = Some(7);
+        s.set_window(Some(Box::new(window.clone())));
+        s.handle_event(mouse_move(0xFFFF, 0xFFFF, 1));
+        assert_eq!(take(&log), vec![Call::WindowMove(7, 800.0, 500.0)]);
+        s.handle_event(mouse_button(true, 0, 0, 2));
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::WindowMove(7, 0.0, 0.0),
+                Call::Button(Button::Left, true)
+            ]
+        );
     }
 
     #[test]
@@ -946,6 +1160,42 @@ mod tests {
     }
 
     #[test]
+    fn under_the_lock_screen_input_goes_to_the_output_without_asking_the_window() {
+        let (mut s, log) = session();
+        // A window that cannot come forward: the lock screen has the keyboard.
+        let window = FakeWindow::at(rect(2000.0, 100.0, 401.0, 301.0), false);
+        window.state.lock().unwrap().covered = true;
+        s.set_window(Some(Box::new(window.clone())));
+        let p = evdev_code("KeyP").unwrap();
+        s.handle_event(mouse_button(true, 0xFFFF, 0, 1));
+        s.handle_event(mouse_button(false, 0xFFFF, 0, 2));
+        s.handle_event(key(true, "KeyP"));
+        s.handle_event(key(false, "KeyP"));
+        s.handle_event(json(r#"{"type":"text","text":"ass"}"#));
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Move(1919.0, 0.0),
+                Call::Button(Button::Left, true),
+                Call::Button(Button::Left, false),
+                Call::Key(p, true),
+                Call::Key(p, false),
+                Call::Text("ass".into()),
+            ]
+        );
+        let state = window.state.lock().unwrap();
+        assert_eq!((state.focus_asks, state.fresh_reads), (0, 0));
+        drop(state);
+
+        // Unlocked: back on the window, which must come forward again.
+        window.state.lock().unwrap().covered = false;
+        s.handle_event(mouse_move(0xFFFF, 0xFFFF, 3));
+        s.handle_event(key(true, "KeyP"));
+        assert_eq!(take(&log), vec![Call::Move(2400.0, 400.0)]);
+        assert_eq!(window.state.lock().unwrap().focus_asks, 1);
+    }
+
+    #[test]
     fn a_release_still_goes_out_when_the_window_is_gone() {
         let (mut s, log) = session();
         let window = FakeWindow::at(rect(10.0, 20.0, 101.0, 101.0), true);
@@ -1008,34 +1258,198 @@ mod tests {
         ];
         let frame = rect(1800.0, 50.0, 241.0, 101.0);
         assert_eq!(
-            window_spot(&outputs, frame, 0.0, 0.0),
+            window_spot(&outputs, frame, 0.0, 0.0, false),
             Some((0, 1800.0, 50.0))
         );
         assert_eq!(
-            window_spot(&outputs, frame, 1.0, 1.0),
+            window_spot(&outputs, frame, 1.0, 1.0, false),
             Some((1, 120.0, 150.0))
         );
         // Off every output: the nearest one, clamped to its edge.
         assert_eq!(
-            window_spot(&outputs, rect(-300.0, -40.0, 101.0, 101.0), 0.0, 0.0),
+            window_spot(&outputs, rect(-300.0, -40.0, 101.0, 101.0), 0.0, 0.0, false),
             Some((0, 0.0, 0.0))
         );
         assert_eq!(
-            window_spot(&outputs, rect(4000.0, 1300.0, 1001.0, 101.0), 1.0, 1.0),
+            window_spot(
+                &outputs,
+                rect(4000.0, 1300.0, 1001.0, 101.0),
+                1.0,
+                1.0,
+                false
+            ),
             Some((1, 2559.0, 1400.0))
         );
         // Pixels of a scaled output become logical points.
         let (index, x, y) =
-            window_spot(&outputs, rect(0.0, 1440.0, 3840.0, 2160.0), 1.0, 1.0).unwrap();
+            window_spot(&outputs, rect(0.0, 1440.0, 3840.0, 2160.0), 1.0, 1.0, false).unwrap();
         assert_eq!(index, 2);
         assert!((x - 1919.0).abs() < 1e-9 && (y - 1079.0).abs() < 1e-9);
         // Nothing to map onto.
         assert_eq!(
-            window_spot(&outputs, rect(0.0, 0.0, 0.0, 10.0), 0.5, 0.5),
+            window_spot(&outputs, rect(0.0, 0.0, 0.0, 10.0), 0.5, 0.5, false),
             None
         );
-        assert_eq!(window_spot(&outputs, frame, f64::NAN, 0.5), None);
-        assert_eq!(window_spot(&[], frame, 0.5, 0.5), None);
+        assert_eq!(window_spot(&outputs, frame, f64::NAN, 0.5, false), None);
+        assert_eq!(window_spot(&[], frame, 0.5, 0.5, false), None);
+    }
+
+    #[test]
+    fn wayland_window_positions_are_in_points() {
+        // Sway places a 3840 x 2160 output at 200 % right of a 1920 x 1080 one: its layout
+        // origin and a window's frame are in points.
+        let outputs = [
+            output(1, 0, 0, 1920, 1080, 1),
+            output(2, 1920, 0, 1920, 1080, 2),
+        ];
+        let frame = rect(2020.0, 100.0, 401.0, 301.0);
+        assert_eq!(
+            window_spot(&outputs, frame, 0.0, 0.0, true),
+            Some((1, 100.0, 100.0))
+        );
+        assert_eq!(
+            window_spot(&outputs, frame, 1.0, 1.0, true),
+            Some((1, 500.0, 400.0))
+        );
+        // Past the right edge of the scaled output: clamped to its last point.
+        assert_eq!(
+            window_spot(&outputs, rect(3800.0, 0.0, 201.0, 11.0), 1.0, 0.0, true),
+            Some((1, 1919.0, 0.0))
+        );
+        // Read as pixels, the same frame would land at about half the distance.
+        let (_, x, _) = window_spot(&outputs, frame, 0.0, 0.0, false).unwrap();
+        assert!((x - 50.0).abs() < 0.1, "{x}");
+    }
+
+    #[test]
+    fn a_smooth_scroll_ends_when_other_input_comes() {
+        let (mut s, log) = session();
+        s.handle_event(wheel(true, 4.0));
+        s.handle_event(json(r#"{"type":"wheel","x":0.5,"y":0.5,"dx":0,"dy":2}"#));
+        s.handle_event(mouse_move(0, 0, 1));
+        s.handle_event(mouse_move(0xFFFF, 0, 2));
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Scroll,
+                Call::Move(959.5, 539.5),
+                Call::Scroll,
+                Call::ScrollStop,
+                Call::Move(0.0, 0.0),
+                Call::Move(1919.0, 0.0),
+            ]
+        );
+        // Wheel notches need no end, and a notch after smooth scrolling is not an end either
+        // (the injector starts a new scroll for it).
+        s.handle_event(wheel(false, 3.0));
+        s.handle_event(key(true, "KeyA"));
+        s.handle_event(wheel(true, 1.0));
+        s.handle_event(wheel(false, 3.0));
+        s.handle_event(key(false, "KeyA"));
+        let a = evdev_code("KeyA").unwrap();
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Scroll,
+                Call::Key(a, true),
+                Call::Scroll,
+                Call::Scroll,
+                Call::Key(a, false),
+            ]
+        );
+        // A paste ends a scroll too.
+        s.handle_event(wheel(true, 1.0));
+        take(&log);
+        assert!(s.click_and_paste(0.0, 0.0, false));
+        assert_eq!(take(&log)[0], Call::ScrollStop);
+    }
+
+    #[test]
+    fn caps_lock_follows_the_viewer_when_its_state_changes() {
+        let (mut s, log) = session();
+        let a = evdev_code("KeyA").unwrap();
+        let caps = evdev_code("CapsLock").unwrap();
+        s.handle_event(key_with(true, "KeyA", 16));
+        s.handle_event(key_with(false, "KeyA", 16));
+        s.handle_event(key_with(true, "KeyA", 16));
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Caps(true),
+                Call::Key(a, true),
+                Call::Key(a, false),
+                Call::Key(a, true),
+            ]
+        );
+        s.handle_event(key_with(false, "KeyA", 0));
+        s.handle_event(key_with(true, "KeyA", 0));
+        assert_eq!(
+            take(&log),
+            vec![Call::Key(a, false), Call::Caps(false), Call::Key(a, true)]
+        );
+
+        // A viewer that always reports Caps Lock off (a phone's key strip): its own Caps Lock
+        // press toggles the computer's and later presses leave it alone.
+        s.handle_event(key_with(true, "CapsLock", 0));
+        s.handle_event(key_with(false, "CapsLock", 0));
+        s.handle_event(key_with(true, "KeyB", 0));
+        let b = evdev_code("KeyB").unwrap();
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Key(caps, true),
+                Call::Key(caps, false),
+                Call::Key(b, true),
+            ]
+        );
+        // Modifiers and releases never change it.
+        s.handle_event(key_with(true, "ShiftLeft", 16));
+        s.handle_event(key_with(false, "KeyB", 16));
+        let shift = evdev_code("ShiftLeft").unwrap();
+        assert_eq!(
+            take(&log),
+            vec![Call::Key(shift, true), Call::Key(b, false)]
+        );
+    }
+
+    #[test]
+    fn click_and_paste_clicks_then_presses_the_paste_shortcut() {
+        let (mut s, log) = session();
+        let control = evdev_code("ControlLeft").unwrap();
+        let shift = evdev_code("ShiftLeft").unwrap();
+        let v = evdev_code("KeyV").unwrap();
+        assert!(s.click_and_paste(0.5, 0.5, false));
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Move(959.5, 539.5),
+                Call::Button(Button::Left, true),
+                Call::Button(Button::Left, false),
+                Call::Key(control, true),
+                Call::Key(v, true),
+                Call::Key(v, false),
+                Call::Key(control, false),
+            ]
+        );
+        s.set_display(2);
+        assert!(s.click_and_paste(1.0, 0.0, true));
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Move(4479.0, 0.0),
+                Call::Button(Button::Left, true),
+                Call::Button(Button::Left, false),
+                Call::Key(control, true),
+                Call::Key(shift, true),
+                Call::Key(v, true),
+                Call::Key(v, false),
+                Call::Key(shift, false),
+                Call::Key(control, false),
+            ]
+        );
+        assert!(!s.click_and_paste(f64::NAN, 0.5, false));
+        assert!(take(&log).is_empty());
+        assert!(s.keys_pressed.is_empty() && s.pressed_buttons.is_empty());
     }
 
     #[test]

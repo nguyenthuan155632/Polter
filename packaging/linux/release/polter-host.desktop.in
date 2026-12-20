@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Polter host
+Comment=Lets KDE Plasma give the Polter host a virtual display and its pointer
+Exec=@BIN@
+NoDisplay=true
+Terminal=false
+X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1,org_kde_kwin_fake_input

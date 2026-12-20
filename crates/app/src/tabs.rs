@@ -5,7 +5,12 @@
 //! identifier ([`Terminals`]): only apps in [`TERMINAL_APPS`] have tabs shown at all, an app
 //! with a source of its own registered uses that one (Nyx, over its socket), and the others
 //! use the Accessibility source (tab groups of native macOS window tabs, Terminal.app, iTerm2,
-//! Ghostty). An app without a source that works shows no strip.
+//! Ghostty). On Linux an app is known by the class part of its X11 `WM_CLASS`, or by its
+//! Wayland app_id on Sway; the sources find the window by its pid and title, and by its X11 id
+//! where there is one. kitty's tabs come over its remote control, Konsole's over its D-Bus
+//! interface, WezTerm's over its command line, Nyx's over its socket, and the others' over
+//! AT-SPI ([`atspi`]: GNOME Terminal, Xfce Terminal, Tilix, MATE Terminal, Konsole with
+//! accessibility on). An app without a source that works shows no strip.
 //!
 //! [`TabWatch`] polls the tabs of each session's shared window off the main thread and tells
 //! the viewer when the list, a title or the selection changed:
@@ -41,10 +46,92 @@ pub const TERMINAL_APPS: &[(&str, &str)] = &[
     ("co.zeit.hyper", "Hyper"),
     ("org.tabby", "Tabby"),
     (NYX_APP, "Nyx"),
+    // The class part of WM_CLASS of X11 terminals (Ghostty's is its bundle identifier).
+    #[cfg(target_os = "linux")]
+    (KITTY_APP, "kitty"),
+    #[cfg(target_os = "linux")]
+    (WEZTERM_APP, "WezTerm"),
+    #[cfg(target_os = "linux")]
+    ("Gnome-terminal", "GNOME Terminal"),
+    #[cfg(target_os = "linux")]
+    ("org.gnome.Console", "Console"),
+    #[cfg(target_os = "linux")]
+    (KONSOLE_APP, "Konsole"),
+    #[cfg(target_os = "linux")]
+    ("XTerm", "XTerm"),
+    #[cfg(target_os = "linux")]
+    ("URxvt", "urxvt"),
+    #[cfg(target_os = "linux")]
+    ("Alacritty", "Alacritty"),
+    #[cfg(target_os = "linux")]
+    ("foot", "foot"),
+    #[cfg(target_os = "linux")]
+    (TILIX_APPS[0], "Tilix"),
+    #[cfg(target_os = "linux")]
+    ("Xfce4-terminal", "Xfce Terminal"),
+    #[cfg(target_os = "linux")]
+    ("Terminator", "Terminator"),
+    #[cfg(target_os = "linux")]
+    ("Mate-terminal", "MATE Terminal"),
+    #[cfg(target_os = "linux")]
+    ("Lxterminal", "LXTerminal"),
+    #[cfg(target_os = "linux")]
+    ("Tabby", "Tabby"),
+    // The app_id of Wayland terminals where it is not their X11 class (kitty, WezTerm, foot,
+    // Alacritty, Ghostty and GNOME Console use the same name for both), as Sway 1.12 lists
+    // them.
+    #[cfg(target_os = "linux")]
+    ("org.gnome.Terminal", "GNOME Terminal"),
+    #[cfg(target_os = "linux")]
+    ("org.gnome.Ptyxis", "Ptyxis"),
+    #[cfg(target_os = "linux")]
+    (KONSOLE_WAYLAND_APP, "Konsole"),
+    #[cfg(target_os = "linux")]
+    ("footclient", "foot"),
+    #[cfg(target_os = "linux")]
+    (TILIX_APPS[1], "Tilix"),
+    #[cfg(target_os = "linux")]
+    (TILIX_APPS[2], "Tilix"),
+    #[cfg(target_os = "linux")]
+    ("xfce4-terminal", "Xfce Terminal"),
+    #[cfg(target_os = "linux")]
+    ("terminator", "Terminator"),
+    #[cfg(target_os = "linux")]
+    ("mate-terminal", "MATE Terminal"),
+    #[cfg(target_os = "linux")]
+    ("lxterminal", "LXTerminal"),
 ];
 
 /// Bundle identifier of Nyx, whose tabs come over its socket.
 pub const NYX_APP: &str = "dev.nyx.terminal";
+
+/// WM_CLASS class of kitty, whose tabs come over its remote control.
+#[cfg(target_os = "linux")]
+pub const KITTY_APP: &str = "kitty";
+
+/// WM_CLASS class of Konsole, whose tabs come over its D-Bus interface first.
+#[cfg(target_os = "linux")]
+pub const KONSOLE_APP: &str = "konsole";
+
+/// app_id of Konsole on Wayland.
+#[cfg(target_os = "linux")]
+pub const KONSOLE_WAYLAND_APP: &str = "org.kde.konsole";
+
+/// Tilix, whose tabs are named from their pages: its WM_CLASS class, and its Wayland app_id
+/// (its application id, or its program name when it registers none).
+#[cfg(target_os = "linux")]
+pub const TILIX_APPS: [&str; 3] = ["Tilix", "com.gexperts.Tilix", "tilix"];
+
+/// WM_CLASS class of WezTerm, whose tabs come over its command line.
+#[cfg(target_os = "linux")]
+pub const WEZTERM_APP: &str = "org.wezfurlong.wezterm";
+
+#[cfg(target_os = "linux")]
+pub mod atspi;
+#[cfg(target_os = "linux")]
+pub mod konsole;
+#[cfg(target_os = "linux")]
+pub mod wezterm;
 
 /// Whether the app with bundle identifier `app` is a terminal.
 pub fn is_terminal(app: &str) -> bool {
@@ -151,6 +238,24 @@ pub fn tidy(list: Option<TabList>) -> Option<TabList> {
     (!list.tabs.is_empty()).then_some(list)
 }
 
+/// Several sources for one app, the most precise first: the first that reads a window's tabs
+/// serves it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct FirstOf(pub Vec<Arc<dyn TabSource>>);
+
+impl TabSource for FirstOf {
+    fn tabs(&self, window: &WindowInfo) -> Option<TabList> {
+        self.0.iter().find_map(|source| source.tabs(window))
+    }
+
+    fn select(&self, window: &WindowInfo, tab: &TabRef) -> bool {
+        self.0
+            .iter()
+            .find(|source| source.tabs(window).is_some())
+            .is_some_and(|source| source.select(window, tab))
+    }
+}
+
 /// The tab sources by app.
 pub struct Terminals {
     system: Arc<dyn WindowSystem>,
@@ -170,8 +275,10 @@ impl Terminals {
         }
     }
 
-    /// The sources of this computer: the Accessibility source, and Nyx over its socket. Other
-    /// systems have none, so no window shows tabs there.
+    /// The sources of this computer: on macOS the Accessibility source and Nyx over its
+    /// socket; on Linux AT-SPI, kitty over its remote control, WezTerm over its command line,
+    /// Tilix over AT-SPI with tabs named from their pages, and Konsole over D-Bus and Nyx over
+    /// its socket before AT-SPI. Windows has none, so no window shows tabs there.
     pub fn live(system: Arc<dyn WindowSystem>) -> Terminals {
         #[cfg(target_os = "macos")]
         {
@@ -181,7 +288,30 @@ impl Terminals {
             }
             terminals
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            // Window frames are screen places AT-SPI extents can be held against on X11 only.
+            let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+            let atspi: Arc<dyn TabSource> = Arc::new(atspi::AtspiTabs::new().places(!wayland));
+            let mut terminals = Terminals::new(system, Some(atspi.clone()));
+            terminals.register(KITTY_APP, Arc::new(kitty::KittyTabs::new()));
+            let konsole: Arc<dyn TabSource> = Arc::new(konsole::KonsoleTabs::new());
+            let konsole: Arc<dyn TabSource> = Arc::new(FirstOf(vec![konsole, atspi.clone()]));
+            terminals.register(KONSOLE_APP, konsole.clone());
+            terminals.register(KONSOLE_WAYLAND_APP, konsole);
+            terminals.register(WEZTERM_APP, Arc::new(wezterm::WezTermTabs));
+            let tilix = atspi::AtspiTabs::new().places(!wayland).titles_from_pages();
+            let tilix: Arc<dyn TabSource> = Arc::new(tilix);
+            for app in TILIX_APPS {
+                terminals.register(app, tilix.clone());
+            }
+            // Silent until Nyx's socket exists.
+            if let Some(nyx) = nyx::NyxTabs::live() {
+                terminals.register(NYX_APP, Arc::new(FirstOf(vec![Arc::new(nyx), atspi])));
+            }
+            terminals
+        }
+        #[cfg(target_os = "windows")]
         Terminals::new(system, None)
     }
 
@@ -638,9 +768,43 @@ pub mod nyx {
         (!tabs.is_empty()).then_some(TabList { tabs })
     }
 
+    /// Where Nyx listens, from the environment `var` reads: on macOS
+    /// `~/Library/Application Support/Nyx/nyx.sock`. Elsewhere a socket belongs in the
+    /// per-user runtime folder (XDG Base Directory: private to the user, cleared at logout),
+    /// so `$XDG_RUNTIME_DIR/nyx/nyx.sock`, the folder lowercase as runtime folders are; without
+    /// one, the app's data folder `$XDG_DATA_HOME/Nyx/nyx.sock`, by default
+    /// `~/.local/share/Nyx/nyx.sock`. Relative folders are ignored, as the specification says.
+    pub fn socket_path(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+        let folder = |name: &str| {
+            var(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        if cfg!(target_os = "macos") {
+            return Some(folder("HOME")?.join("Library/Application Support/Nyx/nyx.sock"));
+        }
+        if let Some(runtime) = folder("XDG_RUNTIME_DIR") {
+            return Some(runtime.join("nyx/nyx.sock"));
+        }
+        let data = folder("XDG_DATA_HOME").or_else(|| Some(folder("HOME")?.join(".local/share")));
+        Some(data?.join("Nyx/nyx.sock"))
+    }
+
     /// Whether an answer is `ok`.
     pub fn is_ok(answer: &str) -> bool {
         answer.split('\n').next().map(|l| l.trim_end_matches('\r')) == Some("ok")
+    }
+
+    /// The window numbers in an answer to `nyx 1 tabs`, each once.
+    pub fn window_numbers(answer: &str) -> Vec<u32> {
+        let mut numbers: Vec<u32> = answer
+            .split('\n')
+            .skip(1)
+            .filter_map(|line| line.split('\t').next()?.parse().ok())
+            .collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        numbers
     }
 
     /// Nyx's tabs over the socket at `socket`.
@@ -650,6 +814,10 @@ pub mod nyx {
         backoff: Duration,
         /// Until when a missing socket is not asked again.
         missing_until: Mutex<Option<Instant>>,
+        /// A window whose number Nyx does not list is its only window, if it has one: on
+        /// Wayland the number a window is shared by (a hash of its toplevel identifier) is one
+        /// Nyx cannot know.
+        lone: bool,
     }
 
     impl NyxTabs {
@@ -660,14 +828,23 @@ pub mod nyx {
                 timeout,
                 backoff,
                 missing_until: Mutex::new(None),
+                lone: false,
             }
         }
 
-        /// Over `~/Library/Application Support/Nyx/nyx.sock`.
+        /// The same, taking a window Nyx does not number as its only window.
+        pub fn lone_window(self) -> NyxTabs {
+            NyxTabs { lone: true, ..self }
+        }
+
+        /// Over the socket of this platform ([`socket_path`]).
         pub fn live() -> Option<NyxTabs> {
-            let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
-            let socket = PathBuf::from(home).join("Library/Application Support/Nyx/nyx.sock");
-            Some(NyxTabs::new(socket, NYX_TIMEOUT, NYX_BACKOFF))
+            let socket = socket_path(|name| std::env::var_os(name))?;
+            let nyx = NyxTabs::new(socket, NYX_TIMEOUT, NYX_BACKOFF);
+            Some(match cfg!(target_os = "linux") {
+                true => nyx.lone_window(),
+                false => nyx,
+            })
         }
 
         /// Sends one request; the answer, or `None` when there is none in time.
@@ -712,9 +889,269 @@ pub mod nyx {
         }
     }
 
+    impl NyxTabs {
+        /// The number Nyx gives `window`, and its tabs.
+        fn read(&self, window: &WindowInfo) -> Option<(u32, TabList)> {
+            let answer = self.ask("nyx 1 tabs\n")?;
+            if let Some(list) = parse_tabs(&answer, window.id) {
+                return Some((window.id, list));
+            }
+            let numbers = window_numbers(&answer);
+            let [only] = numbers[..] else {
+                return None;
+            };
+            self.lone
+                .then(|| parse_tabs(&answer, only))
+                .flatten()
+                .map(|list| (only, list))
+        }
+    }
+
     impl TabSource for NyxTabs {
         fn tabs(&self, window: &WindowInfo) -> Option<TabList> {
-            parse_tabs(&self.ask("nyx 1 tabs\n")?, window.id)
+            self.read(window).map(|(_, list)| list)
+        }
+
+        fn select(&self, window: &WindowInfo, tab: &TabRef) -> bool {
+            let Some((number, list)) = self.read(window) else {
+                return false;
+            };
+            let Some(at) = pick(&list, tab) else {
+                return false;
+            };
+            let request = format!("nyx 1 tab {number} {}\n", list.tabs[at].id);
+            self.ask(&request).is_some_and(|answer| is_ok(&answer))
+        }
+    }
+}
+
+/// kitty's tabs over its remote control (`kitty @ ls`, `kitty @ focus-tab`). It answers when
+/// the user allowed remote control and kitty listens on a socket (`allow_remote_control` and
+/// `listen_on` in kitty.conf); the address is read from `KITTY_LISTEN_ON` in the environment of
+/// a process kitty started.
+#[cfg(target_os = "linux")]
+pub mod kitty {
+    use std::collections::HashMap;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use polter_json::{Object, Value};
+
+    use super::atspi::fit;
+    use super::{lock, pick, Tab, TabList, TabRef, TabSource};
+    use crate::window::WindowInfo;
+
+    /// How long one `kitty @` call may take.
+    pub const KITTY_TIMEOUT: Duration = Duration::from_secs(2);
+    /// How long a kitty without a remote control address is not looked at again.
+    pub const KITTY_BACKOFF: Duration = Duration::from_secs(15);
+    /// Largest answer read.
+    const LARGEST_ANSWER: u64 = 4 * 1024 * 1024;
+
+    /// The tabs of the kitty window `window` in a `kitty @ ls` answer, in tab bar order; ids
+    /// are kitty's tab ids. `None` when the answer does not read or has no such window. The
+    /// selected tab is the active one (`is_active`, or `is_focused` before kitty 0.25).
+    ///
+    /// The OS window is the one whose `platform_window_id` is the window's X11 id. On Wayland
+    /// kitty knows no such id (`null`): the window is then the only OS window of the process,
+    /// or the one whose active tab fits the window's title best, by the title of its active
+    /// window (which kitty gives the OS window) or its own; a tie is no answer.
+    pub fn parse_ls(answer: &[u8], window: &WindowInfo) -> Option<TabList> {
+        let Ok(Value::Array(os_windows)) = polter_json::parse(answer) else {
+            return None;
+        };
+        let os_windows: Vec<&Object> = os_windows.iter().filter_map(Value::as_object).collect();
+        let by_id = os_windows
+            .iter()
+            .find(|w| w.int("platform_window_id") == Some(i64::from(window.id)));
+        let os_window = match by_id {
+            Some(found) => *found,
+            None => by_title(&os_windows, &window.title)?,
+        };
+        let tabs: Vec<Tab> = os_window
+            .object_array("tabs")?
+            .into_iter()
+            .filter_map(|tab| {
+                Some(Tab {
+                    id: tab.int("id")?.to_string(),
+                    title: tab.str("title").unwrap_or_default().to_string(),
+                    selected: active(tab),
+                })
+            })
+            .collect();
+        (!tabs.is_empty()).then_some(TabList { tabs })
+    }
+
+    fn active(tab: &Object) -> bool {
+        tab.bool("is_active")
+            .or_else(|| tab.bool("is_focused"))
+            .unwrap_or(false)
+    }
+
+    /// Among the OS windows without a platform id, the only one or the one whose active tab's
+    /// title fits `title` best.
+    fn by_title<'a>(os_windows: &[&'a Object], title: &str) -> Option<&'a Object> {
+        let unnamed: Vec<&Object> = os_windows
+            .iter()
+            .copied()
+            .filter(|w| w.int("platform_window_id").is_none())
+            .collect();
+        if let [only] = unnamed[..] {
+            return Some(only);
+        }
+        let score = |w: &Object| {
+            let tabs = w.object_array("tabs").unwrap_or_default();
+            let Some(tab) = tabs.into_iter().find(|tab| active(tab)) else {
+                return 0;
+            };
+            let shown = tab
+                .object_array("windows")
+                .unwrap_or_default()
+                .into_iter()
+                .find(|pane| active(pane))
+                .map_or(0, |pane| fit(pane.str("title").unwrap_or_default(), title));
+            shown.max(fit(tab.str("title").unwrap_or_default(), title))
+        };
+        let best = unnamed.iter().map(|w| score(w)).max().filter(|b| *b > 0)?;
+        let mut alike = unnamed.into_iter().filter(|w| score(w) == best);
+        match (alike.next(), alike.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        }
+    }
+
+    /// `KITTY_LISTEN_ON` in a process environment as `/proc/<pid>/environ` holds it.
+    pub fn listen_on_in(environ: &[u8]) -> Option<String> {
+        environ
+            .split(|b| *b == 0)
+            .find_map(|var| var.strip_prefix(b"KITTY_LISTEN_ON="))
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    }
+
+    /// The parent pid in a `/proc/<pid>/stat` line (the field after the command name).
+    pub fn parent_in(stat: &str) -> Option<i32> {
+        let rest = &stat[stat.rfind(')')? + 1..];
+        rest.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    /// The remote control address of kitty `pid`, from a child's environment.
+    fn listen_on(pid: i32) -> Option<String> {
+        std::fs::read_dir("/proc")
+            .ok()?
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|child| {
+                std::fs::read_to_string(format!("/proc/{child}/stat"))
+                    .ok()
+                    .and_then(|stat| parent_in(&stat))
+                    == Some(pid)
+            })
+            .find_map(|child| listen_on_in(&std::fs::read(format!("/proc/{child}/environ")).ok()?))
+    }
+
+    /// Runs `program` with `args`; its standard output when it exits successfully in time.
+    fn run(program: &str, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+        let mut command = Command::new(program);
+        command.args(args);
+        run_command(command, timeout)
+    }
+
+    /// Runs `command`; its standard output when it exits successfully in time.
+    pub fn run_command(mut command: Command, timeout: Duration) -> Option<Vec<u8>> {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut out = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut answer = Vec::new();
+            (&mut out)
+                .take(LARGEST_ANSWER)
+                .read_to_end(&mut answer)
+                .ok()
+                .map(|_| answer)
+        });
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        };
+        let answer = reader.join().ok()??;
+        status.success().then_some(answer)
+    }
+
+    /// kitty's tabs, each kitty process asked over the address its children were given.
+    pub struct KittyTabs {
+        /// kitty pid -> its address, or when one was last looked for in vain.
+        addresses: Mutex<HashMap<i32, Result<String, Instant>>>,
+    }
+
+    impl Default for KittyTabs {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl KittyTabs {
+        /// No kitty known yet.
+        pub fn new() -> KittyTabs {
+            KittyTabs {
+                addresses: Mutex::new(HashMap::new()),
+            }
+        }
+
+        /// The remote control address of kitty `pid`, looked for again after a backoff.
+        fn address(&self, pid: i32) -> Option<String> {
+            if let Some(known) = lock(&self.addresses).get(&pid) {
+                match known {
+                    Ok(address) => return Some(address.clone()),
+                    Err(when) if when.elapsed() < KITTY_BACKOFF => return None,
+                    Err(_) => {}
+                }
+            }
+            let found = listen_on(pid);
+            let entry = found.clone().ok_or_else(Instant::now);
+            lock(&self.addresses).insert(pid, entry);
+            found
+        }
+
+        /// `kitty @ --to <address> <args>` for the kitty owning `window`.
+        fn ask(&self, window: &WindowInfo, args: &[&str]) -> Option<Vec<u8>> {
+            let address = self.address(window.pid)?;
+            let program = std::fs::read_link(format!("/proc/{}/exe", window.pid))
+                .ok()
+                .and_then(|exe| exe.to_str().map(str::to_string))
+                .filter(|exe| exe.ends_with("/kitty"))
+                .unwrap_or_else(|| "kitty".to_string());
+            let mut full = vec!["@", "--to", address.as_str()];
+            full.extend_from_slice(args);
+            let answer = run(&program, &full, KITTY_TIMEOUT);
+            if answer.is_none() {
+                // kitty restarted or stopped listening: look for the address again.
+                lock(&self.addresses).remove(&window.pid);
+            }
+            answer
+        }
+    }
+
+    impl TabSource for KittyTabs {
+        fn tabs(&self, window: &WindowInfo) -> Option<TabList> {
+            parse_ls(&self.ask(window, &["ls"])?, window)
         }
 
         fn select(&self, window: &WindowInfo, tab: &TabRef) -> bool {
@@ -724,8 +1161,9 @@ pub mod nyx {
             let Some(at) = pick(&list, tab) else {
                 return false;
             };
-            let request = format!("nyx 1 tab {} {}\n", window.id, list.tabs[at].id);
-            self.ask(&request).is_some_and(|answer| is_ok(&answer))
+            let target = format!("id:{}", list.tabs[at].id);
+            self.ask(window, &["focus-tab", "--match", &target])
+                .is_some()
         }
     }
 }
@@ -1189,6 +1627,217 @@ mod tests {
         assert_eq!(ids.len(), TERMINAL_APPS.len());
     }
 
+    #[test]
+    fn the_first_source_that_reads_a_window_serves_it() {
+        let system = windows(vec![window(1, TERMINAL, true)]);
+        let none = FakeTabs::new(system.clone(), &[], false);
+        none.broken.store(true, Ordering::SeqCst);
+        let some = FakeTabs::new(system.clone(), &["a", "b"], false);
+        let later = FakeTabs::new(system, &["c"], false);
+        let first = FirstOf(vec![none.clone(), some.clone(), later.clone()]);
+        let win = window(1, TERMINAL, true);
+        assert_eq!(first.tabs(&win), some.tabs(&win));
+        let tab = TabRef {
+            id: "1".into(),
+            title: None,
+        };
+        assert!(first.select(&win, &tab));
+        assert_eq!(some.selects.load(Ordering::SeqCst), 1);
+        assert_eq!(later.selects.load(Ordering::SeqCst), 0);
+        assert!(FirstOf(vec![none]).tabs(&win).is_none());
+    }
+
+    /// Lists the tabs of every terminal window of this X11 or Sway session and, with
+    /// `POLTER_TAB_SWITCH=<window id>:<tab id>`, first switches one; with
+    /// `POLTER_TAB_SOURCE=atspi`, only over AT-SPI. Run by hand:
+    /// `cargo test --lib live_terminal_tabs -- --ignored --nocapture`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn live_terminal_tabs() {
+        let system = crate::window::live().expect("an X11 or Sway session");
+        let terminals = match std::env::var("POLTER_TAB_SOURCE").as_deref() {
+            Ok("atspi") => Terminals::new(system.clone(), Some(Arc::new(atspi::AtspiTabs::new()))),
+            _ => Terminals::live(system.clone()),
+        };
+        if let Ok(switch) = std::env::var("POLTER_TAB_SWITCH") {
+            let (id, tab) = switch.split_once(':').expect("<window id>:<tab id>");
+            let window = system.window(id.parse().unwrap()).expect("the window");
+            let source = terminals.source(&window).expect("a terminal");
+            let tab = TabRef {
+                id: tab.to_string(),
+                title: None,
+            };
+            println!("switched: {}", source.select(&window, &tab));
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        for window in system.list() {
+            let app = system.app_id(&window).unwrap_or_default();
+            if is_terminal(&app) {
+                println!("{} {app} {:?}", window.id, terminals.tabs(&window));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod kitty_remote {
+        use super::super::kitty::*;
+        use super::super::{is_terminal, Tab, KITTY_APP};
+        use crate::window::{Rect, WindowInfo};
+
+        /// The window with X11 id `id` (`0` on Wayland) and title `title`.
+        fn shared(id: u32, title: &str) -> WindowInfo {
+            WindowInfo {
+                id,
+                pid: 432,
+                app: "kitty".into(),
+                title: title.into(),
+                frame: Rect::new(0.0, 0.0, 800.0, 600.0),
+                display: 1,
+                on_screen: true,
+            }
+        }
+
+        /// `kitty @ ls` of kitty 0.21 with two tabs, the first one shown (cut short).
+        const LS_0_21: &str = r#"[
+  {
+    "id": 1,
+    "is_focused": true,
+    "platform_window_id": 4194317,
+    "tabs": [
+      {
+        "active_window_history": [1],
+        "id": 1,
+        "is_focused": true,
+        "layout": "fat",
+        "title": "sh",
+        "windows": [{"cmdline": ["sh"], "env": {"KITTY_WINDOW_ID": "1"}, "id": 1, "is_focused": true, "pid": 432, "title": "sh"}]
+      },
+      {
+        "active_window_history": [2],
+        "id": 2,
+        "is_focused": false,
+        "layout": "fat",
+        "title": "second",
+        "windows": [{"cmdline": ["/usr/bin/sh"], "env": {"KITTY_WINDOW_ID": "2"}, "id": 2, "is_focused": false, "pid": 438, "title": "sh"}]
+      }
+    ],
+    "wm_class": "kitty",
+    "wm_name": "kitty"
+  }
+]"#;
+
+        /// Two OS windows of a newer kitty, which marks the active tab of each.
+        const LS_ACTIVE: &str = r#"[
+  {"id": 1, "is_active": false, "is_focused": false, "platform_window_id": 100,
+   "tabs": [{"id": 1, "is_active": true, "is_focused": false, "title": "one"}]},
+  {"id": 2, "is_active": true, "is_focused": true, "platform_window_id": 200,
+   "tabs": [{"id": 3, "is_active": false, "is_focused": false, "title": "vim"},
+            {"id": 7, "is_active": true, "is_focused": true, "title": "htop"}]}
+]"#;
+
+        fn tab(id: &str, title: &str, selected: bool) -> Tab {
+            Tab {
+                id: id.into(),
+                title: title.into(),
+                selected,
+            }
+        }
+
+        #[test]
+        fn the_tabs_of_the_shared_window_are_read_from_ls() {
+            let list = parse_ls(LS_0_21.as_bytes(), &shared(4194317, "")).unwrap();
+            assert_eq!(
+                list.tabs,
+                vec![tab("1", "sh", true), tab("2", "second", false)]
+            );
+            let list = parse_ls(LS_ACTIVE.as_bytes(), &shared(100, "")).unwrap();
+            assert_eq!(list.tabs, vec![tab("1", "one", true)]);
+            let list = parse_ls(LS_ACTIVE.as_bytes(), &shared(200, "")).unwrap();
+            assert_eq!(
+                list.tabs,
+                vec![tab("3", "vim", false), tab("7", "htop", true)]
+            );
+        }
+
+        #[test]
+        fn another_window_or_an_unreadable_answer_has_no_tabs() {
+            assert!(parse_ls(LS_0_21.as_bytes(), &shared(99, "")).is_none());
+            assert!(parse_ls(b"", &shared(4194317, "")).is_none());
+            assert!(parse_ls(b"{\"tabs\": []}", &shared(4194317, "")).is_none());
+            assert!(parse_ls(
+                br#"[{"platform_window_id": 5, "tabs": []}]"#,
+                &shared(5, "")
+            )
+            .is_none());
+        }
+
+        /// Two OS windows of kitty 0.42 on Wayland, which knows no platform ids.
+        const LS_WAYLAND: &str = r#"[
+  {"id": 1, "is_active": true, "is_focused": true, "platform_window_id": null,
+   "tabs": [{"id": 1, "is_active": false, "title": "vim"},
+            {"id": 2, "is_active": true, "title": "~/src",
+             "windows": [{"id": 2, "is_active": false, "title": "make"},
+                         {"id": 4, "is_active": true, "title": "~/src"}]}]},
+  {"id": 2, "is_active": false, "is_focused": false, "platform_window_id": null,
+   "tabs": [{"id": 3, "is_active": true, "title": "htop"}]}
+]"#;
+
+        #[test]
+        fn on_wayland_the_window_is_found_by_its_title() {
+            let list = parse_ls(LS_WAYLAND.as_bytes(), &shared(91_234_567, "~/src")).unwrap();
+            assert_eq!(
+                list.tabs,
+                vec![tab("1", "vim", false), tab("2", "~/src", true)]
+            );
+            let list = parse_ls(LS_WAYLAND.as_bytes(), &shared(5, "htop")).unwrap();
+            assert_eq!(list.tabs, vec![tab("3", "htop", true)]);
+            // A tab named by hand: its active window's title is the OS window's.
+            let named = LS_WAYLAND.replace("\"title\": \"~/src\",", "\"title\": \"build\",");
+            let list = parse_ls(named.as_bytes(), &shared(5, "~/src")).unwrap();
+            assert_eq!(list.tabs[1], tab("2", "build", true));
+            // No title fits, or two fit alike.
+            assert!(parse_ls(LS_WAYLAND.as_bytes(), &shared(5, "make")).is_none());
+            let twice = LS_WAYLAND.replace("\"htop\"", "\"~/src\"");
+            assert!(parse_ls(twice.as_bytes(), &shared(5, "~/src")).is_none());
+            // A single OS window needs no title.
+            let one = r#"[{"platform_window_id": null, "tabs": [{"id": 4, "is_active": true, "title": "a"}]}]"#;
+            assert!(parse_ls(one.as_bytes(), &shared(5, "renamed")).is_some());
+            // On X11 a window that is not listed is never taken for another.
+            assert!(parse_ls(LS_ACTIVE.as_bytes(), &shared(300, "one")).is_none());
+        }
+
+        #[test]
+        fn the_address_comes_from_the_environment() {
+            let environ = b"HOME=/root\0KITTY_WINDOW_ID=1\0KITTY_LISTEN_ON=unix:/tmp/kit\0";
+            assert_eq!(listen_on_in(environ).as_deref(), Some("unix:/tmp/kit"));
+            assert_eq!(listen_on_in(b"KITTY_LISTEN_ON=\0"), None);
+            assert_eq!(listen_on_in(b"XKITTY_LISTEN_ON=a\0"), None);
+            assert_eq!(listen_on_in(b""), None);
+        }
+
+        #[test]
+        fn the_parent_follows_the_command_name() {
+            assert_eq!(parent_in("432 (sh) S 403 432 432 0"), Some(403));
+            assert_eq!(parent_in("9 (a) b (c) R 1 9"), Some(1));
+            assert_eq!(parent_in("9 (sh"), None);
+        }
+
+        #[test]
+        fn x11_terminals_are_known_by_their_class() {
+            for class in [
+                KITTY_APP,
+                "org.wezfurlong.wezterm",
+                "XTerm",
+                "Gnome-terminal",
+            ] {
+                assert!(is_terminal(class), "{class}");
+            }
+            assert!(!is_terminal("xterm"));
+            assert!(!is_terminal("firefox"));
+        }
+    }
+
     #[cfg(unix)]
     mod nyx_socket {
         use super::super::nyx::*;
@@ -1334,6 +1983,75 @@ mod tests {
             assert!(client(path).ask("nyx 1 tabs\n").is_none());
             assert!(started.elapsed() < Duration::from_millis(1500));
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn the_socket_follows_the_platform() {
+            let env = |vars: &'static [(&'static str, &'static str)]| {
+                move |name: &str| {
+                    vars.iter()
+                        .find(|(k, _)| *k == name)
+                        .map(|(_, v)| std::ffi::OsString::from(v))
+                }
+            };
+            let all = env(&[
+                ("HOME", "/home/me"),
+                ("XDG_RUNTIME_DIR", "/run/user/1000"),
+                ("XDG_DATA_HOME", "/home/me/data"),
+            ]);
+            if cfg!(target_os = "macos") {
+                assert_eq!(
+                    socket_path(all),
+                    Some(PathBuf::from(
+                        "/home/me/Library/Application Support/Nyx/nyx.sock"
+                    ))
+                );
+                assert_eq!(socket_path(env(&[("HOME", "")])), None);
+                return;
+            }
+            assert_eq!(
+                socket_path(all),
+                Some(PathBuf::from("/run/user/1000/nyx/nyx.sock"))
+            );
+            // No runtime folder: the data folder, by default under the home folder.
+            let data = env(&[("HOME", "/home/me"), ("XDG_DATA_HOME", "/home/me/data")]);
+            assert_eq!(
+                socket_path(data),
+                Some(PathBuf::from("/home/me/data/Nyx/nyx.sock"))
+            );
+            let home = env(&[("HOME", "/home/me"), ("XDG_RUNTIME_DIR", "run")]);
+            assert_eq!(
+                socket_path(home),
+                Some(PathBuf::from("/home/me/.local/share/Nyx/nyx.sock"))
+            );
+            assert_eq!(socket_path(env(&[("HOME", "")])), None);
+        }
+
+        #[test]
+        fn a_lone_window_is_taken_for_the_shared_one_only_when_asked() {
+            let (path, _) = serve("lone", |request| {
+                let answer = match request {
+                    "nyx 1 tabs\n" => "ok\n7\t0\t1\tclaude\n7\t1\t0\tzsh\n",
+                    "nyx 1 tab 7 1\n" => "ok\n",
+                    _ => "error\n",
+                };
+                Some(answer.into())
+            });
+            // A number the host made up (a Wayland window).
+            let shared = window(91_234_567, 1, true);
+            assert!(client(path.clone()).tabs(&shared).is_none());
+            let nyx = client(path.clone()).lone_window();
+            assert_eq!(nyx.tabs(&shared).unwrap().tabs.len(), 2);
+            let zsh = TabRef {
+                id: "1".into(),
+                title: None,
+            };
+            assert!(nyx.select(&shared, &zsh));
+            assert_eq!(
+                window_numbers("ok\n7\t0\t1\ta\n9\t0\t1\tb\n7\t1\t0\tc\n"),
+                [7, 9]
+            );
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
 
         #[test]

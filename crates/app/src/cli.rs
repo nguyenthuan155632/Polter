@@ -27,7 +27,9 @@ const COMMANDS: &[(&str, Handler)] = &[
     ("display", Cli::display_command),
     ("direct", Cli::gate_command),
     ("wake", Cli::wake_command),
-    #[cfg(target_os = "windows")]
+    #[cfg(target_os = "linux")]
+    ("open", Cli::open_command),
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     ("autostart", Cli::autostart_command),
 ];
 
@@ -47,11 +49,20 @@ const HELP_ROWS: &[(&str, &str)] = &[
         "Launch host in background and wait until ready",
     ),
     ("stop", "Stop the running {app} host"),
+    #[cfg(not(target_os = "linux"))]
     (
         "status",
         "Show host status, URL, displays, and online peers",
     ),
+    #[cfg(target_os = "linux")]
+    (
+        "status [--brief]",
+        "Show host status, URL, displays, and online peers",
+    ),
+    #[cfg(not(target_os = "linux"))]
     ("url", "Print this device's HTTPS remote desktop URL"),
+    #[cfg(target_os = "linux")]
+    ("url [--qr]", "Print this device's HTTPS remote desktop URL"),
     ("update", "Check for updates and install if available"),
     (
         "display add --width W --height H [--hidpi]",
@@ -71,13 +82,25 @@ const HELP_ROWS: &[(&str, &str)] = &[
         "wake <peer|mac>",
         "Send Wake-on-LAN packet to an offline peer or MAC",
     ),
-    #[cfg(target_os = "windows")]
+    #[cfg(target_os = "linux")]
+    (
+        "open <peer>",
+        "Open another computer's remote desktop in the browser",
+    ),
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     (
         "autostart on|off",
         "Start the {app} host when you sign in, or not",
     ),
     ("--help", "Show this help message"),
 ];
+
+/// The help row that stands for both `display` rows where virtual displays are not offered.
+#[cfg(target_os = "linux")]
+const NO_VIRTUAL_ROW: (&str, &str) = (
+    "display add|remove",
+    "Not offered here: needs X11 (spare output or VNC), Sway, GNOME",
+);
 
 /// Column at which help descriptions start.
 const HELP_COLUMN: usize = 37;
@@ -99,10 +122,64 @@ pub fn is_command(args: &[String]) -> bool {
         .is_some_and(|word| HELP_WORDS.contains(&word.as_str()) || handler_for(word).is_some())
 }
 
-/// The help text (without the trailing newline).
+/// The help text (without the trailing newline), with the `display` rows only where this
+/// desktop offers virtual displays.
 pub fn help_text() -> String {
+    help_text_for(live_virtual_displays())
+}
+
+/// Whether virtual displays can be made here: as the running host says, else as the desktop
+/// this command runs in offers. Always on macOS and Windows, whose help does not depend on it.
+fn live_virtual_displays() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let reported = loopback_call(
+            tailnet::LOOPBACK_PORT,
+            "GET",
+            "/api/status",
+            None,
+            SHORT_WAIT,
+        )
+        .object()
+        .ok()
+        .and_then(|status| status.bool("virtualDisplays"));
+        reported.unwrap_or_else(desktop_offers_virtual)
+    }
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
+/// Whether the desktop this command runs in offers virtual displays.
+#[cfg(target_os = "linux")]
+fn desktop_offers_virtual() -> bool {
+    polter_desktop::virtual_offered(&polter_desktop::detect())
+}
+
+/// Why the desktop this command runs in shows no display, as the host prints it at start.
+#[cfg(target_os = "linux")]
+fn no_display_cause() -> String {
+    match polter_desktop::outputs_of(&polter_desktop::detect()) {
+        Err(why) => why,
+        Ok(_) => "the desktop reports no monitor".to_string(),
+    }
+}
+
+/// The help text for a desktop that does (or does not) offer virtual displays; on macOS and
+/// Windows the `display` rows are always there.
+pub fn help_text_for(virtual_displays: bool) -> String {
     let mut text = format!("{APP_NAME} - Remote desktop over Tailscale\n\nUsage:\n");
-    for (usage, description) in HELP_ROWS {
+    let mut rows: Vec<(&str, &str)> = Vec::new();
+    for row in HELP_ROWS {
+        if virtual_displays || !cfg!(target_os = "linux") || !row.0.starts_with("display ") {
+            rows.push(*row);
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        if !rows.contains(&NO_VIRTUAL_ROW) {
+            rows.push(NO_VIRTUAL_ROW);
+        }
+    }
+    for (usage, description) in &rows {
         let head = format!("  {CLI_NAME} {usage}");
         let head = head.trim_end();
         let width = head.chars().count();
@@ -180,6 +257,10 @@ impl LocalResult {
 pub type LocalApi = Box<dyn Fn(&str, &str, Option<&Object>, Duration) -> LocalResult>;
 /// Lines describing tailnet peers, or a discovery error.
 pub type Roster = Box<dyn Fn() -> (Vec<String>, Option<String>)>;
+/// The tailnet's computers that run the host, or why they are not known.
+pub type PeerLinks = Box<dyn Fn() -> Result<Vec<PeerLink>, String>>;
+/// Opens a link in the browser, or says why it could not.
+pub type Opener = Box<dyn Fn(&str) -> Result<(), String>>;
 
 /// What a command needs; replaced in tests.
 pub struct Cli {
@@ -193,6 +274,113 @@ pub struct Cli {
     pub out: Box<dyn Write>,
     /// Standard error.
     pub err: Box<dyn Write>,
+    /// Standard output is a terminal (QR codes are drawn only there).
+    pub tty: bool,
+    /// The desktop this command runs in offers virtual displays.
+    pub virtual_here: Box<dyn Fn() -> bool>,
+    /// Why the desktop this command runs in shows no display.
+    pub no_display_cause: Box<dyn Fn() -> String>,
+    /// The tailnet's computers that run the host, for `open`.
+    pub peers: PeerLinks,
+    /// Opens a link in the browser, for `open`.
+    pub opener: Opener,
+}
+
+/// A computer of the tailnet that `open` can show.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PeerLink {
+    /// Tailscale node ID.
+    pub id: String,
+    /// Name shown for it.
+    pub name: String,
+    /// Its MagicDNS name.
+    pub dns: String,
+    /// Its viewer link.
+    pub url: Option<String>,
+    /// Answered just now.
+    pub online: bool,
+}
+
+/// The peer `query` names: the same order of matches as `wake` uses for its cache (ID, name,
+/// DNS name, first DNS label, then a part of the name or DNS name). Several partial matches
+/// are an error naming them.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn find_peer<'a>(query: &str, peers: &'a [PeerLink]) -> Result<&'a PeerLink, String> {
+    let lower = query.trim().to_lowercase();
+    let dns = |p: &PeerLink| p.dns.trim_end_matches('.').to_lowercase();
+    let first_label = |p: &PeerLink| dns(p).split('.').next().unwrap_or("").to_string();
+    let exact = peers
+        .iter()
+        .find(|p| p.id.to_lowercase() == lower)
+        .or_else(|| peers.iter().find(|p| p.name.to_lowercase() == lower))
+        .or_else(|| peers.iter().find(|p| dns(p) == lower))
+        .or_else(|| peers.iter().find(|p| first_label(p) == lower));
+    if let Some(peer) = exact {
+        return Ok(peer);
+    }
+    let partial: Vec<&PeerLink> = peers
+        .iter()
+        .filter(|p| p.name.to_lowercase().contains(&lower) || dns(p).contains(&lower))
+        .collect();
+    match partial.as_slice() {
+        [one] => Ok(one),
+        [] => Err(format!(
+            "No computer named '{}' on your tailnet. `{CLI_NAME} status` lists them.",
+            query.trim()
+        )),
+        many => Err(format!(
+            "'{}' matches {}; give the whole name.",
+            query.trim(),
+            many.iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// The tailnet's computers that run the host, with their viewer links.
+#[cfg(target_os = "linux")]
+pub fn tailnet_links(settings_path: &Path) -> Result<Vec<PeerLink>, String> {
+    let nodes = tailnet::peers().map_err(|e| e.message().to_string())?;
+    let peers = desktops::discover(&HashMap::new(), None, settings_path, None)
+        .map_err(|e| e.message().to_string())?;
+    let node_index: HashMap<&str, &polter_net::Node> =
+        nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    Ok(peers
+        .iter()
+        .map(|peer| {
+            let node = node_index.get(peer.id.as_str()).copied();
+            PeerLink {
+                id: peer.id.clone(),
+                name: peer.name.clone(),
+                dns: node.map(|n| n.node_fqdn.clone()).unwrap_or_default(),
+                url: node
+                    .and_then(|n| n.url())
+                    .or_else(|| peer.url.clone())
+                    .filter(|url| !url.is_empty()),
+                online: peer.available,
+            }
+        })
+        .collect())
+}
+
+/// Opens `url` in the browser with `xdg-open`.
+#[cfg(target_os = "linux")]
+fn open_in_browser(url: &str) -> Result<(), String> {
+    match std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!(
+            "xdg-open failed ({status}); open {url} in a browser."
+        )),
+        Err(e) => Err(format!(
+            "xdg-open could not be run ({e}); open {url} in a browser."
+        )),
+    }
 }
 
 /// A parsed HTTP/1.1 response head.
@@ -539,14 +727,22 @@ impl GateStatus {
     }
 }
 
-/// What the user still has to do before the host can be reached, most pressing first.
-fn pending_actions(status: &Object, gate: &GateStatus, has_displays: bool) -> Vec<String> {
+/// What the user still has to do before the host can be reached, most pressing first;
+/// `no_display` is the advice when there is no display.
+fn pending_actions(status: &Object, gate: &GateStatus, no_display: Option<String>) -> Vec<String> {
     let mut actions: Vec<String> = Vec::new();
-    if !status.flag("screenRecording") {
-        actions.push(format!("Enable Screen Recording for {APP_NAME} in System Settings -> Privacy & Security -> Screen Recording."));
+    #[cfg(not(target_os = "linux"))]
+    {
+        if !status.flag("screenRecording") {
+            actions.push(format!("Enable Screen Recording for {APP_NAME} in System Settings -> Privacy & Security -> Screen Recording."));
+        }
+        if !status.flag("accessibility") {
+            actions.push(format!("Enable Accessibility for {APP_NAME} in System Settings -> Privacy & Security -> Accessibility."));
+        }
     }
-    if !status.flag("accessibility") {
-        actions.push(format!("Enable Accessibility for {APP_NAME} in System Settings -> Privacy & Security -> Accessibility."));
+    #[cfg(target_os = "linux")]
+    if !(status.flag("screenRecording") && status.flag("accessibility")) {
+        actions.push(sharing_action(status));
     }
     let tailnet_problem = status.str("networkError");
     let tailnet_usable =
@@ -559,10 +755,41 @@ fn pending_actions(status: &Object, gate: &GateStatus, has_displays: bool) -> Ve
                 .unwrap_or_else(|| format!("Connect Tailscale and enable HTTPS on your tailnet, or enable Direct Network (`{CLI_NAME} direct on`).")),
         );
     }
-    if !has_displays {
-        actions.push(format!("No display detected. Run `{CLI_NAME} display add --width 1920 --height 1080 --hidpi` to create a virtual display."));
-    }
+    actions.extend(no_display);
     actions
+}
+
+/// The advice when no display is found and virtual displays can be made.
+fn add_display_advice() -> String {
+    format!("No display detected. Run `{CLI_NAME} display add --width 1920 --height 1080 --hidpi` to create a virtual display.")
+}
+
+/// What to do about a screen that may not be shared or controlled yet: on GNOME and KDE the
+/// person at the computer approves it in the desktop's own dialog.
+#[cfg(target_os = "linux")]
+fn sharing_action(status: &Object) -> String {
+    const APPROVE: &str =
+        "someone at this computer must accept the screen sharing request (choose the screens and allow remote control)";
+    let Some(sharing) = status.object("screenSharing") else {
+        let why = status
+            .text("displayError")
+            .unwrap_or_else(|| "this desktop is not supported".to_string());
+        return format!("The screen cannot be shared or controlled: {why}");
+    };
+    match sharing.str("state") {
+        Some("waiting") => {
+            format!("Screen sharing is waiting for approval: {APPROVE} shown on its screen now.")
+        }
+        Some("failed") => format!(
+            "Screen sharing was not approved ({}): {APPROVE}; the next connection asks again.",
+            sharing
+                .text("message")
+                .unwrap_or_else(|| "failed".to_string())
+        ),
+        _ => {
+            format!("Screen sharing is not approved yet: {APPROVE} when the first viewer connects.")
+        }
+    }
 }
 
 /// The advice printed when a session runs through a DERP relay.
@@ -669,9 +896,29 @@ impl Cli {
                 loopback_call(tailnet::LOOPBACK_PORT, method, path, body, timeout)
             }),
             roster: Box::new(move || tailnet_roster(&roster_settings)),
+            #[cfg(target_os = "linux")]
+            peers: {
+                let settings = settings_path.clone();
+                Box::new(move || tailnet_links(&settings))
+            },
+            #[cfg(not(target_os = "linux"))]
+            peers: Box::new(|| Ok(Vec::new())),
             settings_path,
             out: Box::new(std::io::stdout()),
             err: Box::new(std::io::stderr()),
+            tty: std::io::IsTerminal::is_terminal(&std::io::stdout()),
+            #[cfg(target_os = "linux")]
+            virtual_here: Box::new(desktop_offers_virtual),
+            #[cfg(not(target_os = "linux"))]
+            virtual_here: Box::new(|| true),
+            #[cfg(target_os = "linux")]
+            no_display_cause: Box::new(no_display_cause),
+            #[cfg(not(target_os = "linux"))]
+            no_display_cause: Box::new(String::new),
+            #[cfg(target_os = "linux")]
+            opener: Box::new(open_in_browser),
+            #[cfg(not(target_os = "linux"))]
+            opener: Box::new(|_| Err("Not offered here.".to_string())),
         }
     }
 
@@ -733,7 +980,8 @@ impl Cli {
         let code = match handler_for(name) {
             Some(handler) => handler(self, args.get(2..).unwrap_or(&[])),
             None => {
-                self.say(&help_text());
+                let help = help_text_for(self.virtual_displays());
+                self.say(&help);
                 if HELP_WORDS.contains(&name) {
                     0
                 } else {
@@ -744,6 +992,41 @@ impl Cli {
         let _ = self.out.flush();
         let _ = self.err.flush();
         code
+    }
+
+    /// Whether virtual displays can be made: as the running host reports, else as the
+    /// desktop here offers. Always on macOS and Windows.
+    fn virtual_displays(&self) -> bool {
+        if !cfg!(target_os = "linux") {
+            return true;
+        }
+        self.host_status()
+            .and_then(|status| status.bool("virtualDisplays"))
+            .unwrap_or_else(|| (self.virtual_here)())
+    }
+
+    /// The advice when the host finds no display: make a virtual one where that is offered,
+    /// else what the desktop says and what it would take.
+    fn no_display_advice(&self, status: &Object) -> String {
+        let offered = !cfg!(target_os = "linux")
+            || status
+                .bool("virtualDisplays")
+                .unwrap_or_else(|| (self.virtual_here)());
+        if offered {
+            return add_display_advice();
+        }
+        format!(
+            "Displays: none ({}). This desktop offers no virtual displays (they need X11 with a spare output or VNC, Sway, or GNOME): connect or turn on a monitor.",
+            (self.no_display_cause)().trim_end_matches('.')
+        )
+    }
+
+    /// Prints `url` as a QR code, indented as the host prints it.
+    #[cfg(target_os = "linux")]
+    fn print_qr(&mut self, url: &str) {
+        for line in crate::linux::qr_lines(url).unwrap_or_default() {
+            self.say(&format!("  {line}"));
+        }
     }
 
     fn stopped_message() -> String {
@@ -808,13 +1091,20 @@ impl Cli {
         0
     }
 
-    fn show_url(&mut self, _args: &[String]) -> i32 {
+    fn show_url(&mut self, args: &[String]) -> i32 {
         let Some(status) = self.host_status() else {
             return self.fail(&Self::stopped_message());
         };
         match status.str("url").filter(|url| !url.is_empty()) {
             Some(url) => {
                 self.say(url);
+                // A QR code in a terminal, or when asked for; never into a pipe unasked.
+                #[cfg(target_os = "linux")]
+                if self.tty || args.iter().any(|a| a == "--qr") {
+                    self.print_qr(url);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = args;
                 0
             }
             None => self.fail(
@@ -825,9 +1115,16 @@ impl Cli {
         }
     }
 
-    fn show_status(&mut self, _args: &[String]) -> i32 {
+    fn show_status(&mut self, args: &[String]) -> i32 {
+        #[cfg(target_os = "linux")]
+        if args.iter().any(|a| a == "--brief") {
+            return self.print_brief();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = args;
         if let Some(status) = self.host_status() {
-            return self.print_report(&status, true);
+            let qr = cfg!(target_os = "linux") && self.tty;
+            return self.report(&status, true, qr);
         }
         let _ = writeln!(self.err, "Status:   Not running");
         self.print_roster(true);
@@ -838,9 +1135,79 @@ impl Cli {
         1
     }
 
-    /// `autostart on|off`: the host starts when this user signs in (the user's `Run` key, no
-    /// administrator rights), or not.
-    #[cfg(target_os = "windows")]
+    /// `status --brief`: the troubleshooting brief the macOS menu copies, printed so it can be
+    /// piped or copied. Prints it even when the host is not running.
+    #[cfg(target_os = "linux")]
+    fn print_brief(&mut self) -> i32 {
+        let (error, summary) = match self.host_status() {
+            Some(status) => {
+                let gate = GateStatus::read(&status);
+                let actions = self.actions_for(&status, &gate);
+                let error = if actions.is_empty() {
+                    "none".to_string()
+                } else {
+                    actions.join(" | ")
+                };
+                (error, brief_status(&status, &gate))
+            }
+            None => (
+                format!("{APP_NAME} is not running."),
+                "running=false".to_string(),
+            ),
+        };
+        let brief = crate::troubleshoot::compose_brief(
+            &format!("Status of this computer (`{CLI_NAME} status`)"),
+            &error,
+            &summary,
+            crate::troubleshoot::locale_language(),
+            &crate::troubleshoot::os_summary(),
+            &crate::troubleshoot::host_version(),
+        );
+        self.say(&brief);
+        0
+    }
+
+    /// `open <peer>`: opens another computer's viewer in the browser.
+    #[cfg(target_os = "linux")]
+    fn open_command(&mut self, args: &[String]) -> i32 {
+        let usage = format!("Usage: {CLI_NAME} open <peer>");
+        let query = match args {
+            [flag] if matches!(flag.as_str(), "--help" | "-h") => {
+                self.say(&usage);
+                return 0;
+            }
+            [name] if !name.starts_with('-') && !name.trim().is_empty() => name.clone(),
+            _ => return self.fail(&usage),
+        };
+        let peers = match (self.peers)() {
+            Ok(peers) => peers,
+            Err(e) => return self.fail(&e),
+        };
+        let peer = match find_peer(&query, &peers) {
+            Ok(peer) => peer.clone(),
+            Err(e) => return self.fail(&e),
+        };
+        let Some(url) = peer.url.clone() else {
+            return self.fail(&format!("{} has no address on your tailnet.", peer.name));
+        };
+        if !peer.online {
+            return self.fail(&format!(
+                "{} is offline. `{CLI_NAME} wake {}` may wake it.",
+                peer.name, peer.name
+            ));
+        }
+        match (self.opener)(&url) {
+            Ok(()) => {
+                self.say(&format!("Opening {}: {url}", peer.name));
+                0
+            }
+            Err(e) => self.fail(&e),
+        }
+    }
+
+    /// `autostart on|off`: the host starts when this user signs in (the user's `Run` key on
+    /// Windows, the systemd user service on Linux; no administrator rights), or not.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     fn autostart_command(&mut self, args: &[String]) -> i32 {
         let enable = match args.first().map(String::as_str) {
             Some("on") => true,
@@ -857,7 +1224,11 @@ impl Cli {
                 return 2;
             }
         };
-        match polter_win_system::run::set_starts_at_logon(enable) {
+        #[cfg(target_os = "windows")]
+        let changed = polter_win_system::run::set_starts_at_logon(enable);
+        #[cfg(target_os = "linux")]
+        let changed = crate::system::set_starts_at_login(enable);
+        match changed {
             Ok(()) if enable => {
                 self.say(&format!("{APP_NAME} now starts when you sign in."));
                 0
@@ -1125,10 +1496,24 @@ impl Cli {
 
     /// Prints the status report; returns 0.
     pub fn print_report(&mut self, status: &Object, include_peers: bool) -> i32 {
+        self.report(status, include_peers, false)
+    }
+
+    /// What the user still has to do, as the status report lists it.
+    fn actions_for(&self, status: &Object, gate: &GateStatus) -> Vec<String> {
+        let no_display = status
+            .rows("displays")
+            .is_empty()
+            .then(|| self.no_display_advice(status));
+        pending_actions(status, gate, no_display)
+    }
+
+    /// Prints the status report, with a QR code of the URL when `qr` is set; returns 0.
+    fn report(&mut self, status: &Object, include_peers: bool, qr: bool) -> i32 {
         let gate = GateStatus::read(status);
         let displays = status.rows("displays");
         let sessions = status.rows("sessions");
-        let actions = pending_actions(status, &gate, !displays.is_empty());
+        let actions = self.actions_for(status, &gate);
         let hints: Vec<String> = relay_hint(&sessions).into_iter().collect();
 
         self.say(&format!(
@@ -1160,6 +1545,12 @@ impl Cli {
             "URL:      {}",
             status.str("url").unwrap_or("(unavailable)")
         ));
+        #[cfg(target_os = "linux")]
+        if let Some(url) = status.str("url").filter(|url| qr && !url.is_empty()) {
+            self.print_qr(url);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = qr;
         if gate.enabled {
             let header = format!("Direct:   on (port {})", gate.port);
             Self::list(&mut *self.out, &header, &gate.links);
@@ -1202,6 +1593,66 @@ impl Cli {
         }
         0
     }
+}
+
+/// The status part of the brief: what the host reports, one `key=value` after another.
+#[cfg(target_os = "linux")]
+fn brief_status(status: &Object, gate: &GateStatus) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["platform", "desktop"] {
+        parts.extend(status.text(key).map(|value| format!("{key}={value}")));
+    }
+    parts.push(format!(
+        "tailscale={}",
+        status.text("url").unwrap_or_else(|| "none".to_string())
+    ));
+    parts.push(if gate.enabled {
+        format!(
+            "direct=on(port {}, {})",
+            gate.port,
+            if gate.usable {
+                "listening"
+            } else {
+                "not usable"
+            }
+        )
+    } else {
+        "direct=off".to_string()
+    });
+    parts.push(format!("displays={}", status.rows("displays").len()));
+    parts.push(format!(
+        "virtualDisplays={}",
+        status.flag("virtualDisplays")
+    ));
+    parts.push(format!(
+        "connections={}",
+        status.whole("connections").unwrap_or(0)
+    ));
+    parts.push(format!(
+        "screenRecording={}, accessibility={}",
+        status.flag("screenRecording"),
+        status.flag("accessibility")
+    ));
+    if let Some(state) = status.object("screenSharing").and_then(|s| s.text("state")) {
+        parts.push(format!("screenSharing={state}"));
+    }
+    parts.extend(
+        version_line(status)
+            .map(|line| line.trim_start_matches("Version:").trim().to_string())
+            .map(|v| format!("version={v}")),
+    );
+    for key in [
+        "networkError",
+        "displayError",
+        "videoProblem",
+        "soundProblem",
+        "inputProblem",
+        "clipboardProblem",
+        "lastSessionError",
+    ] {
+        parts.extend(status.text(key).map(|value| format!("{key}={value}")));
+    }
+    parts.join(", ")
 }
 
 /// Name of this computer in messages when it has none.
@@ -1302,6 +1753,11 @@ mod tests {
                 settings_path: settings,
                 out: Box::new(out.clone()),
                 err: Box::new(err.clone()),
+                tty: false,
+                virtual_here: Box::new(|| true),
+                no_display_cause: Box::new(|| "the X server has no monitor.".to_string()),
+                peers: Box::new(|| Ok(Vec::new())),
+                opener: Box::new(|_| Ok(())),
             },
             out,
             err,
@@ -1333,11 +1789,16 @@ mod tests {
         assert!(!is_command(&args(&["--headless"])));
         assert!(!is_command(&args(&["-psn_0_1234"])));
         assert!(!is_command(&args(&["bogus"])));
+        assert_eq!(
+            is_command(&args(&["autostart"])),
+            cfg!(any(target_os = "linux", target_os = "windows"))
+        );
+        assert_eq!(is_command(&args(&["open"])), cfg!(target_os = "linux"));
     }
 
     #[test]
     fn help_keeps_the_description_column() {
-        let text = help_text();
+        let text = help_text_for(true);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "Polter - Remote desktop over Tailscale");
         #[cfg(target_os = "macos")]
@@ -1366,20 +1827,72 @@ mod tests {
             *lines.last().unwrap(),
             "  polter --help                      Show this help message"
         );
+        #[cfg(target_os = "linux")]
+        assert!(lines.contains(
+            &"  polter autostart on|off            Start the Polter host when you sign in, or not"
+        ));
         for line in &lines[3..] {
             if line.len() > 37 && !line.contains("display add") {
                 assert_eq!(&line[36..37], " ");
                 assert_ne!(&line[37..38], " ");
             }
         }
+        #[cfg(target_os = "linux")]
+        for row in [
+            "  polter status [--brief]            Show host status, URL, displays, and online peers",
+            "  polter url [--qr]                  Print this device's HTTPS remote desktop URL",
+            "  polter open <peer>                 Open another computer's remote desktop in the browser",
+        ] {
+            assert!(lines.contains(&row), "{row}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(help_text_for(false), text);
+            assert!(!text.contains("polter open"));
+            assert!(lines.contains(
+                &"  polter status                      Show host status, URL, displays, and online peers"
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn help_without_virtual_displays_says_where_they_exist() {
+        let text = help_text_for(false);
+        assert!(!text.contains("display add --width"));
+        assert!(!text.contains("display remove "));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[9],
+            "  polter display add|remove          Not offered here: needs X11 (spare output or VNC), Sway, GNOME"
+        );
+        assert_eq!(lines.len(), help_text_for(true).lines().count() - 2);
     }
 
     #[test]
     fn unknown_command_prints_help_and_exits_2() {
         let (mut c, out, _, calls) = cli(vec![], temp_settings("unknown"));
         assert_eq!(c.run(&args(&["bogus"])), 2);
-        assert_eq!(out.text(), format!("{}\n", help_text()));
-        assert!(calls.borrow().is_empty());
+        assert_eq!(out.text(), format!("{}\n", help_text_for(true)));
+        // On Linux the help asks the running host whether it offers virtual displays.
+        let asked: Vec<String> = calls.borrow().iter().map(|c| c.1.clone()).collect();
+        if cfg!(target_os = "linux") {
+            assert_eq!(asked, ["/api/status"]);
+        } else {
+            assert!(asked.is_empty());
+        }
+        let (mut c, out, _, _) = cli(
+            vec![LocalResult::Response(
+                200,
+                br#"{"virtualDisplays":false}"#.to_vec(),
+            )],
+            temp_settings("unknown2"),
+        );
+        c.run(&args(&["help"]));
+        assert_eq!(
+            out.text(),
+            format!("{}\n", help_text_for(!cfg!(target_os = "linux")))
+        );
     }
 
     #[test]
@@ -1468,9 +1981,220 @@ mod tests {
             "Device:   Mac\nVersion:  2.0.0 (2.1.0 available; run `polter update`)\n"
         ));
         assert!(text.contains("Status:   Needs attention\nURL:      (unavailable)\nDirect:   off\nDisplays: (none)\nSessions: 2\nPeers:\n"));
+        #[cfg(not(target_os = "linux"))]
         assert!(text.ends_with(
             "\nNeeds attention:\n  - Enable Screen Recording for Polter in System Settings -> Privacy & Security -> Screen Recording.\n  - Enable Accessibility for Polter in System Settings -> Privacy & Security -> Accessibility.\n  - bind failed\n  - No display detected. Run `polter display add --width 1920 --height 1080 --hidpi` to create a virtual display.\n"
         ));
+        #[cfg(target_os = "linux")]
+        assert!(text.ends_with(
+            "\nNeeds attention:\n  - The screen cannot be shared or controlled: this desktop is not supported\n  - bind failed\n  - No display detected. Run `polter display add --width 1920 --height 1080 --hidpi` to create a virtual display.\n"
+        ));
+    }
+
+    /// The `Needs attention:` lines `status` prints for `json`.
+    #[cfg(target_os = "linux")]
+    fn attention(json: &str) -> Vec<String> {
+        let (mut c, out, _, _) = cli(
+            vec![LocalResult::Response(200, json.as_bytes().to_vec())],
+            temp_settings("attention"),
+        );
+        c.run(&args(&["status"]));
+        let text = out.text();
+        let tail = text.split("Needs attention:\n").nth(1).unwrap_or("");
+        tail.lines()
+            .filter_map(|line| line.strip_prefix("  - "))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_display_advice_follows_what_the_desktop_offers() {
+        let ready = r#""url":"https://desk.example.ts.net:7443","screenRecording":true,"accessibility":true"#;
+        assert_eq!(
+            attention(&format!(r#"{{{ready},"virtualDisplays":true}}"#)),
+            ["No display detected. Run `polter display add --width 1920 --height 1080 --hidpi` to create a virtual display."]
+        );
+        assert_eq!(
+            attention(&format!(r#"{{{ready},"virtualDisplays":false}}"#)),
+            ["Displays: none (the X server has no monitor). This desktop offers no virtual displays (they need X11 with a spare output or VNC, Sway, or GNOME): connect or turn on a monitor."]
+        );
+        assert!(attention(&format!(
+            r#"{{{ready},"virtualDisplays":false,"displays":[{{"id":"1"}}]}}"#
+        ))
+        .is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn screen_sharing_waits_for_someone_at_the_computer() {
+        let base = r#""url":"https://desk.example.ts.net:7443","displays":[{"id":"1"}],"screenRecording":false,"accessibility":false"#;
+        assert_eq!(
+            attention(&format!(r#"{{{base},"screenSharing":{{"state":"idle"}}}}"#)),
+            ["Screen sharing is not approved yet: someone at this computer must accept the screen sharing request (choose the screens and allow remote control) when the first viewer connects."]
+        );
+        assert_eq!(
+            attention(&format!(r#"{{{base},"screenSharing":{{"state":"waiting","seconds":4}}}}"#)),
+            ["Screen sharing is waiting for approval: someone at this computer must accept the screen sharing request (choose the screens and allow remote control) shown on its screen now."]
+        );
+        assert_eq!(
+            attention(&format!(
+                r#"{{{base},"screenSharing":{{"state":"failed","message":"the request was refused"}}}}"#
+            )),
+            ["Screen sharing was not approved (the request was refused): someone at this computer must accept the screen sharing request (choose the screens and allow remote control); the next connection asks again."]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn url_draws_a_qr_code_in_a_terminal_or_when_asked() {
+        let answer = || {
+            vec![LocalResult::Response(
+                200,
+                br#"{"url":"https://desk.example.ts.net:7443"}"#.to_vec(),
+            )]
+        };
+        let qr = crate::linux::qr_lines("https://desk.example.ts.net:7443").unwrap();
+        let (mut c, out, _, _) = cli(answer(), temp_settings("qr1"));
+        assert_eq!(c.run(&args(&["url"])), 0);
+        assert_eq!(out.text(), "https://desk.example.ts.net:7443\n");
+        let (mut c, out, _, _) = cli(answer(), temp_settings("qr2"));
+        assert_eq!(c.run(&args(&["url", "--qr"])), 0);
+        let lines: Vec<String> = out.text().lines().map(str::to_string).collect();
+        assert_eq!(lines[0], "https://desk.example.ts.net:7443");
+        assert_eq!(
+            lines[1..],
+            qr.iter().map(|l| format!("  {l}")).collect::<Vec<_>>()[..]
+        );
+        let (mut c, out, _, _) = cli(answer(), temp_settings("qr3"));
+        c.tty = true;
+        assert_eq!(c.run(&args(&["url"])), 0);
+        assert_eq!(out.text().lines().count(), qr.len() + 1);
+        // `status` in a terminal: the code follows the URL line; piped, none.
+        let (mut c, out, _, _) = cli(answer(), temp_settings("qr4"));
+        c.tty = true;
+        c.run(&args(&["status"]));
+        let text = out.text();
+        let at = text
+            .find("URL:      https://desk.example.ts.net:7443\n")
+            .unwrap();
+        assert!(text[at..].contains(&qr[1]));
+        let (mut c, out, _, _) = cli(answer(), temp_settings("qr5"));
+        c.run(&args(&["status"]));
+        assert!(!out.text().contains('\u{1b}'));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn status_brief_is_the_troubleshooting_prompt() {
+        let (mut c, out, err, _) = cli(
+            vec![LocalResult::Response(
+                200,
+                br#"{"platform":"linux","desktop":"X11","url":null,"networkError":"Tailscale is not running.","virtualDisplays":false,"screenRecording":true,"accessibility":true,"connections":0,"direct":{"enabled":true,"listening":true,"port":7444,"urls":["http://10.0.0.2:7444/?token=secret1"]},"soundProblem":"PulseAudio is not running."}"#.to_vec(),
+            )],
+            temp_settings("brief"),
+        );
+        assert_eq!(c.run(&args(&["status", "--brief"])), 0);
+        assert_eq!(err.text(), "");
+        let text = out.text();
+        assert!(
+            text.starts_with("Troubleshoot this issue:\nPlatform: ")
+                || text.starts_with("排查以下问题：")
+        );
+        assert!(text.contains("polter status"));
+        assert!(text.contains("Displays: none (the X server has no monitor)"));
+        assert!(text.contains("desktop=X11, tailscale=none, direct=on(port 7444, listening), displays=0, virtualDisplays=false"));
+        assert!(text.contains("soundProblem=PulseAudio is not running."));
+        assert!(!text.contains("secret1"));
+        let (mut c, out, _, _) = cli(vec![], temp_settings("brief2"));
+        assert_eq!(c.run(&args(&["status", "--brief"])), 0);
+        assert!(out.text().contains("Polter is not running."));
+        assert!(out.text().contains("running=false"));
+    }
+
+    fn peer(name: &str, dns: &str, online: bool) -> PeerLink {
+        PeerLink {
+            id: format!("id-{name}"),
+            name: name.to_string(),
+            dns: dns.to_string(),
+            url: Some(format!("https://{}:7443", dns.trim_end_matches('.'))),
+            online,
+        }
+    }
+
+    #[test]
+    fn peers_are_found_as_wake_finds_them() {
+        let peers = [
+            peer("Studio", "studio.example.ts.net.", true),
+            peer("Studio Mini", "mini.example.ts.net.", false),
+            peer("laptop", "laptop-7.example.ts.net.", true),
+        ];
+        let name = |q: &str| find_peer(q, &peers).map(|p| p.name.clone());
+        assert_eq!(name("studio").as_deref(), Ok("Studio"));
+        assert_eq!(name("id-laptop").as_deref(), Ok("laptop"));
+        assert_eq!(name("mini.example.ts.net").as_deref(), Ok("Studio Mini"));
+        assert_eq!(name("MINI").as_deref(), Ok("Studio Mini"));
+        assert_eq!(name("lapt").as_deref(), Ok("laptop"));
+        assert_eq!(
+            name("stu"),
+            Err("'stu' matches Studio, Studio Mini; give the whole name.".to_string())
+        );
+        assert_eq!(
+            name("nas"),
+            Err("No computer named 'nas' on your tailnet. `polter status` lists them.".to_string())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_shows_an_online_peer_in_the_browser() {
+        let opened: Rc<RefCell<Vec<String>>> = Rc::default();
+        let run = |argv: &[&str]| {
+            let (mut c, out, err, _) = cli(vec![], temp_settings("open"));
+            c.peers = Box::new(|| {
+                Ok(vec![
+                    peer("Studio", "studio.example.ts.net.", true),
+                    peer("nas", "nas.example.ts.net.", false),
+                ])
+            });
+            let log = opened.clone();
+            c.opener = Box::new(move |url| {
+                log.borrow_mut().push(url.to_string());
+                Ok(())
+            });
+            (c.run(&args(argv)), out.text(), err.text())
+        };
+        assert_eq!(
+            run(&["open", "studio"]),
+            (
+                0,
+                "Opening Studio: https://studio.example.ts.net:7443\n".into(),
+                String::new()
+            )
+        );
+        assert_eq!(*opened.borrow(), ["https://studio.example.ts.net:7443"]);
+        assert_eq!(
+            run(&["open", "nas"]),
+            (
+                1,
+                String::new(),
+                "Error: nas is offline. `polter wake nas` may wake it.\n".into()
+            )
+        );
+        assert_eq!(
+            run(&["open"]),
+            (
+                1,
+                String::new(),
+                "Error: Usage: polter open <peer>\n".into()
+            )
+        );
+        assert_eq!(run(&["open", "--help"]).1, "Usage: polter open <peer>\n");
+        assert_eq!(opened.borrow().len(), 1);
+        let (mut c, _, err, _) = cli(vec![], temp_settings("open2"));
+        c.peers = Box::new(|| Err("Tailscale is not running.".to_string()));
+        assert_eq!(c.run(&args(&["open", "studio"])), 1);
+        assert_eq!(err.text(), "Error: Tailscale is not running.\n");
     }
 
     #[test]

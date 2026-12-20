@@ -12,9 +12,9 @@ const STAGE_INPUT_EVENTS = ['pointerdown', 'keydown', 'wheel'];
 /**
  * Installs transfer handling. getSession() returns the live session (null when none),
  * getDisplay() the shown display, getWindow() the shared window of it (or null) and
- * getHostName() the host's name for messages.
+ * getHostName() the host's name for messages and getHost() its latest status.
  */
-export function createTransferHub({ stage, viewport, getSession, getDisplay, getWindow, getHostName }) {
+export function createTransferHub({ stage, viewport, getSession, getDisplay, getWindow, getHostName, getHost = () => null }) {
   // A running count of stage input. A drop remembers the count, and the automatic paste
   // that follows the upload is skipped when the user has acted on the stage since.
   let stageInputs = 0;
@@ -27,6 +27,7 @@ export function createTransferHub({ stage, viewport, getSession, getDisplay, get
   const clipboard = new ClipboardBridge({
     getSession,
     getHostName,
+    getProblem: () => getHost()?.clipboardProblem,
     showToast: toast.present,
     hideToast: toast.dismiss,
   });
@@ -39,6 +40,7 @@ export function createTransferHub({ stage, viewport, getSession, getDisplay, get
     getSession,
     getDisplay,
     getWindow,
+    getHost,
     showToast: toast.present,
     enqueue,
     inputMark,

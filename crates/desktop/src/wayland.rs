@@ -68,6 +68,10 @@ fn head_name(h: &Head) -> String {
 }
 
 pub(crate) fn mode_list(id: u32) -> Result<ModeList, String> {
+    // Output management lists every mode and can switch them.
+    if let Some(list) = crate::wlr_modes::mode_list(id) {
+        return Ok(list);
+    }
     let heads = heads()?;
     let head = heads
         .iter()

@@ -23,11 +23,17 @@ pub mod system;
 pub mod tabs;
 pub mod thumbnail;
 pub mod transports;
+#[cfg(target_os = "linux")]
+mod tray_linux;
 pub mod troubleshoot;
 #[cfg(target_os = "macos")]
 pub mod viewer;
 pub mod web;
 pub mod window;
+#[cfg(target_os = "linux")]
+mod window_portal;
+#[cfg(target_os = "linux")]
+mod window_wayland;
 #[cfg(target_os = "linux")]
 mod window_x11;
 #[cfg(target_os = "windows")]

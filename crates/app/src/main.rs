@@ -5,6 +5,11 @@ use polter_app::cli;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // The guard that lights the X11 displays up again if the host dies while they are dark.
+    #[cfg(target_os = "linux")]
+    if args.get(1).map(String::as_str) == Some(polter_platform::GAMMA_GUARD_FLAG) {
+        std::process::exit(polter_platform::run_gamma_guard());
+    }
     #[cfg(target_os = "macos")]
     if args.iter().any(|a| a == "--daemon") {
         polter_input::run_daemon();

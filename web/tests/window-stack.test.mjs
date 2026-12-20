@@ -119,7 +119,7 @@ const SAFARI = { id: '90', app: 'Safari', title: 'Docs', width: 1400, height: 90
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 /** A switcher with a scriptable host, page state and picker. */
-function stackHarness({ windows = [GHOSTTY_FRONT, GHOSTTY_BACK, SAFARI], host = {}, shown = { window: GHOSTTY_FRONT, display: DISPLAYS[0] }, listWindows, newLoader, observe } = {}) {
+function stackHarness({ windows = [GHOSTTY_FRONT, GHOSTTY_BACK, SAFARI], host = {}, shown = { window: GHOSTTY_FRONT, display: DISPLAYS[0] }, listWindows, newLoader, observe, pickWindow, isPickingWindow } = {}) {
   installPage();
   const state = { ...shown };
   const picked = [];
@@ -132,6 +132,8 @@ function stackHarness({ windows = [GHOSTTY_FRONT, GHOSTTY_BACK, SAFARI], host = 
     getDisplay: () => state.display,
     selectWindow: (row) => picked.push(['window', row.id]),
     selectDisplay: (display, push) => picked.push(['display', display.id, push]),
+    pickWindow,
+    isPickingWindow,
     input,
     stage,
     listWindows: listWindows ?? (async () => {
@@ -438,4 +440,108 @@ test('preview sizes: the window\'s shape in the box, widths the host draws', () 
   assert.equal(thumbnailWidth(20, 1), 120, 'at least 120');
   assert.equal(thumbnailWidth(400, 3), 640, 'at most 640');
   assert.equal(thumbnailPath('a b', 264), '/api/windows/a%20b/thumbnail?width=264');
+});
+
+// ---- Hosts where the window is chosen at the computer ------------------------------------------
+
+/** A pick that the test settles: `settle(shown)` answers it; `waiting` while it runs. */
+function heldPick() {
+  const pick = { calls: 0, waiting: false };
+  pick.run = () => {
+    pick.calls += 1;
+    pick.waiting = true;
+    return new Promise((resolve) => {
+      pick.settle = (shown) => {
+        pick.waiting = false;
+        resolve(shown);
+      };
+    });
+  };
+  return pick;
+}
+
+test('a picker host gets one card to choose at the computer instead of the windows', async () => {
+  const pick = heldPick();
+  const page = stackHarness({
+    host: { windowPicker: true },
+    shown: { window: null, display: DISPLAYS[0] },
+    pickWindow: pick.run,
+    isPickingWindow: () => pick.waiting,
+  });
+  page.button.onclick();
+  await settle();
+  assert.equal(page.lists(), 0, 'no window list is read');
+  assert.deepEqual(page.names(), [
+    `${t('windows.pick')} ${t('windows.pickNote')}`,
+    `${t('stack.wholeDisplay')} Built-in ${t('stack.shown')}`,
+    `${t('stack.wholeDisplay')} Studio`,
+  ]);
+  assert.equal(page.sheet.text().includes(t('windows.none')), false);
+  assert.equal(document.activeElement, page.cards()[1], 'the shown display has the focus, as in a list');
+
+  page.cards()[0].onclick();
+  assert.equal(pick.calls, 1);
+  assert.equal(page.stack.isOpen(), true, 'the stack waits with the person at the computer');
+  const [waiting] = page.cards();
+  assert.equal(waiting.disabled, true);
+  assert.equal(waiting.getAttribute('aria-busy'), 'true');
+  assert.ok(waiting.text().includes(t('windows.picking')));
+  waiting.onclick();
+  assert.equal(pick.calls, 1, 'no second dialog while one waits');
+
+  pick.settle(false);
+  await settle();
+  assert.equal(page.stack.isOpen(), true, 'refused: the card is offered again');
+  assert.equal(page.cards()[0].disabled, false);
+  page.cards()[0].onclick();
+  pick.settle(true);
+  await settle();
+  assert.equal(page.stack.isOpen(), false, 'shared: the stack closes');
+  assert.deepEqual(page.picked, [], 'the picker itself switches');
+});
+
+test('a picker host marks the picked window shown, with its view-only note', async () => {
+  const shared = { id: 'portal-3', app: '', title: '', width: 1280, height: 720, picked: true, viewOnly: true };
+  const page = stackHarness({
+    host: { windowPicker: true },
+    shown: { window: shared, display: DISPLAYS[0] },
+    pickWindow: async () => true,
+  });
+  page.button.onclick();
+  await settle();
+  assert.deepEqual(page.names(), [
+    `${t('windows.picked')} ${t('windows.viewOnly')} ${t('stack.shown')}`,
+    `${t('windows.pick')} ${t('windows.pickNote')}`,
+    `${t('stack.wholeDisplay')} Built-in`,
+    `${t('stack.wholeDisplay')} Studio`,
+  ]);
+  assert.equal(document.activeElement, page.cards()[0]);
+  page.cards()[0].onclick();
+  assert.equal(page.stack.isOpen(), false);
+  assert.deepEqual(page.picked, [], 'the shown window is not shared again');
+});
+
+test('a pick still waiting when the stack opens shows as waiting; its outcome reaches only an open stack', async () => {
+  const pick = heldPick();
+  const page = stackHarness({
+    host: { windowPicker: true },
+    shown: { window: null, display: DISPLAYS[0] },
+    pickWindow: pick.run,
+    isPickingWindow: () => pick.waiting,
+  });
+  page.button.onclick();
+  page.cards()[0].onclick();
+  page.stack.close();
+  page.button.onclick();
+  assert.equal(page.cards()[0].disabled, true);
+  assert.ok(page.cards()[0].text().includes(t('windows.picking')));
+  pick.settle(false);
+  await settle();
+  assert.equal(page.stack.isOpen(), true);
+  assert.equal(page.cards()[0].disabled, false, 'the reopened stack offers the card again');
+  page.cards()[0].onclick();
+  page.stack.close();
+  pick.settle(true);
+  await settle();
+  assert.equal(page.stack.isOpen(), false, 'the stack stays closed');
 });

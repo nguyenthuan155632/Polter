@@ -238,3 +238,10 @@ test('a picture at actual size keeps its size on screen when the stream gets sma
     Object.assign(globalThis, { window: saved.window, devicePixelRatio: saved.ratio, ResizeObserver: saved.observer, matchMedia: saved.media });
   }
 });
+
+test('a Linux host is matched in device pixels without HiDPI, like a Windows host', () => {
+  withViewerEnv({ screen: { width: 1280, height: 800 }, dpr: 2 }, () => {
+    assert.deepEqual(matchTargetFor('linux'), { width: 2560, height: 1600, hiDPI: false });
+    assert.deepEqual(matchTargetFor('linux', { hiDPI: true }), { width: 2560, height: 1600, hiDPI: false });
+  });
+});

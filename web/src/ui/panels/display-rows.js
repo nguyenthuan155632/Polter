@@ -51,8 +51,9 @@ export function displayLabel(display) {
  */
 export function windowLabel(shared, { size = true } = {}) {
   const text = make('span', null, 'screen-text');
-  text.append(make('span', shared.app || t('windows.unnamed'), 'screen-name'));
+  text.append(make('span', shared.app || t(shared.picked ? 'windows.picked' : 'windows.unnamed'), 'screen-name'));
   if (shared.title) text.append(make('span', shared.title, 'screen-title'));
+  if (shared.viewOnly) text.append(make('span', t('windows.viewOnly'), 'screen-title'));
   if (size && shared.width && shared.height) text.append(make('span', `${shared.width} × ${shared.height}`, 'screen-size'));
   return text;
 }
@@ -95,6 +96,28 @@ export function windowRow(shared, current, onPick) {
   if (shared.title) pick.title = shared.title;
   pick.append(tick(current), windowLabel(shared));
   const row = make('div', null, current ? 'screen-row active' : 'screen-row');
+  row.append(pick);
+  return row;
+}
+
+/**
+ * The row of hosts where the window is chosen at the computer (status `windowPicker`):
+ * "Share a window…" with a note saying so, or while a choice is awaited (`waiting`), a
+ * disabled row asking to choose it there. onPick(row) runs on a click.
+ */
+export function pickWindowRow(waiting, onPick) {
+  const pick = make('button', null, 'screen-pick window-pick');
+  pick.type = 'button';
+  pick.disabled = waiting;
+  pick.setAttribute('aria-busy', String(waiting));
+  const text = make('span', null, 'screen-text');
+  text.append(
+    make('span', t(waiting ? 'windows.picking' : 'windows.pick'), 'screen-name'),
+    make('span', t('windows.pickNote'), 'screen-title'),
+  );
+  pick.append(tick(false), text);
+  const row = make('div', null, 'screen-row');
+  pick.onclick = () => onPick(row);
   row.append(pick);
   return row;
 }

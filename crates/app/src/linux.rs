@@ -64,10 +64,12 @@ fn desktop() -> &'static Desktop {
     DESKTOP.get_or_init(polter_desktop::detect)
 }
 
-/// Whether this desktop lets the host switch display modes: RandR on X11, never on Wayland.
+/// Whether this desktop lets the host switch display modes: RandR on X11, output management
+/// on wlroots compositors, Mutter's display configuration on GNOME and `kscreen-doctor` on KDE
+/// Plasma.
 #[cfg(target_os = "linux")]
 fn modes_switchable(desktop: &Desktop) -> bool {
-    *desktop == Desktop::X11
+    polter_desktop::modes_switchable(desktop)
 }
 
 /// Whether this desktop lets the host switch display modes: always on Windows.
@@ -76,15 +78,33 @@ fn modes_switchable(_desktop: &Desktop) -> bool {
     true
 }
 
+/// Whether a drop lands where it is released (in the folder, on the desktop or pasted into
+/// the app there): on X11, which tells what window lies under a point, and on Sway, whose
+/// layout tree does.
+#[cfg(target_os = "linux")]
+fn drops_at_point(desktop: &Desktop) -> bool {
+    match desktop {
+        Desktop::X11 => true,
+        Desktop::Wlroots => polter_desktop::sway_ipc::version().is_some(),
+        _ => false,
+    }
+}
+
+/// Whether a drop lands where it is released: not yet on Windows.
+#[cfg(target_os = "windows")]
+fn drops_at_point(_desktop: &Desktop) -> bool {
+    false
+}
+
 /// Fields `/api/status` adds on Linux and Windows: the desktop, what this host can offer (so
 /// the viewer hides the rest), why video or sound is off, and the screen sharing approval state.
 pub fn host_report() -> Object {
     let desktop = desktop();
     let mut report = polter_json::object! {
         "desktop" => desktop.label(),
-        "virtualDisplays" => false,
+        "virtualDisplays" => polter_desktop::virtual_offered(desktop),
         "displayModes" => modes_switchable(desktop),
-        "dropAtPoint" => false,
+        "dropAtPoint" => drops_at_point(desktop),
     };
     if let Some(why) = polter_media::encoder::encoder_unavailable_reason() {
         report.insert("videoProblem", why);
@@ -94,10 +114,13 @@ pub fn host_report() -> Object {
     }
     #[cfg(target_os = "linux")]
     if *desktop == Desktop::Portal {
-        report.insert(
-            "screenSharing",
-            sharing_json(&polter_portal::shared().status()),
-        );
+        let sharing = polter_portal::shared().status();
+        // The portal asks the person at the computer; until they approve, neither the screen
+        // nor input is granted.
+        let approved = sharing_approved(&sharing, saved_approval());
+        report.insert("screenRecording", approved);
+        report.insert("accessibility", approved);
+        report.insert("screenSharing", sharing_json(&sharing));
     }
     if let Some(why) = lock(&INPUT_PROBLEM).clone() {
         report.insert("inputProblem", why);
@@ -161,6 +184,25 @@ pub fn sharing_json(status: &PortalStatus) -> Object {
     }
 }
 
+/// Whether the screen may be shared and controlled through the portal: a session is open, or
+/// an approval saved earlier lets the next one open without asking again.
+#[cfg(target_os = "linux")]
+pub fn sharing_approved(status: &PortalStatus, saved: bool) -> bool {
+    match status {
+        PortalStatus::Ready => true,
+        PortalStatus::WaitingForApproval { .. } | PortalStatus::Failed(_) => false,
+        PortalStatus::Idle | PortalStatus::Opening | PortalStatus::Closed => saved,
+    }
+}
+
+/// Whether an approval of screen sharing is saved in the settings file.
+#[cfg(target_os = "linux")]
+fn saved_approval() -> bool {
+    SettingsStore::new(polter_net::settings::default_path())
+        .portal_restore_token()
+        .is_some()
+}
+
 /// Control message for viewers about the screen sharing approval.
 #[cfg(target_os = "linux")]
 pub fn sharing_message(status: &PortalStatus) -> String {
@@ -195,7 +237,7 @@ fn log_file() -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-fn systemctl(args: &[&str]) -> Option<std::process::Output> {
+pub(crate) fn systemctl(args: &[&str]) -> Option<std::process::Output> {
     Command::new("systemctl")
         .arg("--user")
         .args(args)
@@ -206,7 +248,7 @@ fn systemctl(args: &[&str]) -> Option<std::process::Output> {
 
 /// Whether the user service is installed (systemd knows the unit).
 #[cfg(target_os = "linux")]
-fn service_installed() -> bool {
+pub(crate) fn service_installed() -> bool {
     systemctl(&["cat", crate::system::SERVICE_UNIT]).is_some_and(|o| o.status.success())
 }
 
@@ -809,9 +851,14 @@ pub fn run(args: Vec<String>) -> i32 {
         let clipboard = ClipboardSync::new(main_transfer);
         let _ = CLIPBOARD_PROBLEM.set(clipboard.problem().map(str::to_string));
         let _ = downloads_tx.send(clipboard.downloads());
+        let mut screens = ScreenSet::new(FileDisplayStore::new());
+        // A virtual display saved by an earlier run is made again, as on macOS.
+        if let Err(e) = screens.revive_virtual() {
+            eprintln!("The saved virtual display could not be made again: {}", e.message());
+        }
         MainServices {
             clipboard,
-            displays: RefCell::new(Box::new(ScreenSet::new(FileDisplayStore::new()))),
+            displays: RefCell::new(Box::new(screens)),
         }
     });
     let Ok(downloads) = downloads_rx.recv() else {
@@ -899,8 +946,9 @@ pub fn run(args: Vec<String>) -> i32 {
         let _ = std::fs::write(&pid_path, format!("{}\n", std::process::id()));
     }
     println!(
-        "Viewer:   http://127.0.0.1:{} on this computer",
-        tailnet::LOOPBACK_PORT
+        "Hub:      http://127.0.0.1:{}{} on this computer (share links, Direct Network, who is connected)",
+        tailnet::LOOPBACK_PORT,
+        crate::web::HUB_PATH
     );
     if host.gate_settings().enabled {
         if let Err(e) = host.change_gate(Some(true), None, false) {
@@ -908,6 +956,8 @@ pub fn run(args: Vec<String>) -> i32 {
         }
     }
     print_checks(&host);
+    #[cfg(target_os = "linux")]
+    crate::tray_linux::start(host.clone());
     #[cfg(target_os = "windows")]
     if host.gate_settings().enabled {
         if let Ok(exe) = std::env::current_exe() {
@@ -1046,5 +1096,22 @@ mod tests {
         let failed = sharing_json(&PortalStatus::Failed(polter_portal::Error::Denied));
         assert_eq!(failed.str("state"), Some("failed"));
         assert!(failed.str("message").unwrap().contains("refused"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sharing_is_granted_only_once_someone_approved_it() {
+        assert!(sharing_approved(&PortalStatus::Ready, false));
+        assert!(!sharing_approved(&PortalStatus::Idle, false));
+        assert!(sharing_approved(&PortalStatus::Idle, true));
+        assert!(sharing_approved(&PortalStatus::Closed, true));
+        assert!(!sharing_approved(
+            &PortalStatus::WaitingForApproval { seconds: 1 },
+            true
+        ));
+        assert!(!sharing_approved(
+            &PortalStatus::Failed(polter_portal::Error::Denied),
+            true
+        ));
     }
 }

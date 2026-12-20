@@ -8,7 +8,7 @@ import { createPrivacyScreen } from './app/privacy-screen.js';
 import { createWakeLock } from './app/wake-lock.js';
 import { createToolbarLabels } from './app/toolbar-labels.js';
 import { createView } from './app/view.js';
-import { sameChoice, storeWindowRoom, storeWindowText } from './app/window-share.js';
+import { sameChoice, storeWindowRoom, storeWindowText, takesInput } from './app/window-share.js';
 import { byId } from './core/dom.js';
 import { hostRequest } from './core/http.js';
 import { actualSizeRatio, createDesktopViewport } from './display/desktop-viewport.js';
@@ -111,7 +111,7 @@ const limitKeeper = touchUi ? null : createLimitKeeper({
   },
 });
 
-parts.sound = createAudioToggle({ video, getPrefs: viewed('prefs'), save: view.save });
+parts.sound = createAudioToggle({ video, getPrefs: viewed('prefs'), save: view.save, getHost: viewed('host') });
 const fullscreen = attachFullscreenButton({ refreshBadges: labels.badges });
 const bar = createToolbarVisibility({ toolbar, panel });
 
@@ -227,6 +227,7 @@ const transfer = createTransferHub({
   getDisplay: viewed('display'),
   getWindow: viewed('window'),
   getHostName: hostName,
+  getHost: viewed('host'),
 });
 parts.transfer = transfer;
 
@@ -238,7 +239,8 @@ const input = createInputController({
   textSink: byId('text-sink'),
   touchMode: () => view.prefs?.touch || 'trackpad',
   getHost: viewed('host'),
-  deliver: (message) => live.session?.sendInput(message) ?? false,
+  // A window shared view only takes no input: none is sent for it.
+  deliver: (message) => (takesInput(view.window) ? live.session?.sendInput(message) ?? false : false),
   dropPending: () => live.session?.sendInput.cancelPending?.(),
   beforePaste: transfer.syncBeforePaste,
   onRemoteCopy: transfer.noteRemoteCopy,
@@ -284,6 +286,8 @@ const panels = installPopovers({
   selectDisplay: picker.selectDisplay,
   getWindow: viewed('window'),
   selectWindow: picker.selectWindow,
+  pickWindow: picker.pickWindow,
+  isPickingWindow: picker.isPickingWindow,
   refreshTouchMode: () => parts.refreshTouchMode?.(),
   getWindowText: () => view.windowText,
   getWindowRoom: () => (view.host?.windowRoom === true ? view.windowRoom : null),
@@ -292,6 +296,13 @@ const panels = installPopovers({
     view.windowRoom = on;
     storeWindowRoom(on);
     picker.windowTextChanged();
+  },
+  // Off, and asked of the host again whatever was sent before: the way out of a room the
+  // window stayed in.
+  bringWindowBack: () => {
+    view.windowRoom = false;
+    storeWindowRoom(false);
+    picker.bringWindowBack();
   },
   setWindowText: (choice) => {
     if (choice === view.windowText) return;
@@ -362,6 +373,8 @@ const refreshTouchControls = installTouchControls({
   getDisplay: viewed('display'),
   selectWindow: picker.selectWindow,
   selectDisplay: picker.selectDisplay,
+  pickWindow: picker.pickWindow,
+  isPickingWindow: picker.isPickingWindow,
   refreshView: picker.refreshView,
 }).refreshTouchMode;
 // Called whenever what is shown changes: the tab strip follows.
