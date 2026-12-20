@@ -236,5 +236,38 @@
             android:text="@string/setup_native_video_note"
             android:textColor="@color/text_dim"
             android:textSize="13sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="36dp"
+            android:text="@string/setup_jobs"
+            android:textAllCaps="true"
+            android:textColor="@color/text_dim"
+            android:textSize="13sp"
+            android:letterSpacing="0.08" />
+
+        <TextView
+            android:id="@+id/jobs_state"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:lineSpacingMultiplier="1.15"
+            android:text="@string/setup_jobs_on"
+            android:textColor="@color/text_dim"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/jobs_allow"
+            android:layout_width="match_parent"
+            android:layout_height="52dp"
+            android:layout_marginTop="12dp"
+            android:background="@drawable/setup_button_quiet"
+            android:stateListAnimator="@null"
+            android:text="@string/setup_jobs_allow"
+            android:textAllCaps="false"
+            android:textColor="@color/text"
+            android:textSize="16sp"
+            android:visibility="gone" />
     </LinearLayout>
 </ScrollView>

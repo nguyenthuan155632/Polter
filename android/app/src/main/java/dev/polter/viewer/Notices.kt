@@ -13,7 +13,6 @@ object Notices {
     private const val JOBS_CHANNEL = "jobs"
     const val SESSION_ID = 1
     private const val JOB_ID = 2
-    private const val BRIEF_MS = 8000L
 
     fun createChannels(context: Context) {
         val manager = context.getSystemService(NotificationManager::class.java)
@@ -42,12 +41,22 @@ object Notices {
     )
 
     /**
-     * The page's own message (already in the viewer's language) as a heads-up notification.
-     * `brief` when the viewer is on screen: the notification then goes away by itself.
+     * Whether a finished-job notification can show: notifications allowed for the app (the
+     * Android 13 permission included) and its channel not turned off.
      */
-    fun jobDone(context: Context, text: String, brief: Boolean = false) {
+    fun jobsAllowed(context: Context): Boolean {
         val manager = context.getSystemService(NotificationManager::class.java)
-        if (!manager.areNotificationsEnabled()) return
+        if (!manager.areNotificationsEnabled()) return false
+        val channel = manager.getNotificationChannel(JOBS_CHANNEL) ?: return true
+        return channel.importance != NotificationManager.IMPORTANCE_NONE
+    }
+
+    /**
+     * The page's own message (already in the viewer's language) as a heads-up notification,
+     * replacing the previous one. Posted only while the viewer is out of sight ([JobAlerts]).
+     */
+    fun jobDone(context: Context, text: String) {
+        val manager = context.getSystemService(NotificationManager::class.java)
         val notice = Notification.Builder(context, JOBS_CHANNEL)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(context.getString(R.string.job_done_title))
@@ -56,7 +65,7 @@ object Notices {
             .setCategory(Notification.CATEGORY_STATUS)
             .setContentIntent(openViewer(context))
             .setAutoCancel(true)
-            .apply { if (brief) setTimeoutAfter(BRIEF_MS) }
+            .setShowWhen(true)
             .build()
         manager.notify(JOB_ID, notice)
     }

@@ -160,3 +160,29 @@ test('the list of computers is asked for only where the app keeps one', () => {
   assert.deepEqual(port.posted, [{ type: 'computers' }]);
   assert.equal(createNativeShell(undefined).listsComputers(), false);
 });
+
+test('the app hears how long a finished job ran, and the watch changes for its log', () => {
+  const port = fakePort();
+  const shell = createNativeShell(port, { timers: fakeTimers() });
+  shell.notifyJobDone('Done.', { busySeconds: 41.4, ranSeconds: 63, quietSeconds: 10, other: 5 });
+  shell.tellJobWatch({ event: 'start', busy: 3, type: 'forged' });
+  assert.deepEqual(port.posted, [
+    { type: 'jobDone', text: 'Done.', busySeconds: 41, ranSeconds: 63, quietSeconds: 10 },
+    { type: 'jobWatch', event: 'start', busy: 3 },
+  ]);
+});
+
+test('each background tick of the app is answered and handed on', () => {
+  const port = fakePort();
+  const shell = createNativeShell(port, { timers: fakeTimers() });
+  let ticks = 0;
+  const stop = shell.on('tick', () => {
+    ticks += 1;
+  });
+  port.answer({ type: 'tick' });
+  port.answer({ type: 'tick' });
+  stop();
+  port.answer({ type: 'tick' });
+  assert.equal(ticks, 2);
+  assert.deepEqual(port.posted, [{ type: 'tock' }, { type: 'tock' }, { type: 'tock' }]);
+});

@@ -9,7 +9,14 @@ full-screen WebView and adds what a browser tab cannot do:
   Settings when you want the keyboard as it is in a browser.
 - **Sessions that survive a switch to another app.** While a session is connected an ongoing
   notification keeps it running; tap **Disconnect** there to end it.
-- **A notification when a long job finishes** while Polter is in the background.
+- **A notification when a long job finishes** while Polter is in the background. A job is a
+  picture that keeps changing by itself (not from your typing or touches) for at least 20 busy
+  seconds, with pauses shorter than 10 seconds; it is done after 10 seconds without change. The
+  notification comes only if the job's last change happened while Polter was out of sight and
+  Polter is still out of sight; switching apps neither ends a running job nor counts as its end.
+  The setup screen says when notifications are off; `adb logcat -s PolterJobs` shows each step.
+  This needs a host that serves the current viewer: a hidden page's timers stop after about a
+  minute, and only the current viewer samples on the app's background ticks.
 - **Native video.** The viewer hands the stream's encoded frames to the app, which decodes them
   with the phone's hardware decoder (low-latency mode where it has one) and draws them on a
   surface under the viewer, skipping the browser engine's longer way to the screen. The viewer

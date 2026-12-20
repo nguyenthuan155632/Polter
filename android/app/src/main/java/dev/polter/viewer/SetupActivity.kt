@@ -1,13 +1,17 @@
 package dev.polter.viewer
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
 import android.graphics.drawable.Icon
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings as SystemSettings
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
@@ -62,6 +66,42 @@ class SetupActivity : Activity() {
             isChecked = settings.nativeVideo
             setOnCheckedChangeListener { _, checked -> settings.nativeVideo = checked }
         }
+        findViewById<Button>(R.id.jobs_allow).setOnClickListener { allowNotifications() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::link.isInitialized) showJobsState()
+    }
+
+    // Whether finished jobs can be told; a refusal is said here rather than failing unseen.
+    private fun showJobsState() {
+        Notices.createChannels(this)
+        val allowed = Notices.jobsAllowed(this)
+        findViewById<TextView>(R.id.jobs_state).setText(if (allowed) R.string.setup_jobs_on else R.string.setup_jobs_off)
+        findViewById<View>(R.id.jobs_allow).visibility = if (allowed) View.GONE else View.VISIBLE
+    }
+
+    // Asks once more where Android still lets the app ask; otherwise opens the app's
+    // notification settings.
+    private fun allowNotifications() {
+        val permission = Manifest.permission.POST_NOTIFICATIONS
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED &&
+            (!settings.askedForNotifications || shouldShowRequestPermissionRationale(permission))
+        ) {
+            settings.askedForNotifications = true
+            requestPermissions(arrayOf(permission), ASK_NOTIFICATIONS)
+            return
+        }
+        val intent = Intent(SystemSettings.ACTION_APP_NOTIFICATION_SETTINGS)
+            .putExtra(SystemSettings.EXTRA_APP_PACKAGE, packageName)
+        runCatching { startActivity(intent) }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == ASK_NOTIFICATIONS) showJobsState()
     }
 
     private fun paste() {
@@ -183,5 +223,6 @@ class SetupActivity : Activity() {
         const val ACTION_SWITCH = "dev.polter.viewer.SWITCH"
         const val EXTRA_HOST = "dev.polter.viewer.HOST"
         const val EXTRA_LINK = "dev.polter.viewer.LINK"
+        private const val ASK_NOTIFICATIONS = 7
     }
 }
