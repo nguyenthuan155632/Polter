@@ -1,5 +1,5 @@
 //! Drives a real input session on the running X11 or Wayland desktop, for behaviour tests:
-//! `live type FILE [CHUNK]`, `live mixed`, `live move X Y [DISPLAY]`, `live click X Y`,
+//! `live type FILE [CHUNK]`, `live press CODE...`, `live say TEXT`, `live mixed`, `live move X Y [DISPLAY]`, `live click X Y`,
 //! `live double X Y`, `live drag X1 Y1 X2 Y2`, `live scroll DX DY [lines]`, `live keys`,
 //! `live hold-and-drop`. Coordinates are normalized (0 to 1).
 
@@ -87,6 +87,17 @@ fn main() {
                 chars.len(),
                 start.elapsed().as_millis()
             );
+        }
+        Some("press") => {
+            // Taps each key code in turn, as a hardware keyboard sends a password.
+            for code in &args[1..] {
+                tap(&mut s, code);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+        Some("say") => {
+            // Sends the words as one text message, as a phone keyboard does.
+            s.handle(&text_message(&args[1..].join(" ")));
         }
         Some("mixed") => {
             // As a phone keyboard sends a correction: text, Backspaces, the replacement.

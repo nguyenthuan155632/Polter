@@ -1229,6 +1229,12 @@ impl polter_input::WindowTarget for WindowAim {
     fn bring_forward(&mut self) -> bool {
         WindowAim::bring_forward(self)
     }
+
+    /// Asked at every event, so the password typed at a lock screen never waits for the
+    /// window, even before the window watch has moved the session to the display.
+    fn covered(&self) -> bool {
+        polter_platform::screen_covered()
+    }
 }
 
 /// The live window system of this computer, when it has one.

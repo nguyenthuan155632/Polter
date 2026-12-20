@@ -1,0 +1,19 @@
+# Lock screen test image: the development image with screen lockers and a known password for
+# the test user, for lock-test.sh. On a newer base (BASE=ubuntu:24.04, sway 1.9 and swaylock
+# 1.7) swaylock locks through ext-session-lock instead of the input inhibitor of sway 1.7.
+#
+#   docker build -t polter-lock-test -f packaging/linux/e2e/Dockerfile.lock packaging/linux/e2e
+ARG BASE=polter-linux-dev
+FROM $BASE
+USER root
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      xvfb openbox x11-xserver-utils sway swaylock xscreensaver i3lock xsecurelock \
+      python3 procps libopus0 libpulse0 libxkbcommon0 libwayland-client0 \
+      libx11-6 libxext6 libxtst6 libxrandr2 libxfixes3 \
+    && rm -rf /var/lib/apt/lists/*
+RUN id -u 1000 >/dev/null 2>&1 || useradd -m -u 1000 dev; \
+    echo "$(id -nu 1000):polter-pass" | chpasswd; \
+    mkdir -p /run/user/1000 && chown 1000 /run/user/1000 && chmod 700 /run/user/1000
+USER 1000
+ENV XDG_RUNTIME_DIR=/run/user/1000
