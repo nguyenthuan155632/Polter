@@ -32,9 +32,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Error for a portal failure; its text is meant for the user.
+/// Error for a portal failure; its text is meant for the user. A closed shared window is
+/// the window going away, not a failure.
 pub(crate) fn portal_error(e: polter_portal::Error) -> MediaError {
-    MediaError::Message(e.to_string())
+    match e {
+        polter_portal::Error::WindowClosed => MediaError::WindowNotFound,
+        e => MediaError::Message(e.to_string()),
+    }
 }
 
 /// The shared stream showing `output`: same position and logical size; else the one at the
@@ -270,7 +274,8 @@ pub(crate) fn window_size(window: u32) -> Option<(u32, u32)> {
 
 /// Starts capturing a window picked at the computer (`polter_portal::window_picker`), in
 /// its own portal session. Its size follows the window; when the window closes the stream
-/// ends and the pick is marked ended, so the window watch finds it gone.
+/// ends and the pick is marked ended, so the window watch finds it gone. The end of the
+/// window's own session (sharing stopped at the computer) ends it the same way.
 pub(crate) fn start_window(
     window: u32,
     options: SourceOptions,
@@ -287,11 +292,20 @@ pub(crate) fn start_window(
         .session()
         .capture(pick.stream(), move |event| {
             // Pictures, not the stream's format, carry the window's size.
-            match &event {
-                CaptureEvent::Frame(f) => watched.set_size(f.width, f.height),
-                CaptureEvent::Ended(_) => watched.end(),
-                _ => {}
-            }
+            let event = match event {
+                CaptureEvent::Frame(f) => {
+                    watched.set_size(f.width, f.height);
+                    CaptureEvent::Frame(f)
+                }
+                CaptureEvent::Ended(why) => {
+                    watched.end();
+                    CaptureEvent::Ended(match why {
+                        polter_portal::Error::SessionClosed => polter_portal::Error::WindowClosed,
+                        other => other,
+                    })
+                }
+                other => other,
+            };
             inner(event);
         })
         .map_err(portal_error)?;

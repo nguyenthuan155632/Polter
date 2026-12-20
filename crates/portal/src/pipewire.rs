@@ -531,9 +531,7 @@ unsafe extern "C" fn on_state_changed(data: Data, _old: c_int, state: c_int, err
             st.end(Error::PipeWire(format!("screen stream failed: {why}")));
         }
         STATE_UNCONNECTED if st.streaming => st.end(Error::SessionClosed),
-        STATE_PAUSED if st.streaming && st.end_on_pause => {
-            st.end(Error::PipeWire("the shared window was closed".into()))
-        }
+        STATE_PAUSED if st.streaming && st.end_on_pause => st.end(Error::WindowClosed),
         _ => {}
     }
 }

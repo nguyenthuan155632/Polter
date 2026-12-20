@@ -891,7 +891,12 @@ impl CaptureInner {
                 if !inner.frames.feed_failed(&mut q, stream_id) {
                     return;
                 }
-                eprintln!("Screen capture stopped: {error}");
+                if error == MediaError::WindowNotFound {
+                    // The shared window closed: the usual end of sharing it, not a failure.
+                    eprintln!("The shared window was closed");
+                } else {
+                    eprintln!("Screen capture stopped: {error}");
+                }
                 lock(&inner.on_feed_stopped).clone()
             };
             lock(&inner.opening_timer).take();
