@@ -261,7 +261,7 @@ pub(crate) fn start(
         },
         Some(stream),
         gpu,
-        logical,
+        Points::Monitor(logical),
     )
 }
 
@@ -288,13 +288,18 @@ pub(crate) fn start_window(
     let mailbox = new_mailbox();
     let mut inner = sink(Arc::clone(&mailbox));
     let watched = Arc::clone(&pick);
+    let monitors = monitor_scales();
+    let points = Points::Window(monitors.clone());
     let capture = pick
         .session()
         .capture(pick.stream(), move |event| {
-            // Pictures, not the stream's format, carry the window's size.
+            // Pictures, not the stream's format, carry the window's size; the pointer moves on
+            // the window in points.
             let event = match event {
                 CaptureEvent::Frame(f) => {
                     watched.set_size(f.width, f.height);
+                    let scale = window_scale(&monitors, (f.width, f.height));
+                    watched.set_scale(f64::from(scale) / f64::from(CURSOR_SCALE_ONE));
                     CaptureEvent::Frame(f)
                 }
                 CaptureEvent::Ended(why) => {
@@ -321,9 +326,57 @@ pub(crate) fn start_window(
         // Its own session, new at every pick: no earlier cursor picture to start from.
         None,
         None,
-        // The window's size in points is not known here: the cursor picture is taken as 1:1.
-        (0, 0),
+        points,
     )
+}
+
+/// What the picture of a capture shows, for the scale of its cursor pictures.
+enum Points {
+    /// A monitor this many points in size.
+    Monitor((u32, u32)),
+    /// A window, on one of the monitors of these scales (120ths) and pixel sizes.
+    Window(Vec<(u32, (u32, u32))>),
+}
+
+impl Points {
+    /// Pixels per point (120ths) of a picture `pixels` in size.
+    fn scale(&self, pixels: (u32, u32)) -> u32 {
+        match self {
+            Points::Monitor(logical) => picture_scale(pixels, *logical),
+            Points::Window(monitors) => window_scale(monitors, pixels),
+        }
+    }
+}
+
+/// Scale and pixel size of each monitor of the desktop.
+fn monitor_scales() -> Vec<(u32, (u32, u32))> {
+    polter_desktop::outputs_of(&polter_desktop::Desktop::Portal)
+        .unwrap_or_default()
+        .iter()
+        .map(|o| {
+            let pixels = (o.pixel_width, o.pixel_height);
+            (picture_scale(pixels, (o.width, o.height)), pixels)
+        })
+        .collect()
+}
+
+/// Pixels per point (120ths) of a window's picture `pixels` in size. A window's stream is in
+/// the pixels of the monitor it is on, which the portal does not name: the scale every
+/// monitor whose pixel size can hold the picture has, else the highest scale.
+fn window_scale(monitors: &[(u32, (u32, u32))], pixels: (u32, u32)) -> u32 {
+    let highest = monitors
+        .iter()
+        .map(|m| m.0)
+        .max()
+        .unwrap_or(CURSOR_SCALE_ONE);
+    let mut holding = monitors
+        .iter()
+        .filter(|(_, (w, h))| pixels.0 <= *w && pixels.1 <= *h)
+        .map(|m| m.0);
+    match holding.next() {
+        Some(first) if holding.all(|s| s == first) => first,
+        _ => highest,
+    }
 }
 
 /// Starts capturing a GNOME virtual display made by this host.
@@ -342,7 +395,7 @@ fn start_virtual(
         Feed::Virtual { _viewer: viewer },
         None,
         None,
-        logical,
+        Points::Monitor(logical),
     )
 }
 
@@ -362,7 +415,7 @@ fn start_kwin_virtual(
         Feed::KwinVirtual { _viewer: viewer },
         None,
         None,
-        logical,
+        Points::Monitor(logical),
     )
 }
 
@@ -406,7 +459,7 @@ fn sink(mailbox: Arc<Mailbox>) -> impl FnMut(CaptureEvent) + Send + 'static {
 }
 
 /// Starts the delivery thread of a capture of portal stream `stream` (`None` for a virtual
-/// display) showing a monitor `logical` points in size.
+/// display or a picked window) showing `points`.
 fn spawn(
     control: Arc<Control>,
     events: Arc<dyn SourceEvents>,
@@ -414,12 +467,12 @@ fn spawn(
     feed: Feed,
     stream: Option<u32>,
     gpu: Option<GpuLink>,
-    logical: (u32, u32),
+    points: Points,
 ) -> Result<Box<dyn CaptureSource>, MediaError> {
     let thread_box = Arc::clone(&mailbox);
     let thread_control = Arc::clone(&control);
     let worker = Worker::spawn("portal-capture", control, move || {
-        deliver(&thread_control, &thread_box, &*events, stream, gpu, logical);
+        deliver(&thread_control, &thread_box, &*events, stream, gpu, &points);
     })?;
     Ok(Box::new(PortalSource {
         worker,
@@ -434,15 +487,15 @@ fn spawn(
 /// With `gpu`, pictures may come in GPU memory: they are sent as they are while the cursor
 /// stays out of the video, and shared memory is asked for while it goes in (the CPU cannot
 /// draw into a GPU buffer) or once the encoder refused GPU pictures. The compositor gives the
-/// cursor picture at the stream's scale (pixels per point of the monitor, `logical` points in
-/// size), which goes with it to the viewer.
+/// cursor picture at the stream's scale (pixels per point of what `points` shows), which goes
+/// with it to the viewer.
 fn deliver(
     control: &Control,
     mailbox: &Mailbox,
     events: &dyn SourceEvents,
     stream: Option<u32>,
     mut gpu: Option<GpuLink>,
-    logical: (u32, u32),
+    points: &Points,
 ) {
     let mut cursor = CursorState {
         sprite: stream.and_then(remembered_sprite),
@@ -498,7 +551,7 @@ fn deliver(
             }
         }
         // Until the stream has a size, the cursor keeps the scale it was made for.
-        let scale = size.map(|(w, h)| picture_scale((w as u32, h as u32), logical));
+        let scale = size.map(|(w, h)| points.scale((w as u32, h as u32)));
         let tolerance = control.frame_interval().as_nanos() as i64;
         let memory_arrived = taken.frame.as_ref().map(|f| f.4);
         if let Some((bytes, w, h, presented, arrived)) = taken.frame {
@@ -938,7 +991,14 @@ mod tests {
         let thread = {
             let (control, mailbox, seen) = (control.clone(), mailbox.clone(), seen.clone());
             std::thread::spawn(move || {
-                deliver(&control, &mailbox, &*seen, None, Some(link), (0, 0))
+                deliver(
+                    &control,
+                    &mailbox,
+                    &*seen,
+                    None,
+                    Some(link),
+                    &Points::Monitor((0, 0)),
+                )
             })
         };
         let returned = Arc::new(AtomicUsize::new(0));
@@ -1018,6 +1078,34 @@ mod tests {
         control.stop();
         mailbox.ready.notify_all();
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_window_takes_the_scale_of_the_monitors_that_can_hold_it() {
+        let one = |w, h| (CURSOR_SCALE_ONE, (w, h));
+        let two = |w, h| (240, (w, h));
+        // Monitors of one scale: that scale, whatever the window's size.
+        assert_eq!(window_scale(&[two(3840, 2160)], (800, 600)), 240);
+        assert_eq!(window_scale(&[two(3840, 2160)], (5000, 600)), 240);
+        assert_eq!(
+            window_scale(&[one(1920, 1080)], (800, 600)),
+            CURSOR_SCALE_ONE
+        );
+        // Mixed: the scale of the only monitors large enough for the picture...
+        let mixed = [one(1920, 1080), two(3840, 2160)];
+        assert_eq!(window_scale(&mixed, (2400, 1400)), 240);
+        let mixed = [two(2560, 1600), one(3840, 2160)];
+        assert_eq!(window_scale(&mixed, (3000, 1800)), CURSOR_SCALE_ONE);
+        // ...else the highest.
+        assert_eq!(window_scale(&mixed, (800, 600)), 240);
+        assert_eq!(window_scale(&mixed, (5000, 3000)), 240);
+        // Nothing known: 1:1.
+        assert_eq!(window_scale(&[], (800, 600)), CURSOR_SCALE_ONE);
+        assert_eq!(
+            Points::Window(mixed.to_vec()).scale((3000, 1800)),
+            CURSOR_SCALE_ONE
+        );
+        assert_eq!(Points::Monitor((1280, 720)).scale((2560, 1440)), 240);
     }
 
     #[test]

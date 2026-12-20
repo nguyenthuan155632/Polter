@@ -48,8 +48,13 @@ mod linux {
                 return;
             }
         };
+        let given = pick
+            .session()
+            .streams()
+            .first()
+            .map(|s| (s.width, s.height));
         println!(
-            "PICKED id={:#x} stream={} control={} size={:?}",
+            "PICKED id={:#x} stream={} control={} size={:?} portal size={given:?}",
             pick.id,
             pick.stream(),
             pick.controllable(),

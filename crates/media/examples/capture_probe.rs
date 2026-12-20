@@ -10,8 +10,13 @@
 //! - `cursor`         print the cursor report
 //! - `fps:N`          change the frame rate
 //! - `count:MS`       like `idle`, but for counting pictures while something animates
+//! - `move:X,Y`       with `--pick`: move the pointer to picture pixel (X, Y) of the window
+//! - `click`          with `--pick`: click the left button
 //!
-//! Usage: `capture_probe [--display ID] [--virtual WxH] [--hidpi] [--cursor] [--fps N] STEP...`
+//! Usage: `capture_probe [--display ID] [--virtual WxH] [--hidpi] [--pick] [--cursor] [--fps N]
+//! STEP...`
+//!
+//! `--pick` captures a window picked at the computer (GNOME, KDE) instead of a display.
 //!
 //! `--virtual` first makes the virtual display at that size and captures it; on GNOME it lives
 //! only as long as this process. `--hidpi` makes it at scale 2.
@@ -129,6 +134,7 @@ mod probe {
         let mut fps = 60;
         let mut virtual_size = None;
         let mut hidpi = false;
+        let mut pick = None;
         while let Some(first) = args.first().cloned() {
             match first.as_str() {
                 "--display" => {
@@ -144,6 +150,14 @@ mod probe {
                 }
                 "--hidpi" => {
                     hidpi = true;
+                    args.remove(0);
+                }
+                "--pick" => {
+                    let picked = polter_portal::window_picker()
+                        .pick(|seconds| seconds < 120)
+                        .expect("window pick");
+                    println!("picked window {:#x} size {:?}", picked.id, picked.size());
+                    pick = Some(picked);
                     args.remove(0);
                 }
                 "--cursor" => {
@@ -191,15 +205,15 @@ mod probe {
         }
         let (_, limits) = polter_media::resolve_h264_profile_and_limits("640033");
         let started = Instant::now();
+        let source = match &pick {
+            Some(picked) => polter_media::CaptureSource::Window {
+                window: picked.id,
+                display,
+            },
+            None => polter_media::CaptureSource::Display(display),
+        };
         capture
-            .prepare(
-                polter_media::CaptureSource::Display(display),
-                fps,
-                limits,
-                None,
-                show_cursor,
-                None,
-            )
+            .prepare(source, fps, limits, None, show_cursor, None)
             .expect("prepare");
         let stream = capture.stream().expect("stream");
         stream.begin_feed().expect("begin_feed");
@@ -272,6 +286,24 @@ mod probe {
                 "fps" => {
                     let _ = capture.update(arg.parse().ok(), None);
                 }
+                "move" => {
+                    let (x, y) = arg.split_once(',').unwrap_or(("0", "0"));
+                    let (x, y) = (x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+                    match &pick {
+                        Some(picked) => println!("move {x},{y} {:?}", picked.pointer_move(x, y)),
+                        None => println!("move: no picked window"),
+                    }
+                }
+                "click" => match &pick {
+                    Some(picked) => {
+                        let s = picked.session();
+                        let r = s
+                            .pointer_button(polter_portal::BTN_LEFT, true)
+                            .and_then(|_| s.pointer_button(polter_portal::BTN_LEFT, false));
+                        println!("click {r:?}");
+                    }
+                    None => println!("click: no picked window"),
+                },
                 other => println!("unknown step {other}"),
             }
             if stopped.load(Ordering::SeqCst) {
