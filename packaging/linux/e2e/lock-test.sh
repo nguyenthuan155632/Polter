@@ -4,7 +4,8 @@
 # pointer on sway). For each locker and each way of typing (key codes as a hardware keyboard
 # sends them, a text message as a phone keyboard sends it):
 #   - the capture shows the lock screen, not the desktop under it;
-#   - the host reads the screen as covered while locked and not after;
+#   - the host reads the screen as covered while locked and not after, also while the exited
+#     Wayland locker waits to be reaped (its parent here never reaps it);
 #   - a click wakes the locker's prompt;
 #   - a wrong password leaves the screen locked;
 #   - the right password unlocks it.
@@ -45,6 +46,7 @@ esac
 sleep 1
 
 failures=0
+holders=
 record() { # NAME OK DETAIL
   if [ "$2" = 1 ]; then echo "  $1: passed $3"; else echo "  $1: failed $3"; failures=$((failures + 1)); fi
 }
@@ -78,7 +80,11 @@ start_locker() {
   case $1 in
   i3lock) i3lock -n -c 203040 >"$OUT/i3lock.log" 2>&1 & ;;
   xsecurelock) xsecurelock >"$OUT/xsecurelock.log" 2>&1 & ;;
-  swaylock) swaylock -c 203040 >"$OUT/swaylock.log" 2>&1 & ;;
+  # The parent execs into a sleep that never reaps the locker once it exits.
+  swaylock)
+    sh -c 'swaylock -c 203040 >"$1" 2>&1 & exec sleep 600' - "$OUT/swaylock.log" &
+    holders="$holders $!"
+    ;;
   xscreensaver)
     pgrep -x xscreensaver >/dev/null || {
       (cd "$OUT" && xscreensaver -no-splash >"$OUT/xscreensaver.log" 2>&1 &)
@@ -92,7 +98,8 @@ start_locker() {
 locked() {
   case $1 in
   xscreensaver) xscreensaver-command -time 2>/dev/null | grep -q locked ;;
-  *) pgrep -x "$1" >/dev/null ;;
+  # Running, not exited and waiting to be reaped.
+  *) ps -C "$1" -o stat= | grep -qv '^Z' ;;
   esac
 }
 
@@ -174,5 +181,7 @@ for locker in $lockers; do
   done
   [ "$locker" = xscreensaver ] && stop_locker xscreensaver
 done
+# shellcheck disable=SC2086
+[ -n "$holders" ] && kill $holders 2>/dev/null
 [ $failures = 0 ] && echo "lock test ($mode): all passed" || echo "lock test ($mode): $failures failed"
 [ $failures = 0 ]

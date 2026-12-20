@@ -703,7 +703,7 @@ fn text(lib: &Library, f: &str) -> String {
 }
 
 impl FakeVa {
-    fn get() -> (MutexGuard<'static, ()>, FakeVa) {
+    pub(crate) fn get() -> (MutexGuard<'static, ()>, FakeVa) {
         static SERIAL: Mutex<()> = Mutex::new(());
         static PATH: OnceLock<PathBuf> = OnceLock::new();
         let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -714,7 +714,7 @@ impl FakeVa {
         (guard, FakeVa { lib, path })
     }
 
-    fn reset(&self, spec: &str) {
+    pub(crate) fn reset(&self, spec: &str) {
         // SAFETY: control function of the stand-in.
         unsafe { self.lib.function::<FnSpec>("fake_va_reset").unwrap()(cstr(spec).as_ptr()) }
     }
@@ -738,11 +738,11 @@ impl FakeVa {
         text(&self.lib, "fake_va_log")
     }
 
-    fn errors(&self) -> String {
+    pub(crate) fn errors(&self) -> String {
         text(&self.lib, "fake_va_errors")
     }
 
-    fn live(&self) -> i32 {
+    pub(crate) fn live(&self) -> i32 {
         // SAFETY: control function of the stand-in.
         unsafe { self.lib.function::<FnCount>("fake_va_live").unwrap()() }
     }
@@ -760,7 +760,7 @@ impl FakeVa {
     }
 
     /// A system with this library as libva and libva-drm and `nodes` stand-in render nodes.
-    fn system(&self, nodes: usize) -> VaSystem {
+    pub(crate) fn system(&self, nodes: usize) -> VaSystem {
         let dir = self.path.parent().unwrap().join("dri");
         std::fs::create_dir_all(&dir).unwrap();
         let nodes = (0..nodes)

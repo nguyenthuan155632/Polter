@@ -4,8 +4,10 @@
 //! Frames go into a one-slot mailbox and are encoded on a dedicated thread, so capture never
 //! waits on the encoder: a frame that arrives while the previous one is still waiting replaces
 //! it (counted as a dropped frame). The thread uses the first backend that opens, in the order
-//! NVENC, VA-API, openh264 (Windows: hardware Media Foundation, then software), and moves to
-//! the next one, with a key frame, when a backend fails or hangs.
+//! NVENC, VA-API, openh264 (Windows: hardware Media Foundation, then software), except that a
+//! backend found able to encode the negotiated codec in the granted colour format goes first
+//! (two GPUs: only one may do HEVC 4:4:4). It moves to the next one, with a key frame, when a
+//! backend fails or hangs.
 
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
@@ -82,29 +84,39 @@ fn probe_all() -> (bool, bool) {
 /// The colour formats beyond the standard one this host encodes. On Linux: full range, which
 /// every backend converts and signals itself, and 4:4:4 (HEVC Main 4:4:4 10) when a GPU
 /// backend encodes a picture in it whose SPS reads back as 10-bit 4:4:4 (probed once per
-/// process, as macOS does). None on Windows.
+/// process and per backend, as macOS does). None on Windows.
 pub fn supported_colour_formats() -> Vec<ColourFormat> {
     if !cfg!(target_os = "linux") || supported_codecs().is_empty() {
         return Vec::new();
     }
-    static CHROMA444: OnceLock<bool> = OnceLock::new();
     let mut formats = vec![ColourFormat::FullRange];
-    if *CHROMA444.get_or_init(|| probe_chroma444(all_backends())) {
+    if !chroma444_backends().is_empty() {
         formats.push(ColourFormat::Chroma444);
     }
     formats
 }
 
+/// The backends whose 4:4:4 probe passed, probed once per process. The offer is their union;
+/// a session granted 4:4:4 opens one of them first.
+fn chroma444_backends() -> Vec<&'static str> {
+    static FOUND: OnceLock<Vec<&'static str>> = OnceLock::new();
+    FOUND
+        .get_or_init(|| probe_chroma444(all_backends()))
+        .clone()
+}
+
 /// How long the 4:4:4 probe of one backend may take (opening it and encoding one picture).
 const CHROMA444_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Whether one of `kinds` that encodes HEVC produces a real 4:4:4 picture: opened for it, it
-/// says it encodes 4:4:4 and the SPS of a key frame it encodes reads back as 10-bit 4:4:4.
-/// Each backend gets a bounded time; one that hangs is left behind.
-fn probe_chroma444(kinds: Vec<BackendKind>) -> bool {
-    kinds.into_iter().any(|kind| {
+/// The names of `kinds` that encode HEVC and produce a real 4:4:4 picture: opened for it, the
+/// backend says it encodes 4:4:4 and the SPS of a key frame it encodes reads back as 10-bit
+/// 4:4:4. Each backend is probed (two GPUs may differ) and gets a bounded time; one that hangs
+/// is left behind.
+fn probe_chroma444(kinds: Vec<BackendKind>) -> Vec<&'static str> {
+    let mut capable = Vec::new();
+    for kind in kinds {
         if !(kind.probe)().is_ok_and(|caps| caps.allows(Codec::Hevc, 640, 360)) {
-            return false;
+            continue;
         }
         let (tx, rx) = mpsc::channel();
         let spawned = thread::Builder::new()
@@ -126,8 +138,11 @@ fn probe_chroma444(kinds: Vec<BackendKind>) -> bool {
                     .is_some_and(|mut backend| encodes_chroma444(backend.as_mut()));
                 let _ = tx.send(found);
             });
-        spawned.is_ok() && rx.recv_timeout(CHROMA444_PROBE_TIMEOUT) == Ok(true)
-    })
+        if spawned.is_ok() && rx.recv_timeout(CHROMA444_PROBE_TIMEOUT) == Ok(true) {
+            capable.push(kind.name);
+        }
+    }
+    capable
 }
 
 /// Whether `backend` (opened for 4:4:4) encodes a key frame whose SPS is 10-bit 4:4:4.
@@ -210,6 +225,8 @@ struct Shared {
     excluded: Mutex<Vec<&'static str>>,
     /// Backend kinds in preference order (tests substitute their own).
     backends: fn() -> Vec<BackendKind>,
+    /// Names of the backend kinds that encode HEVC 4:4:4 (tests substitute their own).
+    chroma444: fn() -> Vec<&'static str>,
     failure: Mutex<Failure>,
     /// Readable text or smooth motion, chosen by the viewer.
     priority: Mutex<ContentPriority>,
@@ -240,12 +257,13 @@ impl VideoEncoder {
         sink: Option<Arc<dyn VideoFrameSink>>,
         _allow_software_encoder: bool,
     ) -> VideoEncoder {
-        VideoEncoder::with_backends(sink, all_backends)
+        VideoEncoder::with_backends(sink, all_backends, chroma444_backends)
     }
 
     fn with_backends(
         sink: Option<Arc<dyn VideoFrameSink>>,
         backends: fn() -> Vec<BackendKind>,
+        chroma444: fn() -> Vec<&'static str>,
     ) -> VideoEncoder {
         let shared = Arc::new(Shared {
             config: Mutex::new(EncodeConfig {
@@ -274,6 +292,7 @@ impl VideoEncoder {
             wake: Condvar::new(),
             excluded: Mutex::new(Vec::new()),
             backends,
+            chroma444,
             failure: Mutex::new(Failure {
                 message: None,
                 listener: None,
@@ -625,7 +644,8 @@ impl Worker {
         }
     }
 
-    /// Opens the first usable backend for this frame, skipping those excluded.
+    /// Opens the first usable backend for this frame, skipping those excluded; see
+    /// [`session_order`].
     fn open(&mut self, width: u32, height: u32, codec: Codec, config: &EncodeConfig) -> bool {
         let (bps, pinned) = {
             let b = lock(&self.shared.bitrate);
@@ -652,11 +672,18 @@ impl Worker {
             max_qp: opening_qp,
         };
         let excluded = lock(&self.shared.excluded).clone();
+        let kinds = (self.shared.backends)()
+            .into_iter()
+            .filter(|kind| !excluded.contains(&kind.name))
+            .collect();
+        // The 4:4:4 probe results are only needed (and only looked up) when 4:4:4 is granted.
+        let chroma444 = if params.chroma444 {
+            (self.shared.chroma444)()
+        } else {
+            Vec::new()
+        };
         let mut reasons = Vec::new();
-        for kind in (self.shared.backends)() {
-            if excluded.contains(&kind.name) {
-                continue;
-            }
+        for kind in session_order(kinds, &params, &chroma444) {
             match open_kind(&kind, &params) {
                 Ok(backend) => {
                     let (colour, format) = backend_colour(backend.as_ref());
@@ -974,6 +1001,25 @@ fn backend_colour(backend: &dyn EncoderBackend) -> (ColourFormat, StreamFormat) 
         let colour = ColourFormat::Standard;
         (colour, colour.stream_format())
     }
+}
+
+/// `kinds` in the order a session tries them: those found able to encode the codec at this
+/// size in the granted colour format first, then the rest, each group in the given order. So
+/// with two GPUs a session granted HEVC 4:4:4 opens on the one that does it, and when none
+/// does the order is unchanged and the first one that opens encodes 4:2:0 as before. Full
+/// range needs no choice: every backend converts and signals it itself.
+fn session_order(
+    kinds: Vec<BackendKind>,
+    params: &OpenParams,
+    chroma444: &[&str],
+) -> Vec<BackendKind> {
+    let honours = |kind: &BackendKind| {
+        (kind.probe)().is_ok_and(|caps| caps.allows(params.codec, params.width, params.height))
+            && (!params.chroma444 || chroma444.contains(&kind.name))
+    };
+    let (mut first, rest): (Vec<_>, Vec<_>) = kinds.into_iter().partition(honours);
+    first.extend(rest);
+    first
 }
 
 fn open_kind(kind: &BackendKind, params: &OpenParams) -> Result<Box<dyn EncoderBackend>, String> {
@@ -1526,12 +1572,15 @@ mod tests {
     #[test]
     fn chroma444_is_offered_only_when_the_stream_says_so() {
         use hevc444::*;
-        assert!(probe_chroma444(vec![kind(real)]));
-        assert!(probe_chroma444(vec![kind(fails), kind(plain), kind(real)]));
+        assert_eq!(probe_chroma444(vec![kind(real)]), ["hevc"]);
+        assert_eq!(
+            probe_chroma444(vec![kind(fails), kind(plain), kind(real)]),
+            ["hevc"]
+        );
         // Saying so is not enough: the SPS must be 10-bit 4:4:4.
-        assert!(!probe_chroma444(vec![kind(liar)]));
-        assert!(!probe_chroma444(vec![kind(plain), kind(fails)]));
-        assert!(!probe_chroma444(Vec::new()));
+        assert!(probe_chroma444(vec![kind(liar)]).is_empty());
+        assert!(probe_chroma444(vec![kind(plain), kind(fails)]).is_empty());
+        assert!(probe_chroma444(Vec::new()).is_empty());
         // What a session reports for an open backend.
         let real444 = Hevc {
             claims: true,
@@ -1557,10 +1606,457 @@ mod tests {
         );
     }
 
+    /// Backends for choosing one per session on a machine with two GPUs: each kind has fixed
+    /// abilities, writes the parameter sets of the stream it encodes, and is named after them.
+    mod duo {
+        use super::super::super::backend::{BackendError, BackendKind, Capabilities};
+        use super::super::super::gpu::AvcProfile;
+        use super::super::super::vaapi_headers::{
+            avc_parameter_sets, avc_slice_header, hevc_parameter_sets, AvcStream, HevcStream,
+            HevcTools,
+        };
+        use super::*;
+
+        /// The size the 4:4:4 probe opens at; the picky kinds misbehave at any other size.
+        const PROBE_WIDTH: u32 = 640;
+
+        struct Fake {
+            name: &'static str,
+            params: OpenParams,
+            chroma444: bool,
+            fails_encode: bool,
+            frame_num: u32,
+        }
+
+        impl EncoderBackend for Fake {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn codec(&self) -> Codec {
+                self.params.codec
+            }
+            fn encode(
+                &mut self,
+                _frame: &PixelBuffer,
+                force_idr: bool,
+                out: &mut EncodedUnit,
+            ) -> Result<bool, BackendError> {
+                if self.fails_encode {
+                    return Err(BackendError::Failed("lost the device".into()));
+                }
+                let p = &self.params;
+                let (coded_width, coded_height) =
+                    (p.width.div_ceil(16) * 16, p.height.div_ceil(16) * 16);
+                if p.codec == Codec::Hevc {
+                    if force_idr {
+                        out.data.extend(hevc_parameter_sets(&HevcStream {
+                            level_idc: 93,
+                            width: p.width,
+                            height: p.height,
+                            coded_width,
+                            coded_height,
+                            fps: p.fps,
+                            tools: HevcTools::default(),
+                            full_range: p.full_range,
+                            chroma444: self.chroma444,
+                        }));
+                        out.data.extend([0, 0, 0, 1, 19 << 1, 1, 0xaf]);
+                    } else {
+                        out.data.extend([0, 0, 0, 1, 1 << 1, 1, 0xaf]);
+                    }
+                } else {
+                    let stream = AvcStream {
+                        profile: AvcProfile::High,
+                        level_idc: 40,
+                        width: p.width,
+                        height: p.height,
+                        coded_width,
+                        coded_height,
+                        fps: p.fps,
+                        full_range: p.full_range,
+                    };
+                    if force_idr {
+                        self.frame_num = 0;
+                        out.data.extend(avc_parameter_sets(&stream));
+                    }
+                    out.data
+                        .extend(avc_slice_header(&stream, force_idr, self.frame_num, 0, 0).0);
+                    self.frame_num = (self.frame_num + 1) % 256;
+                }
+                out.key_frame = force_idr;
+                Ok(true)
+            }
+            fn set_bitrate(&mut self, _: u32) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn set_fps(&mut self, _: u32) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn full_range(&self) -> bool {
+                self.params.full_range
+            }
+            fn chroma444(&self) -> bool {
+                self.chroma444
+            }
+        }
+
+        fn h264_only() -> Result<Capabilities, String> {
+            Ok(Capabilities {
+                h264: true,
+                hevc: false,
+                max_width: 4096,
+                max_height: 4096,
+            })
+        }
+
+        fn h264_and_hevc() -> Result<Capabilities, String> {
+            Ok(Capabilities {
+                hevc: true,
+                ..h264_only()?
+            })
+        }
+
+        /// Opens `name`, encoding 4:4:4 when asked and `can444`.
+        fn fake(
+            name: &'static str,
+            p: &OpenParams,
+            can444: bool,
+        ) -> Result<Box<dyn EncoderBackend>, BackendError> {
+            Ok(Box::new(Fake {
+                name,
+                params: *p,
+                chroma444: can444 && p.chroma444 && p.codec == Codec::Hevc,
+                fails_encode: false,
+                frame_num: 0,
+            }))
+        }
+
+        /// NVENC on a GPU without HEVC.
+        pub(super) const NV_H264: BackendKind = BackendKind {
+            name: "nv-h264",
+            probe: h264_only,
+            open: |p| fake("nv-h264", p, false),
+        };
+        /// NVENC encoding HEVC 4:2:0 only.
+        pub(super) const NV_HEVC420: BackendKind = BackendKind {
+            name: "nv-hevc420",
+            probe: h264_and_hevc,
+            open: |p| fake("nv-hevc420", p, false),
+        };
+        /// VA-API encoding HEVC 4:2:0 only.
+        pub(super) const VA_HEVC420: BackendKind = BackendKind {
+            name: "va-hevc420",
+            probe: h264_and_hevc,
+            open: |p| fake("va-hevc420", p, false),
+        };
+        /// VA-API encoding HEVC 4:4:4.
+        pub(super) const VA_HEVC444: BackendKind = BackendKind {
+            name: "va-hevc444",
+            probe: h264_and_hevc,
+            open: |p| fake("va-hevc444", p, true),
+        };
+        /// HEVC 4:4:4 at the probe, but no session opens at any other size.
+        pub(super) const VA_OPEN_FAILS: BackendKind = BackendKind {
+            name: "va-open-fails",
+            probe: h264_and_hevc,
+            open: |p| {
+                if p.width != PROBE_WIDTH {
+                    return Err(BackendError::Failed("device busy".into()));
+                }
+                fake("va-open-fails", p, true)
+            },
+        };
+        /// HEVC 4:4:4 at the probe, but every session fails on its first frame.
+        pub(super) const VA_ENCODE_FAILS: BackendKind = BackendKind {
+            name: "va-encode-fails",
+            probe: h264_and_hevc,
+            open: |p| {
+                Ok(Box::new(Fake {
+                    name: "va-encode-fails",
+                    params: *p,
+                    chroma444: p.chroma444,
+                    fails_encode: p.width != PROBE_WIDTH,
+                    frame_num: 0,
+                }))
+            },
+        };
+        /// The software last resort.
+        pub(super) const SOFT: BackendKind = BackendKind {
+            name: "soft",
+            probe: h264_only,
+            open: |p| fake("soft", p, false),
+        };
+    }
+
+    /// Pushes one frame after configuring `codec` and `colour`; returns the backend that
+    /// encoded it, the colour it delivered and whether the frame reached the sink as a key
+    /// frame.
+    fn encode_on(
+        encoder: &VideoEncoder,
+        sink: &Recorder,
+        hevc: bool,
+        colour: ColourFormat,
+    ) -> (String, ColourFormat, bool) {
+        let profile = if hevc {
+            ProfileLevel::HevcMainAuto
+        } else {
+            ProfileLevel::H264(H264Profile::High, H264Level::L4_0)
+        };
+        encoder.configure_codec(hevc, 30, profile);
+        encoder.configure_colour(colour);
+        lock(&sink.frames).clear();
+        encoder.push_video_frame(&desktop(64, 48, 0, 0), 0, false);
+        encoder.wait_idle();
+        let stats = encoder.stats();
+        let key = lock(&sink.frames).first().is_some_and(|f| f.1);
+        (stats.encoder_label, stats.colour, key)
+    }
+
+    #[test]
+    fn a_session_opens_on_the_backend_that_honours_codec_and_colour() {
+        use duo::*;
+        use ColourFormat::{Chroma444, FullRange, Standard};
+        // NVENC without HEVC, VA-API with HEVC 4:4:4.
+        fn kinds() -> Vec<BackendKind> {
+            vec![NV_H264, VA_HEVC444, SOFT]
+        }
+        fn capable() -> Vec<&'static str> {
+            probe_chroma444(kinds())
+        }
+        assert_eq!(capable(), ["va-hevc444"]);
+        let sink = recorder();
+        let encoder = VideoEncoder::with_backends(Some(sink.clone()), kinds, capable);
+        let on = |hevc, colour| {
+            let (name, got, key) = encode_on(&encoder, &sink, hevc, colour);
+            assert!(key, "{name}: the first frame of a session is a key frame");
+            (name, got)
+        };
+        assert_eq!(on(true, Chroma444), ("va-hevc444".into(), Chroma444));
+        assert_eq!(on(true, Standard), ("va-hevc444".into(), Standard));
+        // H.264 keeps the usual order, whatever the colour.
+        assert_eq!(on(false, Standard), ("nv-h264".into(), Standard));
+        assert_eq!(on(false, FullRange), ("nv-h264".into(), FullRange));
+        encoder.close();
+
+        // NVENC with HEVC 4:2:0 only, VA-API with HEVC 4:4:4: only 4:4:4 moves to VA-API.
+        fn kinds2() -> Vec<BackendKind> {
+            vec![NV_HEVC420, VA_HEVC444, SOFT]
+        }
+        fn capable2() -> Vec<&'static str> {
+            probe_chroma444(kinds2())
+        }
+        assert_eq!(capable2(), ["va-hevc444"]);
+        let sink = recorder();
+        let encoder = VideoEncoder::with_backends(Some(sink.clone()), kinds2, capable2);
+        let on = |hevc, colour| {
+            let (name, got, _) = encode_on(&encoder, &sink, hevc, colour);
+            (name, got)
+        };
+        assert_eq!(on(true, Chroma444), ("va-hevc444".into(), Chroma444));
+        assert_eq!(on(true, FullRange), ("nv-hevc420".into(), FullRange));
+        assert_eq!(on(true, Standard), ("nv-hevc420".into(), Standard));
+        assert_eq!(on(false, Standard), ("nv-hevc420".into(), Standard));
+        encoder.close();
+
+        // Both GPUs encode 4:4:4: the usual order.
+        fn kinds3() -> Vec<BackendKind> {
+            vec![VA_HEVC444, NV_HEVC420]
+        }
+        let sink = recorder();
+        let encoder = VideoEncoder::with_backends(Some(sink.clone()), kinds3, || {
+            vec!["va-hevc444", "nv-hevc420"]
+        });
+        assert_eq!(encode_on(&encoder, &sink, true, Chroma444).0, "va-hevc444");
+        encoder.close();
+    }
+
+    #[test]
+    fn without_a_capable_backend_the_order_holds_and_4_4_4_downgrades() {
+        use duo::*;
+        fn kinds() -> Vec<BackendKind> {
+            vec![NV_HEVC420, VA_HEVC420, SOFT]
+        }
+        fn capable() -> Vec<&'static str> {
+            probe_chroma444(kinds())
+        }
+        assert!(capable().is_empty());
+        let sink = recorder();
+        let encoder = VideoEncoder::with_backends(Some(sink.clone()), kinds, capable);
+        let (name, colour, key) = encode_on(&encoder, &sink, true, ColourFormat::Chroma444);
+        assert_eq!(
+            (name.as_str(), colour, key),
+            ("nv-hevc420", ColourFormat::Standard, true)
+        );
+        assert_eq!(
+            encoder.stats().stream_format,
+            Some(ColourFormat::Standard.stream_format())
+        );
+        encoder.close();
+        // No GPU encodes HEVC: nothing opens and the viewer is told to renegotiate.
+        fn h264() -> Vec<BackendKind> {
+            vec![NV_H264, SOFT]
+        }
+        let sink = recorder();
+        let encoder = VideoEncoder::with_backends(Some(sink.clone()), h264, Vec::new);
+        encode_on(&encoder, &sink, true, ColourFormat::Chroma444);
+        assert!(lock(&sink.frames).is_empty());
+        let reason = encoder.failure().expect("failure");
+        assert!(
+            reason.contains("nv-h264") && reason.contains("soft") && reason.contains("H.264"),
+            "{reason}"
+        );
+        encoder.close();
+    }
+
+    #[test]
+    fn a_failed_capable_backend_falls_through_to_the_next() {
+        use duo::*;
+        // The 4:4:4 backend does not open for the session: the next one does, in 4:2:0.
+        fn kinds() -> Vec<BackendKind> {
+            vec![NV_HEVC420, VA_OPEN_FAILS]
+        }
+        fn capable() -> Vec<&'static str> {
+            probe_chroma444(kinds())
+        }
+        assert_eq!(capable(), ["va-open-fails"]);
+        let sink = recorder();
+        let encoder = VideoEncoder::with_backends(Some(sink.clone()), kinds, capable);
+        let (name, colour, key) = encode_on(&encoder, &sink, true, ColourFormat::Chroma444);
+        assert_eq!(
+            (name.as_str(), colour, key),
+            ("nv-hevc420", ColourFormat::Standard, true)
+        );
+        encoder.close();
+
+        // The 4:4:4 backend opens and then fails: it is left for the rest of the encoder's
+        // life and the frame is encoded, as a key frame, by the next one.
+        fn kinds2() -> Vec<BackendKind> {
+            vec![NV_H264, VA_ENCODE_FAILS, VA_HEVC420]
+        }
+        fn capable2() -> Vec<&'static str> {
+            probe_chroma444(kinds2())
+        }
+        assert_eq!(capable2(), ["va-encode-fails"]);
+        let sink = recorder();
+        let encoder = VideoEncoder::with_backends(Some(sink.clone()), kinds2, capable2);
+        let (name, colour, key) = encode_on(&encoder, &sink, true, ColourFormat::Chroma444);
+        assert_eq!(
+            (name.as_str(), colour, key),
+            ("va-hevc420", ColourFormat::Standard, true)
+        );
+        assert_eq!(*lock(&encoder.shared().excluded), ["va-encode-fails"]);
+        assert_eq!(lock(&sink.frames).len(), 1);
+        encoder.close();
+    }
+
+    /// The real NVENC and VA-API backends against their stand-in drivers, side by side: the
+    /// libraries and devices each kind uses while the test runs.
+    mod stand_ins {
+        use super::super::super::backend::BackendKind;
+        use super::super::super::nvenc::{probe_with, NvEncoder, NvLibNames};
+        use super::super::super::vaapi::{probe_system, VaEncoder, VaSystem};
+        use super::*;
+
+        pub(super) static NV: Mutex<Option<NvLibNames>> = Mutex::new(None);
+        pub(super) static VA: Mutex<Option<VaSystem>> = Mutex::new(None);
+
+        fn nv() -> NvLibNames {
+            lock(&NV).clone().expect("stand-in NVENC")
+        }
+
+        fn va() -> VaSystem {
+            lock(&VA).clone().expect("stand-in VA-API")
+        }
+
+        pub(super) fn kinds() -> Vec<BackendKind> {
+            vec![
+                BackendKind {
+                    name: "NVENC",
+                    probe: || probe_with(&nv()),
+                    open: |p| {
+                        let encoder = NvEncoder::open(&nv(), p)?;
+                        Ok(Box::new(encoder) as Box<dyn EncoderBackend>)
+                    },
+                },
+                BackendKind {
+                    name: "VA-API",
+                    probe: || probe_system(&va()),
+                    open: |p| {
+                        let encoder = VaEncoder::open(&va(), p)?;
+                        Ok(Box::new(encoder) as Box<dyn EncoderBackend>)
+                    },
+                },
+            ]
+        }
+
+        pub(super) fn capable() -> Vec<&'static str> {
+            probe_chroma444(kinds())
+        }
+    }
+
+    #[test]
+    fn stand_in_gpus_pick_the_one_that_encodes_hevc_4_4_4() {
+        use super::super::nvenc_fake::FakeNv;
+        use super::super::vaapi_fake::FakeVa;
+        let (_nv_guard, nv) = FakeNv::get();
+        let (_va_guard, va) = FakeVa::get();
+        *lock(&stand_ins::NV) = Some(nv.names());
+        *lock(&stand_ins::VA) = Some(va.system(1));
+        // Sessions close on the encoder thread after `close`: wait for them before the stand-ins
+        // are reset.
+        let closed = |encoder: VideoEncoder| {
+            encoder.close();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while (nv.live(), va.live()) != (0, 0) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!((nv.live(), va.live()), (0, 0));
+        };
+        // VA-API lists H.264, HEVC Main and HEVC Main 4:4:4 10.
+        va.reset("profiles=7,17,27");
+        // An NVIDIA GPU without HEVC: HEVC of any kind goes to VA-API.
+        nv.reset("hevc=0");
+        assert_eq!(stand_ins::capable(), ["VA-API"]);
+        let sink = recorder();
+        let encoder =
+            VideoEncoder::with_backends(Some(sink.clone()), stand_ins::kinds, stand_ins::capable);
+        let (name, colour, key) = encode_on(&encoder, &sink, true, ColourFormat::Chroma444);
+        assert!(name.starts_with("VA-API") && key, "{name}");
+        assert_eq!(colour, ColourFormat::Chroma444);
+        let (name, _, _) = encode_on(&encoder, &sink, false, ColourFormat::Standard);
+        assert!(name.starts_with("NVENC"), "{name}");
+        closed(encoder);
+        // An NVIDIA GPU with HEVC 4:2:0 only: 4:4:4 goes to VA-API, the rest stays on NVENC.
+        nv.reset("yuv444=0");
+        assert_eq!(stand_ins::capable(), ["VA-API"]);
+        let sink = recorder();
+        let encoder =
+            VideoEncoder::with_backends(Some(sink.clone()), stand_ins::kinds, stand_ins::capable);
+        let (name, colour, _) = encode_on(&encoder, &sink, true, ColourFormat::Chroma444);
+        assert!(name.starts_with("VA-API"), "{name}");
+        assert_eq!(colour, ColourFormat::Chroma444);
+        let (name, colour, _) = encode_on(&encoder, &sink, true, ColourFormat::Standard);
+        assert!(name.starts_with("NVENC"), "{name}");
+        assert_eq!(colour, ColourFormat::Standard);
+        closed(encoder);
+        // Neither encodes 4:4:4: NVENC, first in order, encodes 4:2:0.
+        va.reset("profiles=7,17");
+        assert!(stand_ins::capable().is_empty());
+        let sink = recorder();
+        let encoder =
+            VideoEncoder::with_backends(Some(sink.clone()), stand_ins::kinds, stand_ins::capable);
+        let (name, colour, _) = encode_on(&encoder, &sink, true, ColourFormat::Chroma444);
+        assert!(name.starts_with("NVENC"), "{name}");
+        assert_eq!(colour, ColourFormat::Standard);
+        closed(encoder);
+        assert_eq!(nv.errors(), "");
+        assert_eq!(va.errors(), "");
+    }
+
     #[test]
     fn tuning_priority_qp_and_colour_reach_the_backend() {
         let sink = recorder();
-        let encoder = VideoEncoder::with_backends(Some(sink.clone()), rec::backends);
+        let encoder = VideoEncoder::with_backends(Some(sink.clone()), rec::backends, Vec::new);
         encoder.configure_bitrate(25_000_000, None, 4_000_000);
         encoder.configure_codec(
             false,
@@ -1680,7 +2176,7 @@ mod tests {
     fn a_hung_backend_is_left_for_the_next_with_a_key_frame() {
         use std::sync::atomic::Ordering;
         let sink = recorder();
-        let encoder = VideoEncoder::with_backends(Some(sink.clone()), hang::backends);
+        let encoder = VideoEncoder::with_backends(Some(sink.clone()), hang::backends, Vec::new);
         let frame = desktop(64, 48, 0, 0);
         encoder.push_video_frame(&frame, 0, false);
         // The first frame is stuck in the blocking backend.

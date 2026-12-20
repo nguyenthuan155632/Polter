@@ -12,10 +12,19 @@
 //!   client holds the keyboard grab and an override-redirect window over the whole root sits
 //!   above every managed window. A menu grabs the keyboard too but covers only part of the
 //!   screen; a fullscreen player has no grab.
-//! - on wlroots, a Wayland locker of the user running (swaylock, gtklock, waylock, hyprlock).
-//!   The session lock protocol tells no other client, and sway's IPC only shows that nothing has
-//!   focus, as it does while a launcher is open; these lockers run exactly while the screen is
-//!   locked.
+//! - on Hyprland (0.41 and later), its `locked` request on the instance's socket. It stays true
+//!   after a locker crashed, while the session is still locked;
+//! - on wlroots, a Wayland locker of the user running (swaylock, gtklock, waylock, hyprlock);
+//!   these lockers run exactly while the screen is locked. A locker that exited but was not yet
+//!   reaped does not count.
+//!
+//! Sway and niri tell no ordinary client about the lock. Their IPC only shows that nothing has
+//! focus, and their foreign toplevels that nothing is activated, exactly as while a launcher holds
+//! the keyboard; idle notifications, output power and screencopy frames carry no mark of it.
+//! Asking for a session lock (or, on sway before 1.8, an input inhibitor) to see whether it is
+//! refused is no way either: when the screen is not locked, or its locker crashed, the compositor
+//! grants it and the screen is locked for real. So a locker that crashed and left sway or niri
+//! locked is not seen.
 //!
 //! The keyboard grab is found by asking for it with a time later than the server's clock. The
 //! server says `AlreadyGrabbed` when another client holds it and refuses the time otherwise, so
@@ -25,6 +34,9 @@
 //! [`screen_covered`] answers with the last look and asks for a new one once it is older than
 //! [`COVER_MEMO_LIFE`]. The thread keeps its connections and sleeps while nobody asks.
 
+use std::io::{Read as _, Write as _};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -55,6 +67,8 @@ const NO_AUTO_START: u8 = 2;
 const GRAB_AHEAD_MS: u32 = 3_600_000;
 /// Wayland lockers that run exactly while the screen is locked, as `/proc/PID/comm` names them.
 const WAYLAND_LOCKERS: [&str; 4] = ["swaylock", "gtklock", "waylock", "hyprlock"];
+/// The most of Hyprland's answer that is read; `true`, `false` or `unknown request`.
+const HYPRLAND_REPLY_LIMIT: u64 = 64;
 
 struct Memo {
     covered: bool,
@@ -125,6 +139,7 @@ struct Look {
     x11_saver_on: Option<bool>,
     xscreensaver_on: Option<bool>,
     x11_locker: Option<bool>,
+    hyprland_locked: Option<bool>,
     wayland_locker: Option<bool>,
 }
 
@@ -138,6 +153,7 @@ impl Look {
             self.x11_saver_on,
             self.xscreensaver_on,
             self.x11_locker,
+            self.hyprland_locked,
             self.wayland_locker,
         ]
         .contains(&Some(true))
@@ -187,6 +203,7 @@ struct Sources {
 impl Sources {
     fn look(&mut self) -> bool {
         let x11 = self.x11_look();
+        let wlroots = matches!(desktop(), Desktop::Wlroots);
         Look {
             session_locked: self.session_locked(),
             saver_active: self.saver_active(
@@ -198,7 +215,8 @@ impl Sources {
             x11_saver_on: x11.saver_on,
             xscreensaver_on: x11.xscreensaver_on,
             x11_locker: x11.locker,
-            wayland_locker: matches!(desktop(), Desktop::Wlroots).then(wayland_locker_running),
+            hyprland_locked: wlroots.then(hyprland_locked).flatten(),
+            wayland_locker: wlroots.then(wayland_locker_running),
         }
         .covered()
     }
@@ -463,6 +481,73 @@ fn covers_root((x, y, width, height, border): Rect, size: (u16, u16)) -> bool {
         && y + i32::from(height) + border >= h - slack_y
 }
 
+/// Whether Hyprland says the session is locked; `None` outside Hyprland or when it cannot be
+/// asked or does not know the request.
+fn hyprland_locked() -> Option<bool> {
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+    let display = std::env::var("WAYLAND_DISPLAY").ok();
+    ask_hyprland(&hyprland_socket(&runtime, signature, display)?)
+}
+
+/// Asks Hyprland's request socket whether the session is locked.
+fn ask_hyprland(socket: &Path) -> Option<bool> {
+    let mut stream = UnixStream::connect(socket).ok()?;
+    stream.set_read_timeout(Some(CALL_LIMIT)).ok()?;
+    stream.set_write_timeout(Some(CALL_LIMIT)).ok()?;
+    stream.write_all(b"locked").ok()?;
+    // Hyprland closes the connection once it answered.
+    let mut reply = Vec::new();
+    stream
+        .take(HYPRLAND_REPLY_LIMIT)
+        .read_to_end(&mut reply)
+        .ok()?;
+    hyprland_answer(&reply)
+}
+
+/// `true` or `false` from Hyprland's answer to `locked`.
+fn hyprland_answer(reply: &[u8]) -> Option<bool> {
+    match std::str::from_utf8(reply).ok()?.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// The request socket of the Hyprland instance this session runs in, under the runtime folder:
+/// the one `signature` (`HYPRLAND_INSTANCE_SIGNATURE`) names, or else the one whose lock file
+/// names `display` (`WAYLAND_DISPLAY`).
+fn hyprland_socket(
+    runtime: &Path,
+    signature: Option<String>,
+    display: Option<String>,
+) -> Option<PathBuf> {
+    let root = runtime.join("hypr");
+    let named = signature.filter(|s| !s.is_empty() && !s.contains('/') && s != "..");
+    let instance = match named {
+        Some(signature) => root.join(signature),
+        None => {
+            let display = display?;
+            std::fs::read_dir(&root)
+                .ok()?
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|dir| {
+                    std::fs::read_to_string(dir.join("hyprland.lock"))
+                        .is_ok_and(|lock| lock_names_display(&lock, &display))
+                })?
+        }
+    };
+    Some(instance.join(".socket.sock"))
+}
+
+/// Whether a Hyprland lock file (its process id, then its Wayland display) names `display`.
+fn lock_names_display(lock: &str, display: &str) -> bool {
+    lock.lines()
+        .nth(1)
+        .is_some_and(|line| line.trim() == display)
+}
+
 /// Whether one of [`WAYLAND_LOCKERS`] runs as this user.
 fn wayland_locker_running() -> bool {
     use std::os::unix::fs::MetadataExt as _;
@@ -482,7 +567,16 @@ fn wayland_locker_running() -> bool {
             && std::fs::read_to_string(path.join("comm"))
                 .is_ok_and(|comm| WAYLAND_LOCKERS.contains(&comm.trim_end()))
             && entry.metadata().is_ok_and(|m| m.uid() == uid)
+            && std::fs::read_to_string(path.join("stat")).is_ok_and(|stat| !exited(&stat))
     })
+}
+
+/// Whether `/proc/PID/stat` tells of a process that exited and waits to be reaped. The state
+/// follows the name, which is in parentheses and may hold any character.
+fn exited(stat: &str) -> bool {
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .is_some_and(|state| state == "Z" || state == "X")
 }
 
 /// Whether a MIT-SCREEN-SAVER state means the screen saver shows.
@@ -521,6 +615,7 @@ mod tests {
             x11_saver_on: Some(false),
             xscreensaver_on: Some(false),
             x11_locker: Some(false),
+            hyprland_locked: Some(false),
             wayland_locker: Some(false),
         };
         assert!(!off.covered());
@@ -536,6 +631,11 @@ mod tests {
         .covered());
         assert!(Look {
             wayland_locker: Some(true),
+            ..off
+        }
+        .covered());
+        assert!(Look {
+            hyprland_locked: Some(true),
             ..off
         }
         .covered());
@@ -590,6 +690,79 @@ mod tests {
         // A fullscreen managed window.
         assert!(!covered_from_top(&[(false, full)], root));
         assert!(!covered_from_top(&[], root));
+    }
+
+    #[test]
+    fn hyprland_answers_true_or_false() {
+        assert_eq!(hyprland_answer(b"true"), Some(true));
+        assert_eq!(hyprland_answer(b"false\n"), Some(false));
+        assert_eq!(hyprland_answer(b"unknown request"), None);
+        assert_eq!(hyprland_answer(b""), None);
+        assert_eq!(hyprland_answer(&[0xff, 0xfe]), None);
+    }
+
+    #[test]
+    fn a_hyprland_lock_file_names_its_display_second() {
+        assert!(lock_names_display("1234\nwayland-1\n", "wayland-1"));
+        assert!(!lock_names_display("1234\nwayland-1\n", "wayland-0"));
+        assert!(!lock_names_display("wayland-1\n", "wayland-1"));
+        assert!(!lock_names_display("", "wayland-1"));
+    }
+
+    #[test]
+    fn hyprland_is_asked_on_its_socket() {
+        use std::os::unix::net::UnixListener;
+        let runtime = std::env::temp_dir().join(format!("polter-hypr-{}", std::process::id()));
+        let instance = runtime.join("hypr").join("sig");
+        std::fs::create_dir_all(&instance).unwrap();
+        let listener = UnixListener::bind(instance.join(".socket.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for answer in ["true", "false", "unknown request"] {
+                let (mut peer, _) = listener.accept().unwrap();
+                let mut request = [0; 16];
+                let n = peer.read(&mut request).unwrap();
+                asked.push(String::from_utf8_lossy(&request[..n]).into_owned());
+                peer.write_all(answer.as_bytes()).unwrap();
+            }
+            asked
+        });
+        let socket = hyprland_socket(&runtime, Some("sig".into()), None).unwrap();
+        let answers = [0; 3].map(|_| ask_hyprland(&socket));
+        assert_eq!(answers, [Some(true), Some(false), None]);
+        assert_eq!(server.join().unwrap(), ["locked"; 3]);
+        std::fs::remove_dir_all(&runtime).unwrap();
+        assert_eq!(ask_hyprland(&socket), None);
+    }
+
+    #[test]
+    fn the_hyprland_instance_is_found_by_signature_or_display() {
+        let runtime = std::env::temp_dir().join(format!("polter-hypr-find-{}", std::process::id()));
+        for (signature, display) in [("one", "wayland-1"), ("two", "wayland-2")] {
+            let dir = runtime.join("hypr").join(signature);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("hyprland.lock"), format!("7\n{display}\n")).unwrap();
+        }
+        let socket = |sig: Option<&str>, display: Option<&str>| {
+            hyprland_socket(&runtime, sig.map(Into::into), display.map(Into::into))
+        };
+        let at = |sig: &str| Some(runtime.join("hypr").join(sig).join(".socket.sock"));
+        assert_eq!(socket(Some("one"), Some("wayland-2")), at("one"));
+        assert_eq!(socket(None, Some("wayland-2")), at("two"));
+        assert_eq!(socket(Some(""), Some("wayland-1")), at("one"));
+        assert_eq!(socket(Some("../x"), None), None);
+        assert_eq!(socket(None, Some("wayland-9")), None);
+        assert_eq!(socket(None, None), None);
+        std::fs::remove_dir_all(&runtime).unwrap();
+    }
+
+    #[test]
+    fn an_unreaped_locker_has_exited() {
+        assert!(exited("42 (swaylock) Z 1 42 42 0 -1"));
+        assert!(exited("42 (a) b) X 1"));
+        assert!(!exited("42 (swaylock) S 1 42 42 0 -1"));
+        assert!(!exited("42 (lock ) Z) R 1"));
+        assert!(!exited(""));
     }
 
     #[test]

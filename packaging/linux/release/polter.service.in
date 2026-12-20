@@ -11,6 +11,9 @@ Restart=on-failure
 RestartSec=5
 # 3: this desktop cannot be shared; trying again would not help.
 RestartPreventExitStatus=3
+# Stop signals go to every process of the unit and SIGKILL only after the stop timeout, so the
+# guard that puts the X11 display gamma back outlives a host that dies while the screen is dark.
+KillMode=control-group
 
 [Install]
 WantedBy=graphical-session.target

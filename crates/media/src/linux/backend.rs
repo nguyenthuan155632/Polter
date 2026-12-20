@@ -1,5 +1,5 @@
 //! The interface every Linux video encoder backend implements (NVENC, VA-API, openh264), and
-//! the list `VideoEncoder` walks to pick one. Windows implements it too, with the Media
+//! the list `VideoEncoder` picks one from per session. Windows implements it too, with the Media
 //! Foundation encoders of `polter-win-media` (hardware first, then the software H.264 one).
 //!
 //! Contract for implementations:
@@ -163,7 +163,9 @@ pub(crate) fn gpu_backends() -> Vec<BackendKind> {
     super::gpu::backends()
 }
 
-/// All backends in the order `VideoEncoder` tries them.
+/// All backends in preference order. A session tries first those found able to encode its
+/// codec in its colour format (a second GPU may encode HEVC 4:4:4 where the first cannot),
+/// then the rest, each in this order.
 #[cfg(target_os = "linux")]
 pub(crate) fn all_backends() -> Vec<BackendKind> {
     let mut list = gpu_backends();

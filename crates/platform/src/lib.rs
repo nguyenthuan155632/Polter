@@ -55,6 +55,8 @@ use std::fmt;
 use linux::{blackout, cover};
 
 pub use blackout::{black_out, blackout_offered, light_up};
+#[cfg(target_os = "linux")]
+pub use blackout::{run_gamma_guard, GAMMA_GUARD_FLAG};
 #[cfg(target_os = "macos")]
 pub use cg::{connected_screens, CGDirectDisplayID};
 pub use cover::screen_covered;
