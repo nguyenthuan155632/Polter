@@ -1813,3 +1813,8 @@ impl Drop for VaEncoder {
         self.release();
     }
 }
+
+/// What the VA-API side imports as DMA-BUF pictures; see `dmabuf::import_caps`.
+pub(crate) fn dmabuf_import_caps() -> Result<super::dmabuf::ImportCaps, String> {
+    Err("VA-API does not import DMA-BUF pictures yet".into())
+}

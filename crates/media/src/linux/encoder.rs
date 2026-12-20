@@ -883,9 +883,16 @@ impl Worker {
 
         self.out.data.clear();
         self.out.key_frame = false;
+        let Some(frame) = picture_for(session.backend.as_ref(), &job.frame) else {
+            // A GPU picture this backend cannot read: the capture goes back to memory, and
+            // the first picture from there is a key frame.
+            self.shared.arm_key_frame();
+            self.shared.report_skip();
+            return Ok(());
+        };
         let produced = session
             .backend
-            .encode(&job.frame, key_frame, &mut self.out)
+            .encode(&frame, key_frame, &mut self.out)
             .map_err(|e| e.to_string())?;
         if lock(&self.shared.mailbox).generation != self.generation {
             return Ok(());
@@ -987,6 +994,36 @@ impl Worker {
             stats.note_qp(qp);
         }
     }
+}
+
+/// The picture `backend` encodes for `frame`: the frame itself, or a GPU picture read back
+/// into memory for a backend that cannot take it. `None` when it cannot be read back; the
+/// picture's capture is then told to send pictures in memory.
+#[cfg(target_os = "linux")]
+fn picture_for(
+    backend: &dyn EncoderBackend,
+    frame: &PixelBuffer,
+) -> Option<PixelBuffer> {
+    let Some(gpu) = frame.dmabuf() else {
+        return Some(frame.clone());
+    };
+    if backend.takes_gpu_picture(frame) {
+        return Some(frame.clone());
+    }
+    gpu.route.refuse(&format!(
+        "the {} encoder reads pictures from memory",
+        backend.name()
+    ));
+    frame.to_memory()
+}
+
+/// Pictures on Windows go to the backend as they are.
+#[cfg(not(target_os = "linux"))]
+fn picture_for(
+    _backend: &dyn EncoderBackend,
+    frame: &PixelBuffer,
+) -> Option<PixelBuffer> {
+    Some(frame.clone())
 }
 
 /// The colour format an open backend delivers and the stream format it writes.

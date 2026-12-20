@@ -12,9 +12,13 @@ pub mod clock;
 mod convert;
 #[cfg(target_os = "linux")]
 pub mod cursor;
+#[cfg(target_os = "linux")]
+pub(crate) mod dmabuf;
 pub mod encoder;
 #[cfg(target_os = "linux")]
 mod ext_capture;
+#[cfg(target_os = "linux")]
+mod gbm;
 #[cfg(target_os = "linux")]
 mod gpu;
 #[cfg(target_os = "linux")]

@@ -154,6 +154,8 @@ struct CaptureInner {
     cursor: Mutex<CursorReport>,
     trace: Mutex<Option<Arc<FrameJournal>>>,
     on_feed_stopped: Mutex<Option<Callback>>,
+    /// The latest picture was in GPU memory (DMA-BUF).
+    gpu_memory: AtomicBool,
 }
 
 /// Screen capture of one display feeding a transport session.
@@ -230,6 +232,7 @@ impl ScreenFeed {
             cursor: Mutex::new(CursorReport::Shape("default")),
             trace: Mutex::new(None),
             on_feed_stopped: Mutex::new(None),
+            gpu_memory: AtomicBool::new(false),
         });
         ScreenFeed { inner }
     }
@@ -275,6 +278,16 @@ impl ScreenFeed {
     /// What the viewer should do about the cursor, as the running backend last reported.
     pub fn cursor_report(&self) -> CursorReport {
         lock(&self.inner.cursor).clone()
+    }
+
+    /// Where the latest picture was: `"dmabuf"` (GPU memory, handed to the encoder without a
+    /// copy) or `"shm"` (memory).
+    pub fn capture_memory(&self) -> &'static str {
+        if self.inner.gpu_memory.load(Ordering::Relaxed) {
+            "dmabuf"
+        } else {
+            "shm"
+        }
     }
 
     /// The viewer reported a picture: stop keeping the first frame for idle re-pushes.
@@ -770,6 +783,9 @@ impl CaptureInner {
             });
             (target, main.size_step)
         };
+        #[cfg(target_os = "linux")]
+        self.gpu_memory
+            .store(image.dmabuf().is_some(), Ordering::Relaxed);
         let keep = target.is_some() && (cfg!(target_os = "linux") || step > 0);
         *unscaled = keep.then(|| (stream_id, image.clone()));
         let image = match target {
@@ -790,9 +806,13 @@ impl CaptureInner {
         });
     }
 
-    /// The picture at the negotiated size: scaled in memory on Linux.
+    /// The picture at the negotiated size: scaled in memory on Linux; a picture in GPU memory
+    /// (DMA-BUF) only takes the size, which the encoder's video processor scales it to.
     #[cfg(target_os = "linux")]
     fn resize(&self, image: &PixelBuffer, width: usize, height: usize) -> PixelBuffer {
+        if image.dmabuf().is_some() {
+            return image.sized(width, height);
+        }
         scale(image, width, height, &mut lock(&self.scaler))
     }
 
