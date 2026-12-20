@@ -1713,8 +1713,8 @@ impl StreamHub {
     }
 
     /// Changes the largest capture size a session's viewer can show; false when the session is
-    /// gone or not ready. On macOS the running stream is refitted in place when its size
-    /// changes; elsewhere the limit applies from the next prepared stream.
+    /// gone or not ready. On macOS and Linux the running stream takes the new size at once;
+    /// on Windows the limit applies from the next prepared stream.
     pub fn set_size_limit(
         &self,
         session_id: &str,

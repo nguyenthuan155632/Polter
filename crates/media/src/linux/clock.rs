@@ -102,13 +102,25 @@ mod tests {
         let frame = 16_666_667;
         let mut stamps = FrameStamps::default();
         // Presented 5 ms before the copy finished: the presentation time.
-        assert_eq!(stamps.stamp(Some(995_000_000), 1_000_000_000, frame), 995_000_000);
+        assert_eq!(
+            stamps.stamp(Some(995_000_000), 1_000_000_000, frame),
+            995_000_000
+        );
         // Another clock (far away), in the future, or missing: the arrival time.
-        assert_eq!(stamps.stamp(Some(5_000), 1_100_000_000, frame), 1_100_000_000);
-        assert_eq!(stamps.stamp(Some(1_300_000_000), 1_200_000_000, frame), 1_200_000_000);
+        assert_eq!(
+            stamps.stamp(Some(5_000), 1_100_000_000, frame),
+            1_100_000_000
+        );
+        assert_eq!(
+            stamps.stamp(Some(1_300_000_000), 1_200_000_000, frame),
+            1_200_000_000
+        );
         assert_eq!(stamps.stamp(None, 1_300_000_000, frame), 1_300_000_000);
         // A presentation time before the last stamp still moves forward.
-        assert_eq!(stamps.stamp(Some(1_299_000_000), 1_305_000_000, frame), 1_300_000_001);
+        assert_eq!(
+            stamps.stamp(Some(1_299_000_000), 1_305_000_000, frame),
+            1_300_000_001
+        );
         assert_eq!(wayland_time_ns(0, 3, 250), 3_000_000_250);
         assert_eq!(wayland_time_ns(1, 0, 0), (1i64 << 32) * 1_000_000_000);
         assert_eq!(wayland_time_ns(u32::MAX, u32::MAX, 0), 0);

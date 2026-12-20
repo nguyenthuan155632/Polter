@@ -172,13 +172,21 @@ pub(crate) fn cursor_image(
         .iter()
         .map(|p| u32::from_le_bytes(*p))
         .collect();
-    let id = image_fingerprint(width as u16, height as u16, hot_x as u16, hot_y as u16, &argb);
+    let id = image_fingerprint(
+        width as u16,
+        height as u16,
+        hot_x as u16,
+        hot_y as u16,
+        &argb,
+    );
     let mut rgba = Vec::with_capacity(pixels.len());
     for &[b, g, r, a] in pixels.as_chunks::<4>().0 {
         let straight = |c: u8| match a {
             0 => 0,
             255 => c,
-            _ if premultiplied => ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8,
+            _ if premultiplied => {
+                ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8
+            }
             _ => c,
         };
         rgba.extend_from_slice(&[straight(r), straight(g), straight(b), a]);
@@ -198,7 +206,11 @@ fn crc32(parts: &[&[u8]]) -> u32 {
         for &byte in *part {
             crc ^= u32::from(byte);
             for _ in 0..8 {
-                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
             }
         }
     }
@@ -253,8 +265,7 @@ pub(crate) fn png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 
 /// Standard base64 with padding.
 pub(crate) fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for group in bytes.chunks(3) {
         let n = (u32::from(group[0]) << 16)
