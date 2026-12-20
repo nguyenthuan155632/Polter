@@ -194,7 +194,10 @@ display to user services, start `polter --headless` from the desktop's own start
 To build the archives and packages yourself (needs Docker): `packaging/linux/release/build.sh`.
 
 `polter` runs the host in the foreground; `polter start`, `stop` and `status` work as on macOS,
-and `polter autostart on|off` turns starting with the desktop session on or off.
+and `polter autostart on|off` turns starting with the desktop session on or off (the hub page
+has the same switch). `polter open <computer>` opens another computer's viewer in the browser,
+`polter status --brief` prints a troubleshooting brief to paste into a chat, and `polter url`
+and `polter status` add a QR code in a terminal (`polter url --qr` anywhere).
 
 **Behind a router or in a container:** in LAN / VPN mode the host tells the viewer its own
 address and a free UDP port. Where other devices reach it through a forwarded or published
@@ -205,30 +208,46 @@ phone on the same network can reach.
 
 **Graphics cards:** NVIDIA (NVENC) and Intel or AMD (VA-API) encoders are used when their drivers
 are installed, with H.265 where the card has it, and its 4:4:4 form where the card encodes
-that; otherwise openh264 encodes H.264 in software. The hardware encoders are not yet tested on
-real hardware.
+that; otherwise openh264 encodes H.264 in software. With two cards, each session opens on the
+one that can encode what the viewer was granted. With VA-API the captured picture stays in
+graphics memory from the compositor to the encoder where the desktop offers that (stats show
+`captureMemory`; `POLTER_CAPTURE_DMABUF=0` turns it off). The hardware encoders and this path
+are not yet tested on real hardware.
 
 **Limits on Linux:**
 - Virtual displays need X11 with an output to spare (a `VIRTUAL` output or an unused
-  connector; a VNC server's screen also works), Sway 1.8 or later with its headless backend, or
-  GNOME on Wayland. They are not offered on KDE on Wayland. The X11 way is not yet tested on
-  real graphics drivers.
+  connector; a VNC server's screen also works), Sway 1.8 or later with its headless backend,
+  Hyprland, Wayfire 0.9 or later with its `ipc` and `ipc-rules` plugins, GNOME on Wayland, or
+  KDE Plasma 6 compositing with OpenGL and Polter installed from its package (KWin gives
+  virtual outputs only to programs its menu entries name). The X11, Hyprland and KDE ways are
+  not yet tested on real graphics drivers.
 - Changing the resolution works on X11, on sway and other wlroots compositors, on GNOME, and
   on KDE where `kscreen-doctor` is installed.
-- Sharing one window, and the window switcher, need an X11 session or Sway 1.12 or later.
-  Other wlroots compositors with the same capture protocols share a window without fitting it
-  to the phone. On GNOME and KDE on Wayland the viewer shows whole displays only.
-- Dropped files go into the app, folder or desktop under the pointer on X11 only; on Wayland
-  they go to Downloads.
+- Sharing one window, and the window switcher, need an X11 session, Sway 1.12 or later, or
+  Hyprland. Other wlroots compositors with the same capture protocols (river, labwc) share a
+  window without fitting it to the phone, and only typing reaches it: they do not say where
+  the window is. niri and Wayfire have no way to capture one window.
+- On GNOME and KDE on Wayland the window is chosen at the computer: **Share a window…** in the
+  viewer opens the desktop's own dialog there, every time. GNOME gives control of the window;
+  KDE shows it only. Such a window cannot be raised or fitted to the phone.
+- Dropped files go into the app, folder or desktop under the pointer on X11 and on Sway; on
+  other Wayland desktops they go to Downloads.
 - The privacy screen needs X11 or a wlroots compositor; it is not offered on GNOME or KDE on
-  Wayland.
+  Wayland. On X11 a small guard process lights the displays up again if the host dies while
+  they are dark.
+- The pointer is drawn by the viewer itself on X11, GNOME, KDE and Sway 1.12 or later; older
+  wlroots compositors draw it into the video.
 - The tab strip of a shared terminal shows for GNOME Terminal, Xfce Terminal, MATE Terminal,
   Tilix, Konsole and WezTerm, and for kitty with remote control turned on
-  (`allow_remote_control` and `listen_on` in its settings).
+  (`allow_remote_control` and `listen_on` in its settings), on X11 and on Sway.
+- A locked session is recognised on X11, GNOME and KDE and on Hyprland; on sway and other
+  wlroots compositors by a running locker (swaylock, gtklock, waylock) only.
 - The lock screen is unlocked by typing the password from the viewer, as at the computer.
   Click once first to wake the prompt.
-- On GNOME and KDE, text with characters the keyboard layout lacks (Vietnamese, for example) is
+- On GNOME, text with characters the keyboard layout lacks (Vietnamese, for example) is
   pasted: Ctrl+Shift+V, then Ctrl+V if the app ignores it. The clipboard is put back afterwards.
+  KDE types it directly. Caps Lock follows the viewer's everywhere but GNOME on Wayland, which
+  does not tell other programs its state.
 - In terminals, copy and paste are Ctrl+Shift+C and Ctrl+Shift+V (Cmd+Shift+C and Cmd+Shift+V on
   a Mac keyboard): Ctrl+C there stops the running program.
 - From a Mac keyboard, Cmd shortcuts arrive as Ctrl shortcuts; Cmd on its own or with other keys
