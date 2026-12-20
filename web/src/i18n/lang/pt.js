@@ -150,6 +150,7 @@ export default {
     none: 'Nenhuma janela para compartilhar',
     unnamed: 'Janela',
     gone: 'Essa janela não está mais aberta. Mostrando a tela inteira.',
+    keysOnly: 'Esta área de trabalho não informa onde a janela está, então toques e cliques não chegam a ela. O teclado funciona.',
     closed: 'A janela compartilhada foi fechada. Mostrando a tela inteira.',
     hidden: 'A janela compartilhada está minimizada.',
     visible: 'A janela compartilhada voltou.',

@@ -150,6 +150,7 @@ export default {
     none: 'No windows to share',
     unnamed: 'Window',
     gone: 'That window is no longer open. Showing the whole display.',
+    keysOnly: 'This desktop does not tell where the window is, so taps and clicks cannot reach it. Typing works.',
     closed: 'The shared window was closed. Showing the whole display.',
     hidden: 'The shared window is minimized.',
     visible: 'The shared window is back.',

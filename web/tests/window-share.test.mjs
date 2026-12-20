@@ -185,6 +185,8 @@ pageTest('hostile window titles become one plain line of bounded length', () => 
   const record = share.readWindow({ id: '7', app: 'Ghostty', title: { toString: () => 'boom' }, width: -3, height: '9' });
   assert.deepEqual(record, { id: '7', app: 'Ghostty', title: '', width: 0, height: 0 });
   assert.equal(share.readWindow({ id: 7 }), null);
+  assert.equal(share.readWindow({ id: '7', pointer: false }).pointer, false);
+  assert.equal('pointer' in share.readWindow({ id: '7', pointer: true }), false);
   assert.deepEqual(share.readWindowList({ windows: [{ id: '1', displayId: '2' }, null, { id: '' }] }).map((w) => w.id), ['1']);
   assert.deepEqual(share.readWindowList({ windows: 'nope' }), []);
 });
@@ -312,6 +314,7 @@ function pickerHarness({ status, windows = [GHOSTTY], touchUi = true, windowText
     const size = fit ? { width: Math.floor(fit.width * shrink), height: Math.floor(fit.height * shrink) } : item;
     const report = { id, app: item.app, title: item.title, width: size.width, height: size.height, resized: Boolean(fit) };
     if (status.windowRoom === true) report.virtualDisplay = false;
+    if (item.pointer === false) report.pointer = false;
     return fit && usable ? { ...report, usable } : report;
   };
   routes = {
@@ -452,6 +455,17 @@ pageTest('picking a window shares it in place with this screen\'s fit, and the l
   assert.equal(document.getElementById('display-button').textContent, 'Ghostty');
   assert.ok(document.title.includes('Ghostty'));
   assert.ok(!document.title.includes('~/work'), 'the title of the window stays out of the tab name');
+});
+
+pageTest('a window the host cannot aim the pointer at is said to take keys only', async () => {
+  resetPage();
+  const page = pickerHarness({ status: macStatus(), windows: [{ ...GHOSTTY, pointer: false }] });
+  await page.picker.load();
+  await settle();
+  await page.picker.selectWindow(share.readWindow(GHOSTTY));
+  await settle();
+  assert.equal(page.view.window.pointer, false);
+  assert.deepEqual(page.toasts.at(-1), ['toast', t('windows.keysOnly')]);
 });
 
 pageTest('rotation refits once it settles', async (t2) => {

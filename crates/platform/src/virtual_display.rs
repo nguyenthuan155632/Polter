@@ -1,6 +1,6 @@
 //! Virtual displays on Linux, made by the display server through `polter-desktop`: on X11 a
-//! spare output or a widened Xvfb or Xvnc screen, on Sway a headless output, on GNOME a Mutter
-//! virtual monitor. The display stays while its [`VirtualMonitor`] lives; one a crashed run
+//! spare output or a widened Xvfb or Xvnc screen, on Sway and Hyprland a headless output, on
+//! GNOME a Mutter virtual monitor. The display stays while its [`VirtualMonitor`] lives; one a crashed run
 //! left behind is found again with [`VirtualMonitor::adopt`] (GNOME removes its virtual monitors
 //! with the process, so there is nothing to find there).
 
@@ -37,8 +37,8 @@ impl fmt::Display for VirtualMonitorError {
         match self {
             VirtualMonitorError::Unsupported => f.write_str(
                 "This desktop cannot make a virtual display: it needs an X server with a free \
-                 output (or Xvfb or Xvnc with room to grow), Sway 1.8 or later, or GNOME on \
-                 Wayland. KDE Plasma cannot make one for other programs.",
+                 output (or Xvfb or Xvnc with room to grow), Sway 1.8 or later, Hyprland, or \
+                 GNOME on Wayland. KDE Plasma cannot make one for other programs.",
             ),
             VirtualMonitorError::Refused(why) => f.write_str(why),
         }
