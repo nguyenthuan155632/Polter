@@ -274,7 +274,7 @@ impl ScreenFeed {
 
     /// What the viewer should do about the cursor, as the running backend last reported.
     pub fn cursor_report(&self) -> CursorReport {
-        *lock(&self.inner.cursor)
+        lock(&self.inner.cursor).clone()
     }
 
     /// The viewer reported a picture: stop keeping the first frame for idle re-pushes.
@@ -375,10 +375,24 @@ impl ScreenFeed {
         self.prepare(target, fps, limits, size_limit, show_cursor, None)
     }
 
-    /// Records the largest capture size the viewer can show. The running stream keeps its
-    /// size; the limit applies from the next prepared stream.
+    /// Records the largest capture size the viewer can show. On Linux the running stream
+    /// takes it at once: pictures are scaled to it from now on, and the latest picture is sent
+    /// again at the new size, since a still screen sends no new one. On Windows the running
+    /// stream keeps its size; the limit applies from the next prepared stream.
     pub fn set_size_limit(&self, size_limit: Option<(i64, i64)>) -> Result<(), MediaError> {
-        lock(&self.inner.main).next_size_limit = Some(size_limit);
+        if cfg!(target_os = "linux") {
+            let previous = {
+                let mut main = lock(&self.inner.main);
+                main.next_size_limit = None;
+                std::mem::replace(&mut main.size_limit, size_limit)
+            };
+            if previous != size_limit {
+                let step = self.size_step();
+                self.inner.deliver_again((previous, step));
+            }
+        } else {
+            lock(&self.inner.main).next_size_limit = Some(size_limit);
+        }
         Ok(())
     }
 
@@ -537,9 +551,15 @@ impl ScreenFeed {
     /// picture is sent again at the new size, since a still screen sends no new one. Without a
     /// stream the step applies to the next one.
     pub fn set_size_step(&self, step: usize) -> Result<(), MediaError> {
-        let previous = std::mem::replace(&mut lock(&self.inner.main).size_step, step);
+        let (previous, size_limit) = {
+            let mut main = lock(&self.inner.main);
+            (
+                std::mem::replace(&mut main.size_step, step),
+                main.size_limit,
+            )
+        };
         if previous != step {
-            self.inner.deliver_again(previous);
+            self.inner.deliver_again((size_limit, previous));
         }
         Ok(())
     }
@@ -692,9 +712,10 @@ impl CaptureInner {
         self.deliver_from(&mut unscaled, stream_id, image, timestamp_ns);
     }
 
-    /// Sends the latest picture again when the size ladder's step changed from `previous` and
-    /// that changes its size. Only a picture a step shrank is kept for this.
-    fn deliver_again(&self, previous: usize) {
+    /// Sends the latest picture again when the viewer's size limit or the size ladder's step
+    /// changed from `previous` (limit, step) and that changes its size. On Windows only a
+    /// picture a step shrank is kept for this; on Linux the latest picture always is.
+    fn deliver_again(&self, previous: (Option<(i64, i64)>, usize)) {
         let mut unscaled = lock(&self.unscaled);
         let Some((stream_id, image)) = unscaled.clone() else {
             return;
@@ -702,14 +723,17 @@ impl CaptureInner {
         let resized = {
             let main = lock(&self.main);
             main.limits.is_some_and(|limits| {
-                let fit = fit_pixels(
-                    image.width() as i64,
-                    image.height() as i64,
-                    main.fps,
-                    limits,
-                    main.size_limit,
-                );
-                ladder::scaled_size(fit, previous) != ladder::scaled_size(fit, main.size_step)
+                let fit = |size_limit| {
+                    fit_pixels(
+                        image.width() as i64,
+                        image.height() as i64,
+                        main.fps,
+                        limits,
+                        size_limit,
+                    )
+                };
+                ladder::scaled_size(fit(previous.0), previous.1)
+                    != ladder::scaled_size(fit(main.size_limit), main.size_step)
             })
         };
         if resized {
@@ -746,7 +770,8 @@ impl CaptureInner {
             });
             (target, main.size_step)
         };
-        *unscaled = (step > 0 && target.is_some()).then(|| (stream_id, image.clone()));
+        let keep = target.is_some() && (cfg!(target_os = "linux") || step > 0);
+        *unscaled = keep.then(|| (stream_id, image.clone()));
         let image = match target {
             Some((w, h)) if (w as usize, h as usize) != (image.width(), image.height()) => {
                 self.resize(&image, w.max(1) as usize, h.max(1) as usize)
@@ -972,10 +997,6 @@ mod tests {
         let (feed, log) = feed_of((1920, 1080), None);
         picture(&feed, (1920, 1080));
         assert!(log.wait_for(0, (1920, 1080)));
-        assert!(
-            lock(&feed.inner.unscaled).is_none(),
-            "nothing kept at full size"
-        );
 
         feed.set_size_step(1).unwrap();
         assert_eq!(feed.size_step(), 1);
@@ -991,7 +1012,6 @@ mod tests {
         let seen = log.count();
         feed.set_size_step(0).unwrap();
         assert!(log.wait_for(seen, (1920, 1080)));
-        assert!(lock(&feed.inner.unscaled).is_none());
 
         let view = feed.ladder_view().unwrap();
         assert_eq!(view.full, (1920, 1080));
@@ -1038,6 +1058,33 @@ mod tests {
         assert_eq!(feed.ladder_view().unwrap().step, 2);
         picture(&feed, (2560, 1440));
         assert!(log.wait_for(0, (1696, 954)));
+    }
+
+    #[test]
+    fn the_viewer_limit_applies_to_the_running_stream() {
+        let (feed, log) = feed_of((1920, 1080), None);
+        picture(&feed, (1920, 1080));
+        assert!(log.wait_for(0, (1920, 1080)));
+        // A smaller viewer: the still picture comes again at the new size.
+        let seen = log.count();
+        feed.set_size_limit(Some((1280, 720))).unwrap();
+        assert!(log.wait_for(seen, (1280, 720)));
+        assert_eq!(feed.ladder_view().unwrap().full, (1280, 720));
+        // New pictures follow it, together with a ladder step.
+        feed.set_size_step(1).unwrap();
+        picture(&feed, (1920, 1080));
+        assert!(log.wait_for(seen, (960, 540)));
+        // The viewer grows again: the latest picture comes back larger.
+        let seen = log.count();
+        feed.set_size_limit(None).unwrap();
+        assert!(log.wait_for(seen, (1440, 810)));
+        // The same limit again sends nothing.
+        let seen = log.count();
+        feed.set_size_limit(None).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(log.count(), seen);
+        // A stream prepared later keeps the limit in force.
+        assert_eq!(lock(&feed.inner.main).next_size_limit, None);
     }
 
     #[test]

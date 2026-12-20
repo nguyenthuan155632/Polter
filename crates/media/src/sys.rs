@@ -206,7 +206,9 @@ mod imp {
 mod imp {
     use std::sync::atomic::AtomicBool;
 
-    use super::{CursorReport, ScreensChanged};
+    use super::CursorReport;
+    #[cfg(target_os = "windows")]
+    use super::ScreensChanged;
     use crate::capture::ScreenFeed;
 
     /// Fills `bytes` from the system random source; false when it failed.
@@ -258,11 +260,16 @@ mod imp {
         Some(capture.cursor_report())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) use crate::linux::screen_watch::ScreenWatch;
+
     /// Captures follow resolution changes and report lost outputs themselves, and nothing
-    /// throttles a background process (on Windows the display stays awake through the power
-    /// request of `polter-platform`), so there is nothing to hold here.
+    /// throttles a background process (the display stays awake through the power request of
+    /// `polter-platform`), so there is nothing to hold here.
+    #[cfg(target_os = "windows")]
     pub(crate) struct ScreenWatch;
 
+    #[cfg(target_os = "windows")]
     impl ScreenWatch {
         pub(crate) fn new(_notify: ScreensChanged) -> ScreenWatch {
             ScreenWatch

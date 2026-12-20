@@ -52,7 +52,7 @@ impl Transform {
     }
 
     /// Buffer position of picture pixel (x, y) of a `w` x `h` picture.
-    fn source(self, x: usize, y: usize, w: usize, h: usize) -> (usize, usize) {
+    pub(super) fn source(self, x: usize, y: usize, w: usize, h: usize) -> (usize, usize) {
         match self {
             Transform::Normal => (x, y),
             Transform::R90 => (y, w - 1 - x),

@@ -33,6 +33,8 @@ pub mod pixel;
 mod portal;
 pub(crate) mod source;
 #[cfg(target_os = "linux")]
+pub(crate) mod screen_watch;
+#[cfg(target_os = "linux")]
 pub mod still;
 #[cfg(target_os = "linux")]
 pub mod toplevel;

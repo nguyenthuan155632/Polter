@@ -252,7 +252,7 @@ struct ViewerPhase {
     closed: bool,
     prepare: Option<Arc<WarmupJob>>,
     cursor_cancel: Option<Arc<AtomicBool>>,
-    cursor_sent: String,
+    cursor_sent: policy::CursorSent,
     window_watch: Option<WindowWatch>,
 }
 
@@ -995,9 +995,7 @@ impl LiveViewer {
             };
             let messages = {
                 let mut st = lock(&session.st);
-                let (messages, sent) = policy::cursor_messages(&st.cursor_sent, report);
-                st.cursor_sent = sent;
-                messages
+                policy::cursor_messages(&mut st.cursor_sent, report)
             };
             for text in messages {
                 session.post_text(&text);
@@ -1514,7 +1512,7 @@ impl StreamHub {
                 closed: false,
                 prepare: None,
                 cursor_cancel: None,
-                cursor_sent: "default".to_string(),
+                cursor_sent: policy::CursorSent::default(),
                 window_watch: None,
             }),
             gate: SerialGate::new(),
@@ -1715,8 +1713,8 @@ impl StreamHub {
     }
 
     /// Changes the largest capture size a session's viewer can show; false when the session is
-    /// gone or not ready. On macOS the running stream is refitted in place when its size
-    /// changes; elsewhere the limit applies from the next prepared stream.
+    /// gone or not ready. On macOS and Linux the running stream takes the new size at once;
+    /// on Windows the limit applies from the next prepared stream.
     pub fn set_size_limit(
         &self,
         session_id: &str,
@@ -2049,7 +2047,7 @@ mod tests {
                 closed: false,
                 prepare: None,
                 cursor_cancel: None,
-                cursor_sent: "default".to_string(),
+                cursor_sent: policy::CursorSent::default(),
                 window_watch: None,
             }),
             gate: SerialGate::new(),

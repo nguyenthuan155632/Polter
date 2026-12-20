@@ -1,8 +1,10 @@
-//! Capture on wlroots compositors through wlr-screencopy-unstable-v1 into shared-memory
-//! buffers. After the first picture every request uses `copy_with_damage`, which the
-//! compositor answers only once the output changed, so an idle screen costs nothing. The
-//! compositor draws the cursor into the picture (`overlay_cursor`): wlroots does not tell
-//! clients the cursor shape.
+//! Capture of whole outputs on wlroots compositors. Where the compositor copies outputs through
+//! ext-image-copy-capture-v1 (Sway 1.11 and later) `ext_capture.rs` does it, and can hand the
+//! cursor picture to the viewer. Elsewhere this copies through wlr-screencopy-unstable-v1 into
+//! shared-memory buffers: after the first picture every request uses `copy_with_damage`, which
+//! the compositor answers only once the output changed, so an idle screen costs nothing, and
+//! the compositor draws the cursor into the picture (`overlay_cursor`) because wlr-screencopy
+//! does not tell clients the cursor shape.
 
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
@@ -17,6 +19,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
 };
 
+use super::clock::{wayland_time_ns, FrameStamps};
 use super::convert::{picture_from_buffer, BufferPool, ByteOrder, Transform};
 use super::source::{CaptureSource, Control, SourceEvents, SourceOptions, Worker};
 use crate::clock::monotonic_host_ns;
@@ -30,12 +33,30 @@ fn lost(e: impl std::fmt::Display) -> MediaError {
     MediaError::Message(format!("The Wayland compositor connection was lost: {e}"))
 }
 
+/// The compositor named by `WAYLAND_DISPLAY` (in tests, the one a test started).
+pub(super) fn connect() -> Result<Connection, MediaError> {
+    #[cfg(test)]
+    if let Some(path) = tests::DISPLAY.with(|d| d.borrow().clone()) {
+        let stream = std::os::unix::net::UnixStream::connect(path)
+            .map_err(|e| MediaError::Message(format!("Cannot connect to the compositor: {e}")))?;
+        return Connection::from_socket(stream)
+            .map_err(|e| MediaError::Message(format!("Cannot connect to the compositor: {e}")));
+    }
+    Connection::connect_to_env()
+        .map_err(|e| MediaError::Message(format!("Cannot connect to the Wayland compositor: {e}")))
+}
+
 /// Starts capturing `output` on its own thread.
 pub(crate) fn start(
     output: &Output,
     options: SourceOptions,
     events: Arc<dyn SourceEvents>,
 ) -> Result<Box<dyn CaptureSource>, MediaError> {
+    if let Some(source) =
+        super::ext_capture::start_output(&output.name, options, Arc::clone(&events))?
+    {
+        return Ok(source);
+    }
     let control = Control::new(options)?;
     let session = Session::open(&output.name, Arc::clone(&control))?;
     let worker = Worker::spawn("wlr-capture", Arc::clone(&control), move || {
@@ -63,6 +84,8 @@ struct FrameState {
     shm: Option<(WEnum<wl_shm::Format>, u32, u32, u32)>,
     buffer_done: bool,
     y_invert: bool,
+    /// When the compositor says the picture was presented (`CLOCK_MONOTONIC` on wlroots).
+    presented: Option<i64>,
     ready: bool,
     failed: bool,
 }
@@ -178,9 +201,7 @@ struct Session {
 
 impl Session {
     fn open(name: &str, control: Arc<Control>) -> Result<Session, MediaError> {
-        let conn = Connection::connect_to_env().map_err(|e| {
-            MediaError::Message(format!("Cannot connect to the Wayland compositor: {e}"))
-        })?;
+        let conn = connect()?;
         let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(lost)?;
         let qh = queue.handle();
         let manager: zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1 =
@@ -246,6 +267,7 @@ impl Session {
         let mut requested_at = Instant::now();
         let mut failures = 0u32;
         let mut size: Option<(usize, usize)> = None;
+        let mut stamps = FrameStamps::default();
         events.cursor(CursorReport::InVideo);
         loop {
             if self.control.stopped() {
@@ -291,7 +313,9 @@ impl Session {
                     }
                     copied = true;
                 } else if fs.ready {
-                    let stamp = monotonic_host_ns();
+                    let interval =
+                        i64::try_from(self.control.frame_interval().as_nanos()).unwrap_or(i64::MAX);
+                    let stamp = stamps.stamp(fs.presented, monotonic_host_ns(), interval);
                     let y_invert = fs.y_invert;
                     let transform = Transform::from_wayland(self.state.heads[self.head].transform);
                     if let Some(f) = frame.take() {
@@ -521,7 +545,14 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for State {
                     WEnum::Unknown(bits) => bits & 1 != 0,
                 };
             }
-            zwlr_screencopy_frame_v1::Event::Ready { .. } => fs.ready = true,
+            zwlr_screencopy_frame_v1::Event::Ready {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+            } => {
+                fs.presented = Some(wayland_time_ns(tv_sec_hi, tv_sec_lo, tv_nsec));
+                fs.ready = true;
+            }
             zwlr_screencopy_frame_v1::Event::Failed => fs.failed = true,
             _ => {}
         }
@@ -529,9 +560,123 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for State {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    thread_local! {
+        /// The compositor socket [`connect`] uses on this thread instead of `WAYLAND_DISPLAY`.
+        pub(in crate::linux) static DISPLAY: RefCell<Option<PathBuf>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(in crate::linux) fn installed(program: &str) -> bool {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .any(|dir| dir.join(program).is_file())
+    }
+
+    /// A private headless Sway (`sway` with a 1280x720 output) that this thread's captures
+    /// connect to; stopped and cleaned up on drop.
+    pub(in crate::linux) struct Sway {
+        child: Child,
+        pub runtime: PathBuf,
+        pub socket: PathBuf,
+        others: Vec<Child>,
+    }
+
+    impl Sway {
+        /// `None` when sway is not installed or does not come up.
+        pub(in crate::linux) fn start(tag: &str) -> Option<Sway> {
+            if !installed("sway") {
+                return None;
+            }
+            let runtime = std::env::temp_dir().join(format!("polter-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&runtime);
+            std::fs::create_dir_all(&runtime).ok()?;
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).ok()?;
+            let config = runtime.join("config");
+            std::fs::write(&config, "output HEADLESS-1 mode 1280x720 position 0 0\n").ok()?;
+            let child = Command::new("sway")
+                .arg("-c")
+                .arg(&config)
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("SWAYSOCK")
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .env("WLR_BACKENDS", "headless")
+                .env("WLR_RENDERER", "pixman")
+                .env("WLR_LIBINPUT_NO_DEVICES", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let mut sway = Sway {
+                child,
+                runtime: runtime.clone(),
+                socket: PathBuf::new(),
+                others: Vec::new(),
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let socket = std::fs::read_dir(&runtime)
+                    .ok()?
+                    .filter_map(Result::ok)
+                    .find_map(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        (name.starts_with("wayland-") && !name.ends_with(".lock")).then(|| e.path())
+                    });
+                if let Some(socket) = socket {
+                    if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+                        sway.socket = socket;
+                        DISPLAY.with(|d| *d.borrow_mut() = Some(sway.socket.clone()));
+                        return Some(sway);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            None
+        }
+
+        /// Starts `program` as a client of this Sway; it is stopped with the Sway.
+        pub(in crate::linux) fn client(&mut self, program: &str, args: &[&str]) -> bool {
+            let child = Command::new(program)
+                .args(args)
+                .env_remove("DISPLAY")
+                .env("XDG_RUNTIME_DIR", &self.runtime)
+                .env("WAYLAND_DISPLAY", &self.socket)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            match child {
+                Ok(child) => {
+                    self.others.push(child);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    }
+
+    impl Drop for Sway {
+        fn drop(&mut self) {
+            DISPLAY.with(|d| *d.borrow_mut() = None);
+            for child in self
+                .others
+                .iter_mut()
+                .chain(std::iter::once(&mut self.child))
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = std::fs::remove_dir_all(&self.runtime);
+        }
+    }
 
     struct Count {
         frames: AtomicUsize,
