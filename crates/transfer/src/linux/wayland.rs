@@ -347,7 +347,9 @@ macro_rules! data_control_worker {
                 let seat: wl_seat::WlSeat = globals
                     .bind(&qh, 1..=1, ())
                     .map_err(|_| err("the compositor has no seat"))?;
-                let manager: Manager = globals.bind(&qh, 1..=2, ()).map_err(err)?;
+                // Version 2 where the protocol has it (wlr); the ext one has only version 1.
+                let newest = <Manager as Proxy>::interface().version.min(2);
+                let manager: Manager = globals.bind(&qh, 1..=newest, ()).map_err(err)?;
                 let device = manager.get_data_device(&seat, &qh, ());
                 let mut state = State {
                     offers: HashMap::new(),
