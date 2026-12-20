@@ -244,6 +244,8 @@ pub(crate) fn start_window(
             _capture: capture,
             _session: Arc::clone(pick.session()),
         },
+        // Its own session, new at every pick: no earlier cursor picture to start from.
+        None,
     )
 }
 
