@@ -7,14 +7,22 @@
 //! - wlroots: outputs are switched on through wlr-output-power-management. Wayland has no
 //!   idle inhibition without a visible window, so the screen stays awake only through the
 //!   logind inhibitor below and the remote input itself, which counts as activity.
+//! - GNOME, KDE Plasma and other desktops with a screen saver service on the session bus: the
+//!   screen saver is woken (`SimulateUserActivity`, GNOME's `SetActive(false)`) and, while
+//!   active, inhibited through `org.freedesktop.ScreenSaver.Inhibit` for as long as this
+//!   process keeps its bus connection. GNOME and KDE blank the screen on their own idle timer,
+//!   which the logind inhibitor below does not stop.
 //! - Every desktop: a `systemd-inhibit` child holds an idle and sleep inhibitor while active,
-//!   when systemd is there.
+//!   when systemd is there. Its command reads the host's pipe until it closes, so it ends with
+//!   the host even when the host is killed.
 
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use polter_brand::APP_NAME;
 use polter_desktop::Desktop;
+use polter_portal::dbus::{Bus, Message, Value};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{wl_output, wl_registry};
 use wayland_client::{Connection as WlConnection, Dispatch, QueueHandle};
@@ -32,14 +40,28 @@ struct PowerState {
     holds_awake: bool,
     /// X connection that keeps the screen saver suspended while it is open.
     x_suspend: Option<RustConnection>,
+    /// Session bus inhibition of the desktop's screen saver.
+    saver_inhibit: Option<SaverInhibit>,
     inhibitor: Option<Child>,
 }
 
 static STATE: Mutex<PowerState> = Mutex::new(PowerState {
     holds_awake: false,
     x_suspend: None,
+    saver_inhibit: None,
     inhibitor: None,
 });
+
+/// The freedesktop screen saver service, its object and interface.
+const SAVER: &str = "org.freedesktop.ScreenSaver";
+const SAVER_PATH: &str = "/org/freedesktop/ScreenSaver";
+/// GNOME's screen saver service, its object and interface.
+const GNOME_SAVER: &str = "org.gnome.ScreenSaver";
+const GNOME_SAVER_PATH: &str = "/org/gnome/ScreenSaver";
+/// Why the screen is kept awake, as the desktop shows it.
+const AWAKE_REASON: &str = "A remote viewer is connected";
+/// How long a screen saver call may take.
+const SAVER_CALL_LIMIT: Duration = Duration::from_secs(2);
 
 /// Switches the screen on and resets the idle timer.
 pub fn rouse_display() {
@@ -56,6 +78,7 @@ pub fn rouse_display() {
         }
         Desktop::Portal | Desktop::Unsupported(_) => {}
     }
+    rouse_saver();
 }
 
 /// Keeps the screen awake while at least one remote viewer is active.
@@ -70,12 +93,16 @@ pub fn keep_awake(active: bool) {
         if polter_desktop::detect() == Desktop::X11 {
             state.x_suspend = suspend_x11_saver();
         }
+        state.saver_inhibit = SaverInhibit::start();
         state.inhibitor = spawn_inhibitor();
     } else if state.holds_awake {
         state.holds_awake = false;
         // Closing the connection ends the suspension.
         state.x_suspend = None;
+        state.saver_inhibit = None;
         if let Some(mut child) = state.inhibitor.take() {
+            // The closed pipe ends the command the inhibitor runs.
+            drop(child.stdin.take());
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -121,21 +148,97 @@ fn suspend_x11_saver() -> Option<RustConnection> {
     Some(conn)
 }
 
+/// Wakes the desktop's screen saver through the session bus, where it has one: KDE and others
+/// count `SimulateUserActivity` as input, GNOME takes `SetActive(false)`.
+fn rouse_saver() {
+    let Ok(bus) = Bus::session(Box::new(|_| {})) else {
+        return;
+    };
+    let calls = [
+        Message::call(SAVER, SAVER_PATH, SAVER, "SimulateUserActivity", vec![]),
+        Message::call(
+            GNOME_SAVER,
+            GNOME_SAVER_PATH,
+            GNOME_SAVER,
+            "SetActive",
+            vec![Value::Bool(false)],
+        ),
+    ];
+    for call in calls {
+        // A desktop without the service answers with an error at once.
+        let _ = bus.call(call, SAVER_CALL_LIMIT);
+    }
+    bus.close();
+}
+
+/// An `org.freedesktop.ScreenSaver.Inhibit` cookie and the connection it lives on.
+struct SaverInhibit {
+    bus: Bus,
+    cookie: u32,
+}
+
+impl SaverInhibit {
+    /// Asks the desktop's screen saver not to start; `None` where there is no such service.
+    fn start() -> Option<SaverInhibit> {
+        let bus = Bus::session(Box::new(|_| {})).ok()?;
+        let call = Message::call(
+            SAVER,
+            SAVER_PATH,
+            SAVER,
+            "Inhibit",
+            vec![Value::str(APP_NAME), Value::str(AWAKE_REASON)],
+        );
+        let cookie = bus
+            .call(call, SAVER_CALL_LIMIT)
+            .ok()
+            .and_then(|reply| reply.arg(0).and_then(Value::as_u32));
+        match cookie {
+            Some(cookie) => Some(SaverInhibit { bus, cookie }),
+            None => {
+                bus.close();
+                None
+            }
+        }
+    }
+}
+
+impl Drop for SaverInhibit {
+    /// Lifts the inhibition; the desktop would also lift it once the connection closes.
+    fn drop(&mut self) {
+        let call = Message::call(
+            SAVER,
+            SAVER_PATH,
+            SAVER,
+            "UnInhibit",
+            vec![Value::U32(self.cookie)],
+        );
+        let _ = self.bus.call(call, SAVER_CALL_LIMIT);
+        self.bus.close();
+    }
+}
+
+/// Holds a logind idle and sleep inhibitor. The command under it reads the host's end of a
+/// pipe, which closes when the host exits however it exits, so the inhibitor never outlives it.
 fn spawn_inhibitor() -> Option<Child> {
     Command::new("systemd-inhibit")
-        .args([
-            "--what=idle:sleep",
-            &format!("--who={APP_NAME}"),
-            "--why=A remote viewer is connected",
-            "--mode=block",
-            "sleep",
-            "infinity",
-        ])
-        .stdin(Stdio::null())
+        .args(inhibitor_args())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .ok()
+}
+
+/// Arguments of `systemd-inhibit`: what is held, by whom, and `cat`, which runs until its
+/// input (the host's pipe) closes.
+fn inhibitor_args() -> [String; 5] {
+    [
+        "--what=idle:sleep".into(),
+        format!("--who={APP_NAME}"),
+        format!("--why={AWAKE_REASON}"),
+        "--mode=block".into(),
+        "cat".into(),
+    ]
 }
 
 struct Outputs(Vec<wl_output::WlOutput>);
@@ -218,5 +321,17 @@ impl Dispatch<zwlr_output_power_v1::ZwlrOutputPowerV1, ()> for Outputs {
         _: &WlConnection,
         _: &QueueHandle<Self>,
     ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_inhibitor_runs_until_its_input_closes() {
+        let args = inhibitor_args();
+        assert_eq!(args[0], "--what=idle:sleep");
+        assert_eq!(args.last().map(String::as_str), Some("cat"));
     }
 }

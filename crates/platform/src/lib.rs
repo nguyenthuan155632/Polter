@@ -12,14 +12,14 @@
 
 #[cfg(target_os = "macos")]
 mod blackout;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[path = "blackout_none.rs"]
 mod blackout;
 #[cfg(target_os = "macos")]
 mod cg;
 #[cfg(target_os = "macos")]
 mod cover;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[path = "cover_none.rs"]
 mod cover;
 #[cfg(target_os = "macos")]
@@ -48,7 +48,10 @@ mod windows;
 
 use std::fmt;
 
-pub use blackout::{black_out, light_up, BLACKOUT_OFFERED};
+#[cfg(target_os = "linux")]
+use linux::{blackout, cover};
+
+pub use blackout::{black_out, blackout_offered, light_up};
 #[cfg(target_os = "macos")]
 pub use cg::{connected_screens, CGDirectDisplayID};
 pub use cover::screen_covered;

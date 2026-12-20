@@ -256,10 +256,18 @@ dependencies = [
  "objc2-screen-capture-kit",
  "polter-brand",
  "polter-desktop",
+ "polter-portal",
  "polter-win-media",
  "wayland-client",
  "wayland-protocols-wlr",
  "x11rb",
+]
+
+[[package]]
+name = "polter-portal"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
