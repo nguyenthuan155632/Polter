@@ -8,7 +8,10 @@ export LANG=C.UTF-8 LC_ALL=C.UTF-8 DISPLAY=:1 GDK_BACKEND=x11
 log=/tmp/try
 mkdir -p "$log" "$HOME/Downloads" "$HOME/Desktop"
 
-Xvfb :1 -screen 0 "${SCREEN:-1600x900}x24" -nolisten tcp >"$log/xvfb.log" 2>&1 &
+# Xvnc rather than Xvfb: its screen can grow, which the host needs to add a virtual display
+# beside it. Nothing connects to it over VNC: it listens on the container's loopback only.
+Xvnc :1 -geometry "${SCREEN:-1600x900}" -depth 24 -SecurityTypes None -localhost -nolisten tcp \
+  >"$log/x.log" 2>&1 &
 sleep 1
 eval "$(dbus-launch --sh-syntax)"
 openbox >"$log/wm.log" 2>&1 &

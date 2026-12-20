@@ -827,9 +827,14 @@ pub fn run(args: Vec<String>) -> i32 {
         let clipboard = ClipboardSync::new(main_transfer);
         let _ = CLIPBOARD_PROBLEM.set(clipboard.problem().map(str::to_string));
         let _ = downloads_tx.send(clipboard.downloads());
+        let mut screens = ScreenSet::new(FileDisplayStore::new());
+        // A virtual display saved by an earlier run is made again, as on macOS.
+        if let Err(e) = screens.revive_virtual() {
+            eprintln!("The saved virtual display could not be made again: {}", e.message());
+        }
         MainServices {
             clipboard,
-            displays: RefCell::new(Box::new(ScreenSet::new(FileDisplayStore::new()))),
+            displays: RefCell::new(Box::new(screens)),
         }
     });
     let Ok(downloads) = downloads_rx.recv() else {

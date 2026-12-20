@@ -4,6 +4,6 @@ FROM polter-linux-dev
 USER root
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      pcmanfm mousepad tint2 fonts-dejavu-core fonts-noto-core dbus-x11 adwaita-icon-theme-full xfonts-base \
+      tigervnc-standalone-server pcmanfm mousepad tint2 fonts-dejavu-core fonts-noto-core dbus-x11 adwaita-icon-theme-full xfonts-base \
     && rm -rf /var/lib/apt/lists/*
 USER dev
