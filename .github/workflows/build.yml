@@ -1,12 +1,11 @@
 # Builds the macOS app, the Linux packages and the Android app, and keeps each as an artifact
-# of the run. Runs on pushes to main, on pull requests, on version tags and by hand.
+# of the run. Runs on every pushed branch, on version tags and by hand.
 name: Build
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
     tags: ['v*']
-  pull_request:
   workflow_dispatch:
 
 concurrency:
