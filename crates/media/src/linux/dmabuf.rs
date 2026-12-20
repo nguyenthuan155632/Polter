@@ -2,8 +2,9 @@
 //! through the CPU, as macOS hands IOSurfaces to VideoToolbox.
 //!
 //! A capture backend asks for DMA-BUF buffers only when [`import_caps`] names a device whose
-//! encoder can import them (today: a VA-API display with a video processor), and only in the
-//! layouts (DRM format and modifier) that device was seen to import. Every picture carries the
+//! encoder can import them (a VA-API display with a video processor, or where NVENC encodes,
+//! the NVIDIA GPU through EGL and CUDA), and only in the layouts (DRM format and modifier) that
+//! device was seen to import. Every picture carries the
 //! [`Route`] of its stream: when the encoder of a session cannot take a picture (another backend
 //! took the session, the buffer is on another GPU, the import failed), it refuses the route and
 //! the backend goes back to shared memory for the rest of the stream. A layout that failed to
@@ -293,10 +294,18 @@ pub(crate) fn import_caps() -> Option<ImportCaps> {
         return caps;
     }
     CAPS.get_or_init(|| {
-        // NVENC takes the session first where it works, and it reads pictures from memory.
+        // NVENC takes the session first where it works: GPU pictures only where it imports
+        // them itself, never the VA-API device's.
         if (super::nvenc::KIND.probe)().is_ok() {
-            eprintln!("Screen capture uses shared memory: NVENC encodes from memory");
-            return None;
+            return match super::nvenc::dmabuf_import_caps() {
+                Ok(caps) => Some(caps),
+                Err(why) => {
+                    eprintln!(
+                        "Screen capture uses shared memory: NVENC encodes from memory ({why})"
+                    );
+                    None
+                }
+            };
         }
         import_caps_now()
     })
