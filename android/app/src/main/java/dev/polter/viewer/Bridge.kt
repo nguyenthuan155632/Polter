@@ -14,7 +14,7 @@ import org.json.JSONObject
  *
  * From the page: hello, session {live}, working {on}, jobDone {text, busySeconds?, ranSeconds?,
  * quietSeconds?}, jobWatch {event, ...} (logged), tock, keyboard {mode}, clipboard {id}, computers.
- * To the page: state {keyboard, watched, nativeVideo, arrayBuffers, computers}, clipboard {id, text},
+ * To the page: state {keyboard, watched, nativeVideo, arrayBuffers, computers, inSight}, clipboard {id, text},
  * keyboardCover {px}, tick (once a second while the app is out of sight; answered with tock).
  *
  * Native video ([NativeVideo]) adds: from the page video, videoPlace, videoFrame (base64),

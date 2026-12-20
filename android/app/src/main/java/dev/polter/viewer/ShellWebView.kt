@@ -2,6 +2,7 @@ package dev.polter.viewer
 
 import android.content.Context
 import android.text.InputType
+import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
@@ -27,6 +28,25 @@ class ShellWebView(context: Context) : WebView(context) {
             field = value
             refreshKeyboard()
         }
+
+    /**
+     * Keeps the page running while the window is out of sight. A page that is told it is hidden
+     * has its timers stopped after about a minute and is then frozen altogether, so a watched
+     * session's page is told it is still shown; the app says separately that it is out of sight.
+     */
+    var awakeOutOfSight = false
+        set(value) {
+            if (field == value) return
+            field = value
+            super.onWindowVisibilityChanged(if (value) View.VISIBLE else windowShown)
+        }
+
+    private var windowShown = View.GONE
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        windowShown = visibility
+        super.onWindowVisibilityChanged(if (awakeOutOfSight) View.VISIBLE else visibility)
+    }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         val connection = super.onCreateInputConnection(outAttrs) ?: return null

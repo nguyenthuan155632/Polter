@@ -21,10 +21,10 @@ export const KEYBOARD_MODES = Object.freeze(['terminal', 'normal']);
  * Wraps `port` (the app's PolterShell object, or nothing). Answers the functions below; the
  * module's own exports use the port found on `window`.
  */
-export function createNativeShell(port = globalThis.PolterShell, { timers = globalThis } = {}) {
+export function createNativeShell(port = globalThis.PolterShell, { timers = globalThis, page = globalThis.document } = {}) {
   const present = typeof port?.postMessage === 'function';
   // `known` turns true with the app's first state message.
-  const state = { keyboard: 'terminal', watched: false, nativeVideo: false, arrayBuffers: false, computers: false, known: false };
+  const state = { keyboard: 'terminal', watched: false, nativeVideo: false, arrayBuffers: false, computers: false, inSight: true, known: false };
   const clipboardReads = new Map();
   /** Handlers of the other message types, by type; 'state' handlers hear each state message. */
   const handlers = new Map();
@@ -57,6 +57,9 @@ export function createNativeShell(port = globalThis.PolterShell, { timers = glob
       state.nativeVideo = message.nativeVideo === true;
       state.arrayBuffers = message.arrayBuffers === true;
       state.computers = message.computers === true;
+      const wasInSight = state.inSight;
+      state.inSight = message.inSight !== false;
+      if (state.inSight !== wasInSight) page?.dispatchEvent?.(new Event('visibilitychange'));
       state.known = true;
       for (const handler of handlers.get('state') || []) handler({ ...state });
     } else if (message?.type === 'keyboardCover') {
@@ -71,6 +74,28 @@ export function createNativeShell(port = globalThis.PolterShell, { timers = glob
       read?.(typeof message.text === 'string' ? message.text : null);
     } else if (typeof message?.type === 'string') {
       for (const handler of handlers.get(message.type) || []) handler(message);
+    }
+  }
+
+  // The app keeps a watched session's page running by telling the browser that it is still
+  // shown (a hidden page's timers stop after a minute and the page is then frozen), and says
+  // itself when it is out of sight. The page's visibility is made to answer accordingly, with
+  // its `visibilitychange` event, so the rest of the viewer reads it as in a browser.
+  if (present && page) {
+    const found = (name) => {
+      for (let at = page; at; at = Object.getPrototypeOf(at)) {
+        const own = Object.getOwnPropertyDescriptor(at, name);
+        if (own) return own;
+      }
+      return null;
+    };
+    const shown = found('visibilityState');
+    const real = () => (shown?.get ? shown.get.call(page) : (shown?.value ?? 'visible'));
+    try {
+      Object.defineProperty(page, 'visibilityState', { configurable: true, get: () => (state.inSight ? real() : 'hidden') });
+      Object.defineProperty(page, 'hidden', { configurable: true, get: () => page.visibilityState !== 'visible' });
+    } catch {
+      // A page that does not allow it keeps its own answer.
     }
   }
 
@@ -130,6 +155,12 @@ export function createNativeShell(port = globalThis.PolterShell, { timers = glob
     tellJobWatch(details) {
       post({ ...details, type: 'jobWatch' });
     },
+
+    /**
+     * True while the app is out of sight. It keeps a watched session's page running by telling
+     * it that it is still shown, so the page's own visibility does not say.
+     */
+    outOfSight: () => present && state.inSight === false,
 
     /** Whether the app keeps a list of computers it can show (older apps do not). */
     listsComputers: () => present && state.computers,

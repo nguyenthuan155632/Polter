@@ -172,6 +172,7 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
             Log.i(JobAlerts.TAG, "out of sight with a live session: watching for finished jobs")
             startTicking()
         }
+        bridge.pushState()
         super.onStop()
     }
 
@@ -417,6 +418,7 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
     override fun onSession(live: Boolean) {
         if (live == sessionLive) return
         sessionLive = live
+        webView.awakeOutOfSight = live
         if (live) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             holdFastestRefresh(true)
@@ -492,6 +494,7 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
         .put("nativeVideo", settings.nativeVideo)
         .put("arrayBuffers", Bridge.arrayBuffersSupported())
         .put("computers", true)
+        .put("inSight", visible)
 
     // The session goes on behind the list; picking a computer there loads it here.
     override fun onShowComputers() {

@@ -121,7 +121,7 @@ test('the state carries native video, and other messages reach their handlers', 
   const states = [];
   shell.on('state', (state) => states.push(state.nativeVideo));
   port.answer({ type: 'state', keyboard: 'terminal', watched: false, nativeVideo: true, arrayBuffers: true });
-  assert.deepEqual(shell.state(), { keyboard: 'terminal', watched: false, nativeVideo: true, arrayBuffers: true, computers: false, known: true });
+  assert.deepEqual(shell.state(), { keyboard: 'terminal', watched: false, nativeVideo: true, arrayBuffers: true, computers: false, inSight: true, known: true });
   assert.deepEqual(states, [true]);
   const heard = [];
   const stop = shell.on('videoStats', (message) => heard.push(message.rendered));
@@ -185,4 +185,29 @@ test('each background tick of the app is answered and handed on', () => {
   port.answer({ type: 'tick' });
   assert.equal(ticks, 2);
   assert.deepEqual(port.posted, [{ type: 'tock' }, { type: 'tock' }, { type: 'tock' }]);
+});
+
+test('out of sight in the app, the page reads as hidden although the browser is told it is shown', () => {
+  const port = fakePort();
+  const page = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+  let changes = 0;
+  page.addEventListener('visibilitychange', () => changes++);
+  const shell = createNativeShell(port, { timers: fakeTimers(), page });
+  assert.equal(shell.outOfSight(), false);
+  port.answer({ type: 'state', keyboard: 'terminal' });
+  assert.equal(page.visibilityState, 'visible', 'an older app says nothing: in sight');
+  assert.equal(changes, 0);
+  port.answer({ type: 'state', keyboard: 'terminal', inSight: false });
+  assert.equal(shell.outOfSight(), true);
+  assert.equal(page.visibilityState, 'hidden');
+  assert.equal(page.hidden, true);
+  assert.equal(changes, 1);
+  port.answer({ type: 'state', keyboard: 'terminal', inSight: true });
+  assert.equal(page.visibilityState, 'visible');
+  assert.equal(page.hidden, false);
+  assert.equal(changes, 2);
+  // Outside the app the page is left alone.
+  const plain = { visibilityState: 'visible' };
+  createNativeShell(undefined, { page: plain });
+  assert.equal(Object.getOwnPropertyDescriptor(plain, 'visibilityState').get, undefined);
 });
