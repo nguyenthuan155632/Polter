@@ -13,6 +13,8 @@ mod portal;
 #[cfg(target_os = "linux")]
 mod sway;
 #[cfg(target_os = "linux")]
+mod sway_tree;
+#[cfg(target_os = "linux")]
 mod wayland;
 mod win_modes;
 #[cfg(target_os = "windows")]
@@ -393,6 +395,13 @@ pub mod sway_ipc {
     /// Runs a command; the first error Sway reports.
     pub fn run(command: &str) -> Result<(), String> {
         crate::sway::run(command)
+    }
+
+    pub use crate::sway_tree::{layout_point, Frame, SwayLayout, SwayScreen, SwayUnder, SwayView};
+
+    /// The layout tree read into windows and outputs.
+    pub fn layout() -> Result<SwayLayout, String> {
+        tree().map(|t| SwayLayout::parse(&t))
     }
 }
 

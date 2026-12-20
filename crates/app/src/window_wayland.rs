@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use polter_desktop::sway_ipc;
-use polter_json::{Object, Value};
+use polter_json::Value;
 
 use crate::window::{Rect, WindowInfo, WindowSystem, SMALLEST_LISTED};
 
@@ -26,8 +26,6 @@ const SETTLE_LIMIT: Duration = Duration::from_millis(600);
 const SETTLE_PAUSE: Duration = Duration::from_millis(15);
 /// Size tolerance of "the window has its tiled size again", in points.
 const TILED_SLOP: f64 = 2.0;
-/// Workspace that holds Sway's scratchpad.
-const SCRATCHPAD: &str = "__i3_scratch";
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -88,156 +86,48 @@ struct Layout {
     screens: Vec<Screen>,
 }
 
-fn rect_of(o: Option<&Object>) -> Rect {
-    let Some(o) = o else {
-        return Rect::default();
-    };
-    let v = |k: &str| o.double(k).unwrap_or(0.0);
-    Rect::new(v("x"), v("y"), v("width"), v("height"))
-}
-
-/// The children of `node`, in the order its `focus` list gives (most recent first); the
-/// floating ones first when `floating_first`.
-fn ordered_children(node: &Object, floating_first: bool) -> Vec<(&Object, bool)> {
-    let focus: Vec<i64> = node
-        .array("focus")
-        .map(|f| f.iter().filter_map(Value::as_i64).collect())
-        .unwrap_or_default();
-    let rank = |child: &Object| {
-        child
-            .int("id")
-            .and_then(|id| focus.iter().position(|&f| f == id))
-            .unwrap_or(usize::MAX)
-    };
-    let mut tiled: Vec<&Object> = node
-        .array("nodes")
-        .map(|n| n.iter().filter_map(Value::as_object).collect())
-        .unwrap_or_default();
-    let mut floating: Vec<&Object> = node
-        .array("floating_nodes")
-        .map(|n| n.iter().filter_map(Value::as_object).collect())
-        .unwrap_or_default();
-    tiled.sort_by_key(|c| rank(c));
-    floating.sort_by_key(|c| rank(c));
-    let tiled = tiled.into_iter().map(|c| (c, false));
-    let floating = floating.into_iter().map(|c| (c, true));
-    if floating_first {
-        floating.chain(tiled).collect()
-    } else {
-        let mut all: Vec<(&Object, bool)> = tiled.chain(floating).collect();
-        all.sort_by_key(|(c, _)| rank(c));
-        all
-    }
+fn rect_of(f: sway_ipc::Frame) -> Rect {
+    Rect::new(f.x, f.y, f.width, f.height)
 }
 
 impl Layout {
+    /// The shared reading of the tree (`polter_desktop::sway_ipc`), keeping the windows that
+    /// have a toplevel identifier, the number capture finds them by.
     fn parse(tree: &Value) -> Layout {
-        let mut layout = Layout::default();
-        let Some(root) = tree.as_object() else {
-            return layout;
-        };
-        for (output, _) in ordered_children(root, false) {
-            let name = output.str("name").unwrap_or_default().to_string();
-            let current = output.str("current_workspace");
-            let mut usable = None;
-            for (workspace, _) in ordered_children(output, false) {
-                let ws_name = workspace.str("name").unwrap_or_default();
-                if Some(ws_name) == current {
-                    usable = Some(rect_of(workspace.object("rect")));
-                }
-                let number = workspace.int("num").filter(|&n| n >= 0);
-                let scratch = ws_name == SCRATCHPAD;
-                layout.walk(workspace, &name, number, scratch, true, false);
-            }
-            if output.str("type") == Some("output") && !name.starts_with("__") {
-                layout.screens.push(Screen {
-                    name,
-                    bounds: rect_of(output.object("rect")),
-                    usable,
-                    scale: output.double("scale").filter(|s| *s > 0.0).unwrap_or(1.0),
-                });
-            }
-        }
-        layout
-    }
-
-    fn walk(
-        &mut self,
-        node: &Object,
-        output: &str,
-        workspace: Option<i64>,
-        scratch: bool,
-        top: bool,
-        floating: bool,
-    ) {
-        for (child, child_floating) in ordered_children(node, top) {
-            let floating = floating || child_floating;
-            let is_view =
-                child.contains_key("pid") && child.get("pid").is_some_and(|p| !p.is_null());
-            if is_view {
-                if let Some(view) = Self::read_view(child, output, workspace, scratch, floating) {
-                    self.views.push(view);
-                }
-            }
-            self.walk(child, output, workspace, scratch, false, floating);
-        }
-    }
-
-    fn read_view(
-        node: &Object,
-        output: &str,
-        workspace: Option<i64>,
-        scratch: bool,
-        floating: bool,
-    ) -> Option<View> {
-        let identifier = node.str("foreign_toplevel_identifier")?;
-        let rect = rect_of(node.object("rect"));
-        let inner = rect_of(node.object("window_rect"));
-        let deco = rect_of(node.object("deco_rect"));
-        let title_bar = match node.str("border") {
-            Some("normal") => deco.height,
-            _ => 0.0,
-        };
-        let frame = Rect::new(
-            rect.x + inner.x,
-            rect.y + inner.y,
-            inner.width,
-            inner.height,
-        );
-        let decorations = (
-            inner.x,
-            (rect.width - inner.x - inner.width).max(0.0),
-            inner.y + title_bar,
-            (rect.height - inner.y - inner.height).max(0.0),
-        );
-        let class = node
-            .object("window_properties")
-            .and_then(|p| p.str("class"))
-            .unwrap_or_default();
-        let app = node
-            .str("app_id")
-            .filter(|a| !a.is_empty())
-            .unwrap_or(class)
-            .to_string();
-        Some(View {
-            con: node.int("id")?,
-            id: polter_media::toplevel::id_of(identifier),
-            pid: node
-                .int("pid")
-                .and_then(|p| i32::try_from(p).ok())
-                .unwrap_or(0),
-            app,
-            title: node.str("name").unwrap_or_default().to_string(),
-            frame,
-            decorations,
-            floating: floating || node.str("type") == Some("floating_con"),
-            fullscreen: node.int("fullscreen_mode").unwrap_or(0) != 0,
-            visible: node.bool("visible").unwrap_or(false),
-            focused: node.bool("focused").unwrap_or(false),
-            in_scratchpad: scratch,
-            output: output.to_string(),
-            workspace,
-        })
+        let shared = sway_ipc::SwayLayout::parse(tree);
+        let views = shared
+            .views
+            .into_iter()
+            .filter_map(|v| {
+                Some(View {
+                    id: polter_media::toplevel::id_of(v.identifier.as_deref()?),
+                    app: v.app().to_string(),
+                    con: v.con,
+                    pid: v.pid,
+                    title: v.title,
+                    frame: rect_of(v.frame),
+                    decorations: v.decorations,
+                    floating: v.floating,
+                    fullscreen: v.fullscreen,
+                    visible: v.visible,
+                    focused: v.focused,
+                    in_scratchpad: v.in_scratchpad,
+                    output: v.output,
+                    workspace: v.workspace,
+                })
+            })
+            .collect();
+        let screens = shared
+            .screens
+            .into_iter()
+            .map(|s| Screen {
+                name: s.name,
+                bounds: rect_of(s.bounds),
+                usable: s.usable.map(rect_of),
+                scale: s.scale,
+            })
+            .collect();
+        Layout { views, screens }
     }
 
     fn view(&self, id: u32) -> Option<&View> {
