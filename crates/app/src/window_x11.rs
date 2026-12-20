@@ -899,10 +899,15 @@ mod tests {
     }
 
     /// An Xvfb server with openbox, and the programs started on it; all stopped on drop.
+    /// One at a time: two desktops starting together on a busy machine make the window
+    /// manager late enough to fail the tests' waits.
     struct Session {
         display: String,
         children: Vec<Child>,
+        _alone: std::sync::MutexGuard<'static, ()>,
     }
+
+    static ONE_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     impl Drop for Session {
         fn drop(&mut self) {
@@ -952,6 +957,9 @@ mod tests {
             let mut session = Session {
                 display: display.clone(),
                 children: Vec::new(),
+                _alone: ONE_SESSION
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
             };
             let server = Command::new("Xvfb")
                 .args([
@@ -1106,8 +1114,12 @@ mod tests {
         let (_, second) = session.xterm(&system, "second", "80x24+400+200");
 
         // Listed front to back, with the app and the owning process.
-        let titles: Vec<String> = system.list().into_iter().map(|w| w.title).collect();
-        assert_eq!(titles, ["second", "first"]);
+        let titles = || -> Vec<String> { system.list().into_iter().map(|w| w.title).collect() };
+        assert!(
+            wait_for(Duration::from_secs(5), || titles() == ["second", "first"]),
+            "{:?}",
+            titles()
+        );
         assert_eq!(first.app, "XTerm");
         assert_eq!(system.app_id(&first).as_deref(), Some("XTerm"));
         assert_eq!(first.pid, first_pid as i32);
