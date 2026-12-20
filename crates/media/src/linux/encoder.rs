@@ -7,7 +7,7 @@
 //! NVENC, VA-API, openh264 (Windows: hardware Media Foundation, then software), and moves to
 //! the next one, with a key frame, when a backend fails or hangs.
 
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use super::backend::{
     NO_ENCODER,
 };
 use crate::clock::uptime_ns;
-use crate::colour::ColourFormat;
+use crate::colour::{hevc_sps_format, ColourFormat, StreamFormat};
 use crate::limits::{H264Level, H264Profile, ProfileLevel};
 use crate::pixel::PixelBuffer;
 use crate::policy;
@@ -79,15 +79,72 @@ fn probe_all() -> (bool, bool) {
         })
 }
 
-/// The colour formats beyond the standard one this host encodes: full range on Linux, where
-/// the software and VA-API encoders convert and signal it themselves (NVENC keeps the standard
-/// format). None on Windows.
+/// The colour formats beyond the standard one this host encodes. On Linux: full range, which
+/// every backend converts and signals itself, and 4:4:4 (HEVC Main 4:4:4 10) when a GPU
+/// backend encodes a picture in it whose SPS reads back as 10-bit 4:4:4 (probed once per
+/// process, as macOS does). None on Windows.
 pub fn supported_colour_formats() -> Vec<ColourFormat> {
-    if cfg!(target_os = "linux") && !supported_codecs().is_empty() {
-        vec![ColourFormat::FullRange]
-    } else {
-        Vec::new()
+    if !cfg!(target_os = "linux") || supported_codecs().is_empty() {
+        return Vec::new();
     }
+    static CHROMA444: OnceLock<bool> = OnceLock::new();
+    let mut formats = vec![ColourFormat::FullRange];
+    if *CHROMA444.get_or_init(|| probe_chroma444(all_backends())) {
+        formats.push(ColourFormat::Chroma444);
+    }
+    formats
+}
+
+/// How long the 4:4:4 probe of one backend may take (opening it and encoding one picture).
+const CHROMA444_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether one of `kinds` that encodes HEVC produces a real 4:4:4 picture: opened for it, it
+/// says it encodes 4:4:4 and the SPS of a key frame it encodes reads back as 10-bit 4:4:4.
+/// Each backend gets a bounded time; one that hangs is left behind.
+fn probe_chroma444(kinds: Vec<BackendKind>) -> bool {
+    kinds.into_iter().any(|kind| {
+        if !(kind.probe)().is_ok_and(|caps| caps.allows(Codec::Hevc, 640, 360)) {
+            return false;
+        }
+        let (tx, rx) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name(format!("{} 4:4:4 probe", kind.name))
+            .spawn(move || {
+                let params = OpenParams {
+                    width: 640,
+                    height: 360,
+                    codec: Codec::Hevc,
+                    fps: 30,
+                    bitrate_bps: 2_000_000,
+                    profile: ProfileLevel::HevcMainAuto,
+                    full_range: false,
+                    chroma444: true,
+                    max_qp: None,
+                };
+                let found = (kind.open)(&params)
+                    .ok()
+                    .is_some_and(|mut backend| encodes_chroma444(backend.as_mut()));
+                let _ = tx.send(found);
+            });
+        spawned.is_ok() && rx.recv_timeout(CHROMA444_PROBE_TIMEOUT) == Ok(true)
+    })
+}
+
+/// Whether `backend` (opened for 4:4:4) encodes a key frame whose SPS is 10-bit 4:4:4.
+pub(crate) fn encodes_chroma444(backend: &mut dyn EncoderBackend) -> bool {
+    if !backend.chroma444() || backend.codec() != Codec::Hevc {
+        return false;
+    }
+    let picture = PixelBuffer::from_bgrx(640, 360, 640 * 4, Arc::new(vec![128; 640 * 360 * 4]));
+    let mut out = EncodedUnit::default();
+    if !backend.encode(&picture, true, &mut out).unwrap_or(false) {
+        return false;
+    }
+    let found = annexb_units(&out.data)
+        .filter(|nal| (nal[0] >> 1) & 0x3f == 33)
+        .filter_map(hevc_sps_format)
+        .any(|format| ColourFormat::Chroma444.produced_by(&format));
+    found
 }
 
 /// 90 kHz RTP timestamp of a presentation time in nanoseconds.
@@ -591,6 +648,7 @@ impl Worker {
             bitrate_bps: self.effective_bps(bps, pinned, false, false, 0, 0),
             profile: config.profile_tier,
             full_range: config.colour == ColourFormat::FullRange,
+            chroma444: config.colour == ColourFormat::Chroma444 && codec == Codec::Hevc,
             max_qp: opening_qp,
         };
         let excluded = lock(&self.shared.excluded).clone();
@@ -601,18 +659,14 @@ impl Worker {
             }
             match open_kind(&kind, &params) {
                 Ok(backend) => {
-                    let colour = if backend.full_range() {
-                        ColourFormat::FullRange
-                    } else {
-                        ColourFormat::Standard
-                    };
+                    let (colour, format) = backend_colour(backend.as_ref());
                     {
                         let mut stats = lock(&self.shared.stats);
                         stats.width = i64::from(width);
                         stats.height = i64::from(height);
                         stats.encoder_label = backend.name().to_string();
                         stats.colour = colour;
-                        stats.stream_format = Some(colour.stream_format());
+                        stats.stream_format = Some(format);
                     }
                     self.qp_reader = SliceQpReader::new();
                     lock(&self.shared.mailbox).backend_kind = Some(kind.name);
@@ -905,6 +959,20 @@ impl Worker {
         if let Some(qp) = qp {
             stats.note_qp(qp);
         }
+    }
+}
+
+/// The colour format an open backend delivers and the stream format it writes.
+fn backend_colour(backend: &dyn EncoderBackend) -> (ColourFormat, StreamFormat) {
+    if backend.chroma444() {
+        let format = StreamFormat::new(10, 3, Some(backend.full_range()));
+        (ColourFormat::Chroma444, format)
+    } else if backend.full_range() {
+        let colour = ColourFormat::FullRange;
+        (colour, colour.stream_format())
+    } else {
+        let colour = ColourFormat::Standard;
+        (colour, colour.stream_format())
     }
 }
 
@@ -1354,6 +1422,139 @@ mod tests {
                 },
             }]
         }
+    }
+
+    /// HEVC backends for the 4:4:4 probe: each writes the parameter sets of the stream it
+    /// claims, or (the liar) claims 4:4:4 and writes 4:2:0.
+    mod hevc444 {
+        use super::super::super::backend::{BackendError, BackendKind, Capabilities};
+        use super::super::super::vaapi_headers::{hevc_parameter_sets, HevcStream, HevcTools};
+        use super::*;
+
+        pub(super) struct Hevc {
+            pub claims: bool,
+            pub writes: bool,
+        }
+
+        impl EncoderBackend for Hevc {
+            fn name(&self) -> &str {
+                "hevc"
+            }
+            fn codec(&self) -> Codec {
+                Codec::Hevc
+            }
+            fn encode(
+                &mut self,
+                _frame: &PixelBuffer,
+                force_idr: bool,
+                out: &mut EncodedUnit,
+            ) -> Result<bool, BackendError> {
+                if force_idr {
+                    out.data.extend(hevc_parameter_sets(&HevcStream {
+                        level_idc: 93,
+                        width: 640,
+                        height: 360,
+                        coded_width: 640,
+                        coded_height: 368,
+                        fps: 30,
+                        tools: HevcTools::default(),
+                        full_range: false,
+                        chroma444: self.writes,
+                    }));
+                }
+                out.data.extend([0, 0, 0, 1, 19 << 1, 1, 0xaf]);
+                out.key_frame = force_idr;
+                Ok(true)
+            }
+            fn set_bitrate(&mut self, _: u32) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn set_fps(&mut self, _: u32) -> Result<(), BackendError> {
+                Ok(())
+            }
+            fn chroma444(&self) -> bool {
+                self.claims
+            }
+        }
+
+        fn caps() -> Result<Capabilities, String> {
+            Ok(Capabilities {
+                h264: false,
+                hevc: true,
+                max_width: 4096,
+                max_height: 4096,
+            })
+        }
+
+        /// A backend kind that opens `Hevc` with the claim and the stream given.
+        pub(super) fn kind(
+            open: fn(&OpenParams) -> Result<Box<dyn EncoderBackend>, BackendError>,
+        ) -> BackendKind {
+            BackendKind {
+                name: "hevc",
+                probe: caps,
+                open,
+            }
+        }
+
+        pub(super) fn real(p: &OpenParams) -> Result<Box<dyn EncoderBackend>, BackendError> {
+            Ok(Box::new(Hevc {
+                claims: p.chroma444,
+                writes: p.chroma444,
+            }))
+        }
+
+        pub(super) fn liar(_: &OpenParams) -> Result<Box<dyn EncoderBackend>, BackendError> {
+            Ok(Box::new(Hevc {
+                claims: true,
+                writes: false,
+            }))
+        }
+
+        pub(super) fn plain(_: &OpenParams) -> Result<Box<dyn EncoderBackend>, BackendError> {
+            Ok(Box::new(Hevc {
+                claims: false,
+                writes: false,
+            }))
+        }
+
+        pub(super) fn fails(_: &OpenParams) -> Result<Box<dyn EncoderBackend>, BackendError> {
+            Err(BackendError::Unsupported("no".into()))
+        }
+    }
+
+    #[test]
+    fn chroma444_is_offered_only_when_the_stream_says_so() {
+        use hevc444::*;
+        assert!(probe_chroma444(vec![kind(real)]));
+        assert!(probe_chroma444(vec![kind(fails), kind(plain), kind(real)]));
+        // Saying so is not enough: the SPS must be 10-bit 4:4:4.
+        assert!(!probe_chroma444(vec![kind(liar)]));
+        assert!(!probe_chroma444(vec![kind(plain), kind(fails)]));
+        assert!(!probe_chroma444(Vec::new()));
+        // What a session reports for an open backend.
+        let real444 = Hevc {
+            claims: true,
+            writes: true,
+        };
+        assert_eq!(
+            backend_colour(&real444),
+            (
+                ColourFormat::Chroma444,
+                StreamFormat::new(10, 3, Some(false))
+            )
+        );
+        let plain = Hevc {
+            claims: false,
+            writes: false,
+        };
+        assert_eq!(
+            backend_colour(&plain),
+            (
+                ColourFormat::Standard,
+                ColourFormat::Standard.stream_format()
+            )
+        );
     }
 
     #[test]
@@ -1821,6 +2022,7 @@ mod tests {
                     bitrate_bps: 8_000_000,
                     profile: ProfileLevel::H264(H264Profile::High, H264Level::L5_1),
                     full_range: false,
+                    chroma444: false,
                     max_qp: None,
                 };
                 let mut backend = (super::super::openh264::KIND.open)(&params).expect("open");

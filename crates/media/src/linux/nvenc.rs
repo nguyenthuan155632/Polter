@@ -3,9 +3,15 @@
 //! The CUDA driver library and the encode library are loaded at run time (only in
 //! [`NvLibs::load`], the one place that names files). The driver must offer encode API 12.0 or
 //! newer (driver 520 or newer); this code speaks 12.0, which newer drivers keep accepting.
-//! Frames go to the GPU as ARGB (BGRX bytes) and the encoder converts colour itself. The
-//! session uses the P1 preset tuned for ultra-low latency (low latency as a fallback), CBR,
+//! The session uses the P1 preset tuned for ultra-low latency (low latency as a fallback), CBR,
 //! no B-frames, an infinite GOP with IDRs on request, and repeats SPS/PPS on every IDR.
+//!
+//! Frames are converted to YUV on the CPU (BT.709, video or full range) and go to the GPU as
+//! NV12, or as planar 10-bit 4:4:4 for HEVC Main 4:4:4 10. NVENC would take ARGB and convert
+//! it itself, but the SDK does not say with which matrix or range, and the VUI fields are only
+//! written into the stream, not used for that conversion (FFmpeg found the driver's output to
+//! be BT.601 limited range whatever the VUI says). Converting here makes the pixels match the
+//! BT.709 colour description the stream carries, in either range.
 
 use std::ffi::{c_int, c_void, CStr};
 use std::sync::{Arc, OnceLock};
@@ -403,18 +409,39 @@ impl Session {
         st == NV_ENC_SUCCESS && list.iter().take(got as usize).any(|g| *g == codec)
     }
 
+    /// A size limit of the GPU for the codec; 4096 when it does not say.
     fn cap(&self, codec: GUID, which: i32) -> u32 {
+        match self.query(codec, which) {
+            v if v > 0 => v as u32,
+            _ => 4096,
+        }
+    }
+
+    /// Whether the GPU has a capability for the codec (a yes/no cap above 0).
+    fn has(&self, codec: GUID, which: i32) -> bool {
+        self.query(codec, which) > 0
+    }
+
+    /// The raw value of a cap; 0 when the query fails.
+    fn query(&self, codec: GUID, which: i32) -> c_int {
         let mut param: NV_ENC_CAPS_PARAM = zeroed();
         param.version = NV_ENC_CAPS_PARAM_VER;
         param.capsToQuery = which;
         let mut value: c_int = 0;
         // SAFETY: open session; param and value are live.
         let st = unsafe { (self.libs.api.caps)(self.encoder, codec, &mut param, &mut value) };
-        if st == NV_ENC_SUCCESS && value > 0 {
-            value as u32
+        if st == NV_ENC_SUCCESS {
+            value
         } else {
-            4096
+            0
         }
+    }
+
+    /// Whether the GPU encodes HEVC Main 4:4:4 10 (needs the 4:4:4 and the 10-bit caps).
+    fn encodes_chroma444(&self) -> bool {
+        let guid = NV_ENC_CODEC_HEVC_GUID;
+        self.has(guid, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE)
+            && self.has(guid, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE)
     }
 
     fn push(&self) -> Result<(), String> {
@@ -527,12 +554,18 @@ pub(crate) struct NvEncoder {
     bitrate: u32,
     /// Highest frame QP, or `None` for no cap.
     max_qp: Option<u32>,
+    /// Full range (0-255, or 0-1023) pictures, signalled in the VUI.
+    full_range: bool,
+    /// HEVC Main 4:4:4 10 with planar 10-bit input instead of 8-bit 4:2:0 from NV12.
+    chroma444: bool,
     config: Box<NV_ENC_CONFIG>,
     init: Box<NV_ENC_INITIALIZE_PARAMS>,
     input: CUdeviceptr,
     pitch: usize,
     registered: *mut c_void,
     bitstream: *mut c_void,
+    /// The converted picture in the input layout, `width` (NV12) or `2 x width` (4:4:4) bytes
+    /// per row, copied to the GPU in one go.
     staging: Vec<u8>,
     frame_index: u32,
     parameter_sets: ParameterSets,
@@ -569,10 +602,15 @@ impl NvEncoder {
                     continue;
                 }
             };
+            let mut chroma444 = false;
             let usable = session.push().is_ok() && {
                 let ok = session.supports(guid)
                     && width <= session.cap(guid, NV_ENC_CAPS_WIDTH_MAX)
                     && height <= session.cap(guid, NV_ENC_CAPS_HEIGHT_MAX);
+                chroma444 = ok
+                    && params.chroma444
+                    && params.codec == Codec::Hevc
+                    && session.encodes_chroma444();
                 session.pop();
                 ok
             };
@@ -591,6 +629,8 @@ impl NvEncoder {
                 fps: params.fps.max(1),
                 bitrate: params.bitrate_bps.max(1),
                 max_qp: params.max_qp,
+                full_range: params.full_range,
+                chroma444,
                 config: Box::new(zeroed()),
                 init: Box::new(zeroed()),
                 input: 0,
@@ -734,11 +774,15 @@ impl NvEncoder {
                 use NV_ENC_CONFIG_H264_bitfields0 as b;
                 b::repeatSPSPPS.set(&mut h.bitfields0, 1);
                 b::disableSPSPPS.set(&mut h.bitfields0, 0);
-                colour_vui(&mut h.h264VUIParameters);
+                colour_vui(&mut h.h264VUIParameters, self.full_range);
                 h.h264VUIParameters.bitstreamRestrictionFlag = 1;
             }
             Codec::Hevc => {
-                c.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+                c.profileGUID = if self.chroma444 {
+                    NV_ENC_HEVC_PROFILE_FREXT_GUID
+                } else {
+                    NV_ENC_HEVC_PROFILE_MAIN_GUID
+                };
                 // SAFETY: the HEVC member is the active one for an HEVC session.
                 let h = unsafe { &mut c.encodeCodecConfig.hevcConfig };
                 h.level = u32::from(gpu::hevc_level_idc(self.width, self.height, fps));
@@ -750,11 +794,14 @@ impl NvEncoder {
                 use NV_ENC_CONFIG_HEVC_bitfields0 as b;
                 b::repeatSPSPPS.set(&mut h.bitfields0, 1);
                 b::disableSPSPPS.set(&mut h.bitfields0, 0);
-                b::chromaFormatIDC.set(&mut h.bitfields0, 1);
-                b::pixelBitDepthMinus8.set(&mut h.bitfields0, 0);
-                colour_vui(&mut h.hevcVUIParameters);
+                // Main 4:4:4 10: 4:4:4 chroma, 10-bit samples (as macOS encodes it).
+                let (chroma, depth) = if self.chroma444 { (3, 2) } else { (1, 0) };
+                b::chromaFormatIDC.set(&mut h.bitfields0, chroma);
+                b::pixelBitDepthMinus8.set(&mut h.bitfields0, depth);
+                colour_vui(&mut h.hevcVUIParameters, self.full_range);
             }
         }
+        let format = self.buffer_format();
         let i = &mut *self.init;
         i.version = NV_ENC_INITIALIZE_PARAMS_VER;
         i.encodeGUID = guid;
@@ -768,7 +815,7 @@ impl NvEncoder {
         i.maxEncodeHeight = self.height;
         i.enableEncodeAsync = 0;
         i.enablePTD = 1;
-        i.bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB as i32;
+        i.bufferFormat = format as i32;
         self.set_rate_control();
         self.init.encodeConfig = &mut *self.config;
         // SAFETY: init points at the boxed config, which lives as long as the encoder.
@@ -776,17 +823,11 @@ impl NvEncoder {
         self.status(st, "nvEncInitializeEncoder")?;
 
         let libs = Arc::clone(&self.session.libs);
+        let (row_bytes, rows) = self.input_rows();
         let mut pitch = 0usize;
         // SAFETY: out pointers to fields; the context is current.
-        let r = unsafe {
-            (libs.cu_mem_alloc_pitch)(
-                &mut self.input,
-                &mut pitch,
-                self.width as usize * 4,
-                self.height as usize,
-                16,
-            )
-        };
+        let r =
+            unsafe { (libs.cu_mem_alloc_pitch)(&mut self.input, &mut pitch, row_bytes, rows, 16) };
         libs.cuda_check(r, "cuMemAllocPitch")?;
         self.pitch = pitch;
 
@@ -797,7 +838,7 @@ impl NvEncoder {
         reg.height = self.height;
         reg.pitch = pitch as u32;
         reg.resourceToRegister = self.input as usize as *mut c_void;
-        reg.bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB as i32;
+        reg.bufferFormat = self.buffer_format() as i32;
         reg.bufferUsage = NV_ENC_INPUT_IMAGE;
         // SAFETY: open session; reg is complete.
         let st = unsafe { (self.api().register)(api_encoder, &mut *reg) };
@@ -826,25 +867,28 @@ impl NvEncoder {
         let libs = Arc::clone(&self.session.libs);
         let encoder = self.session.encoder;
         let (w, h) = (self.width as usize, self.height as usize);
-        // Same size: copy straight from the frame; otherwise scale into a staging plane.
-        let (src, src_pitch) = if frame.width() == w && frame.height() == h {
-            (frame.bytes().as_ptr(), frame.stride())
+        // Converted (and scaled to the session size) into the input layout, then copied over.
+        let (row_bytes, rows) = self.input_rows();
+        self.staging.resize(row_bytes * rows, 0);
+        if self.chroma444 {
+            let full = self.full_range;
+            gpu::bgrx_to_yuv444_10(frame, w, h, w, h, &mut self.staging, row_bytes, h, full)?;
         } else {
-            self.staging.resize(w * h * 4, 0);
-            gpu::copy_bgrx(frame, w, h, &mut self.staging, w * 4)?;
-            (self.staging.as_ptr(), w * 4)
-        };
+            let (luma, chroma) = self.staging.split_at_mut(w * h);
+            gpu::bgrx_to_nv12(frame, w, h, w, h, luma, w, chroma, w, self.full_range)?;
+        }
         let mut copy: CUDA_MEMCPY2D = zeroed();
         copy.srcMemoryType = CU_MEMORYTYPE_HOST;
-        copy.srcHost = src as *const c_void;
-        copy.srcPitch = src_pitch;
+        copy.srcHost = self.staging.as_ptr() as *const c_void;
+        copy.srcPitch = row_bytes;
         copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
         copy.dstDevice = self.input;
         copy.dstPitch = self.pitch;
-        copy.WidthInBytes = w * 4;
-        copy.Height = h;
-        // SAFETY: the source holds h rows of src_pitch bytes (checked by PixelBuffer or sized
-        // above); the destination was allocated for this size and pitch.
+        copy.WidthInBytes = row_bytes;
+        copy.Height = rows;
+        // SAFETY: the staging buffer holds `rows` rows of `row_bytes`; the destination was
+        // allocated for as many rows of at least that width, `pitch` apart. The planes follow
+        // each other every `height` rows in both, which is where the encoder reads them.
         libs.cuda_check(unsafe { (libs.cu_memcpy_2d)(&copy) }, "cuMemcpy2D")?;
 
         let mut map: Box<NV_ENC_MAP_INPUT_RESOURCE> = Box::new(zeroed());
@@ -922,6 +966,26 @@ impl NvEncoder {
         Ok(true)
     }
 
+    /// The input buffer format: NV12, or planar 10-bit 4:4:4.
+    fn buffer_format(&self) -> u32 {
+        if self.chroma444 {
+            NV_ENC_BUFFER_FORMAT_YUV444_10BIT
+        } else {
+            NV_ENC_BUFFER_FORMAT_NV12
+        }
+    }
+
+    /// Bytes per row and rows of the input buffer: NV12 is the luma rows then half as many
+    /// interleaved chroma rows; 4:4:4 10-bit is three planes of 16-bit samples.
+    fn input_rows(&self) -> (usize, usize) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        if self.chroma444 {
+            (w * 2, h * 3)
+        } else {
+            (w, h * 3 / 2)
+        }
+    }
+
     /// Applies the rate and bitrate in place (no IDR, no reset).
     fn reconfigure(&mut self) -> Result<(), String> {
         self.set_rate_control();
@@ -938,10 +1002,12 @@ impl NvEncoder {
     }
 }
 
-fn colour_vui(v: &mut NV_ENC_CONFIG_H264_VUI_PARAMETERS) {
+/// BT.709 colour description and the range, written into the stream's VUI: what the input
+/// conversion produced.
+fn colour_vui(v: &mut NV_ENC_CONFIG_H264_VUI_PARAMETERS, full_range: bool) {
     v.videoSignalTypePresentFlag = 1;
     v.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-    v.videoFullRangeFlag = 0;
+    v.videoFullRangeFlag = u32::from(full_range);
     v.colourDescriptionPresentFlag = 1;
     v.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
     v.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
@@ -1006,6 +1072,14 @@ impl EncoderBackend for NvEncoder {
             self.max_qp = old;
             BackendError::Failed(format!("{}: {e}", self.name))
         })
+    }
+
+    fn full_range(&self) -> bool {
+        self.full_range
+    }
+
+    fn chroma444(&self) -> bool {
+        self.chroma444
     }
 }
 
