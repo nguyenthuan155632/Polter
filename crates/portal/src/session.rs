@@ -439,6 +439,29 @@ impl Session {
         Ok(capture)
     }
 
+    /// As [`Session::capture`], also offering GPU buffers in the layouts of `offer` (see
+    /// [`Capture::start_gpu`]).
+    pub fn capture_gpu(
+        &self,
+        stream: u32,
+        offer: crate::GpuOffer,
+        sink: impl FnMut(CaptureEvent) + Send + 'static,
+    ) -> Result<Capture, Error> {
+        self.check_open()?;
+        self.stream(stream)?;
+        let fd = self.open_pipewire()?;
+        let capture =
+            Capture::start_gpu(fd, stream, self.cursor_meta, None, offer, Box::new(sink))?;
+        let mut captures = lock(&self.shared.captures);
+        captures.retain(|c| c.strong_count() > 0);
+        captures.push(capture.handle());
+        drop(captures);
+        if self.shared.closed() {
+            return Err(Error::SessionClosed);
+        }
+        Ok(capture)
+    }
+
     fn open_pipewire(&self) -> Result<std::os::fd::OwnedFd, Error> {
         let reply = self
             .bus
