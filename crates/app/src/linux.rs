@@ -929,6 +929,8 @@ pub fn run(args: Vec<String>) -> i32 {
         }
     }
     print_checks(&host);
+    #[cfg(target_os = "linux")]
+    crate::tray_linux::start(host.clone());
     #[cfg(target_os = "windows")]
     if host.gate_settings().enabled {
         if let Ok(exe) = std::env::current_exe() {

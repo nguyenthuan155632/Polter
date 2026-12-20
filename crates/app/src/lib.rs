@@ -23,6 +23,8 @@ pub mod system;
 pub mod tabs;
 pub mod thumbnail;
 pub mod transports;
+#[cfg(target_os = "linux")]
+mod tray_linux;
 pub mod troubleshoot;
 #[cfg(target_os = "macos")]
 pub mod viewer;
