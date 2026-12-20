@@ -7,12 +7,18 @@
 #[cfg(target_os = "linux")]
 mod portal;
 #[cfg(target_os = "linux")]
+mod sway;
+#[cfg(target_os = "linux")]
 mod wayland;
 mod win_modes;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "linux")]
+mod wlr_modes;
+#[cfg(target_os = "linux")]
 mod x11;
+#[cfg(target_os = "linux")]
+mod x11_virtual;
 
 /// Display server the host runs under.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,19 +126,153 @@ pub fn mode_list(desktop: &Desktop, id: u32) -> Result<ModeList, String> {
     }
 }
 
-/// Switches output `id` to mode `mode_id` of its [`mode_list`]. X11 (RandR) and Windows can do
-/// this; Wayland compositors do not let other programs.
+/// Switches output `id` to mode `mode_id` of its [`mode_list`]. X11 (RandR), wlroots
+/// compositors with output management and Windows can do this; the portal desktops (GNOME, KDE)
+/// do not let other programs.
 pub fn set_mode(desktop: &Desktop, id: u32, mode_id: u32) -> Result<(), String> {
     match desktop {
         #[cfg(target_os = "linux")]
         Desktop::X11 => x11::set_mode(id, mode_id),
         #[cfg(target_os = "linux")]
-        Desktop::Wlroots | Desktop::Portal => {
+        Desktop::Wlroots => wlr_modes::set(id, wlr_modes::Target::Listed(mode_id)),
+        #[cfg(target_os = "linux")]
+        Desktop::Portal => {
             Err("This Wayland desktop does not let other programs change display modes.".into())
         }
         #[cfg(target_os = "windows")]
         Desktop::Windows => windows::set_mode(id, mode_id),
         Desktop::Unsupported(why) => Err(why.clone()),
+    }
+}
+
+/// One of the virtual displays the host makes: the user's, or the room made for a shared
+/// window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualSlot {
+    /// The display the user added.
+    Display,
+    /// The display that gives a shared window more room than its own display has.
+    Room,
+}
+
+impl VirtualSlot {
+    /// Every slot.
+    pub const ALL: [VirtualSlot; 2] = [VirtualSlot::Display, VirtualSlot::Room];
+
+    /// Name of the display, also given to what the display server makes for it.
+    pub fn name(self) -> String {
+        match self {
+            VirtualSlot::Display => format!("{} Display", polter_brand::APP_NAME),
+            VirtualSlot::Room => format!("{} Window Room", polter_brand::APP_NAME),
+        }
+    }
+
+    /// Short key, for file names.
+    pub fn key(self) -> &'static str {
+        match self {
+            VirtualSlot::Display => "display",
+            VirtualSlot::Room => "room",
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn slot_names() -> Vec<String> {
+    VirtualSlot::ALL.iter().map(|s| s.name()).collect()
+}
+
+/// Whether this desktop can make a virtual display: X11 with a spare output or a frameless
+/// server (Xvfb, Xvnc), and Sway.
+pub fn virtual_offered(desktop: &Desktop) -> bool {
+    match desktop {
+        #[cfg(target_os = "linux")]
+        Desktop::X11 => x11_virtual::offered(),
+        #[cfg(target_os = "linux")]
+        Desktop::Wlroots => sway::offered(),
+        _ => false,
+    }
+}
+
+/// Output id of virtual display `slot`, when it exists.
+pub fn virtual_output(desktop: &Desktop, slot: VirtualSlot) -> Option<u32> {
+    match desktop {
+        #[cfg(target_os = "linux")]
+        Desktop::X11 => x11_virtual::find(&slot.name(), &slot_names()),
+        #[cfg(target_os = "linux")]
+        Desktop::Wlroots => sway::find(slot),
+        _ => {
+            let _ = slot;
+            None
+        }
+    }
+}
+
+/// Makes virtual display `slot` of `width` x `height` logical pixels, or resizes it; its output
+/// id. With `hidpi` the display has twice as many pixels where the desktop scales outputs
+/// (Sway); X11 does not scale, so the display has `width` x `height` pixels there.
+pub fn add_virtual(
+    desktop: &Desktop,
+    slot: VirtualSlot,
+    width: u32,
+    height: u32,
+    hidpi: bool,
+) -> Result<u32, String> {
+    match desktop {
+        #[cfg(target_os = "linux")]
+        Desktop::X11 => x11_virtual::add(&slot.name(), &slot_names(), width, height),
+        #[cfg(target_os = "linux")]
+        Desktop::Wlroots => sway::add(slot, width, height, hidpi),
+        _ => {
+            let _ = (slot, width, height, hidpi);
+            Err("This desktop cannot make a virtual display.".into())
+        }
+    }
+}
+
+/// Removes virtual display `slot`; nothing to do when it does not exist.
+pub fn remove_virtual(desktop: &Desktop, slot: VirtualSlot) -> Result<(), String> {
+    match desktop {
+        #[cfg(target_os = "linux")]
+        Desktop::X11 => x11_virtual::remove(&slot.name(), &slot_names()),
+        #[cfg(target_os = "linux")]
+        Desktop::Wlroots => sway::remove(slot),
+        _ => {
+            let _ = slot;
+            Ok(())
+        }
+    }
+}
+
+/// Whether [`set_mode`] can switch modes on this desktop: X11, Windows, and wlroots
+/// compositors with output management.
+pub fn modes_switchable(desktop: &Desktop) -> bool {
+    match desktop {
+        #[cfg(target_os = "linux")]
+        Desktop::X11 => true,
+        #[cfg(target_os = "linux")]
+        Desktop::Wlroots => wlr_modes::available(),
+        #[cfg(target_os = "windows")]
+        Desktop::Windows => true,
+        _ => false,
+    }
+}
+
+/// Gives output `id` of a wlroots compositor a size it does not list, as its virtual (headless)
+/// outputs take any size; the compositor picks the refresh rate.
+pub fn set_custom_mode(desktop: &Desktop, id: u32, width: u32, height: u32) -> Result<(), String> {
+    match desktop {
+        #[cfg(target_os = "linux")]
+        Desktop::Wlroots => {
+            let side = |v: u32| i32::try_from(v).map_err(|_| "The size is too large.".to_string());
+            wlr_modes::set(
+                id,
+                wlr_modes::Target::Custom(side(width)?, side(height)?, 0),
+            )
+        }
+        _ => {
+            let _ = (id, width, height);
+            Err("This desktop does not take custom display sizes.".into())
+        }
     }
 }
 
