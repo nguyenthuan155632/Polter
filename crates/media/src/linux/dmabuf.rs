@@ -296,6 +296,10 @@ pub(crate) fn import_caps() -> Option<ImportCaps> {
     if !wanted() || lock(&FAILURES).all.is_some() {
         return None;
     }
+    #[cfg(test)]
+    if let Some(caps) = lock(&TEST_CAPS).clone() {
+        return caps;
+    }
     CAPS.get_or_init(|| {
         // NVENC takes the session first where it works, and it reads pictures from memory.
         if (super::nvenc::KIND.probe)().is_ok() {
@@ -305,6 +309,24 @@ pub(crate) fn import_caps() -> Option<ImportCaps> {
         import_caps_now()
     })
     .clone()
+}
+
+/// What [`import_caps`] answers in tests, when set (`Some(None)`: nothing imports).
+#[cfg(test)]
+static TEST_CAPS: Mutex<Option<Option<ImportCaps>>> = Mutex::new(None);
+
+/// Makes [`import_caps`] answer `caps` (`None`: back to the machine's own answer), for tests
+/// that run a capture against stand-in libraries. Tests that set it serialize themselves.
+#[cfg(test)]
+pub(crate) fn set_test_caps(caps: Option<Option<ImportCaps>>) {
+    *lock(&TEST_CAPS) = caps;
+}
+
+/// Clears the layouts and the process-wide failure [`forbid_layout`] and [`forbid_all`]
+/// recorded, for tests.
+#[cfg(test)]
+pub(crate) fn clear_failures() {
+    *lock(&FAILURES) = Failures::default();
 }
 
 /// [`import_caps`] without the cache.

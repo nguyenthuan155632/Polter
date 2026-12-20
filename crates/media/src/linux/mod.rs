@@ -19,6 +19,8 @@ pub mod encoder;
 mod ext_capture;
 #[cfg(target_os = "linux")]
 mod gbm;
+#[cfg(all(test, target_os = "linux"))]
+mod gbm_fake;
 #[cfg(target_os = "linux")]
 mod gpu;
 #[cfg(target_os = "linux")]
