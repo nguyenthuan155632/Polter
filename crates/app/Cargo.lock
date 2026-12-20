@@ -821,6 +821,7 @@ dependencies = [
  "objc2-screen-capture-kit",
  "polter-brand",
  "polter-desktop",
+ "polter-portal",
  "polter-win-media",
  "wayland-client",
  "wayland-protocols-wlr",

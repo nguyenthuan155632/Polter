@@ -19,7 +19,8 @@ objc2-screen-capture-kit = { version = "0.3.2", default-features = false, featur
 
 [target.'cfg(target_os = "linux")'.dependencies]
 polter-desktop = { path = "../desktop" }
-x11rb = { version = "0.13", default-features = false, features = ["dpms", "screensaver"] }
+polter-portal = { path = "../portal" }
+x11rb = { version = "0.13", default-features = false, features = ["dpms", "randr", "screensaver"] }
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 

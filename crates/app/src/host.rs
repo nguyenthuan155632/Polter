@@ -419,7 +419,7 @@ impl Host {
             let follower = shares.clone();
             media.set_window_follower(Some(Arc::new(move |window| follower.lookup(window))));
             // Under the lock screen or screen saver a shared window gives way to its display.
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             media.set_screen_cover_probe(Some(Arc::new(polter_platform::screen_covered)));
         }
         let tabs = windows
