@@ -11,10 +11,10 @@
 //! - `fps:N`          change the frame rate
 //! - `count:MS`       like `idle`, but for counting pictures while something animates
 //!
-//! Usage: `capture_probe [--display ID] [--virtual WxH] [--cursor] [--fps N] STEP...`
+//! Usage: `capture_probe [--display ID] [--virtual WxH] [--hidpi] [--cursor] [--fps N] STEP...`
 //!
 //! `--virtual` first makes the virtual display at that size and captures it; on GNOME it lives
-//! only as long as this process.
+//! only as long as this process. `--hidpi` makes it at scale 2.
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -128,6 +128,7 @@ mod probe {
         let mut show_cursor = false;
         let mut fps = 60;
         let mut virtual_size = None;
+        let mut hidpi = false;
         while let Some(first) = args.first().cloned() {
             match first.as_str() {
                 "--display" => {
@@ -140,6 +141,10 @@ mod probe {
                         Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
                     });
                     args.drain(..2);
+                }
+                "--hidpi" => {
+                    hidpi = true;
+                    args.remove(0);
                 }
                 "--cursor" => {
                     show_cursor = true;
@@ -159,7 +164,7 @@ mod probe {
                 polter_desktop::VirtualSlot::Display,
                 w,
                 h,
-                false,
+                hidpi,
             )
             .expect("virtual display");
             println!("virtual display {made}");

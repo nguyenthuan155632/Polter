@@ -248,6 +248,7 @@ fn cursor_pictures_go_to_a_viewer_once() {
             hot_x: 3,
             hot_y: 4,
             png_base64: "iVBO".into(),
+            scale: CURSOR_SCALE_ONE,
         }))
     };
     let mut sent = CursorSent::default();
@@ -280,4 +281,38 @@ fn cursor_pictures_go_to_a_viewer_once() {
     }
     assert!(cursor_messages(&mut sent, image(0xab))[0].contains("png"));
     assert!(!cursor_messages(&mut sent, image(40))[0].contains("png"));
+}
+
+#[test]
+fn cursor_pictures_carry_their_scale() {
+    let image = |scale: u32| CursorImage {
+        id: 0xab,
+        hot_x: 6,
+        hot_y: 8,
+        png_base64: "iVBO".into(),
+        scale,
+    };
+    let head =
+        "{\"type\":\"cursor-image\",\"id\":\"00000000000000ab\",\"x\":6,\"y\":8,\"png\":\"iVBO\"";
+    assert_eq!(
+        cursor_image_message(&image(CURSOR_SCALE_ONE), true),
+        format!("{head}}}")
+    );
+    assert_eq!(
+        cursor_image_message(&image(240), true),
+        format!("{head},\"scale\":2}}")
+    );
+    assert_eq!(
+        cursor_image_message(&image(180), true),
+        format!("{head},\"scale\":1.5}}")
+    );
+    assert_eq!(
+        cursor_image_message(&image(150), true),
+        format!("{head},\"scale\":1.25}}")
+    );
+    // Named by id only, the scale stays with the picture the viewer keeps.
+    assert_eq!(
+        cursor_image_message(&image(240), false),
+        "{\"type\":\"cursor-image\",\"id\":\"00000000000000ab\"}"
+    );
 }

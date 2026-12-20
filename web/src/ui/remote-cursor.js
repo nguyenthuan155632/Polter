@@ -10,23 +10,103 @@ export const HOST_CURSOR_NAMES = new Set(
 const CURSOR_PICTURES_KEPT = 64;
 const PICTURE_ID = /^[0-9a-f]{16}$/;
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+/** Largest cursor picture browsers accept, in CSS pixels. */
+const CURSOR_SIDE_LIMIT = 128;
+
+/** Width and height of a base64 PNG from its header; `null` when it is not a PNG. */
+export function pngSize(png) {
+  try {
+    const head = atob(png.slice(0, 32));
+    if (head.length < 24 || !head.startsWith('\x89PNG')) return null;
+    const word = (at) => ((head.charCodeAt(at) << 24) | (head.charCodeAt(at + 1) << 16)
+      | (head.charCodeAt(at + 2) << 8) | head.charCodeAt(at + 3)) >>> 0;
+    const width = word(16);
+    const height = word(20);
+    return width > 0 && height > 0 ? { width, height } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Size and hot spot in CSS pixels of a `width` x `height` cursor picture with hot spot `x`, `y`
+ * drawn at `scale` picture pixels per host point: its size in host points, as the host shows it,
+ * whatever the video's own scale on this page (the CSS-named cursors are the browser's own
+ * cursors in the same way). At most 128 square, with the hot spot inside.
+ */
+export function cursorSize(width, height, x, y, scale) {
+  const factor = Math.min(1 / scale, CURSOR_SIDE_LIMIT / width, CURSOR_SIDE_LIMIT / height);
+  const w = Math.max(1, Math.round(width * factor));
+  const h = Math.max(1, Math.round(height * factor));
+  return {
+    width: w,
+    height: h,
+    x: Math.min(w - 1, Math.round(x * factor)),
+    y: Math.min(h - 1, Math.round(y * factor)),
+  };
+}
+
+/**
+ * The picture at `src` redrawn `width` x `height` as a PNG data URL, `null` when it cannot be.
+ * CSS draws a `cursor: url()` picture one CSS pixel per picture pixel. Rather than lean on
+ * `image-set()` in `cursor`, whose support and hot spot units are not the same in every engine
+ * (Android WebView and older WebKit included), a scaled picture is drawn again at its size in
+ * CSS pixels, which needs nothing beyond plain `url()` cursors.
+ */
+function redrawPicture(src, width, height) {
+  return new Promise((resolve) => {
+    const image = new Image();
+    image.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext('2d');
+        context.imageSmoothingQuality = 'high';
+        context.drawImage(image, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/png'));
+      } catch {
+        resolve(null);
+      }
+    };
+    image.onerror = () => resolve(null);
+    image.src = src;
+  });
+}
 
 /**
  * The host's cursor pictures of one session, by content id: the host sends a picture once with
- * its hot spot and later names it by id only. `css(message)` gives the CSS cursor for a
- * `cursor-image` message, `null` when it is malformed or names a picture not kept here.
+ * its hot spot and scale (picture pixels per host point; the id differs per scale) and later
+ * names it by id only. `css(message)` resolves to the CSS cursor for a `cursor-image` message,
+ * `null` when it is malformed or names a picture not kept here. A picture drawn at a scale other
+ * than 1, or larger than browsers accept, is redrawn by `redraw(src, width, height)`.
  */
-export function createCursorPictures(limit = CURSOR_PICTURES_KEPT) {
+export function createCursorPictures(limit = CURSOR_PICTURES_KEPT, redraw = redrawPicture) {
   const kept = new Map();
+  const cursorOf = async (png, x, y, scale) => {
+    const src = `data:image/png;base64,${png}`;
+    const size = pngSize(png);
+    const target = size && cursorSize(size.width, size.height, x, y, scale);
+    if (!target || (target.width === size.width && target.height === size.height)) {
+      return `url("${src}") ${x} ${y}, default`;
+    }
+    const drawn = await redraw(src, target.width, target.height);
+    // Without a redrawn picture the host's picture at its own size is still the right shape.
+    if (typeof drawn !== 'string' || !drawn.startsWith('data:image/png;base64,')) {
+      return `url("${src}") ${x} ${y}, default`;
+    }
+    return `url("${drawn}") ${target.x} ${target.y}, default`;
+  };
   return {
-    css({ id, png, x, y }) {
+    async css({ id, png, x, y, scale = 1 }) {
       if (typeof id !== 'string' || !PICTURE_ID.test(id)) return null;
       if (png !== undefined) {
         const valid = typeof png === 'string' && BASE64.test(png)
-          && Number.isInteger(x) && Number.isInteger(y) && x >= 0 && y >= 0 && x < 1024 && y < 1024;
+          && Number.isInteger(x) && Number.isInteger(y) && x >= 0 && y >= 0 && x < 1024 && y < 1024
+          && typeof scale === 'number' && Number.isFinite(scale) && scale >= 0.25 && scale <= 8;
         if (!valid) return null;
         kept.delete(id);
-        kept.set(id, `url("data:image/png;base64,${png}") ${x} ${y}, default`);
+        kept.set(id, cursorOf(png, x, y, scale));
         while (kept.size > limit) kept.delete(kept.keys().next().value);
       }
       const css = kept.get(id);

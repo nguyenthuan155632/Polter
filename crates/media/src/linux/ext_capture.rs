@@ -42,14 +42,14 @@ use wayland_protocols::ext::image_copy_capture::v1::client::{
 
 use super::clock::{wayland_time_ns, FrameStamps};
 use super::convert::{picture_from_buffer, BufferPool, ByteOrder, Transform};
-use super::cursor::cursor_from_buffer;
+use super::cursor::{cursor_from_buffer, picture_scale};
 use super::source::{CaptureSource, Control, SourceEvents, SourceOptions, Worker};
 use super::toplevel::id_of;
 use super::wlr::{connect, order_of, ShmBuffer};
 use crate::clock::monotonic_host_ns;
 use crate::error::MediaError;
 use crate::pixel::PixelBuffer;
-use crate::policy::{CursorImage, CursorReport};
+use crate::policy::{CursorImage, CursorReport, CURSOR_SCALE_ONE};
 
 /// Consecutive failed copies before the capture gives up.
 const FAILURE_LIMIT: u32 = 8;
@@ -86,16 +86,19 @@ pub(crate) fn start(
     spawn("ext-window-capture", session, control, events)
 }
 
-/// Starts capturing the output named `name` on its own thread; `None` when the compositor
-/// cannot copy outputs through ext-image-copy-capture (the caller uses wlr-screencopy then).
+/// Starts capturing `output` on its own thread; `None` when the compositor cannot copy outputs
+/// through ext-image-copy-capture (the caller uses wlr-screencopy then).
 pub(crate) fn start_output(
-    name: &str,
+    output: &polter_desktop::Output,
     options: SourceOptions,
     events: Arc<dyn SourceEvents>,
 ) -> Result<Option<Box<dyn CaptureSource>>, MediaError> {
     let control = Control::new(options)?;
-    match Session::open(Target::Output(name), Arc::clone(&control))? {
-        Some(session) => spawn("ext-output-capture", session, control, events).map(Some),
+    match Session::open(Target::Output(&output.name), Arc::clone(&control))? {
+        Some(mut session) => {
+            session.logical = Some((output.width, output.height));
+            spawn("ext-output-capture", session, control, events).map(Some)
+        }
         None => Ok(None),
     }
 }
@@ -308,6 +311,10 @@ struct Session {
     /// The compositor stopped the cursor copy: no cursor pictures for this capture.
     cursor_off: bool,
     window: bool,
+    /// An output's size in points, against which its picture's size gives the cursor's scale.
+    logical: Option<(u32, u32)>,
+    /// A window's cursor scale, once looked up.
+    window_scale: Option<u32>,
     control: Arc<Control>,
 }
 
@@ -446,6 +453,8 @@ impl Session {
             cursor: None,
             cursor_off: false,
             window,
+            logical: None,
+            window_scale: None,
             control,
         }))
     }
@@ -468,6 +477,27 @@ impl Session {
             .copies
             .create_session(&self.source, options(paint), &qh, Role::Main);
         self.painting = paint;
+    }
+
+    /// Pixels per point (120ths) of the cursor pictures: an output's picture size against its
+    /// size in points (both follow scale changes). wlroots draws the cursor of a window at the
+    /// scale of its outputs, which the toplevel protocols do not name: the highest output
+    /// scale stands for it.
+    fn cursor_scale(&mut self) -> u32 {
+        if let (Some(logical), Some(pixels)) = (self.logical, self.state.main.constraints.size) {
+            return picture_scale(pixels, logical);
+        }
+        if !self.window {
+            return CURSOR_SCALE_ONE;
+        }
+        *self.window_scale.get_or_insert_with(|| {
+            polter_desktop::outputs_of(&polter_desktop::Desktop::Wlroots)
+                .unwrap_or_default()
+                .iter()
+                .map(|o| picture_scale((o.pixel_width, o.pixel_height), (o.width, o.height)))
+                .max()
+                .unwrap_or(CURSOR_SCALE_ONE)
+        })
     }
 
     /// Follows the seat's pointer with a cursor session, copies new cursor pictures and
@@ -514,6 +544,15 @@ impl Session {
             return Ok(None);
         }
         let mut found = None;
+        let scale = if c.frame.is_some() && cs.frame.ready {
+            Some(self.cursor_scale())
+        } else {
+            None
+        };
+        let Some(c) = &mut self.cursor else {
+            return Ok(None);
+        };
+        let cs = &mut self.state.cursor;
         if let Some(f) = &c.frame {
             if cs.frame.ready {
                 f.destroy();
@@ -537,6 +576,7 @@ impl Session {
                             alpha,
                             Transform::from_wayland(cs.frame.transform),
                             self.state.hotspot,
+                            scale.unwrap_or(CURSOR_SCALE_ONE),
                         ) {
                             Some(image) => CursorPicture::Image(image),
                             None => CursorPicture::TooLarge,
@@ -1275,6 +1315,7 @@ mod tests {
             Some(CursorReport::Image(image)) => {
                 assert!(!in_picture, "the viewer draws the cursor");
                 assert!(image.png_base64.starts_with("iVBORw0KGgo"), "a PNG");
+                assert_eq!(image.scale, CURSOR_SCALE_ONE);
                 println!("cursor picture hot spot ({}, {})", image.hot_x, image.hot_y);
                 Some(image)
             }
@@ -1349,6 +1390,78 @@ mod tests {
         consistent(cursor_in_picture(&mut mover), "with a new pointer");
         source.stop();
         check_stamps(&recorder, if ext { "ext output" } else { "wlr-screencopy" });
+    }
+
+    /// Width and height of a base64 PNG, from its header.
+    fn png_size(png: &str) -> (u32, u32) {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut bytes = Vec::new();
+        for group in png.as_bytes()[..32].chunks(4) {
+            let n = group.iter().fold(0u32, |n, c| {
+                (n << 6) | ALPHABET.iter().position(|a| a == c).unwrap() as u32
+            });
+            bytes.extend_from_slice(&n.to_be_bytes()[1..]);
+        }
+        let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        (word(16), word(20))
+    }
+
+    /// On a scale 2 output the cursor picture is drawn at twice its size in points and goes to
+    /// the viewer with scale 2, so the viewer shows it at its size in points. Needs Sway 1.11
+    /// or later for output sources (skipped otherwise).
+    #[test]
+    fn cursor_pictures_carry_the_output_scale_on_sway() {
+        let config = "output HEADLESS-1 mode 2560x1440 position 0 0 scale 2\n";
+        let Some(_sway) = Sway::start_with("ext-scale", config) else {
+            eprintln!("skipped: sway is not installed");
+            return;
+        };
+        if !offers(&[
+            "ext_output_image_capture_source_manager_v1",
+            "ext_image_copy_capture_manager_v1",
+        ]) {
+            eprintln!("skipped: Sway too old for output sources");
+            return;
+        }
+        let mut mover = Mover::open();
+        mover.to(100, 100);
+        let recorder = Arc::new(Recorder::default());
+        let options = SourceOptions {
+            fps: 30,
+            show_cursor: false,
+        };
+        let scaled = Output {
+            pixel_width: 2 * SIZE.0,
+            pixel_height: 2 * SIZE.1,
+            ..output()
+        };
+        let mut source =
+            super::super::wlr::start(&scaled, options, Arc::clone(&recorder) as _).unwrap();
+        wait_for("pictures", || recorder.count() > 0);
+        mover.to(640, 360);
+        let picture = recorder.settled_picture();
+        assert_eq!((picture.width(), picture.height()), (2560, 1440));
+        match recorder.cursor() {
+            Some(CursorReport::Image(image)) => {
+                let (w, h) = png_size(&image.png_base64);
+                let message = crate::policy::cursor_image_message(&image, true);
+                println!(
+                    "scale 2: cursor picture {w}x{h}, hot spot ({}, {}), scale {}, message \
+                     ends {}",
+                    image.hot_x,
+                    image.hot_y,
+                    image.scale,
+                    &message[message.len() - 12..]
+                );
+                assert_eq!(image.scale, 240);
+                assert!(message.ends_with(",\"scale\":2}"));
+            }
+            Some(CursorReport::InVideo) => {
+                println!("scale 2: the cursor is in the video here, no picture to check")
+            }
+            other => panic!("unexpected cursor report {other:?}"),
+        }
+        source.stop();
     }
 
     /// Window capture on a headless Sway 1.12 or later (skipped on older ones): wlroots never
