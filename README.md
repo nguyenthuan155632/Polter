@@ -157,7 +157,10 @@ with `polter direct rotate-token`.
 ## Linux
 
 The Linux host has no window: it runs in a terminal or as a systemd user service, and prints
-the link and a QR code to open on your other devices.
+the link and a QR code to open on your other devices. On the computer itself,
+`http://127.0.0.1:17581/hub` shows the same links with their QR codes, the Direct Network
+switch, who is connected and the other computers on your network; **Polter** in the app menu
+starts the host and opens that page.
 
 **Desktops:** X11 with any window manager; Wayland with sway and other wlroots compositors;
 GNOME and KDE Plasma on Wayland through the desktop's screen sharing portal. On GNOME and KDE
@@ -188,17 +191,34 @@ It installs `~/.local/bin/polter` and a user service that starts with the deskto
 display to user services, start `polter --headless` from the desktop's own start-up instead.
 To build the archives and packages yourself (needs Docker): `packaging/linux/release/build.sh`.
 
-`polter` runs the host in the foreground; `polter start`, `stop` and `status` work as on macOS.
+`polter` runs the host in the foreground; `polter start`, `stop` and `status` work as on macOS,
+and `polter autostart on|off` turns starting with the desktop session on or off.
+
+**Behind a router or in a container:** in LAN / VPN mode the host tells the viewer its own
+address and a free UDP port. Where other devices reach it through a forwarded or published
+port, set `POLTER_RTC_ADVERTISE` to the address they use and `POLTER_RTC_PORTS` to the
+forwarded UDP range, for example `POLTER_RTC_ADVERTISE=192.168.1.20 POLTER_RTC_PORTS=47000-47015`.
+`packaging/linux/try/run.sh` uses both to run the host on a small desktop in a container that a
+phone on the same network can reach.
 
 **Graphics cards:** NVIDIA (NVENC) and Intel or AMD (VA-API) encoders are used when their drivers
 are installed, with H.265 where the card has it; otherwise openh264 encodes H.264 in software.
 The hardware encoders are not yet tested on real hardware.
 
 **Limits on Linux:**
-- No virtual displays. Changing the resolution works on X11 only.
+- Virtual displays, and room for a shared window, need X11 with an output to spare (a
+  `VIRTUAL` output or an unused connector; a VNC server's screen also works) or Sway 1.8 or
+  later with its headless backend. They are not offered on GNOME or KDE on Wayland. The X11
+  way is not yet tested on real graphics drivers.
+- Changing the resolution works on X11 and on sway and other wlroots compositors.
 - Sharing one window, and the window switcher, need an X11 session; on Wayland the viewer
   shows whole displays only.
-- Dropped files go to Downloads, not into the folder or app under the pointer.
+- Dropped files go into the app, folder or desktop under the pointer on X11 only; on Wayland
+  they go to Downloads.
+- The privacy screen needs X11 or a wlroots compositor; it is not offered on GNOME or KDE on
+  Wayland.
+- The tab strip of a shared terminal shows for kitty with remote control turned on
+  (`allow_remote_control` and `listen_on` in its settings).
 - On GNOME and KDE, text with characters the keyboard layout lacks (Vietnamese, for example) is
   pasted: Ctrl+Shift+V, then Ctrl+V if the app ignores it. The clipboard is put back afterwards.
 - In terminals, copy and paste are Ctrl+Shift+C and Ctrl+Shift+V (Cmd+Shift+C and Cmd+Shift+V on
