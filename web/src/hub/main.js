@@ -6,11 +6,12 @@ import { hostRequest } from '../core/http.js';
 import { currentLanguage, startLanguageTracking, t } from '../i18n/translate.js';
 import { wakeSection } from '../ui/panels/wake-list.js';
 import { composeTroubleshootPrompt } from '../ui/troubleshoot.js';
-import { displayLine, portFrom, problemsOf, qrSource, shareLinks, sortedPeers } from './hub-model.js';
+import { approvalOf, displayLine, loginSwitch, portFrom, problemsOf, qrSource, shareLinks, sortedPeers } from './hub-model.js';
 
 const REFRESH_MS = 4000;
 const root = document.getElementById('hub');
 let status = null;
+let autostart = null;
 let busy = false;
 
 const note = make('p', null, 'hub-note');
@@ -67,18 +68,20 @@ function shareCard(title, url) {
   return card;
 }
 
-async function changeDirect(change) {
+async function change(path, wanted) {
   if (busy) return;
   busy = true;
   try {
-    await hostRequest('/api/direct', 'POST', change);
-    await refresh();
+    await hostRequest(path, 'POST', wanted);
   } catch (error) {
     showNote(error.message, 6000);
   } finally {
     busy = false;
   }
+  await refresh();
 }
+
+const changeDirect = (wanted) => change('/api/direct', wanted);
 
 function directControls(links) {
   const row = make('div', null, 'hub-row');
@@ -134,12 +137,15 @@ function devicesSection(peers) {
 }
 
 function footer(problems) {
+  const state = loginSwitch(status, autostart);
   const login = make('input');
   login.type = 'checkbox';
-  login.checked = Boolean(status.launchAtLogin);
-  login.disabled = true;
+  login.checked = state.checked;
+  login.disabled = !state.changeable;
+  login.onchange = () => change('/api/autostart', { enabled: login.checked });
   const label = make('label', null, 'hub-switch');
   label.append(login, make('span', t('hub.launchAtLogin')));
+  if (state.reason) label.title = state.reason;
   const brief = composeTroubleshootPrompt({
     diag: { context: 'Hub', error: problems.map(([, text]) => text).join(' | ') || status.networkError || 'none' },
     language: currentLanguage(),
@@ -150,7 +156,10 @@ function footer(problems) {
   });
   const row = make('div', null, 'hub-row');
   row.append(label, copyButton(brief, t('help.copy'), t('help.copied')));
-  return row;
+  if (!autostart || state.changeable) return row;
+  const box = make('div');
+  box.append(row, make('p', t('hub.loginNoService'), 'sub'));
+  return box;
 }
 
 function render(peers) {
@@ -160,8 +169,10 @@ function render(peers) {
   const count = Number(status.connections) || 0;
   head.append(make('h1', status.name || 'Polter'), make('span', count ? t('hub.connected', { count }) : t('hub.ready'), 'hub-chip'));
   const parts = [head];
-  if (problems.length) {
+  const approval = approvalOf(status);
+  if (problems.length || approval) {
     const list = make('ul', null, 'hub-problems');
+    if (approval) list.append(make('li', t(approval)));
     for (const [, text] of problems) list.append(make('li', text));
     parts.push(section(t('hub.problems'), list));
   }
@@ -177,7 +188,11 @@ async function refresh() {
   if (root.contains(document.activeElement) && document.activeElement.matches('input:not([type])')) return;
   try {
     status = await hostRequest('/api/status');
-    const peers = await hostRequest('/api/peers').then((answer) => answer.peers, () => []);
+    const [peers, login] = await Promise.all([
+      hostRequest('/api/peers').then((answer) => answer.peers, () => []),
+      hostRequest('/api/autostart').catch(() => null),
+    ]);
+    autostart = login;
     render(sortedPeers(peers));
   } catch (error) {
     root.replaceChildren(make('p', error.message, 'hub-warn'), note);

@@ -301,6 +301,9 @@ export default {
     offline: 'Hors ligne',
     open: 'Connecter',
     launchAtLogin: 'Ouvrir au démarrage',
+    loginNoService: 'L’ouverture au démarrage nécessite le service utilisateur polter, fourni avec le paquet Polter',
+    approveFirst: 'Le partage d’écran n’est pas encore autorisé : une personne devant cet ordinateur doit accepter la demande à la première connexion',
+    approveNow: 'Le partage d’écran attend : une personne devant cet ordinateur doit accepter la demande affichée à l’écran',
     problems: 'À vérifier',
   },
 };

@@ -134,6 +134,9 @@ pub struct HostSystem {
     pub permissions: Arc<dyn Fn() -> (bool, bool) + Send + Sync>,
     /// Login item enabled.
     pub starts_at_login: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Changes start at login for the hub page; `None` where the hub cannot (macOS, whose app
+    /// has its own switch).
+    pub login_switch: Option<LoginSwitch>,
     /// Lock Screen input helper enabled.
     pub unlock_helper: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Wakes the display.
@@ -162,6 +165,41 @@ pub struct HostSystem {
     pub blackout: Option<Arc<dyn Blackout>>,
 }
 
+/// Turns start at login on and off from the hub page.
+#[derive(Clone)]
+pub struct LoginSwitch {
+    /// Why it cannot be changed here, if it cannot (on Linux: no user service installed).
+    pub problem: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    /// Turns it on or off; the error says why that failed.
+    pub set: Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>,
+}
+
+/// The live switch of this system.
+#[cfg(target_os = "linux")]
+fn live_login_switch() -> Option<LoginSwitch> {
+    Some(LoginSwitch {
+        problem: Arc::new(crate::system::login_problem),
+        set: Arc::new(crate::system::set_starts_at_login),
+    })
+}
+
+/// The live switch of this system.
+#[cfg(target_os = "windows")]
+fn live_login_switch() -> Option<LoginSwitch> {
+    Some(LoginSwitch {
+        problem: Arc::new(|| None),
+        set: Arc::new(|on| {
+            polter_win_system::run::set_starts_at_logon(on).map_err(|e| e.to_string())
+        }),
+    })
+}
+
+/// The macOS app has its own switch.
+#[cfg(target_os = "macos")]
+fn live_login_switch() -> Option<LoginSwitch> {
+    None
+}
+
 impl HostSystem {
     /// The live services.
     pub fn live(settings_path: PathBuf) -> HostSystem {
@@ -187,6 +225,7 @@ impl HostSystem {
                 (s.screen, s.control)
             }),
             starts_at_login: Arc::new(crate::system::starts_at_login),
+            login_switch: live_login_switch(),
             unlock_helper: Arc::new(polter_input::PrivilegedDaemonService::is_enabled),
             rouse_display: Arc::new(polter_platform::power::rouse_display),
             lan_interfaces: Arc::new(wol::lan_segments),
@@ -1622,7 +1661,7 @@ impl Host {
 }
 
 /// The endpoints with a fixed path: method, path and handler.
-const ENDPOINTS: [(&str, &str, Endpoint); 16] = [
+const ENDPOINTS: [(&str, &str, Endpoint); 18] = [
     ("GET", "/api/device", Host::describe_device),
     ("GET", "/api/control-state", Host::viewing_state),
     ("POST", "/api/control-state", Host::stop_viewing),
@@ -1639,6 +1678,8 @@ const ENDPOINTS: [(&str, &str, Endpoint); 16] = [
     ("POST", "/api/displays", Host::add_display),
     ("GET", "/api/windows", Host::list_windows),
     ("GET", "/api/peers", Host::list_peers),
+    ("GET", "/api/autostart", Host::autostart),
+    ("POST", "/api/autostart", Host::autostart),
 ];
 
 impl Host {
@@ -1663,6 +1704,40 @@ impl Host {
             })
             .collect();
         Ok(polter_json::object! { "peers" => Value::Array(peers) })
+    }
+}
+
+impl Host {
+    /// Start at login for the hub page of this computer: `GET` reads it, `POST {"enabled":
+    /// bool}` turns it on or off. Both answer `{"enabled", "available"}` and, when it cannot be
+    /// changed, `reason`.
+    fn autostart(&self, req: &ApiCall) -> HostResult<Object> {
+        local_only(req)?;
+        let Some(switch) = self.system.login_switch.clone() else {
+            return Err(HostError::new("Start at login is set in the app.", 404));
+        };
+        if req.method == "POST" {
+            let enabled = decode(&req.body)?
+                .opt_bool("enabled")?
+                .ok_or_else(|| HostError::new("Send enabled: true or false.", 400))?;
+            if let Some(why) = (switch.problem)() {
+                return Err(HostError::new(why, 409));
+            }
+            (switch.set)(enabled).map_err(|e| HostError::new(e, 500))?;
+        }
+        let mut state = polter_json::object! {
+            "enabled" => (self.system.starts_at_login)(),
+        };
+        match (switch.problem)() {
+            Some(why) => {
+                state.insert("available", false);
+                state.insert("reason", why);
+            }
+            None => {
+                state.insert("available", true);
+            }
+        }
+        Ok(state)
     }
 }
 

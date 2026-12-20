@@ -301,6 +301,9 @@ export default {
     offline: '離線',
     open: '連線',
     launchAtLogin: '登入時啟動',
+    loginNoService: '登入時啟動需要 Polter 套件附帶的 polter 使用者服務',
+    approveFirst: '螢幕共享尚未獲准：第一位檢視者連線時，需要有人在這台電腦上接受請求',
+    approveNow: '螢幕共享正在等待：需要有人在這台電腦上接受畫面上顯示的請求',
     problems: '需要處理',
   },
 };
