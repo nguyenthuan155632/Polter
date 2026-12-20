@@ -54,7 +54,7 @@ pub mod pod;
 
 use std::time::Duration;
 
-pub use pipewire::Capture;
+pub use pipewire::{Capture, GpuOffer, GpuSwitch};
 pub use session::Session;
 pub use shared::{shared, SharedSession, Status, TokenStore};
 
@@ -148,6 +148,58 @@ pub struct Frame {
     pub timestamp_ns: i64,
 }
 
+/// One plane of a [`GpuFrame`].
+#[derive(Debug)]
+pub struct GpuPlane {
+    /// The DMA-BUF; a descriptor of its own.
+    pub fd: std::os::fd::OwnedFd,
+    /// Where the plane starts in the buffer, in bytes.
+    pub offset: u32,
+    /// Bytes from one row to the next.
+    pub stride: u32,
+}
+
+/// One captured picture in GPU memory (DMA-BUF), from a capture started with
+/// [`Capture::start_gpu`]. The producer does not touch the buffer until this is dropped.
+pub struct GpuFrame {
+    pub stream: u32,
+    pub width: u32,
+    pub height: u32,
+    /// DRM format (`drm_fourcc.h`).
+    pub fourcc: u32,
+    /// DRM format modifier (`DRM_FORMAT_MOD_INVALID`: implicit).
+    pub modifier: u64,
+    pub planes: Vec<GpuPlane>,
+    /// CLOCK_MONOTONIC nanoseconds.
+    pub timestamp_ns: i64,
+    /// Gives the buffer back to PipeWire when dropped; safe to drop on any thread, also after
+    /// the capture is gone.
+    pub hold: Box<dyn Send + Sync>,
+}
+
+impl std::fmt::Debug for GpuFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GpuFrame({}x{} {:08x} mod {:#x}, {} plane(s))",
+            self.width,
+            self.height,
+            self.fourcc,
+            self.modifier,
+            self.planes.len()
+        )
+    }
+}
+
+/// Frames are equal only to themselves (each holds a buffer of its own).
+impl PartialEq for GpuFrame {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for GpuFrame {}
+
 /// Cursor position and, when it changed, its shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorUpdate {
@@ -174,6 +226,9 @@ pub struct CursorShape {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CaptureEvent {
     Frame(Frame),
+    /// A picture in GPU memory; only from [`Capture::start_gpu`]. Shared so that the event
+    /// can be cloned; the buffer goes back when the last clone is dropped.
+    GpuFrame(std::sync::Arc<GpuFrame>),
     Cursor(CursorUpdate),
     /// The stream's picture size changed (also sent once at the start).
     Resized {

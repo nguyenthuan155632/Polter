@@ -7,6 +7,7 @@
 // Basic pod types (spa/utils/type.h).
 pub const TYPE_ID: u32 = 3;
 pub const TYPE_INT: u32 = 4;
+pub const TYPE_LONG: u32 = 5;
 pub const TYPE_RECTANGLE: u32 = 10;
 pub const TYPE_FRACTION: u32 = 11;
 pub const TYPE_OBJECT: u32 = 15;
@@ -54,6 +55,19 @@ pub const META_VIDEO_CROP: u32 = 2;
 pub const META_CURSOR: u32 = 5;
 pub const DATA_MEM_PTR: u32 = 1;
 pub const DATA_MEM_FD: u32 = 2;
+pub const DATA_DMA_BUF: u32 = 3;
+
+// Property flags (spa/pod/pod.h).
+pub const PROP_FLAG_MANDATORY: u32 = 1 << 3;
+pub const PROP_FLAG_DONT_FIXATE: u32 = 1 << 4;
+
+// DRM formats (drm_fourcc.h) of the 32-bit RGB layouts, and the modifier of a buffer whose
+// layout the driver chose without saying (implicit modifier).
+pub const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+pub const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+pub const DRM_FORMAT_XBGR8888: u32 = u32::from_le_bytes(*b"XB24");
+pub const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 const CHOICE_RANGE: u32 = 1;
 const CHOICE_ENUM: u32 = 3;
@@ -208,6 +222,38 @@ impl Props<'_> {
     }
 }
 
+impl Builder {
+    pub fn long(&mut self, v: i64) {
+        self.header(8, TYPE_LONG);
+        self.push(&v.to_ne_bytes());
+    }
+
+    /// An enum choice of longs; libspa repeats the default as the first alternative.
+    pub fn enum_longs(&mut self, default: i64, alternatives: &[i64]) {
+        let mut vals: Vec<[u8; 8]> = vec![default.to_ne_bytes()];
+        vals.extend(alternatives.iter().map(|v| v.to_ne_bytes()));
+        let refs: Vec<&[u8]> = vals.iter().map(|v| &v[..]).collect();
+        self.choice(CHOICE_ENUM, TYPE_LONG, 8, &refs);
+    }
+
+    /// Copies pods built elsewhere (whole, 8-byte padded pods).
+    fn append(&mut self, bytes: &[u8]) -> usize {
+        let at = self.len;
+        self.push(bytes);
+        self.pad();
+        at
+    }
+}
+
+impl Props<'_> {
+    /// A property with flags (`PROP_FLAG_*`).
+    pub fn prop_flags(&mut self, key: u32, flags: u32, value: impl FnOnce(&mut Builder)) {
+        self.b.u32(key);
+        self.b.u32(flags);
+        value(self.b);
+    }
+}
+
 fn as_bytes_mut(words: &mut [u64]) -> &mut [u8] {
     let len = std::mem::size_of_val(words);
     // SAFETY: u64 storage is valid as bytes; the slice covers exactly the same memory.
@@ -283,6 +329,187 @@ pub fn buffer_params(cursor: bool) -> (Vec<u64>, Vec<usize>) {
     }
     let (words, _) = b.finish();
     (words, offsets)
+}
+
+/// The SPA video format with the memory layout of a DRM format (32-bit RGB only).
+pub fn video_format_of_drm(fourcc: u32) -> Option<u32> {
+    match fourcc {
+        DRM_FORMAT_XRGB8888 => Some(VIDEO_BGRX),
+        DRM_FORMAT_XBGR8888 => Some(VIDEO_RGBX),
+        DRM_FORMAT_ARGB8888 => Some(VIDEO_BGRA),
+        DRM_FORMAT_ABGR8888 => Some(VIDEO_RGBA),
+        _ => None,
+    }
+}
+
+/// The DRM format of an SPA video format (the inverse of [`video_format_of_drm`]).
+pub fn drm_of_video_format(format: u32) -> Option<u32> {
+    match format {
+        VIDEO_BGRX => Some(DRM_FORMAT_XRGB8888),
+        VIDEO_RGBX => Some(DRM_FORMAT_XBGR8888),
+        VIDEO_BGRA => Some(DRM_FORMAT_ARGB8888),
+        VIDEO_RGBA => Some(DRM_FORMAT_ABGR8888),
+        _ => None,
+    }
+}
+
+/// The pods a stream offers when it may take GPU buffers: per DRM format of `formats` (with
+/// its modifiers, best first) one EnumFormat whose modifier the producer fixates
+/// (MANDATORY | DONT_FIXATE), then the shared-memory EnumFormat of [`enum_formats_sized`] as
+/// the fallback. Formats with no modifier or no SPA equivalent are left out.
+pub fn enum_formats_gpu(
+    size: Option<(u32, u32)>,
+    formats: &[(u32, Vec<u64>)],
+) -> (Vec<u64>, Vec<usize>) {
+    let mut b = Builder::default();
+    let mut offsets = Vec::new();
+    for (fourcc, modifiers) in formats {
+        let (Some(format), Some(&first)) = (video_format_of_drm(*fourcc), modifiers.first()) else {
+            continue;
+        };
+        offsets.push(b.object(OBJECT_FORMAT, PARAM_ENUM_FORMAT, |p| {
+            p.prop(FORMAT_MEDIA_TYPE, |b| b.id(MEDIA_TYPE_VIDEO));
+            p.prop(FORMAT_MEDIA_SUBTYPE, |b| b.id(MEDIA_SUBTYPE_RAW));
+            p.prop(FORMAT_VIDEO_FORMAT, |b| b.id(format));
+            p.prop_flags(
+                FORMAT_VIDEO_MODIFIER,
+                PROP_FLAG_MANDATORY | PROP_FLAG_DONT_FIXATE,
+                |b| {
+                    let all: Vec<i64> = modifiers.iter().map(|&m| m as i64).collect();
+                    b.enum_longs(first as i64, &all);
+                },
+            );
+            p.prop(FORMAT_VIDEO_SIZE, |b| match size {
+                Some(fixed) => b.rect_range(fixed, fixed, fixed),
+                None => b.rect_range((1920, 1080), (1, 1), (16384, 16384)),
+            });
+            p.prop(FORMAT_VIDEO_FRAMERATE, |b| {
+                b.fraction_range((60, 1), (0, 1), (1000, 1))
+            });
+        }));
+    }
+    let (shm, shm_offsets) = enum_formats_sized(size);
+    let shm = as_bytes(&shm);
+    for (i, &at) in shm_offsets.iter().enumerate() {
+        let end = shm_offsets.get(i + 1).copied().unwrap_or(shm.len());
+        offsets.push(b.append(&shm[at..end]));
+    }
+    let (words, _) = b.finish();
+    (words, offsets)
+}
+
+/// Buffers a GPU stream holds at once: the picture kept for re-sends, the one waiting, the
+/// encoder's mailbox and the one being encoded.
+pub const GPU_BUFFERS_HELD: i32 = 4;
+
+/// Buffer and metadata requirements for DMA-BUF buffers (one block per plane).
+pub fn buffer_params_gpu(cursor: bool) -> (Vec<u64>, Vec<usize>) {
+    let mut b = Builder::default();
+    let mut offsets = vec![b.object(OBJECT_PARAM_BUFFERS, PARAM_BUFFERS, |p| {
+        p.prop(BUFFERS_BUFFERS, |b| {
+            b.int_range(GPU_BUFFERS_HELD + 8, GPU_BUFFERS_HELD + 2, 32)
+        });
+        p.prop(BUFFERS_BLOCKS, |b| b.int_range(1, 1, 4));
+        p.prop(BUFFERS_DATA_TYPE, |b| b.int_flags(1 << DATA_DMA_BUF));
+    })];
+    // The metadata are those of shared memory.
+    let (metas, meta_offsets) = buffer_params(cursor);
+    let metas = as_bytes(&metas);
+    for (i, &at) in meta_offsets.iter().enumerate().skip(1) {
+        let end = meta_offsets.get(i + 1).copied().unwrap_or(metas.len());
+        offsets.push(b.append(&metas[at..end]));
+    }
+    let (words, _) = b.finish();
+    (words, offsets)
+}
+
+/// The modifier property of a negotiated format.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Modifiers {
+    /// Property flags (`PROP_FLAG_*`).
+    pub flags: u32,
+    /// The modifiers, without repeats: the one negotiated, or the producer's list (its default
+    /// first) while it is still a choice.
+    pub values: Vec<u64>,
+}
+
+impl Modifiers {
+    /// The negotiated modifier, once the producer fixated it: a single value. A choice the
+    /// producer is still to fixate (DONT_FIXATE with several values) has none.
+    pub fn fixed(&self) -> Option<u64> {
+        (self.values.len() == 1).then(|| self.values[0])
+    }
+
+    /// Whether the modifier still has to be fixated.
+    pub fn needs_fixation(&self) -> bool {
+        self.flags & PROP_FLAG_DONT_FIXATE != 0 && self.values.len() > 1
+    }
+}
+
+/// Reads the longs of a Long pod or a choice of longs (`b` starts at its header).
+fn read_longs(b: &[u8]) -> Option<Vec<u64>> {
+    let read_u64 = |b: &[u8], at: usize| -> Option<u64> {
+        let s = b.get(at..at.checked_add(8)?)?;
+        Some(u64::from_ne_bytes(s.try_into().ok()?))
+    };
+    let size = read_u32(b, 0)? as usize;
+    let body = b.get(8..8usize.checked_add(size)?)?;
+    let mut values = match read_u32(b, 4)? {
+        TYPE_LONG => vec![read_u64(body, 0)?],
+        TYPE_CHOICE => {
+            let kind = read_u32(body, 0)?;
+            let child_size = read_u32(body, 8)? as usize;
+            if read_u32(body, 12)? != TYPE_LONG || child_size != 8 {
+                return None;
+            }
+            let all: Vec<u64> = body
+                .get(16..)?
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| u64::from_ne_bytes(*c))
+                .collect();
+            match kind {
+                // None: the default only. Enum: the default, then the alternatives.
+                0 => all.into_iter().take(1).collect(),
+                CHOICE_ENUM => all,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let mut seen = Vec::with_capacity(values.len());
+    values.retain(|v| {
+        let new = !seen.contains(v);
+        seen.push(*v);
+        new
+    });
+    (!values.is_empty()).then_some(values)
+}
+
+/// The modifier property of a Format object, `None` when it has none (shared memory) or it
+/// cannot be read.
+pub fn parse_modifiers(pod: &[u8]) -> Option<Modifiers> {
+    let size = read_u32(pod, 0)? as usize;
+    if read_u32(pod, 4)? != TYPE_OBJECT || size < 8 {
+        return None;
+    }
+    let body = pod.get(8..8usize.checked_add(size)?)?;
+    let mut at = 8;
+    while at + 16 <= body.len() {
+        let key = read_u32(body, at)?;
+        let flags = read_u32(body, at + 4)?;
+        let value = body.get(at + 8..)?;
+        let vsize = read_u32(value, 0)? as usize;
+        if key == FORMAT_VIDEO_MODIFIER {
+            return Some(Modifiers {
+                flags,
+                values: read_longs(value)?,
+            });
+        }
+        at += 8 + (8 + vsize).div_ceil(8) * 8;
+    }
+    None
 }
 
 /// The negotiated video format.
@@ -459,6 +686,186 @@ mod tests {
         let (words, _) = enum_formats();
         let f = parse_format(as_bytes(&words)).unwrap();
         assert_eq!((f.width, f.height), (1920, 1080));
+    }
+
+    const Y_TILED: u64 = 0x0100_0000_0000_0002;
+    const CCS: u64 = 0x0100_0000_0000_0004;
+
+    fn read_u64(b: &[u8], at: usize) -> u64 {
+        u64::from_ne_bytes(b[at..at + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn gpu_enum_format_layout_matches_libspa() {
+        let formats = vec![
+            (DRM_FORMAT_XRGB8888, vec![Y_TILED, 0]),
+            (DRM_FORMAT_ABGR8888, vec![0]),
+            (0x3231_564e, vec![0]), // NV12: no SPA equivalent here, left out
+            (DRM_FORMAT_XBGR8888, vec![]),
+        ];
+        let (words, offsets) = enum_formats_gpu(None, &formats);
+        let bytes = as_bytes(&words);
+        // Two GPU objects, then the shared-memory one.
+        assert_eq!(offsets.len(), 3);
+        let at = offsets[0];
+        assert_eq!(read_u32(bytes, at + 4), Some(TYPE_OBJECT));
+        assert_eq!(read_u32(bytes, at + 12), Some(PARAM_ENUM_FORMAT));
+        // mediaType, mediaSubtype (24 bytes each), format as a plain Id.
+        let fmt = at + 16 + 24 + 24;
+        assert_eq!(read_u32(bytes, fmt), Some(FORMAT_VIDEO_FORMAT));
+        assert_eq!(read_u32(bytes, fmt + 4), Some(0));
+        assert_eq!(read_u32(bytes, fmt + 8), Some(4));
+        assert_eq!(read_u32(bytes, fmt + 12), Some(TYPE_ID));
+        assert_eq!(read_u32(bytes, fmt + 16), Some(VIDEO_BGRX));
+        // Modifier: spa_pod_builder_prop(MANDATORY | DONT_FIXATE), then a choice Enum of
+        // Long with the first value repeated as the default: body 16 + 3 * 8.
+        let m = fmt + 24;
+        assert_eq!(read_u32(bytes, m), Some(FORMAT_VIDEO_MODIFIER));
+        assert_eq!(read_u32(bytes, m + 4), Some((1 << 3) | (1 << 4)));
+        assert_eq!(read_u32(bytes, m + 8), Some(16 + 3 * 8));
+        assert_eq!(read_u32(bytes, m + 12), Some(TYPE_CHOICE));
+        assert_eq!(read_u32(bytes, m + 16), Some(CHOICE_ENUM));
+        assert_eq!(read_u32(bytes, m + 20), Some(0));
+        assert_eq!(read_u32(bytes, m + 24), Some(8));
+        assert_eq!(read_u32(bytes, m + 28), Some(TYPE_LONG));
+        assert_eq!(read_u64(bytes, m + 32), Y_TILED);
+        assert_eq!(read_u64(bytes, m + 40), Y_TILED);
+        assert_eq!(read_u64(bytes, m + 48), 0);
+        // Then the size range, as in the shared-memory format.
+        assert_eq!(read_u32(bytes, m + 56), Some(FORMAT_VIDEO_SIZE));
+        // Each object parses as a format; the last one is the shared-memory fallback.
+        let obj = |i: usize| {
+            let at = offsets[i];
+            let len = read_u32(bytes, at).unwrap() as usize + 8;
+            &bytes[at..at + len]
+        };
+        assert_eq!(parse_format(obj(1)).unwrap().format, VIDEO_RGBA);
+        assert!(parse_format(obj(1)).unwrap().modifier);
+        assert!(!parse_format(obj(2)).unwrap().modifier);
+        assert_eq!(obj(2), as_bytes(&enum_formats().0));
+        assert_eq!(offsets[2] + obj(2).len(), bytes.len());
+        assert_eq!(
+            parse_modifiers(obj(0)),
+            Some(Modifiers {
+                flags: PROP_FLAG_MANDATORY | PROP_FLAG_DONT_FIXATE,
+                values: vec![Y_TILED, 0],
+            })
+        );
+        // No usable GPU format: only the fallback.
+        assert_eq!(enum_formats_gpu(Some((800, 600)), &[]).1, vec![0]);
+    }
+
+    /// A Format as a producer sends it: BGRx 1920x1080 with the modifier property written by
+    /// `value` and `flags` (libspa's builder layout, as mutter, KWin and xdpw use).
+    fn producer_format(flags: u32, value: impl FnOnce(&mut Builder)) -> Vec<u8> {
+        let mut b = Builder::default();
+        b.object(OBJECT_FORMAT, PARAM_FORMAT, |p| {
+            p.prop(FORMAT_MEDIA_TYPE, |b| b.id(MEDIA_TYPE_VIDEO));
+            p.prop(FORMAT_MEDIA_SUBTYPE, |b| b.id(MEDIA_SUBTYPE_RAW));
+            p.prop(FORMAT_VIDEO_FORMAT, |b| b.id(VIDEO_BGRX));
+            p.prop_flags(FORMAT_VIDEO_MODIFIER, flags, value);
+            p.prop(FORMAT_VIDEO_SIZE, |b| {
+                b.rect_range((1920, 1080), (1920, 1080), (1920, 1080))
+            });
+            p.prop(FORMAT_VIDEO_FRAMERATE, |b| {
+                b.fraction_range((0, 1), (0, 1), (0, 1))
+            });
+        });
+        let (words, len) = b.finish();
+        as_bytes(&words)[..len].to_vec()
+    }
+
+    #[test]
+    fn producer_modifiers_parse() {
+        // Fixed: mutter after fixation (spa_pod_builder_prop(MANDATORY) + spa_pod_builder_long).
+        let fixed = producer_format(PROP_FLAG_MANDATORY, |b| b.long(Y_TILED as i64));
+        let bytes = &fixed;
+        // Long pod: size 8, type 5, then the value.
+        let at = 16 + 24 * 3;
+        assert_eq!(read_u32(bytes, at), Some(FORMAT_VIDEO_MODIFIER));
+        assert_eq!(read_u32(bytes, at + 8), Some(8));
+        assert_eq!(read_u32(bytes, at + 12), Some(TYPE_LONG));
+        assert_eq!(read_u64(bytes, at + 16), Y_TILED);
+        let m = parse_modifiers(bytes).unwrap();
+        assert_eq!((m.fixed(), m.needs_fixation()), (Some(Y_TILED), false));
+        let f = parse_format(bytes).unwrap();
+        assert!(f.modifier);
+        assert_eq!((f.format, f.width, f.height), (VIDEO_BGRX, 1920, 1080));
+
+        // The intersection before the producer fixated: a DONT_FIXATE enum of several.
+        let choice = producer_format(PROP_FLAG_MANDATORY | PROP_FLAG_DONT_FIXATE, |b| {
+            b.enum_longs(CCS as i64, &[CCS as i64, Y_TILED as i64, 0])
+        });
+        let m = parse_modifiers(&choice).unwrap();
+        assert_eq!(m.values, [CCS, Y_TILED, 0]);
+        assert!(m.needs_fixation());
+        assert_eq!(m.fixed(), None);
+        assert!(parse_format(&choice).unwrap().modifier);
+
+        // A producer without explicit modifiers: the implicit one only.
+        let implicit = producer_format(PROP_FLAG_MANDATORY, |b| {
+            b.enum_longs(
+                DRM_FORMAT_MOD_INVALID as i64,
+                &[DRM_FORMAT_MOD_INVALID as i64],
+            )
+        });
+        let m = parse_modifiers(&implicit).unwrap();
+        assert_eq!(m.fixed(), Some(DRM_FORMAT_MOD_INVALID));
+        assert!(!m.needs_fixation());
+
+        // Shared memory: no modifier property.
+        let (words, _) = enum_formats();
+        assert_eq!(parse_modifiers(as_bytes(&words)), None);
+        // Cut or damaged pods do not panic.
+        for cut in 0..choice.len() {
+            let _ = parse_modifiers(&choice[..cut]);
+        }
+    }
+
+    #[test]
+    fn drm_formats_map_to_spa_formats() {
+        for drm in [
+            DRM_FORMAT_XRGB8888,
+            DRM_FORMAT_XBGR8888,
+            DRM_FORMAT_ARGB8888,
+            DRM_FORMAT_ABGR8888,
+        ] {
+            assert_eq!(
+                video_format_of_drm(drm).and_then(drm_of_video_format),
+                Some(drm)
+            );
+        }
+        assert_eq!(DRM_FORMAT_XRGB8888, 0x3432_5258);
+        assert_eq!(video_format_of_drm(DRM_FORMAT_XRGB8888), Some(VIDEO_BGRX));
+        assert_eq!(video_format_of_drm(DRM_FORMAT_XBGR8888), Some(VIDEO_RGBX));
+        assert_eq!(video_format_of_drm(0), None);
+    }
+
+    #[test]
+    fn gpu_buffer_params_ask_for_dmabuf() {
+        let (words, offsets) = buffer_params_gpu(true);
+        let bytes = as_bytes(&words);
+        assert_eq!(offsets.len(), 4);
+        let at = offsets[0];
+        assert_eq!(read_u32(bytes, at + 8), Some(OBJECT_PARAM_BUFFERS));
+        // buffers range and blocks range (48 bytes each with the key and padding), then the type.
+        let buffers = at + 16;
+        assert_eq!(read_u32(bytes, buffers), Some(BUFFERS_BUFFERS));
+        assert_eq!(
+            read_u32(bytes, buffers + 32),
+            Some(GPU_BUFFERS_HELD as u32 + 8)
+        );
+        assert_eq!(
+            read_u32(bytes, buffers + 36),
+            Some(GPU_BUFFERS_HELD as u32 + 2)
+        );
+        let data_type = buffers + 48 + 48;
+        assert_eq!(read_u32(bytes, data_type), Some(BUFFERS_DATA_TYPE));
+        assert_eq!(read_u32(bytes, data_type + 16), Some(CHOICE_FLAGS));
+        assert_eq!(read_u32(bytes, data_type + 32), Some(1 << DATA_DMA_BUF));
+        let (shm, shm_offsets) = buffer_params(true);
+        let shm = as_bytes(&shm);
+        assert_eq!(&bytes[offsets[1]..], &shm[shm_offsets[1]..]);
     }
 
     #[test]
