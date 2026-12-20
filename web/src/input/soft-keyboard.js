@@ -72,9 +72,12 @@ export function composesLive(word, remembered) {
   return remembered;
 }
 
-/** A Vietnamese user's words go out letter by letter from the first one. */
-const VIETNAMESE_VIEWER = () =>
-  Array.from(globalThis.navigator?.languages ?? []).some((tag) => /^vi(-|$)/i.test(String(tag)));
+/**
+ * Words go out letter by letter from the first one, except for a user of Japanese, Chinese
+ * or Korean, whose keyboard composes plain letters into another script.
+ */
+const LIVE_FROM_THE_START = () =>
+  !Array.from(globalThis.navigator?.languages ?? []).some((tag) => /^(ja|zh|ko)(-|$)/i.test(String(tag)));
 
 const isLeadSurrogate = (unit) => unit >= 0xd800 && unit <= 0xdbff;
 const isTrailSurrogate = (unit) => unit >= 0xdc00 && unit <= 0xdfff;
@@ -125,7 +128,7 @@ export function attachTextSink({ stage, textSink, keys, queue, beforePaste, onRe
   /** True between compositionstart and compositionend. */
   let composing = false;
   /** Whether composed words are sent as they are typed (see composesLive). */
-  let live = VIETNAMESE_VIEWER();
+  let live = LIVE_FROM_THE_START();
   /** A composed change waiting for the end of the task, so a burst of events sends one difference. */
   let liveTimer = 0;
 

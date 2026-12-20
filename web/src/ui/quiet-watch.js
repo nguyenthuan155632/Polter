@@ -151,37 +151,6 @@ class QuietWatch {
   }
 }
 
-/** Seconds in a row of work, or of stillness, before the answer of a work watch changes. */
-const WORK_SETTLE_SECONDS = 2;
-
-/**
- * Tells whether something is running on the host right now. sample() takes one second of the
- * stream as a quiet watch does and answers true while the picture keeps changing by itself:
- * after two such seconds in a row, until two seconds in a row without. Seconds in which the
- * user touched the viewer, or a key frame was asked for, change nothing.
- */
-export function createWorkWatch() {
-  let working = false;
-  let run = 0;
-  return {
-    sample({ frames, bytes, keyAsks = 0, userActive = false } = {}) {
-      const kind = secondKind({ frames, bytes, keyAsks });
-      if (userActive || kind === 'unknown') return working;
-      const busy = kind === 'busy';
-      run = busy === working ? 0 : run + 1;
-      if (run >= WORK_SETTLE_SECONDS) {
-        working = busy;
-        run = 0;
-      }
-      return working;
-    },
-    reset() {
-      working = false;
-      run = 0;
-    },
-  };
-}
-
 /** A watch whose sample() is fed once per second. */
 export const createQuietWatch = () => new QuietWatch();
 
