@@ -51,6 +51,12 @@ pub trait WindowTarget: Send {
     /// Makes sure the window receives the next press or key, bringing it forward when it is
     /// not; false when it cannot be brought forward.
     fn bring_forward(&mut self) -> bool;
+    /// Whether the lock screen or screen saver covers the window. Input then goes to the whole
+    /// output, where the lock screen is: the window cannot come forward, and the password must
+    /// not wait for it.
+    fn covered(&self) -> bool {
+        false
+    }
 }
 
 /// One viewer's input on one display or window. Coordinates are normalized within the
@@ -286,7 +292,7 @@ impl PlatformInputSession {
     /// Output and logical point inside it for a normalized position: within the shared
     /// window's frame (read again when `fresh`), else within the session's output.
     fn point(&mut self, x: f64, y: f64, fresh: bool) -> Option<(usize, f64, f64)> {
-        if let Some(window) = self.window.as_mut() {
+        if let Some(window) = self.window_in_reach() {
             let frame = window.frame(fresh)?;
             self.refresh_outputs();
             return window_spot(&self.outputs, frame, x, y);
@@ -303,9 +309,17 @@ impl PlatformInputSession {
 
     /// Whether a press or key may go out: always on a display; on a window once it is in front.
     fn may_press(&mut self) -> bool {
-        self.window
-            .as_mut()
+        self.window_in_reach()
             .is_none_or(|window| window.bring_forward())
+    }
+
+    /// The shared window input is aimed at, unless the lock screen covers it (input then goes
+    /// to the output, as with no window).
+    fn window_in_reach(&mut self) -> Option<&mut Box<dyn WindowTarget>> {
+        match self.window.as_mut() {
+            Some(window) if !window.covered() => Some(window),
+            _ => None,
+        }
     }
 
     fn move_to(&mut self, spot: (usize, f64, f64)) {
@@ -889,6 +903,7 @@ mod tests {
         frame: Option<WindowFrame>,
         cached: Option<WindowFrame>,
         can_focus: bool,
+        covered: bool,
         fresh_reads: usize,
         focus_asks: usize,
     }
@@ -907,6 +922,10 @@ mod tests {
             let mut state = self.state.lock().unwrap();
             state.focus_asks += 1;
             state.can_focus
+        }
+
+        fn covered(&self) -> bool {
+            self.state.lock().unwrap().covered
         }
     }
 
@@ -1050,6 +1069,42 @@ mod tests {
             ]
         );
         assert_eq!(window.state.lock().unwrap().focus_asks, 4);
+    }
+
+    #[test]
+    fn under_the_lock_screen_input_goes_to_the_output_without_asking_the_window() {
+        let (mut s, log) = session();
+        // A window that cannot come forward: the lock screen has the keyboard.
+        let window = FakeWindow::at(rect(2000.0, 100.0, 401.0, 301.0), false);
+        window.state.lock().unwrap().covered = true;
+        s.set_window(Some(Box::new(window.clone())));
+        let p = evdev_code("KeyP").unwrap();
+        s.handle_event(mouse_button(true, 0xFFFF, 0, 1));
+        s.handle_event(mouse_button(false, 0xFFFF, 0, 2));
+        s.handle_event(key(true, "KeyP"));
+        s.handle_event(key(false, "KeyP"));
+        s.handle_event(json(r#"{"type":"text","text":"ass"}"#));
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::Move(1919.0, 0.0),
+                Call::Button(Button::Left, true),
+                Call::Button(Button::Left, false),
+                Call::Key(p, true),
+                Call::Key(p, false),
+                Call::Text("ass".into()),
+            ]
+        );
+        let state = window.state.lock().unwrap();
+        assert_eq!((state.focus_asks, state.fresh_reads), (0, 0));
+        drop(state);
+
+        // Unlocked: back on the window, which must come forward again.
+        window.state.lock().unwrap().covered = false;
+        s.handle_event(mouse_move(0xFFFF, 0xFFFF, 3));
+        s.handle_event(key(true, "KeyP"));
+        assert_eq!(take(&log), vec![Call::Move(2400.0, 400.0)]);
+        assert_eq!(window.state.lock().unwrap().focus_asks, 1);
     }
 
     #[test]
