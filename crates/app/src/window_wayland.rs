@@ -14,6 +14,9 @@
 //!   the pointer cannot be aimed inside them (no protocol places input relative to a
 //!   toplevel): the viewer is told only keys reach them. river and labwc have no way to ask
 //!   where a window is; niri offers no ext-image-copy-capture, so no window is shared there.
+//!   Neither on Wayfire (up to 0.11): it lists toplevels (ext-foreign-toplevel-list) and copies
+//!   outputs, but advertises no ext-foreign-toplevel-image-capture-source, so one window
+//!   cannot be captured, and its IPC frames would have nothing to serve.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

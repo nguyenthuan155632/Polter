@@ -17,6 +17,8 @@ mod sway;
 #[cfg(target_os = "linux")]
 mod sway_tree;
 #[cfg(target_os = "linux")]
+mod wayfire;
+#[cfg(target_os = "linux")]
 mod wayland;
 mod win_modes;
 #[cfg(target_os = "windows")]
@@ -200,7 +202,7 @@ fn slot_names() -> Vec<String> {
 }
 
 /// Whether this desktop can make a virtual display: X11 with a spare output or a frameless
-/// server (Xvfb, Xvnc), Sway, Hyprland, and GNOME on Wayland.
+/// server (Xvfb, Xvnc), Sway, Hyprland, Wayfire with its IPC, and GNOME on Wayland.
 pub fn virtual_offered(desktop: &Desktop) -> bool {
     match desktop {
         #[cfg(target_os = "linux")]
@@ -209,6 +211,7 @@ pub fn virtual_offered(desktop: &Desktop) -> bool {
         Desktop::Wlroots => match wlr_kind() {
             WlrKind::Sway => sway::offered(),
             WlrKind::Hyprland => hyprland::offered(),
+            WlrKind::Wayfire => wayfire::offered(),
             WlrKind::Other => false,
         },
         #[cfg(target_os = "linux")]
@@ -225,6 +228,7 @@ pub fn virtual_output(desktop: &Desktop, slot: VirtualSlot) -> Option<u32> {
         #[cfg(target_os = "linux")]
         Desktop::Wlroots => match wlr_kind() {
             WlrKind::Hyprland => hyprland::find(slot),
+            WlrKind::Wayfire => wayfire::find(slot),
             _ => sway::find(slot),
         },
         #[cfg(target_os = "linux")]
@@ -238,7 +242,7 @@ pub fn virtual_output(desktop: &Desktop, slot: VirtualSlot) -> Option<u32> {
 
 /// Makes virtual display `slot` of `width` x `height` logical pixels, or resizes it; its output
 /// id. With `hidpi` the display has twice as many pixels where the desktop scales outputs
-/// (Sway, Hyprland, GNOME); X11 does not scale, so the display has `width` x `height` pixels there. On
+/// (Sway, Hyprland, Wayfire, GNOME); X11 does not scale, so the display has `width` x `height` pixels there. On
 /// GNOME the display lives as long as this process.
 pub fn add_virtual(
     desktop: &Desktop,
@@ -253,6 +257,7 @@ pub fn add_virtual(
         #[cfg(target_os = "linux")]
         Desktop::Wlroots => match wlr_kind() {
             WlrKind::Hyprland => hyprland::add(slot, width, height, hidpi),
+            WlrKind::Wayfire => wayfire::add(slot, width, height, hidpi),
             _ => sway::add(slot, width, height, hidpi),
         },
         #[cfg(target_os = "linux")]
@@ -274,6 +279,7 @@ pub fn remove_virtual(desktop: &Desktop, slot: VirtualSlot) -> Result<(), String
         #[cfg(target_os = "linux")]
         Desktop::Wlroots => match wlr_kind() {
             WlrKind::Hyprland => hyprland::remove(slot),
+            WlrKind::Wayfire => wayfire::remove(slot),
             _ => sway::remove(slot),
         },
         #[cfg(target_os = "linux")]
@@ -470,18 +476,22 @@ enum WlrKind {
     Sway,
     /// Hyprland, through its IPC socket.
     Hyprland,
-    /// Anything else (river, labwc, niri, wayfire).
+    /// Wayfire, through its IPC socket (`$WAYFIRE_SOCKET`).
+    Wayfire,
+    /// Anything else (river, labwc, niri).
     Other,
 }
 
-/// The compositor: Sway when `$SWAYSOCK` answers, Hyprland when its socket does. Asked each
-/// time (it is cheap), as tests start a compositor after the process.
+/// The compositor: Sway when `$SWAYSOCK` answers, Hyprland or Wayfire when its socket does.
+/// Asked each time (it is cheap), as tests start a compositor after the process.
 #[cfg(target_os = "linux")]
 fn wlr_kind() -> WlrKind {
     if sway::version().is_some() {
         WlrKind::Sway
     } else if hyprland::running() {
         WlrKind::Hyprland
+    } else if wayfire::running() {
+        WlrKind::Wayfire
     } else {
         WlrKind::Other
     }
