@@ -223,6 +223,12 @@ pub fn as_bytes(words: &[u64]) -> &[u8] {
 /// The pods the stream offers when it connects: one EnumFormat per supported pixel format
 /// order, shared memory only (no modifier, so producers do not pick DMA-BUF).
 pub fn enum_formats() -> (Vec<u64>, Vec<usize>) {
+    enum_formats_sized(None)
+}
+
+/// As [`enum_formats`], with the picture size fixed at `size` when given: the consumer of a
+/// virtual monitor's stream (Mutter's `RecordVirtual`) chooses the monitor's size this way.
+pub fn enum_formats_sized(size: Option<(u32, u32)>) -> (Vec<u64>, Vec<usize>) {
     let mut b = Builder::default();
     let at = b.object(OBJECT_FORMAT, PARAM_ENUM_FORMAT, |p| {
         p.prop(FORMAT_MEDIA_TYPE, |b| b.id(MEDIA_TYPE_VIDEO));
@@ -233,8 +239,9 @@ pub fn enum_formats() -> (Vec<u64>, Vec<usize>) {
                 &[VIDEO_BGRX, VIDEO_RGBX, VIDEO_BGRA, VIDEO_RGBA],
             )
         });
-        p.prop(FORMAT_VIDEO_SIZE, |b| {
-            b.rect_range((1920, 1080), (1, 1), (16384, 16384))
+        p.prop(FORMAT_VIDEO_SIZE, |b| match size {
+            Some(fixed) => b.rect_range(fixed, fixed, fixed),
+            None => b.rect_range((1920, 1080), (1, 1), (16384, 16384)),
         });
         p.prop(FORMAT_VIDEO_FRAMERATE, |b| {
             b.fraction_range((60, 1), (0, 1), (1000, 1))
@@ -442,6 +449,16 @@ mod tests {
             parse_format(bytes).is_some(),
             "EnumFormat with a choice size still parses"
         );
+    }
+
+    #[test]
+    fn sized_enum_format_fixes_the_size() {
+        let (words, _) = enum_formats_sized(Some((1170, 2532)));
+        let f = parse_format(as_bytes(&words)).unwrap();
+        assert_eq!((f.width, f.height), (1170, 2532));
+        let (words, _) = enum_formats();
+        let f = parse_format(as_bytes(&words)).unwrap();
+        assert_eq!((f.width, f.height), (1920, 1080));
     }
 
     #[test]

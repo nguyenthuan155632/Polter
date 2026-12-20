@@ -3,7 +3,8 @@
 (independent of the portal under test).
 
   desk.py screenshot FILE.png       full screen picture with the cursor
-  desk.py keys NAME|0xHEX|sleepS ...  key presses through org.gnome.Mutter.RemoteDesktop
+  desk.py keys NAME|0xHEX|sleepS ...  key presses through org.gnome.Mutter.RemoteDesktop;
+                                    a+b+c holds a and b while c is pressed (super+shift+Right)
   desk.py click X,Y ...             left clicks at desktop coordinates, same API
 """
 import sys
@@ -12,7 +13,8 @@ import time
 from gi.repository import Gio, GLib
 
 KEYS = {"Return": 0xFF0D, "Tab": 0xFF09, "space": 0x20, "Left": 0xFF51, "Up": 0xFF52,
-        "Right": 0xFF53, "Down": 0xFF54, "Escape": 0xFF1B, "ShiftTab": 0xFE20}
+        "Right": 0xFF53, "Down": 0xFF54, "Escape": 0xFF1B, "ShiftTab": 0xFE20,
+        "super": 0xFFEB, "shift": 0xFFE1, "ctrl": 0xFFE3, "alt": 0xFFE9}
 
 bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
 
@@ -45,10 +47,13 @@ def keys(names):
         if n.startswith("sleep"):
             time.sleep(float(n[5:]))
             continue
-        k = int(n, 16) if n.startswith("0x") else KEYS[n]
-        for down in (True, False):
-            call(rd, session, rd + ".Session", "NotifyKeyboardKeysym", GLib.Variant("(ub)", (k, down)))
-        time.sleep(0.05)
+        combo = [int(p, 16) if p.startswith("0x") else KEYS[p] for p in n.split("+")]
+        for k in combo:
+            call(rd, session, rd + ".Session", "NotifyKeyboardKeysym", GLib.Variant("(ub)", (k, True)))
+            time.sleep(0.05)
+        for k in reversed(combo):
+            call(rd, session, rd + ".Session", "NotifyKeyboardKeysym", GLib.Variant("(ub)", (k, False)))
+            time.sleep(0.05)
     call(rd, session, rd + ".Session", "Stop")
 
 

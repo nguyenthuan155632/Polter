@@ -5,6 +5,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(target_os = "linux")]
+mod kde;
+#[cfg(target_os = "linux")]
+mod mutter;
+#[cfg(target_os = "linux")]
 mod portal;
 #[cfg(target_os = "linux")]
 mod sway;
@@ -119,7 +123,13 @@ pub fn mode_list(desktop: &Desktop, id: u32) -> Result<ModeList, String> {
         #[cfg(target_os = "linux")]
         Desktop::X11 => x11::mode_list(id),
         #[cfg(target_os = "linux")]
-        Desktop::Wlroots | Desktop::Portal => wayland::mode_list(id),
+        Desktop::Wlroots => wayland::mode_list(id),
+        #[cfg(target_os = "linux")]
+        Desktop::Portal => match portal_kind() {
+            PortalKind::Gnome => mutter::mode_list(id),
+            PortalKind::Kde => kde::mode_list(id),
+            PortalKind::Other => wayland::mode_list(id),
+        },
         #[cfg(target_os = "windows")]
         Desktop::Windows => windows::mode_list(id),
         Desktop::Unsupported(why) => Err(why.clone()),
@@ -127,8 +137,8 @@ pub fn mode_list(desktop: &Desktop, id: u32) -> Result<ModeList, String> {
 }
 
 /// Switches output `id` to mode `mode_id` of its [`mode_list`]. X11 (RandR), wlroots
-/// compositors with output management and Windows can do this; the portal desktops (GNOME, KDE)
-/// do not let other programs.
+/// compositors with output management, GNOME (Mutter's display configuration), KDE Plasma
+/// (`kscreen-doctor`) and Windows can do this.
 pub fn set_mode(desktop: &Desktop, id: u32, mode_id: u32) -> Result<(), String> {
     match desktop {
         #[cfg(target_os = "linux")]
@@ -136,9 +146,13 @@ pub fn set_mode(desktop: &Desktop, id: u32, mode_id: u32) -> Result<(), String> 
         #[cfg(target_os = "linux")]
         Desktop::Wlroots => wlr_modes::set(id, wlr_modes::Target::Listed(mode_id)),
         #[cfg(target_os = "linux")]
-        Desktop::Portal => {
-            Err("This Wayland desktop does not let other programs change display modes.".into())
-        }
+        Desktop::Portal => match portal_kind() {
+            PortalKind::Gnome => mutter::set_mode(id, mode_id),
+            PortalKind::Kde => kde::set_mode(id, mode_id),
+            PortalKind::Other => {
+                Err("This Wayland desktop does not let other programs change display modes.".into())
+            }
+        },
         #[cfg(target_os = "windows")]
         Desktop::Windows => windows::set_mode(id, mode_id),
         Desktop::Unsupported(why) => Err(why.clone()),
@@ -182,13 +196,15 @@ fn slot_names() -> Vec<String> {
 }
 
 /// Whether this desktop can make a virtual display: X11 with a spare output or a frameless
-/// server (Xvfb, Xvnc), and Sway.
+/// server (Xvfb, Xvnc), Sway, and GNOME on Wayland.
 pub fn virtual_offered(desktop: &Desktop) -> bool {
     match desktop {
         #[cfg(target_os = "linux")]
         Desktop::X11 => x11_virtual::offered(),
         #[cfg(target_os = "linux")]
         Desktop::Wlroots => sway::offered(),
+        #[cfg(target_os = "linux")]
+        Desktop::Portal => portal_kind() == PortalKind::Gnome && mutter::offered(),
         _ => false,
     }
 }
@@ -200,6 +216,8 @@ pub fn virtual_output(desktop: &Desktop, slot: VirtualSlot) -> Option<u32> {
         Desktop::X11 => x11_virtual::find(&slot.name(), &slot_names()),
         #[cfg(target_os = "linux")]
         Desktop::Wlroots => sway::find(slot),
+        #[cfg(target_os = "linux")]
+        Desktop::Portal => mutter::find_virtual(slot),
         _ => {
             let _ = slot;
             None
@@ -209,7 +227,8 @@ pub fn virtual_output(desktop: &Desktop, slot: VirtualSlot) -> Option<u32> {
 
 /// Makes virtual display `slot` of `width` x `height` logical pixels, or resizes it; its output
 /// id. With `hidpi` the display has twice as many pixels where the desktop scales outputs
-/// (Sway); X11 does not scale, so the display has `width` x `height` pixels there.
+/// (Sway, GNOME); X11 does not scale, so the display has `width` x `height` pixels there. On
+/// GNOME the display lives as long as this process.
 pub fn add_virtual(
     desktop: &Desktop,
     slot: VirtualSlot,
@@ -222,6 +241,10 @@ pub fn add_virtual(
         Desktop::X11 => x11_virtual::add(&slot.name(), &slot_names(), width, height),
         #[cfg(target_os = "linux")]
         Desktop::Wlroots => sway::add(slot, width, height, hidpi),
+        #[cfg(target_os = "linux")]
+        Desktop::Portal if portal_kind() == PortalKind::Gnome => {
+            mutter::add(slot, width, height, hidpi)
+        }
         _ => {
             let _ = (slot, width, height, hidpi);
             Err("This desktop cannot make a virtual display.".into())
@@ -236,6 +259,8 @@ pub fn remove_virtual(desktop: &Desktop, slot: VirtualSlot) -> Result<(), String
         Desktop::X11 => x11_virtual::remove(&slot.name(), &slot_names()),
         #[cfg(target_os = "linux")]
         Desktop::Wlroots => sway::remove(slot),
+        #[cfg(target_os = "linux")]
+        Desktop::Portal => mutter::remove(slot),
         _ => {
             let _ = slot;
             Ok(())
@@ -243,14 +268,16 @@ pub fn remove_virtual(desktop: &Desktop, slot: VirtualSlot) -> Result<(), String
     }
 }
 
-/// Whether [`set_mode`] can switch modes on this desktop: X11, Windows, and wlroots
-/// compositors with output management.
+/// Whether [`set_mode`] can switch modes on this desktop: X11, Windows, wlroots compositors
+/// with output management, GNOME, and KDE Plasma with `kscreen-doctor`.
 pub fn modes_switchable(desktop: &Desktop) -> bool {
     match desktop {
         #[cfg(target_os = "linux")]
         Desktop::X11 => true,
         #[cfg(target_os = "linux")]
         Desktop::Wlroots => wlr_modes::available(),
+        #[cfg(target_os = "linux")]
+        Desktop::Portal => portal_kind() != PortalKind::Other,
         #[cfg(target_os = "windows")]
         Desktop::Windows => true,
         _ => false,
@@ -360,6 +387,37 @@ pub fn output_id(name: &str) -> u32 {
     } else {
         hash
     }
+}
+
+/// Which desktop runs behind the portal, for what the portal does not cover.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortalKind {
+    /// GNOME: Mutter's own D-Bus interfaces.
+    Gnome,
+    /// KDE Plasma with `kscreen-doctor`.
+    Kde,
+    /// Anything else, or KDE without `kscreen-doctor`.
+    Other,
+}
+
+/// The desktop behind the portal, found once: GNOME when Mutter's display configuration is on
+/// the session bus, KDE when `XDG_CURRENT_DESKTOP` names it and `kscreen-doctor` is installed.
+#[cfg(target_os = "linux")]
+fn portal_kind() -> PortalKind {
+    static KIND: std::sync::OnceLock<PortalKind> = std::sync::OnceLock::new();
+    *KIND.get_or_init(|| {
+        let kde = std::env::var("XDG_CURRENT_DESKTOP")
+            .map(|d| d.split(':').any(|p| p.eq_ignore_ascii_case("kde")))
+            .unwrap_or(false);
+        if polter_portal::mutter::available() {
+            PortalKind::Gnome
+        } else if kde && kde::available() {
+            PortalKind::Kde
+        } else {
+            PortalKind::Other
+        }
+    })
 }
 
 /// Desktop of a Wayland compositor without wlr screencopy: the portal when the session has a

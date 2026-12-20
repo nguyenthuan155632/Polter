@@ -10,9 +10,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       zenity foot ffmpeg gir1.2-gtk-4.0 \
     && rm -rf /var/lib/apt/lists/*
 
-# KDE Plasma: kwin_wayland (virtual backend) and its portal backend.
+# KDE Plasma: kwin_wayland (virtual backend), its portal backend and kscreen-doctor.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      kwin-wayland kwin-common xdg-desktop-portal-kde qt6-wayland \
+      kwin-wayland kwin-common xdg-desktop-portal-kde qt6-wayland libkscreen-bin \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m -u 1001 tester 2>/dev/null || true; id -u 1000 >/dev/null 2>&1 || useradd -m -u 1000 dev; \

@@ -2,11 +2,14 @@
 //! portal session. PipeWire delivers a picture only when the screen changed, so an idle screen
 //! costs nothing; the frame queue keeps the last picture for key frames. The cursor comes as
 //! metadata and is drawn into the picture here, because the portal does not name its shape.
+//! A virtual display GNOME made for this host is not part of the portal session: its pictures
+//! come from the stream that keeps it alive (`polter_portal::mutter`).
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use polter_desktop::Output;
+use polter_portal::mutter::{Viewer, VirtualMonitor};
 use polter_portal::{Capture, CaptureEvent, CursorUpdate, Session, Stream};
 
 use super::convert::{blend_cursor, BufferPool, CursorSprite};
@@ -65,12 +68,21 @@ struct Mailbox {
     ready: Condvar,
 }
 
+/// Where the pictures come from.
+enum Feed {
+    /// A stream of the shared portal session, which this keeps open.
+    Portal {
+        _capture: Capture,
+        _session: Arc<Session>,
+    },
+    /// The stream of a GNOME virtual display made by this host.
+    Virtual { _viewer: Viewer },
+}
+
 struct PortalSource {
     worker: Worker,
     mailbox: Arc<Mailbox>,
-    capture: Option<Capture>,
-    /// Keeps the shared session open while this capture runs.
-    _session: Arc<Session>,
+    feed: Option<Feed>,
 }
 
 impl CaptureSource for PortalSource {
@@ -84,7 +96,7 @@ impl CaptureSource for PortalSource {
     }
 
     fn stop(&mut self) {
-        drop(self.capture.take());
+        drop(self.feed.take());
         self.mailbox.ready.notify_all();
         self.worker.stop();
     }
@@ -104,6 +116,9 @@ pub(crate) fn start(
     events: Arc<dyn SourceEvents>,
 ) -> Result<Box<dyn CaptureSource>, MediaError> {
     let control = Control::new(options)?;
+    if let Some(monitor) = polter_portal::mutter::virtual_monitor(&output.name) {
+        return start_virtual(&monitor, control, events);
+    }
     let session = polter_portal::shared()
         .get_retrying()
         .map_err(portal_error)?;
@@ -119,48 +134,83 @@ pub(crate) fn start(
             ))
         })?
         .id;
-    let mailbox = Arc::new(Mailbox {
+    let mailbox = new_mailbox();
+    let capture = session
+        .capture(stream, sink(Arc::clone(&mailbox)))
+        .map_err(portal_error)?;
+    spawn(
+        control,
+        events,
+        mailbox,
+        Feed::Portal {
+            _capture: capture,
+            _session: session,
+        },
+    )
+}
+
+/// Starts capturing a GNOME virtual display made by this host.
+fn start_virtual(
+    monitor: &Arc<VirtualMonitor>,
+    control: Arc<Control>,
+    events: Arc<dyn SourceEvents>,
+) -> Result<Box<dyn CaptureSource>, MediaError> {
+    let mailbox = new_mailbox();
+    let viewer = monitor.view(Box::new(sink(Arc::clone(&mailbox))));
+    spawn(control, events, mailbox, Feed::Virtual { _viewer: viewer })
+}
+
+fn new_mailbox() -> Arc<Mailbox> {
+    Arc::new(Mailbox {
         inbox: Mutex::new(Inbox::default()),
         ready: Condvar::new(),
-    });
-    let sink_box = Arc::clone(&mailbox);
-    let capture = session
-        .capture(stream, move |event| {
-            let mut inbox = lock(&sink_box.inbox);
-            match event {
-                CaptureEvent::Frame(f) => {
-                    let (w, h) = (f.width as usize, f.height as usize);
-                    inbox.frame = Some((Arc::new(f.bytes), w, h, f.timestamp_ns));
-                }
-                CaptureEvent::Resized { width, height, .. } => {
-                    inbox.resized = Some((width as usize, height as usize));
-                }
-                CaptureEvent::Cursor(c) => {
-                    // A shape is kept even when a later position update replaces this one.
-                    let shape = c.shape.clone().or_else(|| {
-                        inbox
-                            .cursor
-                            .as_mut()
-                            .and_then(|previous| previous.shape.take())
-                    });
-                    inbox.cursor = Some(CursorUpdate { shape, ..c });
-                }
-                CaptureEvent::Ended(e) => inbox.ended = Some(e),
+    })
+}
+
+/// The capture callback: puts each event in the mailbox for the delivery thread.
+fn sink(mailbox: Arc<Mailbox>) -> impl FnMut(CaptureEvent) + Send + 'static {
+    move |event| {
+        let mut inbox = lock(&mailbox.inbox);
+        match event {
+            CaptureEvent::Frame(f) => {
+                let (w, h) = (f.width as usize, f.height as usize);
+                inbox.frame = Some((Arc::new(f.bytes), w, h, f.timestamp_ns));
             }
-            drop(inbox);
-            sink_box.ready.notify_all();
-        })
-        .map_err(portal_error)?;
+            CaptureEvent::Resized { width, height, .. } => {
+                inbox.resized = Some((width as usize, height as usize));
+            }
+            CaptureEvent::Cursor(c) => {
+                // A shape is kept even when a later position update replaces this one.
+                let shape = c.shape.clone().or_else(|| {
+                    inbox
+                        .cursor
+                        .as_mut()
+                        .and_then(|previous| previous.shape.take())
+                });
+                inbox.cursor = Some(CursorUpdate { shape, ..c });
+            }
+            CaptureEvent::Ended(e) => inbox.ended = Some(e),
+        }
+        drop(inbox);
+        mailbox.ready.notify_all();
+    }
+}
+
+fn spawn(
+    control: Arc<Control>,
+    events: Arc<dyn SourceEvents>,
+    mailbox: Arc<Mailbox>,
+    feed: Feed,
+) -> Result<Box<dyn CaptureSource>, MediaError> {
     let thread_box = Arc::clone(&mailbox);
     let thread_control = Arc::clone(&control);
-    let worker = Worker::spawn("portal-capture", Arc::clone(&control), move || {
+    let worker = Worker::spawn("portal-capture", control, move || {
         deliver(&thread_control, &thread_box, &*events);
     })?;
     Ok(Box::new(PortalSource {
         worker,
         mailbox,
-        capture: Some(capture),
-        _session: session,
+        feed: Some(feed),
     }))
 }
 
