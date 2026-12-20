@@ -87,9 +87,21 @@ fn section_name(keymap: &str, section: &str) -> Option<String> {
     plain.then(|| name.to_string())
 }
 
+/// The section name of the keymaps the injector uploads.
+const OURS: &str = "polter";
+
+/// The base of the last keymap this process uploaded.
+static LAST_BASE: std::sync::Mutex<Option<Base>> = std::sync::Mutex::new(None);
+
 impl Base {
-    /// The components named in a keymap the compositor sent, where it names them.
+    /// The components named in a keymap the compositor sent, where it names them. While another
+    /// session's virtual keyboard is the seat's, the seat's keymap is one of ours, which names
+    /// no files: its base is the one this process last used, or the default.
     pub(crate) fn from_keymap(keymap: &str) -> Base {
+        if section_name(keymap, "xkb_keycodes").as_deref() == Some(OURS) {
+            let last = LAST_BASE.lock().map(|b| b.clone()).unwrap_or_default();
+            return last.unwrap_or_default();
+        }
         let fallback = Base::default();
         Base {
             keycodes: section_name(keymap, "xkb_keycodes").unwrap_or(fallback.keycodes),
@@ -138,10 +150,10 @@ pub(crate) fn keymap_text(base: &Base, lent: &[(u32, char)]) -> String {
     }
     format!(
         "xkb_keymap {{\n\
-         xkb_keycodes \"polter\" {{\n    include \"{}\"\n{names}}};\n\
-         xkb_types \"polter\" {{ include \"{}\" }};\n\
-         xkb_compatibility \"polter\" {{ include \"{}\" }};\n\
-         xkb_symbols \"polter\" {{\n    include \"{}\"\n{symbols}}};\n\
+         xkb_keycodes \"{OURS}\" {{\n    include \"{}\"\n{names}}};\n\
+         xkb_types \"{OURS}\" {{ include \"{}\" }};\n\
+         xkb_compatibility \"{OURS}\" {{ include \"{}\" }};\n\
+         xkb_symbols \"{OURS}\" {{\n    include \"{}\"\n{symbols}}};\n\
          }};\n",
         base.keycodes, base.types, base.compat, base.symbols
     )
@@ -301,6 +313,9 @@ impl WaylandInjector {
     fn send_keymap(&mut self) -> Result<(), String> {
         let mut lent = self.slots.lent();
         lent.sort_unstable();
+        if let Ok(mut last) = LAST_BASE.lock() {
+            *last = Some(self.base.clone());
+        }
         let mut text = keymap_text(&self.base, &lent).into_bytes();
         text.push(0);
         // SAFETY: the name is a valid C string; the result is checked before use.
@@ -666,6 +681,9 @@ mod tests {
         assert!(keymap_text(&Base::default(), &[(93, 'a')]).contains("<P093> = 93;"));
         assert!(text.contains("[ U1F600 ]"));
         assert!(text.contains("include \"pc+us+inet(evdev)\""));
+        // Read back from the seat, our keymap names no files to include.
+        let ours = keymap_text(&Base::from_keymap(SENT), &[(93, 'a')]);
+        assert!(!Base::from_keymap(&ours).symbols.contains(OURS));
     }
 
     #[test]
