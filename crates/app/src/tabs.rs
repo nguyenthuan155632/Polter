@@ -5,8 +5,10 @@
 //! identifier ([`Terminals`]): only apps in [`TERMINAL_APPS`] have tabs shown at all, an app
 //! with a source of its own registered uses that one (Nyx, over its socket), and the others
 //! use the Accessibility source (tab groups of native macOS window tabs, Terminal.app, iTerm2,
-//! Ghostty). On Linux an app is known by the class part of its X11 `WM_CLASS`, and kitty's tabs
-//! come over its remote control. An app without a source that works shows no strip.
+//! Ghostty). On Linux an app is known by the class part of its X11 `WM_CLASS`; kitty's tabs
+//! come over its remote control, Konsole's over its D-Bus interface, WezTerm's over its command
+//! line, and the others' over AT-SPI ([`atspi`]: GNOME Terminal, Xfce Terminal, Tilix, MATE
+//! Terminal, Konsole with accessibility on). An app without a source that works shows no strip.
 //!
 //! [`TabWatch`] polls the tabs of each session's shared window off the main thread and tells
 //! the viewer when the list, a title or the selection changed:
@@ -46,13 +48,13 @@ pub const TERMINAL_APPS: &[(&str, &str)] = &[
     #[cfg(target_os = "linux")]
     (KITTY_APP, "kitty"),
     #[cfg(target_os = "linux")]
-    ("org.wezfurlong.wezterm", "WezTerm"),
+    (WEZTERM_APP, "WezTerm"),
     #[cfg(target_os = "linux")]
     ("Gnome-terminal", "GNOME Terminal"),
     #[cfg(target_os = "linux")]
     ("org.gnome.Console", "Console"),
     #[cfg(target_os = "linux")]
-    ("konsole", "Konsole"),
+    (KONSOLE_APP, "Konsole"),
     #[cfg(target_os = "linux")]
     ("XTerm", "XTerm"),
     #[cfg(target_os = "linux")]
@@ -81,6 +83,21 @@ pub const NYX_APP: &str = "dev.nyx.terminal";
 /// WM_CLASS class of kitty, whose tabs come over its remote control.
 #[cfg(target_os = "linux")]
 pub const KITTY_APP: &str = "kitty";
+
+/// WM_CLASS class of Konsole, whose tabs come over its D-Bus interface first.
+#[cfg(target_os = "linux")]
+pub const KONSOLE_APP: &str = "konsole";
+
+/// WM_CLASS class of WezTerm, whose tabs come over its command line.
+#[cfg(target_os = "linux")]
+pub const WEZTERM_APP: &str = "org.wezfurlong.wezterm";
+
+#[cfg(target_os = "linux")]
+pub mod atspi;
+#[cfg(target_os = "linux")]
+pub mod konsole;
+#[cfg(target_os = "linux")]
+pub mod wezterm;
 
 /// Whether the app with bundle identifier `app` is a terminal.
 pub fn is_terminal(app: &str) -> bool {
@@ -187,6 +204,24 @@ pub fn tidy(list: Option<TabList>) -> Option<TabList> {
     (!list.tabs.is_empty()).then_some(list)
 }
 
+/// Several sources for one app, the most precise first: the first that reads a window's tabs
+/// serves it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub struct FirstOf(pub Vec<Arc<dyn TabSource>>);
+
+impl TabSource for FirstOf {
+    fn tabs(&self, window: &WindowInfo) -> Option<TabList> {
+        self.0.iter().find_map(|source| source.tabs(window))
+    }
+
+    fn select(&self, window: &WindowInfo, tab: &TabRef) -> bool {
+        self.0
+            .iter()
+            .find(|source| source.tabs(window).is_some())
+            .is_some_and(|source| source.select(window, tab))
+    }
+}
+
 /// The tab sources by app.
 pub struct Terminals {
     system: Arc<dyn WindowSystem>,
@@ -207,8 +242,8 @@ impl Terminals {
     }
 
     /// The sources of this computer: on macOS the Accessibility source and Nyx over its
-    /// socket, on Linux kitty over its remote control. Windows has none, so no window shows
-    /// tabs there.
+    /// socket; on Linux AT-SPI, kitty over its remote control, WezTerm over its command line
+    /// and Konsole over D-Bus before AT-SPI. Windows has none, so no window shows tabs there.
     pub fn live(system: Arc<dyn WindowSystem>) -> Terminals {
         #[cfg(target_os = "macos")]
         {
@@ -220,8 +255,12 @@ impl Terminals {
         }
         #[cfg(target_os = "linux")]
         {
-            let mut terminals = Terminals::new(system, None);
+            let atspi: Arc<dyn TabSource> = Arc::new(atspi::AtspiTabs::new());
+            let mut terminals = Terminals::new(system, Some(atspi.clone()));
             terminals.register(KITTY_APP, Arc::new(kitty::KittyTabs::new()));
+            let konsole: Arc<dyn TabSource> = Arc::new(konsole::KonsoleTabs::new());
+            terminals.register(KONSOLE_APP, Arc::new(FirstOf(vec![konsole, atspi])));
+            terminals.register(WEZTERM_APP, Arc::new(wezterm::WezTermTabs));
             terminals
         }
         #[cfg(target_os = "windows")]
@@ -859,8 +898,14 @@ pub mod kitty {
 
     /// Runs `program` with `args`; its standard output when it exits successfully in time.
     fn run(program: &str, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
-        let mut child = Command::new(program)
-            .args(args)
+        let mut command = Command::new(program);
+        command.args(args);
+        run_command(command, timeout)
+    }
+
+    /// Runs `command`; its standard output when it exits successfully in time.
+    pub fn run_command(mut command: Command, timeout: Duration) -> Option<Vec<u8>> {
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1423,6 +1468,58 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), TERMINAL_APPS.len());
+    }
+
+    #[test]
+    fn the_first_source_that_reads_a_window_serves_it() {
+        let system = windows(vec![window(1, TERMINAL, true)]);
+        let none = FakeTabs::new(system.clone(), &[], false);
+        none.broken.store(true, Ordering::SeqCst);
+        let some = FakeTabs::new(system.clone(), &["a", "b"], false);
+        let later = FakeTabs::new(system, &["c"], false);
+        let first = FirstOf(vec![none.clone(), some.clone(), later.clone()]);
+        let win = window(1, TERMINAL, true);
+        assert_eq!(first.tabs(&win), some.tabs(&win));
+        let tab = TabRef {
+            id: "1".into(),
+            title: None,
+        };
+        assert!(first.select(&win, &tab));
+        assert_eq!(some.selects.load(Ordering::SeqCst), 1);
+        assert_eq!(later.selects.load(Ordering::SeqCst), 0);
+        assert!(FirstOf(vec![none]).tabs(&win).is_none());
+    }
+
+    /// Lists the tabs of every terminal window of this X11 session and, with
+    /// `POLTER_TAB_SWITCH=<window id>:<tab id>`, first switches one; with
+    /// `POLTER_TAB_SOURCE=atspi`, only over AT-SPI. Run by hand:
+    /// `cargo test --lib live_terminal_tabs -- --ignored --nocapture`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn live_terminal_tabs() {
+        let system = crate::window::live().expect("an X11 session");
+        let terminals = match std::env::var("POLTER_TAB_SOURCE").as_deref() {
+            Ok("atspi") => Terminals::new(system.clone(), Some(Arc::new(atspi::AtspiTabs::new()))),
+            _ => Terminals::live(system.clone()),
+        };
+        if let Ok(switch) = std::env::var("POLTER_TAB_SWITCH") {
+            let (id, tab) = switch.split_once(':').expect("<window id>:<tab id>");
+            let window = system.window(id.parse().unwrap()).expect("the window");
+            let source = terminals.source(&window).expect("a terminal");
+            let tab = TabRef {
+                id: tab.to_string(),
+                title: None,
+            };
+            println!("switched: {}", source.select(&window, &tab));
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        for window in system.list() {
+            let app = system.app_id(&window).unwrap_or_default();
+            if is_terminal(&app) {
+                println!("{} {app} {:?}", window.id, terminals.tabs(&window));
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
