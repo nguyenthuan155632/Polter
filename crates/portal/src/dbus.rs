@@ -26,6 +26,12 @@ pub const ERROR: u8 = 3;
 pub const SIGNAL: u8 = 4;
 /// Header flag: the sender does not want a reply.
 pub const NO_REPLY_EXPECTED: u8 = 1;
+/// `RequestName` flag: fail at once instead of waiting in line for a taken name.
+pub const NAME_DO_NOT_QUEUE: u32 = 4;
+/// `RequestName` answer: the name is now ours.
+pub const NAME_PRIMARY_OWNER: u32 = 1;
+/// `RequestName` answer: the name was ours already.
+pub const NAME_ALREADY_OWNER: u32 = 4;
 
 /// A D-Bus value. Arrays carry their element signature so that empty arrays can be written.
 #[derive(Debug, Clone, PartialEq)]
@@ -85,6 +91,11 @@ impl Value {
                 .map(|s| Value::Str(s.as_ref().to_string()))
                 .collect(),
         )
+    }
+
+    /// An `ay` byte array.
+    pub fn bytes(data: &[u8]) -> Value {
+        Value::Array("y".into(), data.iter().map(|&b| Value::Byte(b)).collect())
     }
 
     pub fn signature(&self) -> String {
@@ -906,6 +917,34 @@ impl Bus {
         )
     }
 
+    /// Asks the bus for a well-known name; true when the connection owns it afterwards.
+    pub fn request_name(&self, name: &str, flags: u32) -> Result<bool, BusError> {
+        let reply = self.daemon("RequestName", vec![Value::str(name), Value::U32(flags)])?;
+        let answer = reply.arg(0).and_then(Value::as_u32);
+        Ok(matches!(
+            answer,
+            Some(NAME_PRIMARY_OWNER | NAME_ALREADY_OWNER)
+        ))
+    }
+
+    /// Whether some connection owns `name` now.
+    pub fn name_has_owner(&self, name: &str) -> Result<bool, BusError> {
+        let reply = self.daemon("NameHasOwner", vec![Value::str(name)])?;
+        Ok(reply.arg(0).and_then(Value::as_bool) == Some(true))
+    }
+
+    /// Broadcasts a signal from object `path`.
+    pub fn emit(
+        &self,
+        path: &str,
+        iface: &str,
+        member: &str,
+        body: Vec<Value>,
+    ) -> Result<(), BusError> {
+        self.send(&Message::signal(path, iface, member, body))
+            .map(|_| ())
+    }
+
     /// Closes the socket; the reader thread ends and pending calls fail.
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::SeqCst);
@@ -1215,6 +1254,54 @@ mod tests {
             back.body[1].get("mimes").unwrap().string_list(),
             ["text/plain", "a"]
         );
+    }
+
+    #[test]
+    fn server_side_shapes_survive_a_roundtrip() {
+        // An icon pixmap list (`a(iiay)`), a menu layout node (`(ia{sv}av)`) and a group of
+        // item properties (`a(ia{sv})`), as a StatusNotifierItem and dbusmenu send them.
+        let child = Value::Struct(vec![
+            Value::I32(2),
+            Value::dict([("type", Value::str("separator"))]),
+            Value::Array("v".into(), vec![]),
+        ]);
+        let layout = Value::Struct(vec![
+            Value::I32(0),
+            Value::dict([("children-display", Value::str("submenu"))]),
+            Value::Array("v".into(), vec![Value::variant(child)]),
+        ]);
+        let body = vec![
+            Value::Array(
+                "(iiay)".into(),
+                vec![Value::Struct(vec![
+                    Value::I32(1),
+                    Value::I32(1),
+                    Value::bytes(&[255, 1, 2, 3]),
+                ])],
+            ),
+            Value::U32(7),
+            layout,
+            Value::Array(
+                "(ia{sv})".into(),
+                vec![Value::Struct(vec![
+                    Value::I32(4),
+                    Value::dict([("toggle-state", Value::I32(1))]),
+                ])],
+            ),
+            Value::Struct(vec![
+                Value::str(""),
+                Value::Array("(iiay)".into(), vec![]),
+                Value::str("Polter"),
+                Value::str("Ready"),
+            ]),
+        ];
+        assert_eq!(
+            Message::call("a.b", "/a", "a.b", "M", body.clone()).signature(),
+            "a(iiay)u(ia{sv}av)a(ia{sv})(sa(iiay)ss)"
+        );
+        let back = roundtrip(body.clone());
+        assert_eq!(back.body, body);
+        assert_eq!(Value::bytes(&[9]).signature(), "ay");
     }
 
     #[test]
