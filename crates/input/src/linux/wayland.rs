@@ -118,14 +118,21 @@ pub(crate) fn slot_keycodes() -> Vec<u32> {
         .collect()
 }
 
+/// The name of a lent keycode. X key names have at most four characters: Xwayland compiles
+/// the keymap with xkbcomp, which rejects a longer name and keeps the keymap it had.
+fn slot_name(keycode: u32) -> String {
+    format!("P{keycode:03}")
+}
+
 /// The XKB keymap text: the base layout plus the lent characters.
 pub(crate) fn keymap_text(base: &Base, lent: &[(u32, char)]) -> String {
     let mut names = String::new();
     let mut symbols = String::new();
     for &(keycode, c) in lent {
-        names.push_str(&format!("    <PL{keycode}> = {keycode};\n"));
+        let name = slot_name(keycode);
+        names.push_str(&format!("    <{name}> = {keycode};\n"));
         symbols.push_str(&format!(
-            "    key <PL{keycode}> {{ type = \"ONE_LEVEL\", symbols[Group1] = [ U{:04X} ] }};\n",
+            "    key <{name}> {{ type = \"ONE_LEVEL\", symbols[Group1] = [ U{:04X} ] }};\n",
             c as u32
         ));
     }
@@ -653,8 +660,10 @@ mod tests {
     fn keymap_text_carries_lent_characters() {
         let text = keymap_text(&Base::default(), &[(210, 'ữ'), (211, '😀')]);
         assert!(text.contains("include \"evdev+aliases(qwerty)\""));
-        assert!(text.contains("<PL210> = 210;"));
-        assert!(text.contains("key <PL210> { type = \"ONE_LEVEL\", symbols[Group1] = [ U1EEF ] };"));
+        assert!(text.contains("<P210> = 210;"));
+        assert!(text.contains("key <P210> { type = \"ONE_LEVEL\", symbols[Group1] = [ U1EEF ] };"));
+        // X key names have at most four characters.
+        assert!(keymap_text(&Base::default(), &[(93, 'a')]).contains("<P093> = 93;"));
         assert!(text.contains("[ U1F600 ]"));
         assert!(text.contains("include \"pc+us+inet(evdev)\""));
     }
