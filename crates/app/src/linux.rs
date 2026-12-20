@@ -79,10 +79,15 @@ fn modes_switchable(_desktop: &Desktop) -> bool {
 }
 
 /// Whether a drop lands where it is released (in the folder, on the desktop or pasted into
-/// the app there): on X11, which tells what window lies under a point.
+/// the app there): on X11, which tells what window lies under a point, and on Sway, whose
+/// layout tree does.
 #[cfg(target_os = "linux")]
 fn drops_at_point(desktop: &Desktop) -> bool {
-    *desktop == Desktop::X11
+    match desktop {
+        Desktop::X11 => true,
+        Desktop::Wlroots => polter_desktop::sway_ipc::version().is_some(),
+        _ => false,
+    }
 }
 
 /// Whether a drop lands where it is released: not yet on Windows.

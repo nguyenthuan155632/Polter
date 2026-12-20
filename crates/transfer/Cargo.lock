@@ -267,6 +267,7 @@ dependencies = [
  "polter-brand",
  "polter-desktop",
  "polter-http",
+ "polter-json",
  "polter-portal",
  "polter-win-system",
  "wayland-client",

@@ -1,6 +1,7 @@
 //! Paste at a point and Caps Lock on a live X server (Xvfb in the development container). A
 //! plain window stands in for the application: it records the click and the paste shortcut.
-//! Skipped without an X display.
+//! Skipped without an X display. Paste at a point on Sway, into a foot terminal, runs inside a
+//! Sway session with foot and wl-copy, and is skipped elsewhere.
 #![cfg(target_os = "linux")]
 
 use std::time::{Duration, Instant};
@@ -187,4 +188,87 @@ fn wlroots_takes_the_end_of_a_smooth_scroll() {
     session.handle_event(key(true, "F13", 0));
     session.handle_event(key(false, "F13", 0));
     assert!(session.problem().is_none(), "{:?}", session.problem());
+}
+
+/// On Sway the click and Control+Shift+V go through the virtual pointer and keyboard and
+/// paste the clipboard into the foot terminal under the point. Skipped outside Sway or
+/// without foot and wl-copy.
+#[test]
+fn sway_paste_lands_in_the_terminal_under_the_point() {
+    use std::process::Command;
+    if std::env::var_os("SWAYSOCK").is_none() || std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        eprintln!("not in a Sway session: skipped");
+        return;
+    }
+    let have = |p: &str| {
+        Command::new("which")
+            .arg(p)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !have("foot") || !have("wl-copy") {
+        eprintln!("foot or wl-copy is missing: skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("polter-sway-paste-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let typed = dir.join("typed");
+    let ready = dir.join("ready");
+    polter_desktop::sway_ipc::run("workspace paste-target").unwrap();
+    let mut foot = Command::new("foot")
+        .args(["--title", "paste-target", "sh", "-c"])
+        .arg(format!(
+            "stty -echo -icanon; touch {}; cat > {}",
+            ready.display(),
+            typed.display()
+        ))
+        .spawn()
+        .expect("foot");
+    let wait = |done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        done()
+    };
+    assert!(wait(&|| ready.exists()), "foot did not start");
+    // wl-copy stays behind to serve the clipboard; its output must not hold the test's.
+    let status = Command::new("wl-copy")
+        .arg("pasted on sway")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let layout = polter_desktop::sway_ipc::layout().unwrap();
+    let view = layout
+        .views
+        .iter()
+        .find(|v| v.title == "paste-target" && v.visible)
+        .expect("the foot window");
+    let screen = layout
+        .screens
+        .iter()
+        .find(|s| s.name == view.output)
+        .unwrap();
+    let unit = |v: f64, start: f64, size: f64| (v - start) / (size - 1.0);
+    let ux = unit(
+        view.frame.x + view.frame.width / 2.0,
+        screen.bounds.x,
+        screen.bounds.width,
+    );
+    let uy = unit(
+        view.frame.y + view.frame.height / 2.0,
+        screen.bounds.y,
+        screen.bounds.height,
+    );
+    let mut session = PlatformInputSession::new(polter_desktop::output_id(&screen.name));
+    assert!(session.click_and_paste(ux, uy, true));
+    let pasted =
+        wait(&|| std::fs::read_to_string(&typed).is_ok_and(|t| t.contains("pasted on sway")));
+    let _ = foot.kill();
+    let _ = foot.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(pasted, "the paste did not reach foot");
 }
