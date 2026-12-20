@@ -168,6 +168,13 @@ export default {
     inRoom: 'On a virtual display',
     bringBack: 'Bring back',
     roomMoved: 'The window moved to a virtual display for more room. Display → Bring back returns it.',
+    pick: 'Share a window…',
+    pickNote: 'The window is chosen at the computer.',
+    picking: 'Choose the window on the computer…',
+    picked: 'Chosen window',
+    viewOnly: 'View only',
+    viewOnlyNote: 'View only: this desktop does not allow control of a single shared window.',
+    pickFailed: 'The window could not be shared.',
   },
   stream: {
     picture: 'Picture',

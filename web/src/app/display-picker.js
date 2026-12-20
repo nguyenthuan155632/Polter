@@ -1,7 +1,8 @@
 // Choosing what to show: reads the host's status, picks a display (from the address, the
 // last one viewed, or the primary one) and brings it on screen, in the running session when
 // the host can switch it there and in a new session otherwise. One window of a display can be
-// shown instead (macOS hosts); it travels the same way and its display stays the fallback.
+// shown instead (macOS hosts, or one chosen at the computer on GNOME and KDE); it travels the
+// same way and its display stays the fallback.
 import { byId } from '../core/dom.js';
 import { hostRequest } from '../core/http.js';
 import { LAST_DISPLAY_KEY } from '../core/storage-keys.js';
@@ -120,7 +121,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
 
   function nameTheTab() {
     const { host, display } = view;
-    const shown = view.window?.app || display.name;
+    const shown = view.window?.app || (view.window?.picked ? t('windows.picked') : '') || display.name;
     document.title = host.displays.length > 1 || view.window
       ? `${host.name} · ${shown} · Polter`
       : `${host.name} · Polter`;
@@ -284,6 +285,38 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     if (!display) return Promise.resolve();
     return select(display, true, view.newTicket(), false, shared);
   }
+
+  // The window being chosen at the computer, while the host waits for that choice.
+  let picking = null;
+
+  /**
+   * Has the person at the computer choose a window in the desktop's own sharing dialog
+   * (hosts with status `windowPicker`), then shares it like a window from the list. The host
+   * answers once a window is chosen or the dialog refused, which may take minutes. Resolves
+   * to true once shared, false otherwise, with the host's reason as a notice. A call while
+   * one waits joins it.
+   */
+  function pickWindow() {
+    picking ??= (async () => {
+      try {
+        const answer = await hostRequest('/api/windows/pick', 'POST', {});
+        const chosen = readWindow(answer?.window);
+        if (!chosen) throw new Error(t('windows.pickFailed'));
+        if (chosen.viewOnly) notify(t('windows.viewOnlyNote'));
+        await selectWindow(chosen);
+        return true;
+      } catch (failure) {
+        notify(failure?.message || t('windows.pickFailed'));
+        return false;
+      } finally {
+        picking = null;
+      }
+    })();
+    return picking;
+  }
+
+  /** Whether a window is being chosen at the computer now. */
+  const isPickingWindow = () => picking !== null;
 
   /**
    * Shows the current choice afresh: the host fits the shared window again, brings it to the
@@ -519,6 +552,8 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     select,
     selectDisplay,
     selectWindow,
+    pickWindow,
+    isPickingWindow,
     refreshView,
     followWindow,
     windowTextChanged,

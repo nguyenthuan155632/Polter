@@ -23,6 +23,10 @@ const SESSION: &str = "org.freedesktop.portal.Session";
 pub(crate) const DEVICE_KEYBOARD: u32 = 1;
 pub(crate) const DEVICE_POINTER: u32 = 2;
 const SOURCE_MONITOR: u32 = 1;
+const SOURCE_WINDOW: u32 = 2;
+/// Logical size given to a window stream: its real size follows the window and comes with the
+/// pictures, so pointer positions are bounded by the caller, not by this.
+const WINDOW_REACH: u32 = 1 << 15;
 const CURSOR_EMBEDDED: u32 = 2;
 const CURSOR_METADATA: u32 = 4;
 const PERSIST_UNTIL_REVOKED: u32 = 2;
@@ -374,7 +378,175 @@ impl Session {
         Ok(s)
     }
 
-    /// The shared monitors.
+    /// Opens a session on one window that the user at the computer picks in the desktop's
+    /// sharing dialog (ScreenCast source type WINDOW); the dialog is the only way to choose,
+    /// so every open asks and nothing is remembered. The one stream follows the window's size
+    /// and ends when the window closes.
+    ///
+    /// With `control` it is a RemoteDesktop session, so the pointer can be moved on the
+    /// window's stream (GNOME: mutter maps the stream's coordinates into the window); without,
+    /// a plain ScreenCast session that can only be watched (KDE Plasma starts no window
+    /// streams in RemoteDesktop sessions).
+    pub fn open_window(
+        options: &Options,
+        control: bool,
+        events: impl Fn(Event) + Send + Sync + 'static,
+        mut progress: impl FnMut(Progress) -> bool,
+    ) -> Result<Session, Error> {
+        let shared = Arc::new(Shared {
+            responses: Mutex::new(HashMap::new()),
+            session_path: Mutex::new(String::new()),
+            closed: AtomicBool::new(false),
+            opened: AtomicBool::new(false),
+            events: Box::new(events),
+            clip: ClipState::default(),
+            bus: OnceLock::new(),
+            captures: Mutex::new(Vec::new()),
+        });
+        let handler_state = Arc::clone(&shared);
+        let bus = Bus::session(Box::new(move |m| handler_state.handle(m))).map_err(bus_error)?;
+        let _ = shared.bus.set(bus.clone());
+        let opened = Self::negotiate_window(&bus, &shared, options, control, &mut progress);
+        if opened.is_err() {
+            bus.close();
+        }
+        opened
+    }
+
+    fn negotiate_window(
+        bus: &Bus,
+        shared: &Arc<Shared>,
+        options: &Options,
+        control: bool,
+        progress: &mut dyn FnMut(Progress) -> bool,
+    ) -> Result<Session, Error> {
+        bus.daemon(
+            "AddMatch",
+            vec![Value::str(&format!("type='signal',sender='{DEST}'"))],
+        )
+        .map_err(bus_error)?;
+        let sc_version = property(bus, SCREEN_CAST, "version")
+            .map_err(|_| Error::PortalMissing("the portal has no ScreenCast interface".into()))?
+            .as_u32()
+            .unwrap_or(1);
+        let source_types = property(bus, SCREEN_CAST, "AvailableSourceTypes")
+            .ok()
+            .and_then(|v| v.as_u32())
+            .unwrap_or(SOURCE_MONITOR);
+        if source_types & SOURCE_WINDOW == 0 {
+            return Err(Error::PortalMissing(
+                "the portal cannot share single windows on this desktop".into(),
+            ));
+        }
+        let cursor_modes = property(bus, SCREEN_CAST, "AvailableCursorModes")
+            .ok()
+            .and_then(|v| v.as_u32())
+            .unwrap_or(0);
+        let cursor = if cursor_modes & CURSOR_METADATA != 0 {
+            Some(CURSOR_METADATA)
+        } else if cursor_modes & CURSOR_EMBEDDED != 0 {
+            Some(CURSOR_EMBEDDED)
+        } else {
+            None
+        };
+        let iface = if control { REMOTE_DESKTOP } else { SCREEN_CAST };
+        let results = request(
+            bus,
+            shared,
+            iface,
+            "CreateSession",
+            vec![],
+            vec![("session_handle_token", Value::str(&token("window")))],
+            None,
+            progress,
+        )?;
+        let path = results
+            .get("session_handle")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Portal("CreateSession returned no session".into()))?
+            .to_string();
+        *lock(&shared.session_path) = path.clone();
+        let session = Value::path(&path);
+        let result = (|| {
+            if control {
+                request(
+                    bus,
+                    shared,
+                    REMOTE_DESKTOP,
+                    "SelectDevices",
+                    vec![session.clone()],
+                    vec![("types", Value::U32(DEVICE_KEYBOARD | DEVICE_POINTER))],
+                    None,
+                    progress,
+                )?;
+            }
+            let mut sources = vec![
+                ("types", Value::U32(SOURCE_WINDOW)),
+                ("multiple", Value::Bool(false)),
+            ];
+            if let (Some(c), true) = (cursor, sc_version >= 2) {
+                sources.push(("cursor_mode", Value::U32(c)));
+            }
+            request(
+                bus,
+                shared,
+                SCREEN_CAST,
+                "SelectSources",
+                vec![session.clone()],
+                sources,
+                None,
+                progress,
+            )?;
+            let results = request(
+                bus,
+                shared,
+                iface,
+                "Start",
+                vec![session.clone(), Value::str("")],
+                vec![],
+                Some(options.approval_timeout),
+                progress,
+            )?;
+            let devices = match control {
+                true => results.get("devices").and_then(Value::as_u32).unwrap_or(0),
+                false => 0,
+            };
+            let streams = window_streams(results.get("streams"));
+            if streams.is_empty() {
+                return Err(Error::Portal("no window was shared".into()));
+            }
+            Ok((devices, streams))
+        })();
+        let (devices, streams) = match result {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = bus.call_no_reply(Message::call(DEST, &path, SESSION, "Close", vec![]));
+                return Err(e);
+            }
+        };
+        let mut s = Session {
+            bus: bus.clone(),
+            shared: Arc::clone(shared),
+            path,
+            streams,
+            persistent: false,
+            restore_token: None,
+            devices,
+            cursor_meta: cursor == Some(CURSOR_METADATA),
+            clipboard: false,
+            typing: Mutex::new(()),
+            last_input: Mutex::new(None),
+        };
+        s.warm_up_input();
+        s.probe_pixel_sizes();
+        shared.opened.store(true, Ordering::SeqCst);
+        if shared.closed() {
+            return Err(Error::SessionClosed);
+        }
+        Ok(s)
+    }
+
+    /// The shared monitors (or, in a session of [`Session::open_window`], the one window).
     pub fn streams(&self) -> &[Stream] {
         &self.streams
     }
@@ -645,9 +817,77 @@ fn parse_streams(v: Option<&Value>) -> Vec<Stream> {
     out
 }
 
+/// The window streams of a Start result: those whose `source_type` says window, or that say
+/// nothing. Their logical size is [`WINDOW_REACH`]; the pixel size is a first guess (GNOME
+/// gives the monitor's size here) that the pictures correct.
+fn window_streams(v: Option<&Value>) -> Vec<Stream> {
+    let types: Vec<Option<u32>> = v
+        .and_then(Value::as_array)
+        .unwrap_or_default()
+        .iter()
+        .map(|item| {
+            let [_, props] = item.as_struct()? else {
+                return None;
+            };
+            props.get("source_type").and_then(Value::as_u32)
+        })
+        .collect();
+    parse_streams(v)
+        .into_iter()
+        .zip(types)
+        .filter(|(_, kind)| kind.is_none_or(|k| k == SOURCE_WINDOW))
+        .enumerate()
+        .map(|(n, (s, _))| Stream {
+            name: format!("Window {}", n + 1),
+            x: 0,
+            y: 0,
+            width: WINDOW_REACH,
+            height: WINDOW_REACH,
+            ..s
+        })
+        .collect()
+}
+
+/// Whether the desktop's portal can share single windows (ScreenCast `AvailableSourceTypes`
+/// has WINDOW). Asks the portal without opening a session.
+pub(crate) fn window_sources_offered() -> bool {
+    let Ok(bus) = Bus::session(Box::new(|_| {})) else {
+        return false;
+    };
+    let offered = property(&bus, SCREEN_CAST, "AvailableSourceTypes")
+        .ok()
+        .and_then(|v| v.as_u32())
+        .is_some_and(|types| types & SOURCE_WINDOW != 0);
+    bus.close();
+    offered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_window_streams_count_for_a_window_session() {
+        let item = |node: u32, kind: Option<u32>| {
+            let mut props = vec![(
+                "size".to_string(),
+                Value::Struct(vec![Value::I32(1920), Value::I32(1080)]),
+            )];
+            if let Some(kind) = kind {
+                props.push(("source_type".to_string(), Value::U32(kind)));
+            }
+            Value::Struct(vec![Value::U32(node), Value::dict(props)])
+        };
+        let v = Value::Array(
+            "(ua{sv})".into(),
+            vec![item(45, Some(1)), item(46, Some(2)), item(47, None)],
+        );
+        let s = window_streams(Some(&v));
+        assert_eq!(s.iter().map(|s| s.id).collect::<Vec<_>>(), vec![46, 47]);
+        assert_eq!((s[0].width, s[0].pixel_width), (WINDOW_REACH, 1920));
+        assert_eq!(s[1].name, "Window 2");
+        assert!(window_streams(None).is_empty());
+    }
 
     #[test]
     fn streams_parse_with_missing_fields() {

@@ -168,6 +168,13 @@ export default {
     inRoom: 'Sur un écran virtuel',
     bringBack: 'Ramener',
     roomMoved: 'La fenêtre est passée sur un écran virtuel pour avoir plus de place. Écran → Ramener la fait revenir.',
+    pick: 'Partager une fenêtre…',
+    pickNote: 'La fenêtre se choisit sur l’ordinateur.',
+    picking: 'Choisissez la fenêtre sur l’ordinateur…',
+    picked: 'Fenêtre choisie',
+    viewOnly: 'Affichage seul',
+    viewOnlyNote: 'Affichage seul : ce bureau ne permet pas de contrôler une seule fenêtre partagée.',
+    pickFailed: 'La fenêtre n’a pas pu être partagée.',
   },
   stream: {
     picture: 'Image',

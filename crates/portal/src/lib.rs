@@ -34,6 +34,8 @@
 //! - Every error is an [`Error`] whose `Display` text is meant for the user.
 //! - [`mutter`]: GNOME's display configuration (modes) and its virtual monitors, which the
 //!   portal does not offer.
+//! - [`window_picker()`]: single windows the user at the computer picks in the desktop's
+//!   sharing dialog, each in a session of its own ([`Session::open_window`]).
 //! - [`shared()`]: the one session of the process that capture, input and the clipboard use
 //!   together; it saves restore tokens through a [`TokenStore`] and reports a [`Status`].
 #![cfg(target_os = "linux")]
@@ -56,7 +58,10 @@ use std::time::Duration;
 
 pub use pipewire::Capture;
 pub use session::Session;
-pub use shared::{shared, SharedSession, Status, TokenStore};
+pub use shared::{
+    shared, window_control_offered, window_picker, SharedSession, Status, TokenStore, WindowPick,
+    WindowPicker,
+};
 
 /// Left, right and middle mouse buttons (evdev codes).
 pub const BTN_LEFT: u32 = 0x110;

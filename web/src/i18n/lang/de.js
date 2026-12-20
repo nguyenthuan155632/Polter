@@ -168,6 +168,13 @@ export default {
     inRoom: 'Auf einem virtuellen Display',
     bringBack: 'Zurückholen',
     roomMoved: 'Das Fenster ist für mehr Platz auf ein virtuelles Display umgezogen. Display → Zurückholen bringt es zurück.',
+    pick: 'Ein Fenster teilen…',
+    pickNote: 'Das Fenster wird am Computer ausgewählt.',
+    picking: 'Fenster am Computer auswählen…',
+    picked: 'Ausgewähltes Fenster',
+    viewOnly: 'Nur ansehen',
+    viewOnlyNote: 'Nur ansehen: Dieser Desktop erlaubt keine Steuerung eines einzeln geteilten Fensters.',
+    pickFailed: 'Das Fenster konnte nicht geteilt werden.',
   },
   stream: {
     picture: 'Bild',

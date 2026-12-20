@@ -168,6 +168,13 @@ export default {
     inRoom: '位於虛擬顯示器',
     bringBack: '移回',
     roomMoved: '視窗已移到虛擬顯示器以取得更多空間。顯示 → 移回可將其帶回。',
+    pick: '分享一個視窗…',
+    pickNote: '視窗在電腦上選擇。',
+    picking: '請在電腦上選擇視窗…',
+    picked: '已選視窗',
+    viewOnly: '僅檢視',
+    viewOnlyNote: '僅檢視：此桌面不允許控制單獨分享的視窗。',
+    pickFailed: '無法分享該視窗。',
   },
   stream: {
     picture: '畫面',

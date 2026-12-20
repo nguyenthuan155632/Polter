@@ -209,6 +209,16 @@ impl Injector for PortalInjector {
         session.pointer_move(stream.id, x, y).map_err(err)
     }
 
+    /// On the window's own RemoteDesktop session: mutter maps motion on a window stream into
+    /// the window. Buttons and keys still go through the shared session, at the one pointer.
+    fn move_in_window(&mut self, window: u32, x: f64, y: f64) -> Result<(), String> {
+        self.live()?;
+        let pick = polter_portal::window_picker()
+            .get(window)
+            .ok_or_else(|| polter_portal::Error::SessionClosed.to_string())?;
+        pick.pointer_move(x, y).map_err(err)
+    }
+
     fn button(&mut self, button: Button, down: bool) -> Result<(), String> {
         let code = button_code(button);
         self.live()?.pointer_button(code, down).map_err(err)?;
