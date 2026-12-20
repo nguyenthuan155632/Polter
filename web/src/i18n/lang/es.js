@@ -165,6 +165,9 @@ export default {
     roomOff: 'No',
     roomNote: 'Con Nítido, una ventana demasiado alta para la pantalla del Mac pasa a una pantalla virtual mientras se comparte, así se ve 1:1. Vuelve al terminar.',
     roomSaver: 'No se usa con el ahorro de datos activado: su imagen más pequeña desenfocaría la ventana más grande.',
+    inRoom: 'En una pantalla virtual',
+    bringBack: 'Traer de vuelta',
+    roomMoved: 'La ventana pasó a una pantalla virtual para tener más espacio. Pantalla → Traer de vuelta la devuelve.',
   },
   stream: {
     picture: 'Imagen',

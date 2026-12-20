@@ -294,6 +294,13 @@ const panels = installPopovers({
     storeWindowRoom(on);
     picker.windowTextChanged();
   },
+  // Off, and asked of the host again whatever was sent before: the way out of a room the
+  // window stayed in.
+  bringWindowBack: () => {
+    view.windowRoom = false;
+    storeWindowRoom(false);
+    picker.bringWindowBack();
+  },
   setWindowText: (choice) => {
     if (choice === view.windowText) return;
     view.windowText = choice;

@@ -106,17 +106,32 @@ export function mountDisplayPanel(popover, deps) {
     return box;
   }
 
+  // Shown while the shared window is on a virtual display: where it is, and the way back.
+  function roomNotice() {
+    if (getWindow()?.virtualDisplay !== true || !deps.bringWindowBack) return [];
+    const back = make('button', t('windows.bringBack'));
+    back.type = 'button';
+    back.onclick = () => {
+      popover.close();
+      deps.bringWindowBack();
+    };
+    const row = make('div', null, 'field window-in-room');
+    row.append(make('span', t('windows.inRoom')), back);
+    return [row];
+  }
+
   // The "Windows" section: read afresh at every opening, the shared window marked.
   async function showWindows(box) {
     const heading = make('div', t('windows.heading'), 'pop-heading');
     const tail = touchUi && deps.getWindowText ? [windowTextChoice()] : [];
-    box.replaceChildren(heading, make('p', t('windows.loading'), 'sub'), ...tail);
+    const head = [heading, ...roomNotice()];
+    box.replaceChildren(...head, make('p', t('windows.loading'), 'sub'), ...tail);
     const asked = ticket();
     let windows;
     try {
       windows = await fetchWindows();
     } catch (error) {
-      if (box.isConnected) box.replaceChildren(heading, make('p', error.message, 'sub display-error'), ...tail);
+      if (box.isConnected) box.replaceChildren(...head, make('p', error.message, 'sub display-error'), ...tail);
       return;
     }
     if (!holds(asked) || !box.isConnected) return;
@@ -128,7 +143,7 @@ export function mountDisplayPanel(popover, deps) {
         deps.selectWindow(shared);
       }),
     );
-    box.replaceChildren(heading, ...(rows.length ? rows : [make('p', t('windows.none'), 'sub')]), ...tail);
+    box.replaceChildren(...head, ...(rows.length ? rows : [make('p', t('windows.none'), 'sub')]), ...tail);
   }
 
   async function fill(body) {

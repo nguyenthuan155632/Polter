@@ -165,6 +165,9 @@ export default {
     roomOff: 'Não',
     roomNote: 'Com Nítido, uma janela alta demais para a tela do Mac vai para uma tela virtual enquanto é compartilhada e fica 1:1. Ela volta ao terminar.',
     roomSaver: 'Não é usado com a Economia de dados ativada: a imagem menor deixaria a janela maior desfocada.',
+    inRoom: 'Em uma tela virtual',
+    bringBack: 'Trazer de volta',
+    roomMoved: 'A janela foi para uma tela virtual para ter mais espaço. Tela → Trazer de volta a devolve.',
   },
   stream: {
     picture: 'Imagem',

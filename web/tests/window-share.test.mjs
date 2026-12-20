@@ -1587,6 +1587,49 @@ pageTest('the Windows section offers Sharp and Large text on touch screens, with
   assert.equal(desktop.some((node) => node.textContent === 'Sharp'), false, 'but fit none to their screen');
 });
 
+pageTest('a window on a virtual display shows where it is and a way back', async () => {
+  resetPage();
+  routes = { 'GET /api/windows': () => [200, { windows: [GHOSTTY] }], 'GET /api/status': () => [200, macStatus()] };
+  let back = 0;
+  let closed = 0;
+  const popover = { body: fakeElement(), open: () => true, close: () => closed++, untilRetired() {} };
+  const panel = (shared) => {
+    popover.body = fakeElement();
+    mountDisplayPanel(popover, {
+      touchUi: true,
+      phoneUi: true,
+      viewport: { setViewMode() {} },
+      getHost: () => macStatus({ displayModes: false }),
+      setHost() {},
+      getDisplay: () => DISPLAYS[0],
+      setDisplay() {},
+      getPrefs: () => ({ view: 'fit' }),
+      getSession: () => null,
+      getWindow: () => shared,
+      getSelectionGeneration: () => 1,
+      isSelectionCurrent: () => true,
+      getWindowText: () => 'sharp',
+      setWindowText() {},
+      bringWindowBack: () => back++,
+      refreshBadges() {},
+    });
+    document.getElementById('display-button').onclick();
+    return popover.body;
+  };
+  panel({ ...share.readWindow(GHOSTTY), virtualDisplay: true });
+  await settle();
+  const nodes = allNodes(popover.body);
+  assert.ok(nodes.some((node) => node.textContent === t('windows.inRoom')), 'says where the window is');
+  const button = nodes.find((node) => node.tagName === 'BUTTON' && node.textContent === t('windows.bringBack'));
+  assert.ok(button, 'offers the way back');
+  button.onclick();
+  assert.equal(back, 1);
+  assert.equal(closed, 1, 'the panel closes');
+  panel({ ...share.readWindow(GHOSTTY), virtualDisplay: false });
+  await settle();
+  assert.equal(allNodes(popover.body).some((node) => node.textContent === t('windows.bringBack')), false, 'not offered at home');
+});
+
 // ---- The window shared last ------------------------------------------------------------------
 
 const LAST_WINDOW = 'polter.lastWindow';
