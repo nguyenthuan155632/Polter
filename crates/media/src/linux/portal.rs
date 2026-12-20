@@ -49,28 +49,54 @@ pub(crate) fn pick_stream<'a>(
     )
 }
 
+/// The cursor's picture: drawn into the video, or sent to the viewer.
+#[derive(Clone)]
+struct Sprite {
+    hotspot: (i32, i32),
+    size: (usize, usize),
+    argb: Arc<Vec<u32>>,
+    /// The picture for the viewer's own cursor; `None` when it cannot draw this one.
+    image: Option<Arc<CursorImage>>,
+}
+
+/// The last cursor picture of each portal stream. The compositor sends the picture only when
+/// it changes, so a new capture of the same stream starts from it.
+static SPRITES: Mutex<Vec<(u32, Sprite)>> = Mutex::new(Vec::new());
+
+fn remember_sprite(stream: u32, sprite: &Sprite) {
+    let mut sprites = lock(&SPRITES);
+    sprites.retain(|(id, _)| *id != stream);
+    if sprites.len() >= 16 {
+        sprites.remove(0);
+    }
+    sprites.push((stream, sprite.clone()));
+}
+
+fn remembered_sprite(stream: u32) -> Option<Sprite> {
+    lock(&SPRITES)
+        .iter()
+        .find(|(id, _)| *id == stream)
+        .map(|(_, sprite)| sprite.clone())
+}
+
 #[derive(Default)]
 struct CursorState {
     visible: bool,
     x: i32,
     y: i32,
-    hotspot: (i32, i32),
-    size: (usize, usize),
-    argb: Vec<u32>,
-    /// The picture for the viewer's own cursor; `None` when it cannot draw this one.
-    image: Option<Arc<CursorImage>>,
+    sprite: Option<Sprite>,
 }
 
 impl CursorState {
     /// Whether the cursor goes into the video: when the viewer asks for it, or when the
     /// viewer cannot draw it.
     fn in_video(&self, show_cursor: bool) -> bool {
-        show_cursor || (self.image.is_none() && !self.argb.is_empty())
+        show_cursor || self.sprite.as_ref().is_some_and(|s| s.image.is_none())
     }
 
     /// What the viewer should do: draw the cursor picture, or show the one in the video.
     fn report(&self) -> CursorReport {
-        match &self.image {
+        match self.sprite.as_ref().and_then(|s| s.image.as_ref()) {
             Some(image) => CursorReport::Image(Arc::clone(image)),
             None => CursorReport::InVideo,
         }
@@ -171,6 +197,7 @@ pub(crate) fn start(
             _capture: capture,
             _session: session,
         },
+        Some(stream),
     )
 }
 
@@ -182,7 +209,13 @@ fn start_virtual(
 ) -> Result<Box<dyn CaptureSource>, MediaError> {
     let mailbox = new_mailbox();
     let viewer = monitor.view(Box::new(sink(Arc::clone(&mailbox))));
-    spawn(control, events, mailbox, Feed::Virtual { _viewer: viewer })
+    spawn(
+        control,
+        events,
+        mailbox,
+        Feed::Virtual { _viewer: viewer },
+        None,
+    )
 }
 
 fn new_mailbox() -> Arc<Mailbox> {
@@ -222,16 +255,19 @@ fn sink(mailbox: Arc<Mailbox>) -> impl FnMut(CaptureEvent) + Send + 'static {
     }
 }
 
+/// Starts the delivery thread of a capture of portal stream `stream` (`None` for a virtual
+/// display).
 fn spawn(
     control: Arc<Control>,
     events: Arc<dyn SourceEvents>,
     mailbox: Arc<Mailbox>,
     feed: Feed,
+    stream: Option<u32>,
 ) -> Result<Box<dyn CaptureSource>, MediaError> {
     let thread_box = Arc::clone(&mailbox);
     let thread_control = Arc::clone(&control);
     let worker = Worker::spawn("portal-capture", control, move || {
-        deliver(&thread_control, &thread_box, &*events);
+        deliver(&thread_control, &thread_box, &*events, stream);
     })?;
     Ok(Box::new(PortalSource {
         worker,
@@ -243,8 +279,11 @@ fn spawn(
 /// The delivery thread: hands the newest picture to `events`, at most at the frame rate, with
 /// the cursor drawn in when it goes into the video (then cursor moves on a still screen redraw
 /// the last picture); otherwise reports the cursor picture for the viewer.
-fn deliver(control: &Control, mailbox: &Mailbox, events: &dyn SourceEvents) {
-    let mut cursor = CursorState::default();
+fn deliver(control: &Control, mailbox: &Mailbox, events: &dyn SourceEvents, stream: Option<u32>) {
+    let mut cursor = CursorState {
+        sprite: stream.and_then(remembered_sprite),
+        ..CursorState::default()
+    };
     let mut reported = cursor.report();
     events.cursor(reported.clone());
     let mut stamps = FrameStamps::default();
@@ -311,23 +350,29 @@ fn deliver(control: &Control, mailbox: &Mailbox, events: &dyn SourceEvents) {
             cursor.y = update.y;
             // An empty shape hides the cursor; the viewer keeps the last one it was given.
             if let Some(shape) = update.shape.filter(|s| !s.bgra.is_empty()) {
-                cursor.hotspot = (shape.hotspot_x, shape.hotspot_y);
-                cursor.size = (shape.width as usize, shape.height as usize);
-                cursor.argb = shape
-                    .bgra
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|p| u32::from_le_bytes(*p))
-                    .collect();
-                cursor.image = cursor_image(
-                    shape.width,
-                    shape.height,
-                    shape.hotspot_x,
-                    shape.hotspot_y,
-                    &shape.bgra,
-                    true,
-                );
+                let sprite = Sprite {
+                    hotspot: (shape.hotspot_x, shape.hotspot_y),
+                    size: (shape.width as usize, shape.height as usize),
+                    argb: Arc::new(
+                        shape
+                            .bgra
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|p| u32::from_le_bytes(*p))
+                            .collect(),
+                    ),
+                    image: cursor_image(
+                        shape.width,
+                        shape.height,
+                        shape.hotspot_x,
+                        shape.hotspot_y,
+                        &shape.bgra,
+                        true,
+                    ),
+                };
+                remember_sprite(update.stream, &sprite);
+                cursor.sprite = Some(sprite);
             }
         }
         let report = cursor.report();
@@ -354,7 +399,8 @@ fn deliver(control: &Control, mailbox: &Mailbox, events: &dyn SourceEvents) {
         dirty = None;
         next_at = now + control.frame_interval();
         drawn_in = draw_in;
-        let image = if draw_in && cursor.visible && !cursor.argb.is_empty() {
+        let sprite = cursor.sprite.as_ref().filter(|_| draw_in && cursor.visible);
+        let image = if let Some(sprite) = sprite {
             let mut storage = pool.take(bytes.len());
             if let Some(dst) = Arc::get_mut(&mut storage) {
                 dst.copy_from_slice(bytes);
@@ -364,11 +410,11 @@ fn deliver(control: &Control, mailbox: &Mailbox, events: &dyn SourceEvents) {
                     *h,
                     w * 4,
                     &CursorSprite {
-                        pixels: &cursor.argb,
-                        width: cursor.size.0,
-                        height: cursor.size.1,
-                        left: i64::from(cursor.x - cursor.hotspot.0),
-                        top: i64::from(cursor.y - cursor.hotspot.1),
+                        pixels: &sprite.argb,
+                        width: sprite.size.0,
+                        height: sprite.size.1,
+                        left: i64::from(cursor.x - sprite.hotspot.0),
+                        top: i64::from(cursor.y - sprite.hotspot.1),
                     },
                 );
             }
@@ -420,12 +466,29 @@ mod tests {
         assert!(!cursor.in_video(false), "nothing to draw yet");
         assert!(cursor.in_video(true));
         // A picture too large for a viewer cursor is drawn into the video.
-        cursor.argb = vec![0xffff_ffff; 200 * 200];
+        let large = Sprite {
+            hotspot: (0, 0),
+            size: (200, 200),
+            argb: Arc::new(vec![0xffff_ffff; 200 * 200]),
+            image: None,
+        };
+        cursor.sprite = Some(large.clone());
         assert!(cursor.in_video(false));
-        cursor.image = cursor_image(2, 2, 0, 0, &[255; 16], true);
+        assert_eq!(cursor.report(), CursorReport::InVideo);
+        let small = Sprite {
+            size: (2, 2),
+            argb: Arc::new(vec![0xffff_ffff; 4]),
+            image: cursor_image(2, 2, 0, 0, &[255; 16], true),
+            ..large
+        };
+        cursor.sprite = Some(small.clone());
         assert!(!cursor.in_video(false));
         assert!(cursor.in_video(true));
         assert!(matches!(cursor.report(), CursorReport::Image(_)));
+        // A new capture of the stream starts from its last picture.
+        remember_sprite(9001, &small);
+        assert!(remembered_sprite(9001).is_some_and(|s| s.image == small.image));
+        assert!(remembered_sprite(9002).is_none());
     }
 
     #[test]
