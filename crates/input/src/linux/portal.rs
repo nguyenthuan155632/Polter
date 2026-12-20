@@ -36,9 +36,10 @@ const KEYSTATE_LATCHED: u32 = 1;
 const KEYSTATE_LOCKED: u32 = 2;
 
 /// The Caps Lock state as KWin reports it through `org_kde_kwin_keystate`, a global any
-/// client may bind and that tells lock changes without keyboard focus. The portal itself has
-/// no way to ask, and GNOME offers nothing like it (mutter sends the lock state only to the
-/// focused window's `wl_keyboard`).
+/// client may bind and that tells lock changes without keyboard focus. The portal's Notify
+/// methods have no way to ask, and GNOME offers nothing like it (mutter sends the lock state
+/// only to the focused window's `wl_keyboard`, and to EIS clients, which
+/// [`Session::set_caps_lock`] uses).
 struct KeyState {
     _conn: Connection,
     queue: EventQueue<Locks>,
@@ -293,10 +294,13 @@ impl Injector for PortalInjector {
         self.live()?.type_text(text).map_err(err)
     }
 
-    /// Presses Caps Lock when KWin reports the other state; nothing where the state cannot be
-    /// learned (GNOME).
+    /// Presses Caps Lock when the desktop reports the other state: through the session where
+    /// it tells the state (GNOME, input through EIS), else as KWin reports it; nothing where
+    /// the state cannot be learned (GNOME without EIS).
     fn set_caps_lock(&mut self, on: bool) -> Result<(), String> {
-        self.live()?;
+        if self.live()?.set_caps_lock(on).map_err(err)?.is_some() {
+            return Ok(());
+        }
         let Some(keystate) = self.keystate.get_or_insert_with(KeyState::open) else {
             return Ok(());
         };

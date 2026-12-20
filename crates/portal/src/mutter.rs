@@ -834,6 +834,85 @@ impl Drop for VirtualMonitor {
     }
 }
 
+/// Smooth scrolling as from fingers on a touchpad, through a Mutter RemoteDesktop session of
+/// its own. EIS, which takes a portal session's input on GNOME, scrolls only as a wheel
+/// (mutter gives its scroll events the wheel source), so applications would neither scroll by
+/// pixels nor glide on after the fingers lift.
+pub(crate) struct FingerScroll {
+    bus: Bus,
+    session: String,
+}
+
+impl FingerScroll {
+    pub(crate) fn open() -> Result<FingerScroll, Error> {
+        let bus = d_bus(Box::new(|_| {}))?;
+        let made = (|| {
+            let r = call(
+                &bus,
+                REMOTE_DESKTOP,
+                REMOTE_DESKTOP_PATH,
+                REMOTE_DESKTOP,
+                "CreateSession",
+                vec![],
+            )?;
+            let session = r
+                .arg(0)
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::Portal("CreateSession returned no session".into()))?
+                .to_string();
+            let rd_session = format!("{REMOTE_DESKTOP}.Session");
+            if let Err(e) = call(&bus, REMOTE_DESKTOP, &session, &rd_session, "Start", vec![]) {
+                let _ = call(&bus, REMOTE_DESKTOP, &session, &rd_session, "Stop", vec![]);
+                return Err(e);
+            }
+            Ok(session)
+        })();
+        match made {
+            Ok(session) => Ok(FingerScroll { bus, session }),
+            Err(e) => {
+                bus.close();
+                Err(e)
+            }
+        }
+    }
+
+    /// Scrolls by `(dx, dy)` (as the portal's `NotifyPointerAxis` counts them); `finish` ends
+    /// the scroll, so kinetic scrolling may start.
+    pub(crate) fn axis(&self, dx: f64, dy: f64, finish: bool) -> Result<(), Error> {
+        // Axis flags: bit 0 finish; no source bits means fingers.
+        let flags = u32::from(finish);
+        self.bus
+            .call_no_reply(Message::call(
+                REMOTE_DESKTOP,
+                &self.session,
+                &format!("{REMOTE_DESKTOP}.Session"),
+                "NotifyPointerAxis",
+                vec![Value::F64(dx), Value::F64(dy), Value::U32(flags)],
+            ))
+            .map_err(bus_error)
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.bus.is_closed()
+    }
+}
+
+impl Drop for FingerScroll {
+    fn drop(&mut self) {
+        if !self.bus.is_closed() {
+            let _ = call(
+                &self.bus,
+                REMOTE_DESKTOP,
+                &self.session,
+                &format!("{REMOTE_DESKTOP}.Session"),
+                "Stop",
+                vec![],
+            );
+        }
+        self.bus.close();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
