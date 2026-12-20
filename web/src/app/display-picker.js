@@ -294,9 +294,12 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     if (view.ticketHolds(ticket)) parts.transport.connect();
   }
 
-  // Nothing is refitted while the host shows the whole display for its lock screen.
+  // Nothing is refitted while the host shows the whole display for its lock screen. A changed
+  // room choice is sent even when the size stays: it alone takes the window off the virtual
+  // display.
   const fitIsStale = () =>
-    Boolean(view.window) && !view.windowLocked && fitWorthSending(view.sentFit, view.windowFit());
+    Boolean(view.window) && !view.windowLocked &&
+    (fitWorthSending(view.sentFit, view.windowFit()) || view.roomChanged());
 
   // Asks the host to fit the shared window to this screen again, in the running session. One
   // request at a time: changes made meanwhile give one more request, measured when it is sent,

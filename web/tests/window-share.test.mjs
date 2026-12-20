@@ -1805,3 +1805,33 @@ pageTest('extra room is not asked from a host without it, nor with Large text', 
   const large = await sharpOnPhone(context, { windowRoom: true, hostRoom: true, windowText: 'large' });
   assert.equal(large.switches.at(-1).windowRoom, undefined);
 });
+
+pageTest('turning extra room off is sent even when the size asked stays the same', async (context) => {
+  // At DPR 2 Sharp asks the screen's own size with or without room.
+  const page = await sharpOnPhone(context, { density: 2, windowRoom: true, hostRoom: true });
+  const asked = page.switches.at(-1);
+  assert.equal(asked.windowRoom, true);
+  assert.equal(page.view.window.virtualDisplay, true);
+  const sent = page.switches.length;
+  page.view.windowRoom = false;
+  page.picker.windowTextChanged();
+  await flush();
+  assert.equal(page.switches.length, sent + 1, 'the host is told');
+  const back = page.switches.at(-1);
+  assert.equal(back.windowRoom, undefined);
+  assert.deepEqual(back.windowFit, asked.windowFit);
+  assert.equal(page.view.window.virtualDisplay, false);
+  // On again, then Data Saver, which never asks for room.
+  page.view.windowRoom = true;
+  page.picker.windowTextChanged();
+  await flush();
+  assert.equal(page.switches.at(-1).windowRoom, true);
+  page.view.prefs.dataSaver = true;
+  page.picker.windowTextChanged();
+  await flush();
+  assert.equal(page.switches.at(-1).windowRoom, undefined);
+  const settled = page.switches.length;
+  page.picker.windowTextChanged();
+  await flush();
+  assert.equal(page.switches.length, settled, 'no change, no request');
+});
