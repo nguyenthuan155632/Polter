@@ -33,6 +33,8 @@ export function createView(stage, { touchUi }) {
     window: null,
     /** The window size last asked for on this touch screen, or null. */
     sentFit: null,
+    /** Whether extra room was asked with sentFit (see roomAsked), or null before any fit. */
+    sentRoom: null,
     /**
      * The stage as it is with the on-screen keyboard closed ({ width, height }), or null for
      * the stage as it is now; the touch viewport supplies it.
@@ -70,6 +72,7 @@ export function createView(stage, { touchUi }) {
     setWindow(next) {
       if (next?.id !== view.window?.id) {
         view.sentFit = null;
+        view.sentRoom = null;
         view.windowLocked = false;
       }
       view.window = next || null;
@@ -115,14 +118,28 @@ export function createView(stage, { touchUi }) {
     },
 
     /**
+     * Whether the extra room choice now differs from the one sent with the last fit: the
+     * host moves the window on or off the virtual display only when told, even when the
+     * size asked stays the same.
+     */
+    roomChanged() {
+      return view.sentRoom !== null && view.sentRoom !== view.roomAsked();
+    },
+
+    /**
      * Fields that ask the host for the shared window: its id and, on touch screens, the size
-     * it should take here (remembered as sentFit). Empty while a whole display is shown.
+     * it should take here (remembered as sentFit, the room choice as sentRoom). Empty while
+     * a whole display is shown.
      */
     windowFields() {
       if (!view.window) return {};
       const fit = view.windowFit();
-      if (fit) view.sentFit = fit;
-      return windowFields(view.window.id, fit, view.roomAsked());
+      const room = view.roomAsked();
+      if (fit) {
+        view.sentFit = fit;
+        view.sentRoom = room;
+      }
+      return windowFields(view.window.id, fit, room);
     },
 
     clear() {
