@@ -164,6 +164,13 @@ export default {
     roomOff: 'Non',
     roomNote: 'Avec Net, une fenêtre trop haute pour l’écran du Mac passe sur un écran virtuel pendant le partage et reste ainsi en 1:1. Elle revient ensuite.',
     roomSaver: 'Inutilisé quand l’économiseur de données est activé : son image plus petite rendrait floue la fenêtre agrandie.',
+    pick: 'Partager une fenêtre…',
+    pickNote: 'La fenêtre se choisit sur l’ordinateur.',
+    picking: 'Choisissez la fenêtre sur l’ordinateur…',
+    picked: 'Fenêtre choisie',
+    viewOnly: 'Affichage seul',
+    viewOnlyNote: 'Affichage seul : ce bureau ne permet pas de contrôler une seule fenêtre partagée.',
+    pickFailed: 'La fenêtre n’a pas pu être partagée.',
   },
   stream: {
     picture: 'Image',

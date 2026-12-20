@@ -164,6 +164,13 @@ export default {
     roomOff: 'Off',
     roomNote: 'With Sharp, a window too tall for the Mac’s screen moves to a virtual display while shared, so it stays 1:1. It comes back when sharing ends.',
     roomSaver: 'Not used while Data Saver is on: its smaller picture would blur the larger window.',
+    pick: 'Share a window…',
+    pickNote: 'The window is chosen at the computer.',
+    picking: 'Choose the window on the computer…',
+    picked: 'Chosen window',
+    viewOnly: 'View only',
+    viewOnlyNote: 'View only: this desktop does not allow control of a single shared window.',
+    pickFailed: 'The window could not be shared.',
   },
   stream: {
     picture: 'Picture',

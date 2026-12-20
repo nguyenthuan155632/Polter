@@ -164,6 +164,13 @@ export default {
     roomOff: 'Não',
     roomNote: 'Com Nítido, uma janela alta demais para a tela do Mac vai para uma tela virtual enquanto é compartilhada e fica 1:1. Ela volta ao terminar.',
     roomSaver: 'Não é usado com a Economia de dados ativada: a imagem menor deixaria a janela maior desfocada.',
+    pick: 'Compartilhar uma janela…',
+    pickNote: 'A janela é escolhida no computador.',
+    picking: 'Escolha a janela no computador…',
+    picked: 'Janela escolhida',
+    viewOnly: 'Somente visualização',
+    viewOnlyNote: 'Somente visualização: esta área de trabalho não permite controlar uma única janela compartilhada.',
+    pickFailed: 'Não foi possível compartilhar a janela.',
   },
   stream: {
     picture: 'Imagem',

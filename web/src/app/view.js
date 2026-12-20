@@ -85,12 +85,13 @@ export function createView(stage, { touchUi }) {
     },
 
     /**
-     * The size a shared window should take on this touch screen (null on desktops): the stage
-     * with the keyboard closed, in points, made larger by the Sharp factor when chosen. The
-     * keyboard never changes it: opening it only slides the picture up.
+     * The size a shared window should take on this touch screen (null on desktops and for a
+     * window chosen at the computer): the stage with the keyboard closed, in points, made
+     * larger by the Sharp factor when chosen. The keyboard never changes it: opening it only
+     * slides the picture up.
      */
     windowFit() {
-      if (!touchUi) return null;
+      if (!touchUi || view.window?.picked) return null;
       const fit = measureWindowFit(stage, view.closedStage(), { edgeToEdge: inNativeShell() });
       if (!fit || view.windowText !== 'sharp') return fit;
       const density = globalThis.window?.devicePixelRatio;

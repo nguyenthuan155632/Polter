@@ -1,12 +1,13 @@
 // The display popover: the host's displays (switch, open in a new tab, remove or add a
 // virtual one), the windows that can be shared on their own (macOS hosts) with how they are
-// sized on touch screens, the fit/actual size choice and the resolution controls.
+// sized on touch screens, or the row that has one chosen at the computer (GNOME and KDE on
+// Wayland), the fit/actual size choice and the resolution controls.
 import { byId, make } from '../../core/dom.js';
 import { hostRequest } from '../../core/http.js';
 import { modeChangeCounter, mountMacModeControls, mountWindowsModeControls } from '../../display/mode-controls.js';
 import { matchTargetFor } from '../../display/resolution.js';
 import { t } from '../../i18n/translate.js';
-import { addVirtualRow, displayReshaped, displayRow, fetchWindows, listFingerprint, sizeLine, windowRow } from './display-rows.js';
+import { addVirtualRow, displayReshaped, displayRow, fetchWindows, listFingerprint, pickWindowRow, sizeLine, windowRow } from './display-rows.js';
 import { choiceRow } from './fields.js';
 
 /** Wait before telling a Windows user that the driver may ask for approval. */
@@ -131,6 +132,34 @@ export function mountDisplayPanel(popover, deps) {
     box.replaceChildren(heading, ...(rows.length ? rows : [make('p', t('windows.none'), 'sub')]), ...tail);
   }
 
+  // Hosts where the window is chosen at the computer list none: one row starts that choice,
+  // below the window shared now when it was chosen that way. The row waits while the host
+  // does, also in a popover opened meanwhile; a refusal is shown by the picker.
+  function showPicker(box) {
+    const heading = make('div', t('windows.heading'), 'pop-heading');
+    const shared = getWindow();
+    const current = shared?.picked ? [windowRow(shared, true, () => {})] : [];
+    const waiting = () => Boolean(deps.isPickingWindow?.());
+    const follow = async (picked) => {
+      const shown = await picked;
+      if (!box.isConnected) return;
+      if (shown) popover.close();
+      else render();
+    };
+    function render() {
+      const row = pickWindowRow(waiting(), () => {
+        if (waiting()) return;
+        const picked = deps.pickWindow();
+        render();
+        follow(picked);
+      });
+      box.replaceChildren(heading, ...current, row);
+    }
+    render();
+    // A call while a choice waits joins it.
+    if (waiting()) follow(deps.pickWindow());
+  }
+
   async function fill(body) {
     const snapshot = getHost();
     const list = make('div', null, 'display-list');
@@ -181,7 +210,8 @@ export function mountDisplayPanel(popover, deps) {
     if (snapshot.windowSharing === true) {
       const windowBox = make('div', null, 'window-list');
       body.append(windowBox);
-      showWindows(windowBox);
+      if (snapshot.windowPicker === true && deps.pickWindow) showPicker(windowBox);
+      else showWindows(windowBox);
     }
 
     const withModes = !deps.phoneUi && snapshot.displayModes !== false;

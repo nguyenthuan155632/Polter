@@ -164,6 +164,13 @@ export default {
     roomOff: '끔',
     roomNote: '선명하게에서 Mac 화면보다 큰 창은 공유하는 동안 가상 디스플레이로 옮겨져 1:1로 보입니다. 공유가 끝나면 돌아옵니다.',
     roomSaver: '데이터 절약 모드에서는 쓰이지 않습니다. 작은 화면으로는 커진 창이 흐려지기 때문입니다.',
+    pick: '창 공유…',
+    pickNote: '창은 컴퓨터에서 선택합니다.',
+    picking: '컴퓨터에서 창을 선택하세요…',
+    picked: '선택한 창',
+    viewOnly: '보기 전용',
+    viewOnlyNote: '보기 전용: 이 데스크톱에서는 따로 공유한 창을 조작할 수 없습니다.',
+    pickFailed: '창을 공유하지 못했습니다.',
   },
   stream: {
     picture: '화면',

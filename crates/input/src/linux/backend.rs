@@ -52,6 +52,11 @@ pub(crate) trait Injector: Send {
         x: f64,
         y: f64,
     ) -> Result<(), String>;
+    /// Moves the pointer to `(x, y)` in the picture pixels of a window the desktop streams on
+    /// its own (a window picked in the portal's dialog), by the number it is shared under.
+    fn move_in_window(&mut self, _window: u32, _x: f64, _y: f64) -> Result<(), String> {
+        Err("This desktop cannot aim the pointer at a single window.".into())
+    }
     /// Presses or releases a button at the pointer.
     fn button(&mut self, button: Button, down: bool) -> Result<(), String>;
     /// Scrolls at the pointer.

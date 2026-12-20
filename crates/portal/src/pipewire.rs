@@ -18,6 +18,7 @@ const FLAG_AUTOCONNECT: u32 = 1 << 0;
 const FLAG_MAP_BUFFERS: u32 = 1 << 2;
 const STATE_ERROR: c_int = -1;
 const STATE_UNCONNECTED: c_int = 0;
+const STATE_PAUSED: c_int = 2;
 const STATE_STREAMING: c_int = 3;
 const VERSION_STREAM_EVENTS: u32 = 2;
 const CHUNK_FLAG_CORRUPTED: i32 = 1;
@@ -225,6 +226,8 @@ struct State {
     streaming: bool,
     cursor_meta: bool,
     last_cursor: Option<(bool, i32, i32)>,
+    /// A pause after streaming ends the capture ([`Capture::end_when_unlinked`]).
+    end_on_pause: bool,
 }
 
 impl State {
@@ -285,6 +288,19 @@ impl Capture {
                     offsets.iter().map(|&o| base.add(o).cast()).collect();
                 (inner.lib.stream_update_params)(stream, params.as_mut_ptr(), params.len() as u32);
             }
+            (inner.lib.thread_loop_unlock)(inner.thread_loop);
+        }
+    }
+
+    /// Ends the capture when its stream pauses after streaming: the source node went away.
+    /// Mutter removes a window stream's node when the window closes but keeps the session
+    /// open, so this is the only sign of it. Monitor streams do not need it.
+    pub fn end_when_unlinked(&self) {
+        let inner = &self.inner;
+        // SAFETY: the state is only touched under the loop lock, and lives until Drop.
+        unsafe {
+            (inner.lib.thread_loop_lock)(inner.thread_loop);
+            (*inner.state).end_on_pause = true;
             (inner.lib.thread_loop_unlock)(inner.thread_loop);
         }
     }
@@ -379,6 +395,7 @@ impl Inner {
                 streaming: false,
                 cursor_meta,
                 last_cursor: None,
+                end_on_pause: false,
             })),
         };
         if context.is_null() {
@@ -494,6 +511,9 @@ unsafe extern "C" fn on_state_changed(data: Data, _old: c_int, state: c_int, err
             st.end(Error::PipeWire(format!("screen stream failed: {why}")));
         }
         STATE_UNCONNECTED if st.streaming => st.end(Error::SessionClosed),
+        STATE_PAUSED if st.streaming && st.end_on_pause => {
+            st.end(Error::PipeWire("the shared window was closed".into()))
+        }
         _ => {}
     }
 }

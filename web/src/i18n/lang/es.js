@@ -164,6 +164,13 @@ export default {
     roomOff: 'No',
     roomNote: 'Con Nítido, una ventana demasiado alta para la pantalla del Mac pasa a una pantalla virtual mientras se comparte, así se ve 1:1. Vuelve al terminar.',
     roomSaver: 'No se usa con el ahorro de datos activado: su imagen más pequeña desenfocaría la ventana más grande.',
+    pick: 'Compartir una ventana…',
+    pickNote: 'La ventana se elige en el ordenador.',
+    picking: 'Elige la ventana en el ordenador…',
+    picked: 'Ventana elegida',
+    viewOnly: 'Solo ver',
+    viewOnlyNote: 'Solo ver: este escritorio no permite controlar una sola ventana compartida.',
+    pickFailed: 'No se pudo compartir la ventana.',
   },
   stream: {
     picture: 'Imagen',

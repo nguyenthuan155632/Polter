@@ -422,7 +422,15 @@ impl Host {
             .map(|windows| WindowShares::with_room(windows, crate::window::RESTORE_GRACE, room));
         if let Some(shares) = &windows {
             let released = shares.clone();
-            media.set_on_window_released(Some(Arc::new(move |window| released.release(window))));
+            media.set_on_window_released(Some(Arc::new(move |window| {
+                released.release(window);
+                #[cfg(target_os = "linux")]
+                crate::window_portal::release_later(
+                    window,
+                    Arc::downgrade(&released),
+                    crate::window::RESTORE_GRACE,
+                );
+            })));
             let moved = shares.clone();
             media.set_on_window_moved(Some(Arc::new(move |from, to| moved.moved(from, to))));
             let follower = shares.clone();
@@ -1018,6 +1026,7 @@ impl Host {
             "colours" => Value::Array(colours),
             "windowSharing" => self.windows.is_some(),
             "windowRoom" => self.windows.as_ref().is_some_and(|w| w.offers_room()),
+            "windowPicker" => self.windows.as_ref().is_some_and(|w| w.system().picks_at_computer()),
             "privacyScreen" => self.privacy.is_some(),
             "localSettings" => req.local,
             "update" => update_payload(&self.system.version),
@@ -1162,6 +1171,47 @@ impl Host {
         Ok(polter_json::object! { "windows" => Value::Array(rows) })
     }
 
+    /// Asks the user at the computer to pick a window in the desktop's own dialog (GNOME and
+    /// KDE Plasma, which give no window list), and answers once they did: `{"window":{...}}`
+    /// to share like a listed one. 403 when refused, 408 when nobody answered, 409 while
+    /// another pick is asking, 404 where windows are not picked at the computer.
+    fn pick_window(&self, _req: &ApiCall) -> HostResult<Object> {
+        let shares = self.window_shares()?;
+        if !shares.system().picks_at_computer() {
+            return Err(HostError::new(
+                "Windows are not picked at the computer here.",
+                404,
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use polter_portal::Error;
+            let picked = crate::window_portal::pick(shares).map_err(|e| {
+                let status = match &e {
+                    Error::Denied => 403,
+                    Error::NotApproved => 408,
+                    Error::Portal(why) if why.contains("already showing") => 409,
+                    _ => 503,
+                };
+                HostError::new(e.to_string(), status)
+            })?;
+            let window = shares.system().window(picked.id).ok_or_else(window_gone)?;
+            Ok(polter_json::object! {
+                "window" => polter_json::object! {
+                    "id" => picked.id.to_string(),
+                    "app" => window.app.as_str(),
+                    "title" => window.title.as_str(),
+                    "width" => window.frame.width.round() as i64,
+                    "height" => window.frame.height.round() as i64,
+                    "picked" => true,
+                    "viewOnly" => !picked.controllable,
+                },
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(window_gone())
+    }
+
     /// A JPEG of one window `/api/windows` lists (`raw` is the id in the path): 404 when it is
     /// not listed or gone, 503 without Screen Recording or when no still came in time.
     fn window_thumbnail(&self, raw: &str, req: &ApiCall) -> HostResult<Vec<u8>> {
@@ -1254,7 +1304,8 @@ impl Host {
         let (session, answer) = self.media.answer(request).map_err(window_error)?;
         let mut reply = polter_json::object! { "sessionID" => session.as_str(), "sdp" => answer };
         if let Some(shared) = shared {
-            let mut window = shared.to_json();
+            let mut window =
+                crate::window::report_json(self.window_shares()?.system().as_ref(), &shared);
             self.watch_tabs(&session, &shared, &mut window);
             reply.insert("window", window);
         }
@@ -1414,7 +1465,8 @@ impl Host {
         }
         let mut reply = Object::new();
         if let Some(shared) = shared {
-            let mut window = shared.to_json();
+            let mut window =
+                crate::window::report_json(self.window_shares()?.system().as_ref(), &shared);
             self.watch_tabs(session, &shared, &mut window);
             reply.insert("window", window);
         }
@@ -1622,7 +1674,7 @@ impl Host {
 }
 
 /// The endpoints with a fixed path: method, path and handler.
-const ENDPOINTS: [(&str, &str, Endpoint); 16] = [
+const ENDPOINTS: [(&str, &str, Endpoint); 17] = [
     ("GET", "/api/device", Host::describe_device),
     ("GET", "/api/control-state", Host::viewing_state),
     ("POST", "/api/control-state", Host::stop_viewing),
@@ -1638,6 +1690,7 @@ const ENDPOINTS: [(&str, &str, Endpoint); 16] = [
     ("POST", "/api/clipboard", Host::clipboard),
     ("POST", "/api/displays", Host::add_display),
     ("GET", "/api/windows", Host::list_windows),
+    ("POST", "/api/windows/pick", Host::pick_window),
     ("GET", "/api/peers", Host::list_peers),
 ];
 

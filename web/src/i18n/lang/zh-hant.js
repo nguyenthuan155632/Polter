@@ -164,6 +164,13 @@ export default {
     roomOff: '關',
     roomNote: '清晰模式下，比 Mac 螢幕還高的視窗在分享時會移到虛擬顯示器上，維持 1:1。分享結束後會移回。',
     roomSaver: '開啟省流量模式時不使用：較小的畫面會讓放大的視窗變模糊。',
+    pick: '分享一個視窗…',
+    pickNote: '視窗在電腦上選擇。',
+    picking: '請在電腦上選擇視窗…',
+    picked: '已選視窗',
+    viewOnly: '僅檢視',
+    viewOnlyNote: '僅檢視：此桌面不允許控制單獨分享的視窗。',
+    pickFailed: '無法分享該視窗。',
   },
   stream: {
     picture: '畫面',

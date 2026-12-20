@@ -164,6 +164,13 @@ export default {
     roomOff: 'Aus',
     roomNote: 'Mit Scharf wandert ein Fenster, das für den Mac-Bildschirm zu hoch ist, beim Teilen auf einen virtuellen Bildschirm und bleibt so 1:1. Danach kommt es zurück.',
     roomSaver: 'Im Datensparmodus nicht genutzt: Sein kleineres Bild würde das größere Fenster unscharf machen.',
+    pick: 'Ein Fenster teilen…',
+    pickNote: 'Das Fenster wird am Computer ausgewählt.',
+    picking: 'Fenster am Computer auswählen…',
+    picked: 'Ausgewähltes Fenster',
+    viewOnly: 'Nur ansehen',
+    viewOnlyNote: 'Nur ansehen: Dieser Desktop erlaubt keine Steuerung eines einzeln geteilten Fensters.',
+    pickFailed: 'Das Fenster konnte nicht geteilt werden.',
   },
   stream: {
     picture: 'Bild',

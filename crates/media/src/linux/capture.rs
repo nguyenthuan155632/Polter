@@ -641,14 +641,15 @@ fn find_output(display_id: u32) -> Result<(Desktop, Output), MediaError> {
     Ok((desktop, output))
 }
 
-/// The desktop and the pixel size of window `window`: an X11 client window, or a wlroots
-/// toplevel.
+/// The desktop and the pixel size of window `window`: an X11 client window, a wlroots
+/// toplevel, or a window picked at the computer on GNOME and KDE.
 #[cfg(target_os = "linux")]
 fn find_window(window: u32) -> Result<(Desktop, u32, u32), MediaError> {
     let desktop = polter_desktop::detect();
     let size = match desktop {
         Desktop::X11 => super::x11::window_size(None, window)?,
         Desktop::Wlroots => super::ext_capture::window_size(window)?,
+        Desktop::Portal => super::portal::window_size(window),
         _ => None,
     };
     let (width, height) = size.ok_or(MediaError::WindowNotFound)?;

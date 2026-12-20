@@ -42,9 +42,11 @@ const positive = (value) => (Number.isFinite(value) && value > 0 ? Math.round(va
 
 /**
  * A window record from a host answer ({ id, app, title, width, height, resized, usable,
- * virtualDisplay, room } or a row of GET /api/windows), with checked fields; null without a
- * string id. `virtualDisplay` is true while the host keeps the window on a virtual display
- * for room, `room` the points it may take there.
+ * virtualDisplay, room, picked, viewOnly } or a row of GET /api/windows), with checked
+ * fields; null without a string id. `virtualDisplay` is true while the host keeps the window
+ * on a virtual display for room, `room` the points it may take there. `picked` marks a window
+ * chosen at the computer (POST /api/windows/pick), which the host neither fits nor moves;
+ * `viewOnly` one it shares without control.
  */
 export function readWindow(raw) {
   if (typeof raw?.id !== 'string' || !raw.id) return null;
@@ -66,8 +68,16 @@ export function readWindow(raw) {
   if (room.width && room.height) record.room = room;
   // Back on its own display: an earlier room is no longer true (see succeed()).
   else if (record.virtualDisplay === false) record.room = undefined;
+  if (raw.picked === true) record.picked = true;
+  if (typeof raw.viewOnly === 'boolean') record.viewOnly = raw.viewOnly;
   return record;
 }
+
+/**
+ * Whether input may go to what is shown: not to a window the host shares view only (one
+ * chosen at the computer on a desktop that allows no control of a single window).
+ */
+export const takesInput = (shared) => shared?.viewOnly !== true;
 
 /**
  * One choice of window can live on under new ids: each tab of a macOS window is a window of

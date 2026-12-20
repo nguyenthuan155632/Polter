@@ -149,6 +149,52 @@ pub(crate) fn start(
     )
 }
 
+/// Pixel size of a window picked at the computer, while it is shown.
+pub(crate) fn window_size(window: u32) -> Option<(u32, u32)> {
+    polter_portal::window_picker()
+        .get(window)
+        .map(|pick| pick.size())
+}
+
+/// Starts capturing a window picked at the computer (`polter_portal::window_picker`), in
+/// its own portal session. Its size follows the window; when the window closes the stream
+/// ends and the pick is marked ended, so the window watch finds it gone.
+pub(crate) fn start_window(
+    window: u32,
+    options: SourceOptions,
+    events: Arc<dyn SourceEvents>,
+) -> Result<Box<dyn CaptureSource>, MediaError> {
+    let pick = polter_portal::window_picker()
+        .get(window)
+        .ok_or(MediaError::WindowNotFound)?;
+    let control = Control::new(options)?;
+    let mailbox = new_mailbox();
+    let mut inner = sink(Arc::clone(&mailbox));
+    let watched = Arc::clone(&pick);
+    let capture = pick
+        .session()
+        .capture(pick.stream(), move |event| {
+            // Pictures, not the stream's format, carry the window's size.
+            match &event {
+                CaptureEvent::Frame(f) => watched.set_size(f.width, f.height),
+                CaptureEvent::Ended(_) => watched.end(),
+                _ => {}
+            }
+            inner(event);
+        })
+        .map_err(portal_error)?;
+    capture.end_when_unlinked();
+    spawn(
+        control,
+        events,
+        mailbox,
+        Feed::Portal {
+            _capture: capture,
+            _session: Arc::clone(pick.session()),
+        },
+    )
+}
+
 /// Starts capturing a GNOME virtual display made by this host.
 fn start_virtual(
     monitor: &Arc<VirtualMonitor>,
