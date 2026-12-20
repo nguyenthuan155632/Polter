@@ -274,7 +274,7 @@ impl ScreenFeed {
 
     /// What the viewer should do about the cursor, as the running backend last reported.
     pub fn cursor_report(&self) -> CursorReport {
-        *lock(&self.inner.cursor)
+        lock(&self.inner.cursor).clone()
     }
 
     /// The viewer reported a picture: stop keeping the first frame for idle re-pushes.

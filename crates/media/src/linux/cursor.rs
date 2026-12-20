@@ -1,9 +1,15 @@
 //! Cursor shapes on Linux. X11 names its cursors after the cursor theme (`left_ptr`, `xterm`,
 //! `hand2`, or CSS names in newer themes); those names map to the CSS cursor names the viewer
-//! knows. On wlroots compositors the shape is not available to clients, so the cursor is drawn
-//! into the video instead.
+//! knows. Wayland compositors hand out the cursor picture instead (the portal's cursor
+//! metadata, ext-image-copy-capture cursor sessions): it goes to the viewer as a small PNG.
+//! Where neither is available the cursor is drawn into the video.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use crate::policy::CursorImage;
+
+/// Largest cursor picture sent to the viewer; browsers ignore larger cursor images.
+pub(crate) const CURSOR_IMAGE_LIMIT: u32 = 128;
 
 static LAST_SHAPE: Mutex<&'static str> = Mutex::new("default");
 
@@ -138,9 +144,174 @@ pub fn css_from_xcursor_name(name: &str) -> &'static str {
     }
 }
 
+/// The viewer's cursor picture for a `width` x `height` BGRA image with its hot spot; `None`
+/// when it is empty or larger than [`CURSOR_IMAGE_LIMIT`]. `premultiplied` alpha (as GNOME and
+/// wlroots give it) is undone for the PNG.
+pub(crate) fn cursor_image(
+    width: u32,
+    height: u32,
+    hot_x: i32,
+    hot_y: i32,
+    bgra: &[u8],
+    premultiplied: bool,
+) -> Option<Arc<CursorImage>> {
+    if width == 0
+        || height == 0
+        || width > CURSOR_IMAGE_LIMIT
+        || height > CURSOR_IMAGE_LIMIT
+        || bgra.len() < (width * height * 4) as usize
+    {
+        return None;
+    }
+    let pixels = &bgra[..(width * height * 4) as usize];
+    let hot_x = hot_x.clamp(0, width as i32 - 1) as u32;
+    let hot_y = hot_y.clamp(0, height as i32 - 1) as u32;
+    let argb: Vec<u32> = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| u32::from_le_bytes(*p))
+        .collect();
+    let id = image_fingerprint(width as u16, height as u16, hot_x as u16, hot_y as u16, &argb);
+    let mut rgba = Vec::with_capacity(pixels.len());
+    for &[b, g, r, a] in pixels.as_chunks::<4>().0 {
+        let straight = |c: u8| match a {
+            0 => 0,
+            255 => c,
+            _ if premultiplied => ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8,
+            _ => c,
+        };
+        rgba.extend_from_slice(&[straight(r), straight(g), straight(b), a]);
+    }
+    Some(Arc::new(CursorImage {
+        id,
+        hot_x,
+        hot_y,
+        png_base64: base64(&png_rgba(width, height, &rgba)),
+    }))
+}
+
+/// CRC-32 (ISO-HDLC) as PNG chunks use it.
+fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut crc = !0u32;
+    for part in parts {
+        for &byte in *part {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            }
+        }
+    }
+    !crc
+}
+
+/// An 8-bit RGBA PNG of `rgba`, stored without compression (cursors are small).
+pub(crate) fn png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let row = width as usize * 4;
+    let mut raw = Vec::with_capacity((row + 1) * height as usize);
+    for line in rgba.chunks_exact(row).take(height as usize) {
+        raw.push(0);
+        raw.extend_from_slice(line);
+    }
+    // zlib stream of stored deflate blocks.
+    let mut zlib = vec![0x78, 0x01];
+    let blocks = raw.chunks(0xffff);
+    let count = blocks.len().max(1);
+    if raw.is_empty() {
+        zlib.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    for (i, block) in raw.chunks(0xffff).enumerate() {
+        zlib.push(u8::from(i + 1 == count));
+        let len = block.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        png.extend_from_slice(kind);
+        png.extend_from_slice(data);
+        png.extend_from_slice(&crc32(&[kind, data]).to_be_bytes());
+    };
+    let mut header = Vec::with_capacity(13);
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &zlib);
+    chunk(b"IEND", &[]);
+    png
+}
+
+/// Standard base64 with padding.
+pub(crate) fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let n = (u32::from(group[0]) << 16)
+            | (u32::from(*group.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*group.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= group.len() {
+                out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_matches_reference() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn png_is_well_formed() {
+        // A 1x1 transparent picture, checked against a known-good encoding of the same data.
+        let png = png_rgba(1, 1, &[0, 0, 0, 0]);
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(crc32(&[b"IEND"]), 0xae42_6082);
+        assert_eq!(&png[png.len() - 4..], &0xae42_6082u32.to_be_bytes());
+        // IDAT: zlib header, one final stored block of 5 bytes, Adler-32 of [0, 0, 0, 0, 0].
+        let idat = png.windows(4).position(|w| w == b"IDAT").unwrap() + 4;
+        assert_eq!(
+            &png[idat..idat + 16],
+            &[0x78, 0x01, 1, 5, 0, 0xfa, 0xff, 0, 0, 0, 0, 0, 0, 0x05, 0, 0x01]
+        );
+    }
+
+    #[test]
+    fn cursor_pictures_are_bounded_and_straightened() {
+        assert!(cursor_image(129, 4, 0, 0, &vec![0; 129 * 16], true).is_none());
+        assert!(cursor_image(0, 4, 0, 0, &[], true).is_none());
+        // Half-transparent premultiplied white comes out as straight white.
+        let a = cursor_image(1, 1, 5, -1, &[128, 128, 128, 128], true).unwrap();
+        assert_eq!((a.hot_x, a.hot_y), (0, 0));
+        let b = cursor_image(1, 1, 0, 0, &[128, 128, 128, 128], true).unwrap();
+        assert_eq!(a.id, b.id);
+        let c = cursor_image(1, 1, 0, 0, &[128, 128, 128, 255], true).unwrap();
+        assert_ne!(a.id, c.id);
+        assert_ne!(a.png_base64, c.png_base64);
+    }
 
     #[test]
     fn theme_names_map_to_css() {

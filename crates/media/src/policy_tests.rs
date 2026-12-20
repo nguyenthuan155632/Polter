@@ -220,23 +220,64 @@ fn capture_timing() {
 
 #[test]
 fn cursor_messages_follow_state() {
-    let (m, sent) = cursor_messages("default", CursorReport::Shape("default"));
-    assert!(m.is_empty());
-    let (m, sent) = cursor_messages(&sent, CursorReport::Shape("text"));
-    assert_eq!(m, vec![cursor_shape_message("text")]);
-    let (m, sent) = cursor_messages(&sent, CursorReport::InVideo);
+    let mut sent = CursorSent::default();
+    assert!(cursor_messages(&mut sent, CursorReport::Shape("default")).is_empty());
     assert_eq!(
-        m,
+        cursor_messages(&mut sent, CursorReport::Shape("text")),
+        vec![cursor_shape_message("text")]
+    );
+    assert_eq!(
+        cursor_messages(&mut sent, CursorReport::InVideo),
         vec!["{\"type\":\"cursor-embedded\",\"embedded\":true}".to_string()]
     );
-    let (m, sent) = cursor_messages(&sent, CursorReport::InVideo);
-    assert!(m.is_empty());
-    let (m, _) = cursor_messages(&sent, CursorReport::Shape("default"));
+    assert!(cursor_messages(&mut sent, CursorReport::InVideo).is_empty());
     assert_eq!(
-        m,
+        cursor_messages(&mut sent, CursorReport::Shape("default")),
         vec![
             cursor_embedded_message(false),
             cursor_shape_message("default")
         ]
     );
+}
+
+#[test]
+fn cursor_pictures_go_to_a_viewer_once() {
+    let image = |id: u64| {
+        CursorReport::Image(std::sync::Arc::new(CursorImage {
+            id,
+            hot_x: 3,
+            hot_y: 4,
+            png_base64: "iVBO".into(),
+        }))
+    };
+    let mut sent = CursorSent::default();
+    assert_eq!(
+        cursor_messages(&mut sent, CursorReport::InVideo),
+        vec![cursor_embedded_message(true)]
+    );
+    assert_eq!(
+        cursor_messages(&mut sent, image(0xab)),
+        vec![
+            cursor_embedded_message(false),
+            "{\"type\":\"cursor-image\",\"id\":\"00000000000000ab\",\"x\":3,\"y\":4,\"png\":\"iVBO\"}"
+                .to_string()
+        ]
+    );
+    assert!(cursor_messages(&mut sent, image(0xab)).is_empty());
+    assert_eq!(cursor_messages(&mut sent, image(0xcd)).len(), 1);
+    // A picture sent before is named only.
+    assert_eq!(
+        cursor_messages(&mut sent, image(0xab)),
+        vec!["{\"type\":\"cursor-image\",\"id\":\"00000000000000ab\"}".to_string()]
+    );
+    assert_eq!(
+        cursor_messages(&mut sent, CursorReport::Shape("text")),
+        vec![cursor_shape_message("text")]
+    );
+    // The oldest pictures are sent in full again once many others came after them.
+    for id in 1..=40 {
+        cursor_messages(&mut sent, image(id));
+    }
+    assert!(cursor_messages(&mut sent, image(0xab))[0].contains("png"));
+    assert!(!cursor_messages(&mut sent, image(40))[0].contains("png"));
 }

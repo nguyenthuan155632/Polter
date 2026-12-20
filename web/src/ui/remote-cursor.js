@@ -6,6 +6,39 @@ export const HOST_CURSOR_NAMES = new Set(
   'default text pointer ew-resize ns-resize nwse-resize nesw-resize move wait progress crosshair not-allowed grab grabbing'.split(' '),
 );
 
+/** Cursor pictures a session keeps (the host assumes 32 of them are kept). */
+const CURSOR_PICTURES_KEPT = 64;
+const PICTURE_ID = /^[0-9a-f]{16}$/;
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+
+/**
+ * The host's cursor pictures of one session, by content id: the host sends a picture once with
+ * its hot spot and later names it by id only. `css(message)` gives the CSS cursor for a
+ * `cursor-image` message, `null` when it is malformed or names a picture not kept here.
+ */
+export function createCursorPictures(limit = CURSOR_PICTURES_KEPT) {
+  const kept = new Map();
+  return {
+    css({ id, png, x, y }) {
+      if (typeof id !== 'string' || !PICTURE_ID.test(id)) return null;
+      if (png !== undefined) {
+        const valid = typeof png === 'string' && BASE64.test(png)
+          && Number.isInteger(x) && Number.isInteger(y) && x >= 0 && y >= 0 && x < 1024 && y < 1024;
+        if (!valid) return null;
+        kept.delete(id);
+        kept.set(id, `url("data:image/png;base64,${png}") ${x} ${y}, default`);
+        while (kept.size > limit) kept.delete(kept.keys().next().value);
+      }
+      const css = kept.get(id);
+      if (css === undefined) return null;
+      // Most recently used last, so the oldest goes first.
+      kept.delete(id);
+      kept.set(id, css);
+      return css;
+    },
+  };
+}
+
 const INK = '#111114';
 /** The touch pointer's own colour, picked to stand out on any picture. */
 const TINT = '#1fdc68';

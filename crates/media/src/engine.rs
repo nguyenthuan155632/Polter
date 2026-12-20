@@ -252,7 +252,7 @@ struct ViewerPhase {
     closed: bool,
     prepare: Option<Arc<WarmupJob>>,
     cursor_cancel: Option<Arc<AtomicBool>>,
-    cursor_sent: String,
+    cursor_sent: policy::CursorSent,
     window_watch: Option<WindowWatch>,
 }
 
@@ -995,9 +995,7 @@ impl LiveViewer {
             };
             let messages = {
                 let mut st = lock(&session.st);
-                let (messages, sent) = policy::cursor_messages(&st.cursor_sent, report);
-                st.cursor_sent = sent;
-                messages
+                policy::cursor_messages(&mut st.cursor_sent, report)
             };
             for text in messages {
                 session.post_text(&text);
@@ -1514,7 +1512,7 @@ impl StreamHub {
                 closed: false,
                 prepare: None,
                 cursor_cancel: None,
-                cursor_sent: "default".to_string(),
+                cursor_sent: policy::CursorSent::default(),
                 window_watch: None,
             }),
             gate: SerialGate::new(),
@@ -2049,7 +2047,7 @@ mod tests {
                 closed: false,
                 prepare: None,
                 cursor_cancel: None,
-                cursor_sent: "default".to_string(),
+                cursor_sent: policy::CursorSent::default(),
                 window_watch: None,
             }),
             gate: SerialGate::new(),

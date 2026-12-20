@@ -50,9 +50,69 @@ pub fn host_time_ms_from_system_units(units: u64) -> f64 {
     units as f64 / 1_000_000.0
 }
 
+/// Picks the timestamps of one capture's frames: the presentation time the compositor reports
+/// when it is on `CLOCK_MONOTONIC`, that is no later than the arrival of the picture and at
+/// most `tolerance_ns` (about a frame) before it; else the arrival time. A stamp is never
+/// earlier than the one before, so falling back between the two clocks keeps the order.
+#[derive(Debug, Default)]
+pub(crate) struct FrameStamps {
+    last: i64,
+}
+
+impl FrameStamps {
+    /// The stamp of a picture that arrived at `arrived_ns` (host time) and that the compositor
+    /// says was presented at `presented_ns`.
+    pub(crate) fn stamp(
+        &mut self,
+        presented_ns: Option<i64>,
+        arrived_ns: i64,
+        tolerance_ns: i64,
+    ) -> i64 {
+        let chosen = match presented_ns {
+            Some(p) if p > 0 && p <= arrived_ns && arrived_ns - p <= tolerance_ns => p,
+            _ => arrived_ns,
+        };
+        let stamp = if self.last > 0 {
+            chosen.max(self.last + 1)
+        } else {
+            chosen
+        };
+        self.last = stamp;
+        stamp
+    }
+}
+
+/// Nanoseconds of a Wayland timestamp split into the high and low halves of the seconds and
+/// the nanoseconds (wlr-screencopy `ready`, ext-image-copy-capture `presentation_time`).
+pub(crate) fn wayland_time_ns(tv_sec_hi: u32, tv_sec_lo: u32, tv_nsec: u32) -> i64 {
+    let secs = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+    i64::try_from(secs)
+        .ok()
+        .and_then(|s| s.checked_mul(1_000_000_000))
+        .and_then(|ns| ns.checked_add(i64::from(tv_nsec)))
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presentation_times_are_used_when_they_agree() {
+        let frame = 16_666_667;
+        let mut stamps = FrameStamps::default();
+        // Presented 5 ms before the copy finished: the presentation time.
+        assert_eq!(stamps.stamp(Some(995_000_000), 1_000_000_000, frame), 995_000_000);
+        // Another clock (far away), in the future, or missing: the arrival time.
+        assert_eq!(stamps.stamp(Some(5_000), 1_100_000_000, frame), 1_100_000_000);
+        assert_eq!(stamps.stamp(Some(1_300_000_000), 1_200_000_000, frame), 1_200_000_000);
+        assert_eq!(stamps.stamp(None, 1_300_000_000, frame), 1_300_000_000);
+        // A presentation time before the last stamp still moves forward.
+        assert_eq!(stamps.stamp(Some(1_299_000_000), 1_305_000_000, frame), 1_300_000_001);
+        assert_eq!(wayland_time_ns(0, 3, 250), 3_000_000_250);
+        assert_eq!(wayland_time_ns(1, 0, 0), (1i64 << 32) * 1_000_000_000);
+        assert_eq!(wayland_time_ns(u32::MAX, u32::MAX, 0), 0);
+    }
 
     #[test]
     fn clocks_advance_and_agree() {
