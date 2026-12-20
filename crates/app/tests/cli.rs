@@ -34,7 +34,44 @@ fn help_variants_print_help_and_exit_zero() {
         assert!(output.stderr.is_empty(), "{flag}");
     }
     assert!(expected.starts_with("Polter - Remote desktop over Tailscale\n\nUsage:\n"));
+    // Linux: the commands the macOS menu offers, and the `display` rows only where this
+    // desktop (or the running host) offers virtual displays.
+    #[cfg(target_os = "linux")]
+    {
+        assert!(expected.contains("\n  polter open <peer>  "));
+        assert!(expected.contains("\n  polter status [--brief]  "));
+        assert!(expected.contains("\n  polter url [--qr]  "));
+        let offered = expected.contains("polter display add --width");
+        assert_ne!(offered, expected.contains("polter display add|remove"));
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert!(!expected.contains("polter open"));
     assert!(!settings.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn open_needs_one_peer_name() {
+    let dir = common::temp_dir("cli-open");
+    let settings = dir.join("settings.json");
+    let cases: [(&[&str], i32, &str, &str); 4] = [
+        (&["open"], 1, "", "Error: Usage: polter open <peer>\n"),
+        (
+            &["open", "a", "b"],
+            1,
+            "",
+            "Error: Usage: polter open <peer>\n",
+        ),
+        (&["open", "-x"], 1, "", "Error: Usage: polter open <peer>\n"),
+        (&["open", "--help"], 0, "Usage: polter open <peer>\n", ""),
+    ];
+    for (argv, code, stdout, stderr) in cases {
+        let output = run(&settings, argv);
+        assert_eq!(output.status.code(), Some(code), "{argv:?}");
+        assert_eq!(text(&output.stdout), stdout, "{argv:?}");
+        assert_eq!(text(&output.stderr), stderr, "{argv:?}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 

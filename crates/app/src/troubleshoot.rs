@@ -62,6 +62,38 @@ pub fn host_version() -> String {
     crate::system::bundle_version().unwrap_or_else(|| "1.0.0".to_string())
 }
 
+/// The language tag of the brief for a POSIX locale such as `zh_TW.UTF-8`: `zh-Hant` for
+/// Taiwan, Hong Kong, Macau or the Hant script, `zh-Hans` for other Chinese, else `en`.
+pub fn language_of_locale(locale: &str) -> &'static str {
+    let name = locale
+        .split(['.', '@'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !(name == "zh" || name.starts_with("zh_") || name.starts_with("zh-")) {
+        return "en";
+    }
+    if ["_tw", "_hk", "_mo", "-tw", "-hk", "-mo", "hant"]
+        .iter()
+        .any(|mark| name.contains(mark))
+    {
+        "zh-Hant"
+    } else {
+        "zh-Hans"
+    }
+}
+
+/// The language tag of the brief from the environment's locale (`LC_ALL`, `LC_MESSAGES`,
+/// `LANG`, the first that is set).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn locale_language() -> &'static str {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
+        .unwrap_or_default();
+    language_of_locale(&locale)
+}
+
 /// The prompt, in Chinese for `zh-Hans` / `zh-Hant`, else English; tokens are redacted.
 pub fn compose_brief(
     context: &str,
@@ -135,6 +167,18 @@ mod tests {
         assert!(en.contains("Platform: macOS 14.6.1 (arm64)"));
         assert!(en.contains("Version: 2.0.4"));
         assert!(en.contains("Error: exit status 3"));
+    }
+
+    #[test]
+    fn locales_pick_the_brief_language() {
+        assert_eq!(language_of_locale("zh_CN.UTF-8"), "zh-Hans");
+        assert_eq!(language_of_locale("zh_TW.UTF-8"), "zh-Hant");
+        assert_eq!(language_of_locale("zh_HK"), "zh-Hant");
+        assert_eq!(language_of_locale("zh-Hant"), "zh-Hant");
+        assert_eq!(language_of_locale("zh"), "zh-Hans");
+        assert_eq!(language_of_locale("de_DE.UTF-8"), "en");
+        assert_eq!(language_of_locale("C"), "en");
+        assert_eq!(language_of_locale(""), "en");
     }
 
     #[test]
