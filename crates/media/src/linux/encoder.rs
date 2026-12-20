@@ -1000,10 +1000,7 @@ impl Worker {
 /// into memory for a backend that cannot take it. `None` when it cannot be read back; the
 /// picture's capture is then told to send pictures in memory.
 #[cfg(target_os = "linux")]
-fn picture_for(
-    backend: &dyn EncoderBackend,
-    frame: &PixelBuffer,
-) -> Option<PixelBuffer> {
+fn picture_for(backend: &dyn EncoderBackend, frame: &PixelBuffer) -> Option<PixelBuffer> {
     let Some(gpu) = frame.dmabuf() else {
         return Some(frame.clone());
     };
@@ -1019,10 +1016,7 @@ fn picture_for(
 
 /// Pictures on Windows go to the backend as they are.
 #[cfg(not(target_os = "linux"))]
-fn picture_for(
-    _backend: &dyn EncoderBackend,
-    frame: &PixelBuffer,
-) -> Option<PixelBuffer> {
+fn picture_for(_backend: &dyn EncoderBackend, frame: &PixelBuffer) -> Option<PixelBuffer> {
     Some(frame.clone())
 }
 
