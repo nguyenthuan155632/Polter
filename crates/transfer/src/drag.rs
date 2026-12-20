@@ -566,9 +566,22 @@ impl NativeFileDrag {
         )
     }
 
-    /// A dispatcher for Linux, which has no synthesized native drag: every drop goes to the
+    /// A dispatcher using an XDND drag on X11; on other Linux desktops every drop goes to the
     /// fallback the caller passes (the clipboard), as when event posting is not allowed.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    pub fn new() -> Self {
+        Self::with_providers(
+            Box::new(crate::linux::xdnd::available),
+            Box::new(crate::linux::xdnd::screen_rect),
+            Box::new(|| 0.0),
+            DEFAULT_DRAG_TIMEOUT_SECONDS,
+            None,
+        )
+    }
+
+    /// A dispatcher for Windows, which has no synthesized native drag: every drop goes to the
+    /// fallback the caller passes (the clipboard), as when event posting is not allowed.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     pub fn new() -> Self {
         Self::with_providers(
             Box::new(|| false),
@@ -579,8 +592,8 @@ impl NativeFileDrag {
         )
     }
 
-    /// A dispatcher with injected providers; `executor: None` uses the live AppKit drag (on
-    /// Linux a drag that is always rejected).
+    /// A dispatcher with injected providers; `executor: None` uses the live AppKit drag (the
+    /// XDND drag on Linux, a drag that is always rejected on Windows).
     pub fn with_providers(
         may_post_events: AccessCheck,
         screen_rect_source: BoundsProvider,
@@ -691,7 +704,10 @@ impl NativeFileDrag {
 #[cfg(target_os = "macos")]
 use crate::drag_live::drive_live_drag as live_drag;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+use crate::linux::xdnd::drag_files as live_drag;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn live_drag(_: &[PathBuf], _: &DragLayout, _: f64, _: &CancelToken) -> RunReport {
     RunReport::new(DropVerdict::Rejected)
 }
