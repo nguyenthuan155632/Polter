@@ -3,7 +3,7 @@
 // only. Everything the viewer asks of the app goes through here; in a browser the port is
 // missing and every function below does nothing.
 //
-// Messages are JSON. To the app: hello, session {live}, working {on}, jobDone {text, busySeconds,
+// Messages are JSON. To the app: hello, session {live}, jobDone {text, busySeconds,
 // ranSeconds, quietSeconds}, jobWatch {event, ...} (for the app's log), tock, keyboard {mode},
 // clipboard {id}, computers. From the app: state {keyboard, watched, nativeVideo, arrayBuffers, computers},
 // clipboard {id, text}, tick (once a second while the app is in the background: a hidden page's
@@ -30,7 +30,6 @@ export function createNativeShell(port = globalThis.PolterShell, { timers = glob
   const handlers = new Map();
   /** CSS pixels at the bottom of the page that the app's keyboard covers. */
   let cover = 0;
-  let working = false;
   let nextRead = 1;
   let sessionTimer = null;
   let sessionLive = null;
@@ -131,14 +130,6 @@ export function createNativeShell(port = globalThis.PolterShell, { timers = glob
      */
     watchedInBackground: () => present && state.watched,
 
-    /** Something runs on the remote screen (or stopped): the app shows it round the camera. */
-    setWorking(on) {
-      const now = Boolean(on);
-      if (!present || now === working) return;
-      working = now;
-      post({ type: 'working', on: now });
-    },
-
     /**
      * A long job finished while the page was hidden: the app raises a notification if it is
      * not on screen. `details` ({ busySeconds, ranSeconds, quietSeconds }) go to its log.
@@ -234,7 +225,6 @@ export const inNativeShell = () => shell.present;
 export const startNativeShell = shell.start;
 export const watchedInBackground = shell.watchedInBackground;
 export const notifyJobDone = shell.notifyJobDone;
-export const tellShellWorking = shell.setWorking;
 export const tellShellJobWatch = shell.tellJobWatch;
 /** Calls `handler()` on each of the app's background ticks. */
 export const onShellTick = (handler) => shell.on('tick', handler);

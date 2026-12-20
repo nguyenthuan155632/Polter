@@ -32,8 +32,6 @@ class Bridge(private val handler: Handler) {
         fun onJobWatch(details: JSONObject)
         /** The viewer answered a background tick. */
         fun onTock()
-        /** Something is running on the remote screen, or it has gone quiet. */
-        fun onWorking(on: Boolean)
         fun onKeyboardMode(mode: KeyboardMode)
         /** The page's button back to the list of computers. */
         fun onShowComputers()
@@ -84,7 +82,6 @@ class Bridge(private val handler: Handler) {
             "jobDone" -> handler.onJobDone(body.optString("text"), body)
             "jobWatch" -> handler.onJobWatch(body)
             "tock" -> handler.onTock()
-            "working" -> handler.onWorking(body.optBoolean("on"))
             "keyboard" -> handler.onKeyboardMode(KeyboardMode.from(body.optString("mode")))
             "computers" -> handler.onShowComputers()
             "clipboard" -> send(

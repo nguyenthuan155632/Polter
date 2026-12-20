@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { JOB_RULE, alertFor, createQuietWatch, createWorkWatch, secondKind, watchUserActivity } from '../src/ui/quiet-watch.js';
+import { JOB_RULE, alertFor, createQuietWatch, secondKind, watchUserActivity } from '../src/ui/quiet-watch.js';
 import { StreamMeter } from '../src/ui/stream-meter.js';
 
 // One second of the received stream, as the stats badge reads it.
@@ -211,19 +211,6 @@ test('the user counts as active for a moment after each event', () => {
   assert.equal(active(), true);
   now = 3000;
   assert.equal(active(), false);
-});
-
-test('work shows after two busy seconds and stops after two still ones', () => {
-  const watch = createWorkWatch();
-  const run = (readings) => readings.map((reading) => watch.sample(reading));
-  assert.deepEqual(run([busy, busy, busy, still, busy, still, still, still]), [false, true, true, true, true, true, false, false]);
-  // The user's own scrolling neither starts nor ends it, nor do asked key frames.
-  assert.deepEqual(run([{ ...busy, userActive: true }, { ...busy, userActive: true }, busy]), [false, false, false]);
-  assert.deepEqual(run([askedKeyFrame, askedKeyFrame, askedKeyFrame]), [false, false, false]);
-  assert.equal(watch.sample(busy), true);
-  assert.equal(watch.sample({ ...still, userActive: true }), true);
-  watch.reset();
-  assert.equal(watch.sample(still), false);
 });
 
 test('the stream meter counts the key frames this browser asked for', () => {

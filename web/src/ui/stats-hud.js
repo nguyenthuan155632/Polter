@@ -6,7 +6,6 @@ import {
   notifyJobDone,
   onShellTick,
   tellShellJobWatch,
-  tellShellWorking,
   watchedInBackground,
 } from '../app/native-shell.js';
 import { nativeVideoLine } from '../app/native-video.js';
@@ -16,7 +15,7 @@ import { t } from '../i18n/translate.js';
 import { paceLine, watchFramePace } from './frame-pace.js';
 import { describeNetworkPath, isRelayPath } from './network-path.js';
 import { PictureMeter, captureBadgeNote, hostQp, pictureBadgeLine, shownScaleOf } from './picture-quality.js';
-import { alertFor, createQuietWatch, createWorkWatch } from './quiet-watch.js';
+import { alertFor, createQuietWatch } from './quiet-watch.js';
 import { StreamMeter, gradeLink } from './stream-meter.js';
 import { createCongestionDetector } from './weak-network.js';
 
@@ -86,7 +85,6 @@ export class StatsHud {
   #picture = new PictureMeter();
   #congestion = createCongestionDetector();
   #quiet = createQuietWatch();
-  #work = createWorkWatch();
   /** Presented frames of the picture, counted only while the badge shows. */
   #pace = watchFramePace(byId('remote-video'));
   #userActive;
@@ -115,8 +113,6 @@ export class StatsHud {
   #watchCongestionOf(session) {
     this.#congestion.reset();
     this.#quiet.reset();
-    this.#work.reset();
-    tellShellWorking(false);
     this.#watched = session;
   }
 
@@ -251,7 +247,6 @@ export class StatsHud {
   // A picture that kept changing by itself and then went still: the job is probably done.
   #checkQuiet({ frames, bytes, keyAsks }) {
     const userActive = Boolean(this.#userActive?.());
-    tellShellWorking(this.#work.sample({ frames, bytes, keyAsks, userActive }));
     if (this.#getPrefs()?.doneAlert === false) {
       this.#quiet.reset();
       return;
