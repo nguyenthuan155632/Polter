@@ -276,9 +276,9 @@ impl RoomDisplays for MainRoom {
     }
 
     fn largest_side(&self, hidpi: bool) -> u32 {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let pixels = polter_platform::LARGEST_PIXELS;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let pixels = 0;
         if hidpi {
             pixels / 2
@@ -404,8 +404,8 @@ impl Host {
                 activity_reason: format!("{} remote session", polter_brand::APP_NAME),
             },
         );
-        // Room on a virtual display is a macOS feature.
-        let room = cfg!(target_os = "macos")
+        // Room on a virtual display: macOS, and Linux desktops that make virtual displays.
+        let room = cfg!(any(target_os = "macos", target_os = "linux"))
             .then(|| Arc::new(MainRoom { main: main.clone() }) as Arc<dyn RoomDisplays>);
         let windows = system
             .windows

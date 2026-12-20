@@ -64,10 +64,15 @@ fn desktop() -> &'static Desktop {
     DESKTOP.get_or_init(polter_desktop::detect)
 }
 
-/// Whether this desktop lets the host switch display modes: RandR on X11, never on Wayland.
+/// Whether this desktop lets the host switch display modes: RandR on X11, output management
+/// on wlroots compositors, never through the portal.
 #[cfg(target_os = "linux")]
 fn modes_switchable(desktop: &Desktop) -> bool {
-    *desktop == Desktop::X11
+    match desktop {
+        Desktop::X11 => true,
+        Desktop::Wlroots => polter_desktop::modes_switchable(desktop),
+        _ => false,
+    }
 }
 
 /// Whether this desktop lets the host switch display modes: always on Windows.
@@ -82,7 +87,7 @@ pub fn host_report() -> Object {
     let desktop = desktop();
     let mut report = polter_json::object! {
         "desktop" => desktop.label(),
-        "virtualDisplays" => false,
+        "virtualDisplays" => polter_desktop::virtual_offered(desktop),
         "displayModes" => modes_switchable(desktop),
         "dropAtPoint" => false,
     };

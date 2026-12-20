@@ -726,6 +726,8 @@ version = "0.1.0"
 name = "polter-desktop"
 version = "0.1.0"
 dependencies = [
+ "polter-brand",
+ "polter-json",
  "polter-win-media",
  "wayland-client",
  "wayland-protocols",

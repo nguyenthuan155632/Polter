@@ -168,6 +168,8 @@ version = "0.1.0"
 name = "polter-desktop"
 version = "0.1.0"
 dependencies = [
+ "polter-brand",
+ "polter-json",
  "polter-win-media",
  "wayland-client",
  "wayland-protocols",
@@ -192,6 +194,10 @@ dependencies = [
  "wayland-protocols-wlr",
  "x11rb",
 ]
+
+[[package]]
+name = "polter-json"
+version = "0.1.0"
 
 [[package]]
 name = "polter-portal"
