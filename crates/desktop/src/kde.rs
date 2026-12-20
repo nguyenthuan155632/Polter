@@ -1,12 +1,18 @@
-//! Display modes on KDE Plasma (Wayland), through `kscreen-doctor`: `kscreen-doctor -j` lists the
-//! outputs and their modes, `kscreen-doctor output.<name>.mode.<id>` switches one. KWin applies
-//! the change at once and keeps it; the host puts the old mode back when the viewer leaves.
+//! Display modes and virtual displays on KDE Plasma (Wayland). Modes go through
+//! `kscreen-doctor`: `kscreen-doctor -j` lists the outputs and their modes,
+//! `kscreen-doctor output.<name>.mode.<id>` switches one. KWin applies the change at once and
+//! keeps it; the host puts the old mode back when the viewer leaves. Virtual displays are KWin
+//! virtual outputs (`polter_portal::kwin`), made at any size without a question at the
+//! computer; KWin cannot resize one, so a new size makes it again. They live as long as this
+//! process.
 
 use std::process::Command;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use polter_json::Value;
+use polter_portal::kwin::{self, VirtualOutput};
 
-use crate::{output_id, ModeList, OutputMode};
+use crate::{output_id, ModeList, OutputMode, VirtualSlot};
 
 const TOOL: &str = "kscreen-doctor";
 
@@ -139,6 +145,130 @@ pub(crate) fn set_mode(id: u32, mode_id: u32) -> Result<(), String> {
     ))
 }
 
+/// Largest side of a virtual display in pixels.
+const LARGEST_SIDE: u32 = 8192;
+/// How long KWin gets to apply a new scale.
+const SCALE_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The virtual outputs made here, one per slot.
+static SLOTS: Mutex<[Option<Arc<VirtualOutput>>; 2]> = Mutex::new([None, None]);
+
+fn slots() -> MutexGuard<'static, [Option<Arc<VirtualOutput>>; 2]> {
+    SLOTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The live output of `slot`, forgetting one KWin ended.
+fn live(
+    slots: &mut [Option<Arc<VirtualOutput>>; 2],
+    slot: VirtualSlot,
+) -> &mut Option<Arc<VirtualOutput>> {
+    let entry = &mut slots[match slot {
+        VirtualSlot::Display => 0,
+        VirtualSlot::Room => 1,
+    }];
+    if entry.as_ref().is_some_and(|o| o.is_closed()) {
+        *entry = None;
+    }
+    entry
+}
+
+/// Whether KWin makes virtual outputs for this host; asked once.
+pub(crate) fn virtual_offered() -> bool {
+    static OFFERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFFERED.get_or_init(kwin::virtual_available)
+}
+
+/// Output id of the virtual output of `slot`, while it exists.
+pub(crate) fn find_virtual(slot: VirtualSlot) -> Option<u32> {
+    live(&mut slots(), slot)
+        .as_ref()
+        .map(|o| output_id(o.connector()))
+}
+
+/// What KWin is asked for: logical size and scale. With `hidpi` the output has scale 2, so
+/// twice the pixels.
+fn request(width: u32, height: u32, hidpi: bool) -> Result<(u32, u32, f64), String> {
+    let factor = if hidpi { 2 } else { 1 };
+    let fits = |v: u32| (1..=LARGEST_SIDE).contains(&v.saturating_mul(factor));
+    if !fits(width) || !fits(height) {
+        return Err(format!(
+            "Display dimensions must be between 1 and {LARGEST_SIDE} pixels per side."
+        ));
+    }
+    Ok((width, height, f64::from(factor)))
+}
+
+/// Makes the virtual output of `slot` at `width` x `height` logical pixels, or makes it again
+/// at a new size; its output id.
+pub(crate) fn add_virtual(
+    slot: VirtualSlot,
+    width: u32,
+    height: u32,
+    hidpi: bool,
+) -> Result<u32, String> {
+    let (w, h, scale) = request(width, height, hidpi)?;
+    let mut slots = slots();
+    let entry = live(&mut slots, slot);
+    if let Some(o) = entry.as_ref() {
+        if o.size() == (w, h) && o.scale() == scale {
+            return Ok(output_id(o.connector()));
+        }
+    }
+    if let Some(old) = entry.take() {
+        old.close();
+    }
+    let name = format!("{}-{}", polter_brand::APP_NAME, slot.key());
+    let open = |scale: f64| {
+        VirtualOutput::open(&name, &slot.name(), w, h, scale).map_err(|e| e.to_string())
+    };
+    let mut output = open(scale)?;
+    if !fit_scale(output.connector(), (w, h), scale) && scale > 1.0 {
+        // Without the scale the display would be twice as large; make it at scale 1.
+        output.close();
+        output = open(1.0)?;
+        fit_scale(output.connector(), (w, h), 1.0);
+    }
+    let id = output_id(output.connector());
+    *entry = Some(output);
+    Ok(id)
+}
+
+/// Logical size of the output on `connector`.
+fn logical_size(connector: &str) -> Option<(u32, u32)> {
+    crate::wayland::outputs()
+        .ok()?
+        .into_iter()
+        .find(|o| o.name == connector)
+        .map(|o| (o.width, o.height))
+}
+
+/// Gives the output on `connector` scale `scale` when KWin chose another (it picks its own for
+/// a new output, or the one it remembers for that name); true once it is `size` logical pixels.
+fn fit_scale(connector: &str, size: (u32, u32), scale: f64) -> bool {
+    if logical_size(connector) == Some(size) {
+        return true;
+    }
+    if !available() || run(&[&format!("output.{connector}.scale.{scale}")]).is_err() {
+        return false;
+    }
+    let started = std::time::Instant::now();
+    while started.elapsed() < SCALE_SETTLE {
+        if logical_size(connector) == Some(size) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
+/// Removes the virtual output of `slot`; nothing to do when there is none.
+pub(crate) fn remove_virtual(slot: VirtualSlot) -> Result<(), String> {
+    if let Some(o) = live(&mut slots(), slot).take() {
+        o.close();
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +295,14 @@ mod tests {
         );
         assert!(m[0].preferred && !m[0].current);
         assert_eq!((m[1].id, m[1].refresh_mhz, m[1].current), (1, 59_910, true));
+    }
+
+    #[test]
+    fn virtual_requests_scale_and_stay_in_range() {
+        assert_eq!(request(1170, 2532, false), Ok((1170, 2532, 1.0)));
+        assert_eq!(request(1170, 2532, true), Ok((1170, 2532, 2.0)));
+        assert!(request(0, 600, false).is_err());
+        assert!(request(5000, 600, true).is_err());
+        assert!(request(8192, 600, false).is_ok());
     }
 }

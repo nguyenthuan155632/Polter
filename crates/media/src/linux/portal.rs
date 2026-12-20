@@ -2,8 +2,9 @@
 //! portal session. PipeWire delivers a picture only when the screen changed, so an idle screen
 //! costs nothing; the frame queue keeps the last picture for key frames. The cursor comes as
 //! metadata and is drawn into the picture here, because the portal does not name its shape.
-//! A virtual display GNOME made for this host is not part of the portal session: its pictures
-//! come from the stream that keeps it alive (`polter_portal::mutter`).
+//! A virtual display GNOME or KDE made for this host is not part of the portal session: its
+//! pictures come from the stream that keeps it alive (`polter_portal::mutter`,
+//! `polter_portal::kwin`).
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -77,6 +78,10 @@ enum Feed {
     },
     /// The stream of a GNOME virtual display made by this host.
     Virtual { _viewer: Viewer },
+    /// The stream of a KDE virtual display made by this host.
+    KwinVirtual {
+        _viewer: polter_portal::kwin::Viewer,
+    },
 }
 
 struct PortalSource {
@@ -119,6 +124,9 @@ pub(crate) fn start(
     if let Some(monitor) = polter_portal::mutter::virtual_monitor(&output.name) {
         return start_virtual(&monitor, control, events);
     }
+    if let Some(output) = polter_portal::kwin::virtual_output(&output.name) {
+        return start_kwin_virtual(&output, control, events);
+    }
     let session = polter_portal::shared()
         .get_retrying()
         .map_err(portal_error)?;
@@ -158,6 +166,22 @@ fn start_virtual(
     let mailbox = new_mailbox();
     let viewer = monitor.view(Box::new(sink(Arc::clone(&mailbox))));
     spawn(control, events, mailbox, Feed::Virtual { _viewer: viewer })
+}
+
+/// Starts capturing a KDE virtual display made by this host.
+fn start_kwin_virtual(
+    output: &Arc<polter_portal::kwin::VirtualOutput>,
+    control: Arc<Control>,
+    events: Arc<dyn SourceEvents>,
+) -> Result<Box<dyn CaptureSource>, MediaError> {
+    let mailbox = new_mailbox();
+    let viewer = output.view(Box::new(sink(Arc::clone(&mailbox))));
+    spawn(
+        control,
+        events,
+        mailbox,
+        Feed::KwinVirtual { _viewer: viewer },
+    )
 }
 
 fn new_mailbox() -> Arc<Mailbox> {

@@ -34,6 +34,8 @@
 //! - Every error is an [`Error`] whose `Display` text is meant for the user.
 //! - [`mutter`]: GNOME's display configuration (modes) and its virtual monitors, which the
 //!   portal does not offer.
+//! - [`kwin`]: virtual outputs of KDE Plasma made through KWin's own Wayland protocols, which
+//!   the portal offers only behind a question at the computer.
 //! - [`shared()`]: the one session of the process that capture, input and the clipboard use
 //!   together; it saves restore tokens through a [`TokenStore`] and reports a [`Status`].
 #![cfg(target_os = "linux")]
@@ -41,6 +43,7 @@
 
 mod clipboard;
 mod input;
+pub mod kwin;
 pub mod mutter;
 mod session;
 pub mod shared;

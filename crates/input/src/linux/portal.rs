@@ -96,6 +96,14 @@ impl Injector for PortalInjector {
             let y = y * scale(output.pixel_height, output.height);
             return monitor.pointer_move(x, y).map_err(err);
         }
+        if let Some(virt) = polter_portal::kwin::virtual_output(&output.name) {
+            // Nor is a KDE one; KWin's fake input takes the pointer in desktop coordinates.
+            let x = x.clamp(0.0, f64::from(output.width.max(1)) - 1.0);
+            let y = y.clamp(0.0, f64::from(output.height.max(1)) - 1.0);
+            return virt
+                .pointer_to(f64::from(output.x) + x, f64::from(output.y) + y)
+                .map_err(err);
+        }
         let stream = polter_portal::stream_for_monitor(
             session.streams(),
             (output.x, output.y, output.width, output.height),

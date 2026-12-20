@@ -196,7 +196,8 @@ fn slot_names() -> Vec<String> {
 }
 
 /// Whether this desktop can make a virtual display: X11 with a spare output or a frameless
-/// server (Xvfb, Xvnc), Sway, and GNOME on Wayland.
+/// server (Xvfb, Xvnc), Sway, GNOME on Wayland, and KDE Plasma where KWin lets this program
+/// make virtual outputs (installed `polter.desktop`, OpenGL compositing).
 pub fn virtual_offered(desktop: &Desktop) -> bool {
     match desktop {
         #[cfg(target_os = "linux")]
@@ -204,7 +205,10 @@ pub fn virtual_offered(desktop: &Desktop) -> bool {
         #[cfg(target_os = "linux")]
         Desktop::Wlroots => sway::offered(),
         #[cfg(target_os = "linux")]
-        Desktop::Portal => portal_kind() == PortalKind::Gnome && mutter::offered(),
+        Desktop::Portal => match portal_kind() {
+            PortalKind::Gnome => mutter::offered(),
+            _ => kde::virtual_offered(),
+        },
         _ => false,
     }
 }
@@ -217,7 +221,10 @@ pub fn virtual_output(desktop: &Desktop, slot: VirtualSlot) -> Option<u32> {
         #[cfg(target_os = "linux")]
         Desktop::Wlroots => sway::find(slot),
         #[cfg(target_os = "linux")]
-        Desktop::Portal => mutter::find_virtual(slot),
+        Desktop::Portal => match portal_kind() {
+            PortalKind::Gnome => mutter::find_virtual(slot),
+            _ => kde::find_virtual(slot),
+        },
         _ => {
             let _ = slot;
             None
@@ -227,8 +234,8 @@ pub fn virtual_output(desktop: &Desktop, slot: VirtualSlot) -> Option<u32> {
 
 /// Makes virtual display `slot` of `width` x `height` logical pixels, or resizes it; its output
 /// id. With `hidpi` the display has twice as many pixels where the desktop scales outputs
-/// (Sway, GNOME); X11 does not scale, so the display has `width` x `height` pixels there. On
-/// GNOME the display lives as long as this process.
+/// (Sway, GNOME, KDE); X11 does not scale, so the display has `width` x `height` pixels there.
+/// On GNOME and KDE the display lives as long as this process.
 pub fn add_virtual(
     desktop: &Desktop,
     slot: VirtualSlot,
@@ -242,9 +249,10 @@ pub fn add_virtual(
         #[cfg(target_os = "linux")]
         Desktop::Wlroots => sway::add(slot, width, height, hidpi),
         #[cfg(target_os = "linux")]
-        Desktop::Portal if portal_kind() == PortalKind::Gnome => {
-            mutter::add(slot, width, height, hidpi)
-        }
+        Desktop::Portal => match portal_kind() {
+            PortalKind::Gnome => mutter::add(slot, width, height, hidpi),
+            _ => kde::add_virtual(slot, width, height, hidpi),
+        },
         _ => {
             let _ = (slot, width, height, hidpi);
             Err("This desktop cannot make a virtual display.".into())
@@ -260,7 +268,10 @@ pub fn remove_virtual(desktop: &Desktop, slot: VirtualSlot) -> Result<(), String
         #[cfg(target_os = "linux")]
         Desktop::Wlroots => sway::remove(slot),
         #[cfg(target_os = "linux")]
-        Desktop::Portal => mutter::remove(slot),
+        Desktop::Portal => match portal_kind() {
+            PortalKind::Gnome => mutter::remove(slot),
+            _ => kde::remove_virtual(slot),
+        },
         _ => {
             let _ = slot;
             Ok(())
