@@ -301,6 +301,9 @@ export default {
     offline: 'Offline',
     open: 'Verbinden',
     launchAtLogin: 'Beim Start öffnen',
+    loginNoService: 'Der Start bei der Anmeldung braucht den Benutzerdienst polter aus dem Polter-Paket',
+    approveFirst: 'Die Bildschirmfreigabe ist noch nicht erlaubt: Jemand an diesem Computer muss die Anfrage bestätigen, wenn sich der erste Betrachter verbindet',
+    approveNow: 'Die Bildschirmfreigabe wartet: Jemand an diesem Computer muss die Anfrage auf dem Bildschirm bestätigen',
     problems: 'Braucht Aufmerksamkeit',
   },
 };

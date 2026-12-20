@@ -301,6 +301,9 @@ export default {
     offline: 'Offline',
     open: 'Conectar',
     launchAtLogin: 'Iniciar com o sistema',
+    loginNoService: 'Iniciar com o sistema precisa do serviço de usuário polter, que vem com o pacote do Polter',
+    approveFirst: 'O compartilhamento de tela ainda não foi aprovado: alguém neste computador precisa aceitar o pedido quando o primeiro visualizador se conectar',
+    approveNow: 'O compartilhamento de tela está aguardando: alguém neste computador precisa aceitar o pedido mostrado na tela',
     problems: 'Requer atenção',
   },
 };

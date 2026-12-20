@@ -301,6 +301,9 @@ export default {
     offline: '오프라인',
     open: '연결',
     launchAtLogin: '로그인 시 실행',
+    loginNoService: '로그인 시 실행하려면 Polter 패키지에 포함된 polter 사용자 서비스가 필요합니다',
+    approveFirst: '화면 공유가 아직 승인되지 않았습니다. 첫 연결 시 이 컴퓨터 앞에 있는 사람이 요청을 수락해야 합니다',
+    approveNow: '화면 공유 승인 대기 중입니다. 이 컴퓨터 화면에 표시된 요청을 그 앞에 있는 사람이 수락해야 합니다',
     problems: '확인 필요',
   },
 };

@@ -301,6 +301,9 @@ export default {
     offline: '离线',
     open: '连接',
     launchAtLogin: '开机自启',
+    loginNoService: '开机自启需要 Polter 软件包附带的 polter 用户服务',
+    approveFirst: '屏幕共享尚未获批准：首个查看者连接时，需要有人在这台电脑上接受请求',
+    approveNow: '屏幕共享正在等待：需要有人在这台电脑上接受屏幕上显示的请求',
     problems: '需要处理',
   },
 };

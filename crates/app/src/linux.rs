@@ -109,10 +109,13 @@ pub fn host_report() -> Object {
     }
     #[cfg(target_os = "linux")]
     if *desktop == Desktop::Portal {
-        report.insert(
-            "screenSharing",
-            sharing_json(&polter_portal::shared().status()),
-        );
+        let sharing = polter_portal::shared().status();
+        // The portal asks the person at the computer; until they approve, neither the screen
+        // nor input is granted.
+        let approved = sharing_approved(&sharing, saved_approval());
+        report.insert("screenRecording", approved);
+        report.insert("accessibility", approved);
+        report.insert("screenSharing", sharing_json(&sharing));
     }
     if let Some(why) = lock(&INPUT_PROBLEM).clone() {
         report.insert("inputProblem", why);
@@ -174,6 +177,25 @@ pub fn sharing_json(status: &PortalStatus) -> Object {
             polter_json::object! { "state" => "failed", "message" => e.to_string() }
         }
     }
+}
+
+/// Whether the screen may be shared and controlled through the portal: a session is open, or
+/// an approval saved earlier lets the next one open without asking again.
+#[cfg(target_os = "linux")]
+pub fn sharing_approved(status: &PortalStatus, saved: bool) -> bool {
+    match status {
+        PortalStatus::Ready => true,
+        PortalStatus::WaitingForApproval { .. } | PortalStatus::Failed(_) => false,
+        PortalStatus::Idle | PortalStatus::Opening | PortalStatus::Closed => saved,
+    }
+}
+
+/// Whether an approval of screen sharing is saved in the settings file.
+#[cfg(target_os = "linux")]
+fn saved_approval() -> bool {
+    SettingsStore::new(polter_net::settings::default_path())
+        .portal_restore_token()
+        .is_some()
 }
 
 /// Control message for viewers about the screen sharing approval.
@@ -1069,5 +1091,22 @@ mod tests {
         let failed = sharing_json(&PortalStatus::Failed(polter_portal::Error::Denied));
         assert_eq!(failed.str("state"), Some("failed"));
         assert!(failed.str("message").unwrap().contains("refused"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sharing_is_granted_only_once_someone_approved_it() {
+        assert!(sharing_approved(&PortalStatus::Ready, false));
+        assert!(!sharing_approved(&PortalStatus::Idle, false));
+        assert!(sharing_approved(&PortalStatus::Idle, true));
+        assert!(sharing_approved(&PortalStatus::Closed, true));
+        assert!(!sharing_approved(
+            &PortalStatus::WaitingForApproval { seconds: 1 },
+            true
+        ));
+        assert!(!sharing_approved(
+            &PortalStatus::Failed(polter_portal::Error::Denied),
+            true
+        ));
     }
 }

@@ -56,3 +56,27 @@ export function displayLine(display) {
   const size = width && height ? `${width} × ${height}` : '';
   return [display?.name, size].filter(Boolean).join(' · ');
 }
+
+/**
+ * The start at login switch: whether it is on, whether it can be changed here, and why not.
+ * `autostart` is the answer of /api/autostart (null when the host does not offer it), else the
+ * status' read-only `launchAtLogin` is shown.
+ */
+export function loginSwitch(status, autostart) {
+  if (!autostart || typeof autostart !== 'object') {
+    return { checked: Boolean(status?.launchAtLogin), changeable: false, reason: null };
+  }
+  const changeable = autostart.available === true;
+  return {
+    checked: Boolean(autostart.enabled),
+    changeable,
+    reason: changeable ? null : (typeof autostart.reason === 'string' && autostart.reason) || null,
+  };
+}
+
+/** Why the person at this computer still has to approve screen sharing, or null. */
+export function approvalOf(status) {
+  if (status?.platform !== 'linux' || status.screenRecording !== false) return null;
+  const state = status.screenSharing?.state;
+  return state === 'waiting' ? 'hub.approveNow' : 'hub.approveFirst';
+}

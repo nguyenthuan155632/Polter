@@ -550,6 +550,8 @@ pub struct HostFixture {
     pub host: Arc<Host>,
     pub display_calls: Arc<Mutex<Vec<String>>>,
     pub probes: Arc<Mutex<Vec<(f64, f64, u32)>>>,
+    /// Start at login as the fixture's switch keeps it: on or off, and why it cannot change.
+    pub login: Arc<Mutex<(bool, Option<String>)>>,
 }
 
 impl Drop for HostFixture {
@@ -670,13 +672,22 @@ fn host_fixture_full(
     });
     let probes: Arc<Mutex<Vec<(f64, f64, u32)>>> = Arc::default();
     let probe_log = probes.clone();
+    let login: Arc<Mutex<(bool, Option<String>)>> = Arc::default();
+    let (login_read, login_problem, login_set) = (login.clone(), login.clone(), login.clone());
     let system = HostSystem {
         settings_path: root.join("settings.json"),
         version: "9.9.9".into(),
         mac_name: Arc::new(|| "Test Mac".to_string()),
         mac_kind: "desktop".into(),
         permissions: Arc::new(move || (screen_recording, false)),
-        starts_at_login: Arc::new(|| false),
+        starts_at_login: Arc::new(move || login_read.lock().unwrap().0),
+        login_switch: Some(polter_app::host::LoginSwitch {
+            problem: Arc::new(move || login_problem.lock().unwrap().1.clone()),
+            set: Arc::new(move |on| {
+                login_set.lock().unwrap().0 = on;
+                Ok(())
+            }),
+        }),
         unlock_helper: Arc::new(|| false),
         rouse_display: Arc::new(|| {}),
         lan_interfaces: Arc::new(Vec::new),
@@ -715,6 +726,7 @@ fn host_fixture_full(
         host,
         display_calls,
         probes,
+        login,
     }
 }
 

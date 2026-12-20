@@ -301,6 +301,9 @@ export default {
     offline: 'Offline',
     open: 'Connect',
     launchAtLogin: 'Launch at login',
+    loginNoService: 'Start at login needs the polter user service, which comes with the Polter package',
+    approveFirst: 'Screen sharing is not approved yet: someone at this computer must accept the request when the first viewer connects',
+    approveNow: 'Screen sharing is waiting: someone at this computer must accept the request shown on its screen',
     problems: 'Needs attention',
   },
 };

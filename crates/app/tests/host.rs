@@ -141,6 +141,54 @@ fn status_never_carries_the_screen_sharing_token() {
 }
 
 #[test]
+fn start_at_login_changes_only_from_this_computer() {
+    let f = host_fixture("autostart");
+    let call = |method: &str, body: &str, local: bool, direct: bool| {
+        let mut req = host_request(method, "/api/autostart", body);
+        req.local = local;
+        req.direct = direct;
+        f.host.handle(req)
+    };
+    let read = call("GET", "", true, false);
+    assert_eq!(read.status, 200);
+    assert_eq!(
+        String::from_utf8_lossy(&read.body),
+        r#"{"enabled":false,"available":true}"#
+    );
+    let on = call("POST", r#"{"enabled":true}"#, true, false);
+    assert_eq!(on.status, 200);
+    assert_eq!(body_json(&on).bool("enabled"), Some(true));
+    assert!(f.login.lock().unwrap().0);
+    let status = body_json(&f.host.handle(host_request("GET", "/api/status", "")));
+    assert_eq!(status.bool("launchAtLogin"), Some(true));
+    // Over the tailnet or the Direct Network: refused, and nothing changes.
+    for (local, direct) in [(false, false), (false, true)] {
+        for method in ["GET", "POST"] {
+            let refused = call(method, r#"{"enabled":false}"#, local, direct);
+            assert_eq!(refused.status, 403, "{method} direct={direct}");
+        }
+    }
+    assert!(f.login.lock().unwrap().0);
+    assert_eq!(call("POST", r#"{"enabled":"no"}"#, true, false).status, 400);
+    assert_eq!(call("POST", "{}", true, false).status, 400);
+    // No user service: the state is read, and a change is refused with the reason.
+    f.login.lock().unwrap().1 = Some("the polter.service user service is not installed".into());
+    let unavailable = body_json(&call("GET", "", true, false));
+    assert_eq!(unavailable.bool("available"), Some(false));
+    assert_eq!(
+        unavailable.str("reason"),
+        Some("the polter.service user service is not installed")
+    );
+    let refused = call("POST", r#"{"enabled":false}"#, true, false);
+    assert_eq!(refused.status, 409);
+    assert_eq!(
+        body_json(&refused).str("error"),
+        Some("the polter.service user service is not installed")
+    );
+    assert!(f.login.lock().unwrap().0);
+}
+
+#[test]
 fn update_routes_answer_as_when_no_update_exists() {
     let f = host_fixture("update");
     let check = f.host.handle(host_request("POST", "/api/update/check", ""));
@@ -729,4 +777,37 @@ fn no_still_without_screen_recording_or_in_time_is_503() {
     let took = started.elapsed();
     assert!(took >= polter_app::thumbnail::STILL_WAIT, "{took:?}");
     assert!(took < std::time::Duration::from_millis(2300), "{took:?}");
+}
+
+#[test]
+fn start_at_login_is_refused_over_the_direct_network_listener() {
+    let f = host_fixture("autostart-wire");
+    let handler = f.host.clone();
+    let server = ServerFixture::serving("autostart-wire", std::sync::Arc::new(move |call| handler.handle(call)));
+    let body = br#"{"enabled":true}"#;
+    let origin = server.origin();
+    let json = [("Content-Type", "application/json"), ("Origin", origin.as_str())];
+    let changed = server.request("/api/autostart", "POST", &json, body);
+    assert_eq!(changed.status, 200, "{}", changed.text());
+    assert_eq!(changed.json().bool("enabled"), Some(true));
+    let port = unused_port();
+    server.direct(port);
+    let cookie = format!("polter_direct={SECRET}");
+    let direct_origin = format!("http://127.0.0.1:{port}");
+    for (method, payload) in [("GET", &b""[..]), ("POST", &br#"{"enabled":false}"#[..])] {
+        let refused = request_on(
+            port,
+            "/api/autostart",
+            method,
+            &[
+                ("Cookie", cookie.as_str()),
+                ("Content-Type", "application/json"),
+                ("Origin", direct_origin.as_str()),
+            ],
+            payload,
+        )
+        .unwrap();
+        assert_eq!(refused.status, 403, "{method}: {}", refused.text());
+    }
+    assert!(f.login.lock().unwrap().0);
 }

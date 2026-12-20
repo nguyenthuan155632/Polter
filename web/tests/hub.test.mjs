@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-const { displayLine, portFrom, problemsOf, qrSource, shareLinks, sortedPeers } = await import('../src/hub/hub-model.js');
+const { approvalOf, displayLine, loginSwitch, portFrom, problemsOf, qrSource, shareLinks, sortedPeers } = await import('../src/hub/hub-model.js');
 const { HUB_PATH, sameDeviceStep } = await import('../src/app/same-device.js');
 const { modeOf } = await import('../src/app/view.js');
 const { soundProblemOf } = await import('../src/app/audio-toggle.js');
@@ -83,4 +83,18 @@ test('the sound problem the host reports', () => {
   assert.equal(soundProblemOf({ soundProblem: 'PulseAudio is not running.' }), 'PulseAudio is not running.');
   assert.equal(soundProblemOf({ soundProblem: '' }), null);
   assert.equal(soundProblemOf(undefined), null);
+});
+
+test('start at login can be changed only where the host offers it', () => {
+  assert.deepEqual(loginSwitch({ launchAtLogin: true }, null), { checked: true, changeable: false, reason: null });
+  assert.deepEqual(loginSwitch({ launchAtLogin: true }, { enabled: false, available: true }), { checked: false, changeable: true, reason: null });
+  assert.deepEqual(loginSwitch({}, { enabled: true, available: false, reason: 'no service' }), { checked: true, changeable: false, reason: 'no service' });
+});
+
+test('a Linux host waiting for screen sharing approval says someone at the computer must accept', () => {
+  assert.equal(approvalOf({ platform: 'linux', screenRecording: false, screenSharing: { state: 'waiting' } }), 'hub.approveNow');
+  assert.equal(approvalOf({ platform: 'linux', screenRecording: false, screenSharing: { state: 'idle' } }), 'hub.approveFirst');
+  assert.equal(approvalOf({ platform: 'linux', screenRecording: true }), null);
+  assert.equal(approvalOf({ platform: 'macos', screenRecording: false }), null);
+  assert.equal(approvalOf(null), null);
 });

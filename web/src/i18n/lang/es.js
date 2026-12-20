@@ -301,6 +301,9 @@ export default {
     offline: 'Sin conexión',
     open: 'Conectar',
     launchAtLogin: 'Iniciar al encender',
+    loginNoService: 'Iniciar al encender necesita el servicio de usuario polter, que viene con el paquete de Polter',
+    approveFirst: 'La pantalla compartida aún no está aprobada: alguien en este equipo debe aceptar la solicitud cuando se conecte el primer visor',
+    approveNow: 'La pantalla compartida está esperando: alguien en este equipo debe aceptar la solicitud que aparece en su pantalla',
     problems: 'Requiere atención',
   },
 };
