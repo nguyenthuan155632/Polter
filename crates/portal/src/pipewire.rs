@@ -252,9 +252,41 @@ impl Capture {
     /// for cursor metadata when `cursor_meta`.
     /// `sink` runs on PipeWire's thread; it must not block for long or drop this capture.
     pub fn start(fd: OwnedFd, node: u32, cursor_meta: bool, sink: Sink) -> Result<Capture, Error> {
-        Inner::start(fd, node, cursor_meta, sink).map(|inner| Capture {
+        Self::start_sized(fd, node, cursor_meta, None, sink)
+    }
+
+    /// As [`Capture::start`], asking for pictures of `size` when given; the stream of a
+    /// virtual monitor takes its size from this.
+    pub fn start_sized(
+        fd: OwnedFd,
+        node: u32,
+        cursor_meta: bool,
+        size: Option<(u32, u32)>,
+        sink: Sink,
+    ) -> Result<Capture, Error> {
+        Inner::start(fd, node, cursor_meta, size, sink).map(|inner| Capture {
             inner: Arc::new(inner),
         })
+    }
+
+    /// Asks for pictures of a new size; a virtual monitor's stream renegotiates and the monitor
+    /// takes the size.
+    pub fn resize(&self, width: u32, height: u32) {
+        let inner = &self.inner;
+        let (words, offsets) = pod::enum_formats_sized(Some((width, height)));
+        let base = words.as_ptr().cast::<u8>();
+        // SAFETY: the stream is used under the loop lock; the offsets point at whole pods
+        // inside `words`, which lives across the call (libpipewire copies the params).
+        unsafe {
+            (inner.lib.thread_loop_lock)(inner.thread_loop);
+            let stream = (*inner.state).stream;
+            if !stream.is_null() {
+                let mut params: Vec<*const c_void> =
+                    offsets.iter().map(|&o| base.add(o).cast()).collect();
+                (inner.lib.stream_update_params)(stream, params.as_mut_ptr(), params.len() as u32);
+            }
+            (inner.lib.thread_loop_unlock)(inner.thread_loop);
+        }
     }
 
     /// A handle that can end the capture from outside (when the session closes).
@@ -289,7 +321,13 @@ impl Inner {
         }
     }
 
-    fn start(fd: OwnedFd, node: u32, cursor_meta: bool, sink: Sink) -> Result<Inner, Error> {
+    fn start(
+        fd: OwnedFd,
+        node: u32,
+        cursor_meta: bool,
+        size: Option<(u32, u32)>,
+        sink: Sink,
+    ) -> Result<Inner, Error> {
         let lib = lib()?;
         let fail = |what: &str| Error::PipeWire(format!("{what} failed"));
         let name = c"polter-portal";
@@ -382,7 +420,7 @@ impl Inner {
                     &(*state).events,
                     state.cast(),
                 );
-                let (words, offsets) = pod::enum_formats();
+                let (words, offsets) = pod::enum_formats_sized(size);
                 let base = words.as_ptr().cast::<u8>();
                 let mut params: Vec<*const c_void> =
                     offsets.iter().map(|&o| base.add(o).cast()).collect();

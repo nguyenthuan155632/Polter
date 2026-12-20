@@ -32,6 +32,8 @@
 //! - [`Event::Closed`] when the desktop or the user ends the session; later calls fail with
 //!   [`Error::SessionClosed`].
 //! - Every error is an [`Error`] whose `Display` text is meant for the user.
+//! - [`mutter`]: GNOME's display configuration (modes) and its virtual monitors, which the
+//!   portal does not offer.
 //! - [`shared()`]: the one session of the process that capture, input and the clipboard use
 //!   together; it saves restore tokens through a [`TokenStore`] and reports a [`Status`].
 #![cfg(target_os = "linux")]
@@ -39,6 +41,7 @@
 
 mod clipboard;
 mod input;
+pub mod mutter;
 mod session;
 pub mod shared;
 // Internal building blocks; public only for this crate's tests and test tools.

@@ -65,14 +65,11 @@ fn desktop() -> &'static Desktop {
 }
 
 /// Whether this desktop lets the host switch display modes: RandR on X11, output management
-/// on wlroots compositors, never through the portal.
+/// on wlroots compositors, Mutter's display configuration on GNOME and `kscreen-doctor` on KDE
+/// Plasma.
 #[cfg(target_os = "linux")]
 fn modes_switchable(desktop: &Desktop) -> bool {
-    match desktop {
-        Desktop::X11 => true,
-        Desktop::Wlroots => polter_desktop::modes_switchable(desktop),
-        _ => false,
-    }
+    polter_desktop::modes_switchable(desktop)
 }
 
 /// Whether this desktop lets the host switch display modes: always on Windows.

@@ -170,6 +170,7 @@ version = "0.1.0"
 dependencies = [
  "polter-brand",
  "polter-json",
+ "polter-portal",
  "polter-win-media",
  "wayland-client",
  "wayland-protocols",

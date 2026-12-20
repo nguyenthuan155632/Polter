@@ -82,6 +82,20 @@ impl Injector for PortalInjector {
         y: f64,
     ) -> Result<(), String> {
         let session = self.live()?;
+        if let Some(monitor) = polter_portal::mutter::virtual_monitor(&output.name) {
+            // A GNOME virtual display made by this host is not part of the portal session; its
+            // own stream takes the pointer, in pixels.
+            let scale = |pixels: u32, logical: u32| {
+                if logical > 0 {
+                    f64::from(pixels) / f64::from(logical)
+                } else {
+                    1.0
+                }
+            };
+            let x = x * scale(output.pixel_width, output.width);
+            let y = y * scale(output.pixel_height, output.height);
+            return monitor.pointer_move(x, y).map_err(err);
+        }
         let stream = polter_portal::stream_for_monitor(
             session.streams(),
             (output.x, output.y, output.width, output.height),
