@@ -15,6 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       kwin-wayland kwin-common xdg-desktop-portal-kde qt6-wayland \
     && rm -rf /var/lib/apt/lists/*
 
+# gnome-shell offers its lock screen only on a systemd machine (gnome-lock-test.sh).
+RUN mkdir -p /run/systemd/seats
 RUN useradd -m -u 1001 tester 2>/dev/null || true; id -u 1000 >/dev/null 2>&1 || useradd -m -u 1000 dev; \
     mkdir -p /run/user/1000 && chown 1000 /run/user/1000 && chmod 700 /run/user/1000
 USER 1000
