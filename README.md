@@ -101,7 +101,7 @@ To go back, pick a display in the same panel. If the window is closed, Polter sh
 display again.
 
 Good to know:
-- Window sharing needs a Mac as the host, or Linux in an X11 session (not Wayland).
+- Window sharing needs a Mac as the host, or Linux in an X11 session or on Sway 1.12 or later.
 - The switcher lists windows that are open on the current desktop, not minimised ones.
 - Fitting needs the Accessibility permission on a Mac, and does not work on a window in full
   screen.
@@ -160,7 +160,9 @@ The Linux host has no window: it runs in a terminal or as a systemd user service
 the link and a QR code to open on your other devices. On the computer itself,
 `http://127.0.0.1:17581/hub` shows the same links with their QR codes, the Direct Network
 switch, who is connected and the other computers on your network; **Polter** in the app menu
-starts the host and opens that page.
+starts the host and opens that page. Where the desktop has a tray (KDE, Xfce, bars such as
+waybar; GNOME with the AppIndicator extension), Polter also shows an icon there with the same
+choices in a menu, marked with a red dot while someone is viewing. `POLTER_TRAY=0` leaves it out.
 
 **Desktops:** X11 with any window manager; Wayland with sway and other wlroots compositors;
 GNOME and KDE Plasma on Wayland through the desktop's screen sharing portal. On GNOME and KDE
@@ -202,23 +204,29 @@ forwarded UDP range, for example `POLTER_RTC_ADVERTISE=192.168.1.20 POLTER_RTC_P
 phone on the same network can reach.
 
 **Graphics cards:** NVIDIA (NVENC) and Intel or AMD (VA-API) encoders are used when their drivers
-are installed, with H.265 where the card has it; otherwise openh264 encodes H.264 in software.
-The hardware encoders are not yet tested on real hardware.
+are installed, with H.265 where the card has it, and its 4:4:4 form where the card encodes
+that; otherwise openh264 encodes H.264 in software. The hardware encoders are not yet tested on
+real hardware.
 
 **Limits on Linux:**
-- Virtual displays, and room for a shared window, need X11 with an output to spare (a
-  `VIRTUAL` output or an unused connector; a VNC server's screen also works) or Sway 1.8 or
-  later with its headless backend. They are not offered on GNOME or KDE on Wayland. The X11
-  way is not yet tested on real graphics drivers.
-- Changing the resolution works on X11 and on sway and other wlroots compositors.
-- Sharing one window, and the window switcher, need an X11 session; on Wayland the viewer
-  shows whole displays only.
+- Virtual displays need X11 with an output to spare (a `VIRTUAL` output or an unused
+  connector; a VNC server's screen also works), Sway 1.8 or later with its headless backend, or
+  GNOME on Wayland. They are not offered on KDE on Wayland. The X11 way is not yet tested on
+  real graphics drivers.
+- Changing the resolution works on X11, on sway and other wlroots compositors, on GNOME, and
+  on KDE where `kscreen-doctor` is installed.
+- Sharing one window, and the window switcher, need an X11 session or Sway 1.12 or later.
+  Other wlroots compositors with the same capture protocols share a window without fitting it
+  to the phone. On GNOME and KDE on Wayland the viewer shows whole displays only.
 - Dropped files go into the app, folder or desktop under the pointer on X11 only; on Wayland
   they go to Downloads.
 - The privacy screen needs X11 or a wlroots compositor; it is not offered on GNOME or KDE on
   Wayland.
-- The tab strip of a shared terminal shows for kitty with remote control turned on
+- The tab strip of a shared terminal shows for GNOME Terminal, Xfce Terminal, MATE Terminal,
+  Tilix, Konsole and WezTerm, and for kitty with remote control turned on
   (`allow_remote_control` and `listen_on` in its settings).
+- The lock screen is unlocked by typing the password from the viewer, as at the computer.
+  Click once first to wake the prompt.
 - On GNOME and KDE, text with characters the keyboard layout lacks (Vietnamese, for example) is
   pasted: Ctrl+Shift+V, then Ctrl+V if the app ignores it. The clipboard is put back afterwards.
 - In terminals, copy and paste are Ctrl+Shift+C and Ctrl+Shift+V (Cmd+Shift+C and Cmd+Shift+V on
