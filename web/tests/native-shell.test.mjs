@@ -121,7 +121,7 @@ test('the state carries native video, and other messages reach their handlers', 
   const states = [];
   shell.on('state', (state) => states.push(state.nativeVideo));
   port.answer({ type: 'state', keyboard: 'terminal', watched: false, nativeVideo: true, arrayBuffers: true });
-  assert.deepEqual(shell.state(), { keyboard: 'terminal', watched: false, nativeVideo: true, arrayBuffers: true, known: true });
+  assert.deepEqual(shell.state(), { keyboard: 'terminal', watched: false, nativeVideo: true, arrayBuffers: true, computers: false, inSight: true, known: true });
   assert.deepEqual(states, [true]);
   const heard = [];
   const stop = shell.on('videoStats', (message) => heard.push(message.rendered));
@@ -146,4 +146,68 @@ test('the keyboard the app draws over the page is told in CSS pixels', () => {
   port.answer({ type: 'keyboardCover', px: -4 });
   assert.deepEqual(heard, [312.5, 0]);
   assert.equal(shell.keyboardCover(), 0);
+});
+
+test('the list of computers is asked for only where the app keeps one', () => {
+  const port = fakePort();
+  const shell = createNativeShell(port, { timers: fakeTimers() });
+  assert.equal(shell.listsComputers(), false);
+  shell.showComputers();
+  assert.deepEqual(port.posted, [], 'an older app is not asked');
+  port.answer({ type: 'state', keyboard: 'terminal', computers: true });
+  assert.equal(shell.listsComputers(), true);
+  shell.showComputers();
+  assert.deepEqual(port.posted, [{ type: 'computers' }]);
+  assert.equal(createNativeShell(undefined).listsComputers(), false);
+});
+
+test('the app hears how long a finished job ran, and the watch changes for its log', () => {
+  const port = fakePort();
+  const shell = createNativeShell(port, { timers: fakeTimers() });
+  shell.notifyJobDone('Done.', { busySeconds: 41.4, ranSeconds: 63, quietSeconds: 10, other: 5 });
+  shell.tellJobWatch({ event: 'start', busy: 3, type: 'forged' });
+  assert.deepEqual(port.posted, [
+    { type: 'jobDone', text: 'Done.', busySeconds: 41, ranSeconds: 63, quietSeconds: 10 },
+    { type: 'jobWatch', event: 'start', busy: 3 },
+  ]);
+});
+
+test('each background tick of the app is answered and handed on', () => {
+  const port = fakePort();
+  const shell = createNativeShell(port, { timers: fakeTimers() });
+  let ticks = 0;
+  const stop = shell.on('tick', () => {
+    ticks += 1;
+  });
+  port.answer({ type: 'tick' });
+  port.answer({ type: 'tick' });
+  stop();
+  port.answer({ type: 'tick' });
+  assert.equal(ticks, 2);
+  assert.deepEqual(port.posted, [{ type: 'tock' }, { type: 'tock' }, { type: 'tock' }]);
+});
+
+test('out of sight in the app, the page reads as hidden although the browser is told it is shown', () => {
+  const port = fakePort();
+  const page = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+  let changes = 0;
+  page.addEventListener('visibilitychange', () => changes++);
+  const shell = createNativeShell(port, { timers: fakeTimers(), page });
+  assert.equal(shell.outOfSight(), false);
+  port.answer({ type: 'state', keyboard: 'terminal' });
+  assert.equal(page.visibilityState, 'visible', 'an older app says nothing: in sight');
+  assert.equal(changes, 0);
+  port.answer({ type: 'state', keyboard: 'terminal', inSight: false });
+  assert.equal(shell.outOfSight(), true);
+  assert.equal(page.visibilityState, 'hidden');
+  assert.equal(page.hidden, true);
+  assert.equal(changes, 1);
+  port.answer({ type: 'state', keyboard: 'terminal', inSight: true });
+  assert.equal(page.visibilityState, 'visible');
+  assert.equal(page.hidden, false);
+  assert.equal(changes, 2);
+  // Outside the app the page is left alone.
+  const plain = { visibilityState: 'visible' };
+  createNativeShell(undefined, { page: plain });
+  assert.equal(Object.getOwnPropertyDescriptor(plain, 'visibilityState').get, undefined);
 });

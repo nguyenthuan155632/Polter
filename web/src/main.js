@@ -2,7 +2,7 @@
 import { createAudioToggle } from './app/audio-toggle.js';
 import { detectDevice } from './app/device.js';
 import { createDisplayPicker } from './app/display-picker.js';
-import { startNativeShell } from './app/native-shell.js';
+import { onShellComputers, showShellComputers, startNativeShell } from './app/native-shell.js';
 import { startNativeVideo } from './app/native-video.js';
 import { createPrivacyScreen } from './app/privacy-screen.js';
 import { createWakeLock } from './app/wake-lock.js';
@@ -149,6 +149,12 @@ const privacy = createPrivacyScreen({
 const wakeLock = createWakeLock({ hasSession: () => Boolean(live.session) });
 // Inside the Android app: a live session is kept running in the background.
 startNativeShell({ hasSession: () => Boolean(live.session) });
+// The way back to the app's list of computers, where the app keeps one.
+const computersButton = byId('computers-button');
+if (computersButton) {
+  onShellComputers((listed) => (computersButton.hidden = !listed));
+  computersButton.onclick = showShellComputers;
+}
 
 const transport = createSessionController({
   touchUi,

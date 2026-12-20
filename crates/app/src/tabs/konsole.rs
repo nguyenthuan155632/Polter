@@ -3,8 +3,13 @@
 //! `/Windows/<n>` (`sessionList`, `currentSession`, `setCurrentSession`) and a session per
 //! `/Sessions/<n>` (`title`). A Konsole with several windows is matched by the title of each
 //! window's current session, which its X11 title starts with.
+//! Konsole updates `currentSession` only when the window has keyboard focus: right after a
+//! switch on a window without it, the session switched to is taken as the current one until
+//! Konsole agrees (the switch raises the window), says another, or [`SWITCH_REPORT_WAIT`]
+//! passed.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use polter_portal::dbus::Value;
 
@@ -16,6 +21,12 @@ const WINDOW: &str = "org.kde.konsole.Window";
 const SESSION: &str = "org.kde.konsole.Session";
 /// `title(role)`: the title the tab shows.
 const DISPLAYED_TITLE: i32 = 1;
+/// Longest a switch is taken as current while Konsole still names the session before it.
+pub const SWITCH_REPORT_WAIT: Duration = Duration::from_secs(5);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The bus name of Konsole `pid`.
 pub fn service(pid: i32) -> String {
@@ -86,6 +97,39 @@ fn windows(bus: &dyn Peer, pid: i32) -> Option<Vec<KonsoleWindow>> {
     Some(windows)
 }
 
+/// A switch of window `window` of Konsole `pid` to session `to`, made `at`, when `from` was
+/// the current session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Switched {
+    pid: i32,
+    window: u32,
+    from: Option<i32>,
+    to: i32,
+    at: Instant,
+}
+
+/// Takes the session of a recent switch as current in `windows` of Konsole `pid` while
+/// Konsole still names the one before it; forgets the switch once Konsole names another
+/// (usually the one switched to), the session or window is gone, or the wait is over.
+fn settle(switched: &mut Option<Switched>, pid: i32, windows: &mut [KonsoleWindow], now: Instant) {
+    let Some(s) = *switched else {
+        return;
+    };
+    if s.pid != pid {
+        return;
+    }
+    let Some(w) = windows.iter_mut().find(|w| w.number == s.window) else {
+        *switched = None;
+        return;
+    };
+    let waited = now.saturating_duration_since(s.at) >= SWITCH_REPORT_WAIT;
+    if waited || w.current != s.from || !w.sessions.contains(&s.to) {
+        *switched = None;
+        return;
+    }
+    w.current = Some(s.to);
+}
+
 /// The shown title of each session.
 fn titles(bus: &dyn Peer, pid: i32, sessions: &[i32]) -> Vec<Option<String>> {
     let service = service(pid);
@@ -109,9 +153,15 @@ fn titles(bus: &dyn Peer, pid: i32, sessions: &[i32]) -> Vec<Option<String>> {
 }
 
 /// The Konsole window that is `window` with its tabs: the only one, or the one whose current
-/// session's title fits the window's title best (a tie is no answer).
-fn read(bus: &dyn Peer, window: &WindowInfo) -> Option<(KonsoleWindow, TabList)> {
-    let all = windows(bus, window.pid)?;
+/// session's title fits the window's title best (a tie is no answer). A recent switch counts
+/// as made (see [`settle`]).
+fn read(
+    bus: &dyn Peer,
+    window: &WindowInfo,
+    switched: &Mutex<Option<Switched>>,
+) -> Option<(KonsoleWindow, TabList)> {
+    let mut all = windows(bus, window.pid)?;
+    settle(&mut lock(switched), window.pid, &mut all, Instant::now());
     let mut read: Vec<(KonsoleWindow, TabList)> = all
         .into_iter()
         .map(|w| {
@@ -151,6 +201,8 @@ fn read(bus: &dyn Peer, window: &WindowInfo) -> Option<(KonsoleWindow, TabList)>
 /// Konsole's tabs over the session bus.
 pub struct KonsoleTabs {
     link: Link,
+    /// The last switch, until Konsole reports it.
+    switched: Mutex<Option<Switched>>,
 }
 
 impl Default for KonsoleTabs {
@@ -171,6 +223,7 @@ impl KonsoleTabs {
     pub fn over(connect: Connect) -> KonsoleTabs {
         KonsoleTabs {
             link: Link::new(connect),
+            switched: Mutex::new(None),
         }
     }
 }
@@ -178,28 +231,45 @@ impl KonsoleTabs {
 impl TabSource for KonsoleTabs {
     fn tabs(&self, window: &WindowInfo) -> Option<TabList> {
         let bus = self.link.get()?;
-        read(bus.as_ref(), window).map(|(_, list)| list)
+        read(bus.as_ref(), window, &self.switched).map(|(_, list)| list)
     }
 
     fn select(&self, window: &WindowInfo, tab: &TabRef) -> bool {
         let Some(bus) = self.link.get() else {
             return false;
         };
-        let Some((konsole, list)) = read(bus.as_ref(), window) else {
+        let Some((konsole, list)) = read(bus.as_ref(), window, &self.switched) else {
             return false;
         };
-        let Some(session) = pick(&list, tab).and_then(|at| konsole.sessions.get(at)) else {
+        let Some(&session) = pick(&list, tab).and_then(|at| konsole.sessions.get(at)) else {
             return false;
         };
         let path = format!("/Windows/{}", konsole.number);
-        bus.call(Call::new(
-            &service(window.pid),
-            &path,
-            WINDOW,
-            "setCurrentSession",
-            vec![Value::I32(*session)],
-        ))
-        .is_some()
+        let done = bus
+            .call(Call::new(
+                &service(window.pid),
+                &path,
+                WINDOW,
+                "setCurrentSession",
+                vec![Value::I32(session)],
+            ))
+            .is_some();
+        if done {
+            let mut switched = lock(&self.switched);
+            // Konsole may still name the session before an earlier switch that it has not
+            // reported yet.
+            let from = switched
+                .filter(|s| s.pid == window.pid && s.window == konsole.number)
+                .map_or(konsole.current, |s| s.from);
+            *switched = Some(Switched {
+                pid: window.pid,
+                window: konsole.number,
+                from,
+                to: session,
+                at: Instant::now(),
+            });
+        }
+        done
     }
 }
 
@@ -346,5 +416,95 @@ mod tests {
             title: None,
         };
         assert!(!tabs.select(&window("~ : vim — Konsole"), &missing));
+    }
+
+    fn selected(list: &TabList) -> Vec<bool> {
+        list.tabs.iter().map(|t| t.selected).collect()
+    }
+
+    #[test]
+    fn a_switch_shows_before_konsole_reports_it() {
+        // Konsole on a window without focus: setCurrentSession switches the tab, but
+        // currentSession keeps naming the one before it until the window gets focus.
+        let fake = Arc::new(konsole("<node><node name=\"1\"/></node>"));
+        for session in [1, 4] {
+            fake.on(
+                K,
+                "/Windows/1",
+                "setCurrentSession",
+                vec![Value::I32(session)],
+                vec![],
+            );
+        }
+        let tabs = source(fake.clone());
+        let win = window("~ : vim — Konsole");
+        let tab = |id: &str| TabRef {
+            id: id.into(),
+            title: None,
+        };
+        assert!(tabs.select(&win, &tab("2")));
+        assert_eq!(selected(&tabs.tabs(&win).unwrap()), [false, false, true]);
+        // A second switch before Konsole caught up.
+        assert!(tabs.select(&win, &tab("0")));
+        assert_eq!(selected(&tabs.tabs(&win).unwrap()), [true, false, false]);
+        // The window got focus: Konsole agrees, and what it says counts again.
+        let current = |session: i32| {
+            fake.on(
+                K,
+                "/Windows/1",
+                "currentSession",
+                vec![],
+                vec![Value::I32(session)],
+            )
+        };
+        current(1);
+        assert_eq!(selected(&tabs.tabs(&win).unwrap()), [true, false, false]);
+        current(3);
+        assert_eq!(selected(&tabs.tabs(&win).unwrap()), [false, true, false]);
+        // A switch Konsole reported at once is forgotten at the next read.
+        assert!(tabs.select(&win, &tab("2")));
+        current(4);
+        assert_eq!(selected(&tabs.tabs(&win).unwrap()), [false, false, true]);
+        assert_eq!(*lock(&tabs.switched), None);
+    }
+
+    #[test]
+    fn a_switch_konsole_never_reports_is_dropped_after_the_wait() {
+        let at = Instant::now();
+        let switch = Switched {
+            pid: 84,
+            window: 1,
+            from: Some(3),
+            to: 4,
+            at,
+        };
+        let listed = || {
+            vec![KonsoleWindow {
+                number: 1,
+                sessions: vec![1, 3, 4],
+                current: Some(3),
+            }]
+        };
+        let mut pending = Some(switch);
+        let mut windows = listed();
+        settle(&mut pending, 84, &mut windows, at + Duration::from_secs(1));
+        assert_eq!(windows[0].current, Some(4));
+        assert_eq!(pending, Some(switch));
+        // Another Konsole is left alone, and the switch kept.
+        let mut windows = listed();
+        settle(&mut pending, 85, &mut windows, at);
+        assert_eq!(windows[0].current, Some(3));
+        assert_eq!(pending, Some(switch));
+        // The wait is over: Konsole's word again.
+        let mut windows = listed();
+        settle(&mut pending, 84, &mut windows, at + SWITCH_REPORT_WAIT);
+        assert_eq!(windows[0].current, Some(3));
+        assert_eq!(pending, None);
+        // The session switched to was closed.
+        let mut pending = Some(switch);
+        let mut windows = listed();
+        windows[0].sessions.retain(|s| *s != 4);
+        settle(&mut pending, 84, &mut windows, at);
+        assert_eq!((windows[0].current, pending), (Some(3), None));
     }
 }

@@ -129,6 +129,8 @@ export default {
     fullscreen: 'フルスクリーン',
     leaveFullscreen: 'フルスクリーンを終了',
     fullscreenLabel: 'フルスクリーンを切り替え',
+    computers: 'コンピュータ',
+    computersLabel: 'コンピュータ一覧に戻る',
     reveal: 'コントロールを表示',
     typing: 'リモートデスクトップに入力',
   },

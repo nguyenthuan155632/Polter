@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use polter_input::{InputEvent, PackedInput, PlatformInputSession};
+use polter_input::{InputEvent, JsonInputMessage, PackedInput, PlatformInputSession};
 use x11rb::connection::Connection;
 use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
@@ -188,6 +188,80 @@ fn wlroots_takes_the_end_of_a_smooth_scroll() {
     session.handle_event(key(true, "F13", 0));
     session.handle_event(key(false, "F13", 0));
     assert!(session.problem().is_none(), "{:?}", session.problem());
+}
+
+fn text(text: &str) -> InputEvent {
+    InputEvent::Json(JsonInputMessage::Text { text: text.into() })
+}
+
+/// Text typed through the virtual keyboard on Sway reaches an X client under Xwayland, from the
+/// first message of a new keyboard on: Xwayland compiles each keymap the keyboard uploads with
+/// xkbcomp, which keeps the old keymap when it rejects the new one. A second session, opened
+/// while the first one's keyboard is the seat's, types as well. Skipped outside Sway or without
+/// Xwayland and xterm.
+#[test]
+fn sway_text_reaches_an_x_client_at_once() {
+    use std::process::Command;
+    if std::env::var_os("SWAYSOCK").is_none()
+        || std::env::var_os("WAYLAND_DISPLAY").is_none()
+        || std::env::var_os("DISPLAY").is_none()
+    {
+        eprintln!("not in a Sway session with Xwayland: skipped");
+        return;
+    }
+    let have_xterm = Command::new("xterm")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !have_xterm || x11rb::connect(None).is_err() {
+        eprintln!("xterm or Xwayland is missing: skipped");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("polter-sway-xterm-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let typed = dir.join("typed");
+    let ready = dir.join("ready");
+    polter_desktop::sway_ipc::run("workspace xterm-target").unwrap();
+    let mut xterm = Command::new("xterm")
+        .env("LANG", "C.UTF-8")
+        .args(["-T", "xterm-target", "-u8", "-e", "sh", "-c"])
+        .arg(format!(
+            "stty raw -echo; touch {}; exec cat > {}",
+            ready.display(),
+            typed.display()
+        ))
+        .spawn()
+        .expect("xterm");
+    let wait = |done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        done()
+    };
+    assert!(wait(&|| ready.exists()), "xterm did not start");
+    std::thread::sleep(Duration::from_millis(300));
+    // More characters than fit below keycode 100, so some lent keycodes get long names.
+    let first = "Tiếng Việt đẹp quá 😀 ";
+    let second = "xin chào, thế giới";
+    let mut a = PlatformInputSession::new(0);
+    a.handle_event(text(first));
+    let mut b = PlatformInputSession::new(0);
+    b.handle_event(text(second));
+    assert!(a.problem().is_none(), "{:?}", a.problem());
+    assert!(b.problem().is_none(), "{:?}", b.problem());
+    let want = format!("{first}{second}");
+    let arrived = wait(&|| std::fs::read_to_string(&typed).is_ok_and(|t| t == want));
+    let got = std::fs::read(&typed).unwrap_or_default();
+    drop((a, b));
+    let _ = xterm.kill();
+    let _ = xterm.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        arrived,
+        "xterm got {:?}, not {want:?}",
+        String::from_utf8_lossy(&got)
+    );
 }
 
 /// On Sway the click and Control+Shift+V go through the virtual pointer and keyboard and

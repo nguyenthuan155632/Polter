@@ -14,6 +14,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
@@ -50,6 +54,11 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
     private var keyboardCover = 0
     private var pageCoversKeyboard = false
     private var visible = false
+    /** When the viewer last went out of sight (elapsed realtime). */
+    private var hiddenAt = 0L
+    private val main = Handler(Looper.getMainLooper())
+    private val ticks = BackgroundTicks()
+    private var ticking = false
     /** Disconnect left a blank page; the host is loaded again when the viewer is shown. */
     private var reloadOnShow = false
     private var pendingFiles: ValueCallback<Array<Uri>>? = null
@@ -143,6 +152,7 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
     override fun onStart() {
         super.onStart()
         visible = true
+        stopTicking()
         Notices.clearJobDone(this)
         webView.keyboardMode = settings.keyboardMode
         webView.strictTerminal = settings.strictTerminal
@@ -156,8 +166,43 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
 
     override fun onStop() {
         visible = false
+        hiddenAt = SystemClock.elapsedRealtime()
         CookieManager.getInstance().flush()
+        if (sessionLive) {
+            Log.i(JobAlerts.TAG, "out of sight with a live session: watching for finished jobs")
+            startTicking()
+        }
+        bridge.pushState()
         super.onStop()
+    }
+
+    // A hidden page's timers stop after about a minute; the viewer samples the stream on these
+    // ticks instead, so a job that finishes later is still noticed.
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!ticking) return
+            if (visible || !sessionLive) {
+                stopTicking()
+                return
+            }
+            bridge.send(JSONObject().put("type", "tick"))
+            ticks.sentOne(SystemClock.elapsedRealtime())?.let { Log.i(JobAlerts.TAG, it) }
+            main.postDelayed(this, TICK_MS)
+        }
+    }
+
+    private fun startTicking() {
+        if (ticking) return
+        ticking = true
+        ticks.start(SystemClock.elapsedRealtime())
+        main.postDelayed(tick, TICK_MS)
+    }
+
+    private fun stopTicking() {
+        if (!ticking) return
+        ticking = false
+        main.removeCallbacks(tick)
+        Log.i(JobAlerts.TAG, "background watch over: ${ticks.sent} ticks, ${ticks.answered} answered")
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -166,6 +211,7 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
     }
 
     override fun onDestroy() {
+        stopTicking()
         if (::webView.isInitialized) {
             if (SessionService.onDisconnect == ::disconnect) SessionService.onDisconnect = null
             SessionService.stop(this)
@@ -372,16 +418,20 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
     override fun onSession(live: Boolean) {
         if (live == sessionLive) return
         sessionLive = live
+        webView.awakeOutOfSight = live
         if (live) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             holdFastestRefresh(true)
             askForNotificationsOnce()
             SessionService.start(this)
+            if (!Notices.jobsAllowed(this)) Log.w(JobAlerts.TAG, "notifications are off: finished jobs cannot be told")
+            if (!visible) startTicking()
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             holdFastestRefresh(false)
             halo.setWorking(false)
             SessionService.stop(this)
+            stopTicking()
         }
         bridge.pushState()
     }
@@ -402,11 +452,29 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
         }
     }
 
-    override fun onWorking(on: Boolean) = halo.setWorking(on && sessionLive)
-
-    override fun onJobDone(text: String) {
-        if (text.isNotBlank()) Notices.jobDone(this, text, brief = visible)
+    override fun onWorking(on: Boolean) {
+        Log.d(JobAlerts.TAG, "working: $on")
+        halo.setWorking(on && sessionLive)
     }
+
+    override fun onJobDone(text: String, details: JSONObject) {
+        val hiddenFor = SystemClock.elapsedRealtime() - hiddenAt
+        val allowed = Notices.jobsAllowed(this)
+        val decision = JobAlerts.decide(text, visible, hiddenFor, sessionLive, allowed)
+        fun figure(key: String) = if (details.has(key)) details.optInt(key) else null
+        val figures = JobAlerts.describe(figure("busySeconds"), figure("ranSeconds"), figure("quietSeconds"))
+        val away = if (visible) "on screen" else "out of sight ${hiddenFor / 1000} s"
+        Log.i(JobAlerts.TAG, "job finished ($figures), $away: ${decision.reason}")
+        if (decision == JobAlerts.Decision.POST) Notices.jobDone(this, text)
+    }
+
+    override fun onJobWatch(details: JSONObject) {
+        val event = details.optString("event")
+        val rest = details.keys().asSequence().filter { it != "type" && it != "event" }.joinToString(" ") { "$it=${details.opt(it)}" }
+        Log.i(JobAlerts.TAG, "viewer: $event $rest")
+    }
+
+    override fun onTock() = ticks.answer(SystemClock.elapsedRealtime())
 
     override fun onKeyboardMode(mode: KeyboardMode) {
         settings.keyboardMode = mode
@@ -425,6 +493,13 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
         .put("watched", sessionLive)
         .put("nativeVideo", settings.nativeVideo)
         .put("arrayBuffers", Bridge.arrayBuffersSupported())
+        .put("computers", true)
+        .put("inSight", visible)
+
+    // The session goes on behind the list; picking a computer there loads it here.
+    override fun onShowComputers() {
+        startActivity(Intent(this, SetupActivity::class.java))
+    }
 
     override fun onVideoMessage(type: String, body: JSONObject) = nativeVideo.onMessage(type, body)
 
@@ -439,5 +514,6 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
 
     companion object {
         const val EXTRA_RELOAD = "dev.polter.viewer.RELOAD"
+        private const val TICK_MS = 1000L
     }
 }

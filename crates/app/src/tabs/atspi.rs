@@ -532,6 +532,70 @@ pub fn page_title(bus: &dyn Peer, tab: &Node, deadline: Instant) -> Option<Strin
     titled.get(at).map(|name| without_number(name).to_string())
 }
 
+/// The session name in Tilix's window title `title` made from the user's `app-title`
+/// setting `format` (`${appName}: ${sessionName}` by default), for the shown session, whose
+/// number of `count` is `number`. Tilix keeps a name given with "Name…" in no accessible
+/// object while its sidebar is closed, but puts it in the window title when the format has
+/// `${sessionName}`. `None` when the format has no `${sessionName}`, or other variables
+/// around it (the terminal's), or the title does not fit it.
+pub fn session_name_in_title(
+    format: &str,
+    title: &str,
+    number: usize,
+    count: usize,
+) -> Option<String> {
+    const NAME: &str = "${sessionName}";
+    let (before, after) = format.split_once(NAME)?;
+    let known = |part: &str| -> Option<String> {
+        let part = part
+            .replace("${appName}", "Tilix")
+            .replace("${sessionNumber}", &number.to_string())
+            .replace("${sessionCount}", &count.to_string());
+        (!part.contains("${")).then_some(part)
+    };
+    let (before, after) = (known(before)?, known(after)?);
+    let name = title.strip_prefix(&before)?.strip_suffix(&after)?.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Tilix's `app-title` setting, as `gsettings` gives it (`'…'`).
+#[cfg(target_os = "linux")]
+fn tilix_title_format() -> Option<String> {
+    let out = std::process::Command::new("gsettings")
+        .args(["get", "com.gexperts.Tilix.Settings", "app-title"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    gvariant_string(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tilix_title_format() -> Option<String> {
+    None
+}
+
+/// A GVariant string in text form (`'it\'s'` or `"it's"`).
+pub fn gvariant_string(text: &str) -> Option<String> {
+    let quote = text.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+    let inner = text.strip_prefix(quote)?.strip_suffix(quote)?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\\' { chars.next()? } else { c });
+    }
+    Some(out)
+}
+
+/// How long Tilix's title format is kept before it is read again.
+const TITLE_FORMAT_KEPT: Duration = Duration::from_secs(30);
+
+/// Gives Tilix's title format.
+pub type TitleFormat = Box<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// The title format last read, and when.
+type KeptFormat = Mutex<Option<(Instant, Option<String>)>>;
+
 /// Shows a tab: the list selects its child `child`, or else the tab is pressed (its first
 /// action).
 pub fn select_tab(bus: &dyn Peer, list: &Node, tab: &Node, child: i32) -> bool {
@@ -602,6 +666,8 @@ pub struct AtspiTabs {
     places: bool,
     /// Tabs without a name are named from their page ([`page_title`]).
     pages: bool,
+    /// Tilix's window title format, for the shown session's name, with when it was read.
+    title_format: Option<(TitleFormat, KeptFormat)>,
     /// Window -> its tab list, or when one was last looked for in vain.
     found: Mutex<HashMap<u32, Result<Found, Instant>>>,
 }
@@ -629,6 +695,7 @@ impl AtspiTabs {
             link: Link::new(connect),
             places: true,
             pages: false,
+            title_format: None,
             found: Mutex::new(HashMap::new()),
         }
     }
@@ -638,16 +705,38 @@ impl AtspiTabs {
         AtspiTabs { places, ..self }
     }
 
-    /// The same, naming tabs without a name from their page (Tilix).
+    /// The same, naming tabs without a name from their page, and the shown one from the
+    /// window title when Tilix's settings put the session name there (Tilix).
     pub fn titles_from_pages(self) -> AtspiTabs {
+        self.title_format(Box::new(tilix_title_format))
+    }
+
+    /// As [`AtspiTabs::titles_from_pages`], with the title format from `format`.
+    pub fn title_format(self, format: TitleFormat) -> AtspiTabs {
         AtspiTabs {
             pages: true,
+            title_format: Some((format, Mutex::new(None))),
             ..self
         }
     }
 
-    /// Names the tabs that have no name from their pages, when asked to.
-    fn name_from_pages(&self, bus: &dyn Peer, tabs: &mut [TabAt]) {
+    /// Tilix's window title format, read again after [`TITLE_FORMAT_KEPT`].
+    fn current_title_format(&self) -> Option<String> {
+        let (read, kept) = self.title_format.as_ref()?;
+        let mut kept = lock(kept);
+        match &*kept {
+            Some((at, format)) if at.elapsed() < TITLE_FORMAT_KEPT => format.clone(),
+            _ => {
+                let format = read();
+                *kept = Some((Instant::now(), format.clone()));
+                format
+            }
+        }
+    }
+
+    /// Names the tabs that have no name from their pages, when asked to, and the shown one
+    /// from `window_title` when it carries the session name.
+    fn name_from_pages(&self, bus: &dyn Peer, tabs: &mut [TabAt], window_title: &str) {
         if !self.pages {
             return;
         }
@@ -656,6 +745,17 @@ impl AtspiTabs {
             if let Some(title) = page_title(bus, &at.node, deadline) {
                 at.tab.title = title;
             }
+        }
+        let count = tabs.len();
+        let Some((number, shown)) = tabs.iter_mut().enumerate().find(|(_, at)| at.tab.selected)
+        else {
+            return;
+        };
+        let named = self
+            .current_title_format()
+            .and_then(|format| session_name_in_title(&format, window_title, number + 1, count));
+        if let Some(name) = named {
+            shown.tab.title = name;
         }
     }
 
@@ -687,7 +787,7 @@ impl AtspiTabs {
         let cached = matches!(lock(&self.found).get(&window.id), Some(Ok(_)));
         let list = self.locate(bus.as_ref(), window)?;
         if let Some(mut tabs) = read_tab_list(bus.as_ref(), &list) {
-            self.name_from_pages(bus.as_ref(), &mut tabs);
+            self.name_from_pages(bus.as_ref(), &mut tabs, &window.title);
             return Some((bus, list, tabs));
         }
         lock(&self.found).remove(&window.id);
@@ -696,7 +796,7 @@ impl AtspiTabs {
         }
         let list = self.locate(bus.as_ref(), window)?;
         let mut tabs = read_tab_list(bus.as_ref(), &list)?;
-        self.name_from_pages(bus.as_ref(), &mut tabs);
+        self.name_from_pages(bus.as_ref(), &mut tabs, &window.title);
         Some((bus, list, tabs))
     }
 }
@@ -1220,7 +1320,7 @@ pub(super) mod tests {
         // Read as any app, the hidden tabs have no names.
         let plain = source(fake.clone()).tabs(&win).unwrap();
         assert!(plain.tabs.iter().all(|t| t.title.is_empty()));
-        let tabs = source(fake.clone()).titles_from_pages();
+        let tabs = source(fake.clone()).title_format(Box::new(|| None));
         let list = tabs.tabs(&win).unwrap();
         assert_eq!(
             titles(&list),
@@ -1231,6 +1331,52 @@ pub(super) mod tests {
         assert_eq!(without_number("12: a: b"), "a: b");
         assert_eq!(without_number("x: a"), "x: a");
         assert_eq!(without_number(": a"), ": a");
+    }
+
+    #[test]
+    fn a_named_tilix_session_is_read_from_the_window_title() {
+        let fake = Arc::new(tilix());
+        let format = |f: &'static str| -> TitleFormat { Box::new(move || Some(f.to_string())) };
+        // Tilix 1.9 with its default title format: the shown session, named "Work", titles
+        // the window "Tilix: Work"; the other one keeps its terminal's title.
+        let tabs = source(fake.clone()).title_format(format("${appName}: ${sessionName}"));
+        let list = tabs.tabs(&window(3, 46, "Tilix: Work")).unwrap();
+        assert_eq!(
+            titles(&list),
+            vec![("0", "~/src", false), ("1", "Work", true)]
+        );
+        // A format without the session name, or a title that does not fit it: the page's.
+        let tabs = source(fake.clone()).title_format(format("${appName}"));
+        let list = tabs.tabs(&window(3, 46, "Tilix")).unwrap();
+        assert_eq!(list.tabs[1].title, "logs");
+        let tabs = source(fake.clone()).title_format(format("${appName}: ${sessionName}"));
+        let list = tabs.tabs(&window(3, 46, "something else")).unwrap();
+        assert_eq!(list.tabs[1].title, "logs");
+
+        let name = |format: &str, title: &str| session_name_in_title(format, title, 2, 3);
+        assert_eq!(
+            name("${appName}: ${sessionName}", "Tilix: a: b"),
+            Some("a: b".into())
+        );
+        assert_eq!(
+            name(
+                "[${sessionNumber}/${sessionCount}] ${sessionName} - ${appName}",
+                "[2/3] w - Tilix"
+            ),
+            Some("w".into())
+        );
+        assert_eq!(name("${sessionName}", "w"), Some("w".into()));
+        // Next to a terminal's variable the name has no known end.
+        assert_eq!(name("${sessionName} ${title}", "w x"), None);
+        assert_eq!(name("${activeTerminalTitle}", "w"), None);
+        assert_eq!(name("${appName}: ${sessionName}", "Tilix: "), None);
+        assert_eq!(
+            gvariant_string("'${appName}: ${sessionName}'"),
+            Some("${appName}: ${sessionName}".into())
+        );
+        assert_eq!(gvariant_string(r"'it\'s \\'"), Some(r"it's \".into()));
+        assert_eq!(gvariant_string("\"it's\""), Some("it's".into()));
+        assert_eq!(gvariant_string("@as []"), None);
     }
 
     #[test]

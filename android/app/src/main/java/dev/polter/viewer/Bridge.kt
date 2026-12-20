@@ -12,9 +12,10 @@ import org.json.JSONObject
  * `window.PolterShell` in the viewer: JSON messages both ways, offered only to pages from the
  * configured host's origin (the WebView itself enforces the allow-list).
  *
- * From the page: hello, session {live}, working {on}, jobDone {text}, keyboard {mode}, clipboard {id}.
- * To the page: state {keyboard, watched, nativeVideo, arrayBuffers}, clipboard {id, text},
- * keyboardCover {px}.
+ * From the page: hello, session {live}, working {on}, jobDone {text, busySeconds?, ranSeconds?,
+ * quietSeconds?}, jobWatch {event, ...} (logged), tock, keyboard {mode}, clipboard {id}, computers.
+ * To the page: state {keyboard, watched, nativeVideo, arrayBuffers, computers, inSight}, clipboard {id, text},
+ * keyboardCover {px}, tick (once a second while the app is out of sight; answered with tock).
  *
  * Native video ([NativeVideo]) adds: from the page video, videoPlace, videoFrame (base64),
  * clockSync and the frames themselves as ArrayBuffers; clock {id, sent} pings are answered
@@ -25,10 +26,17 @@ class Bridge(private val handler: Handler) {
         /** A page said hello; `coversKeyboard` when it lays itself out around a keyboard drawn over it. */
         fun onHello(coversKeyboard: Boolean)
         fun onSession(live: Boolean)
-        fun onJobDone(text: String)
+        /** The viewer found a long job finished; `details` is its whole message. */
+        fun onJobDone(text: String, details: JSONObject)
+        /** A change of the viewer's finished-job watch, for the log. */
+        fun onJobWatch(details: JSONObject)
+        /** The viewer answered a background tick. */
+        fun onTock()
         /** Something is running on the remote screen, or it has gone quiet. */
         fun onWorking(on: Boolean)
         fun onKeyboardMode(mode: KeyboardMode)
+        /** The page's button back to the list of computers. */
+        fun onShowComputers()
         fun readClipboard(): String?
         fun state(): JSONObject
         fun onVideoMessage(type: String, body: JSONObject)
@@ -73,9 +81,12 @@ class Bridge(private val handler: Handler) {
                 pushState()
             }
             "session" -> handler.onSession(body.optBoolean("live"))
-            "jobDone" -> handler.onJobDone(body.optString("text"))
+            "jobDone" -> handler.onJobDone(body.optString("text"), body)
+            "jobWatch" -> handler.onJobWatch(body)
+            "tock" -> handler.onTock()
             "working" -> handler.onWorking(body.optBoolean("on"))
             "keyboard" -> handler.onKeyboardMode(KeyboardMode.from(body.optString("mode")))
+            "computers" -> handler.onShowComputers()
             "clipboard" -> send(
                 JSONObject()
                     .put("type", "clipboard")

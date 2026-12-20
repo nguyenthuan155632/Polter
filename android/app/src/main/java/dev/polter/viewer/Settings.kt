@@ -15,7 +15,22 @@ class Settings(context: Context) {
      */
     var hostUrl: String?
         get() = prefs.getString(KEY_HOST, null)
-        set(value) = prefs.edit { putString(KEY_HOST, value) }
+        set(value) = prefs.edit {
+            putString(KEY_HOST, value)
+            if (value != null) putString(KEY_HOSTS, SavedHosts.store(SavedHosts.opened(hosts, value)))
+        }
+
+    /** The computers opened before, latest first; the one in use is among them. */
+    val hosts: List<SavedHost>
+        get() {
+            if (prefs.contains(KEY_HOSTS)) return SavedHosts.parse(prefs.getString(KEY_HOSTS, null))
+            // From before the list was kept: the one link the app knew.
+            return listOfNotNull(prefs.getString(KEY_HOST, null)?.let(::SavedHost))
+        }
+
+    fun renameHost(key: String, name: String?) = prefs.edit { putString(KEY_HOSTS, SavedHosts.store(SavedHosts.renamed(hosts, key, name))) }
+
+    fun forgetHost(key: String) = prefs.edit { putString(KEY_HOSTS, SavedHosts.store(SavedHosts.without(hosts, key))) }
 
     var keyboardMode: KeyboardMode
         get() = KeyboardMode.from(prefs.getString(KEY_KEYBOARD, null))
@@ -37,6 +52,7 @@ class Settings(context: Context) {
 
     companion object {
         private const val KEY_HOST = "host"
+        private const val KEY_HOSTS = "hosts"
         private const val KEY_KEYBOARD = "keyboard"
         private const val KEY_STRICT = "strictTerminal"
         private const val KEY_ASKED = "askedNotifications"

@@ -7,6 +7,16 @@
     <string name="setup_paste">Paste</string>
     <string name="setup_open">Open</string>
     <string name="setup_bad_link">That does not look like an http:// or https:// link.</string>
+    <string name="setup_hosts">Your computers</string>
+    <string name="setup_hosts_note">Tap one to open it. Touch and hold to rename or forget it.</string>
+    <string name="setup_host_current">%1$s · open now</string>
+    <string name="forget_host_title">Forget %1$s?</string>
+    <string name="forget_host_message">Its link is removed from this phone. Paste it again to come back.</string>
+    <string name="forget">Forget</string>
+    <string name="rename">Rename</string>
+    <string name="rename_host_hint">Name, or empty for the address</string>
+    <string name="save">Save</string>
+    <string name="cancel">Cancel</string>
     <string name="setup_keyboard">Keyboard</string>
     <string name="setup_keyboard_terminal">Terminal: no suggestions or auto spacing</string>
     <string name="setup_keyboard_normal">Normal: as in a browser</string>
@@ -16,6 +26,10 @@
     <string name="setup_native_video">Native video</string>
     <string name="setup_native_video_note">Decodes the picture with the phone\'s own video decoder and draws it under the viewer, so it reaches the screen sooner. Turn it off if the picture looks wrong.</string>
     <string name="native_video_failed">Native video stopped; the viewer shows the picture itself again.</string>
+    <string name="setup_jobs">Finished jobs</string>
+    <string name="setup_jobs_on">When a long job on the computer finishes while Polter is in the background, a notification tells you.</string>
+    <string name="setup_jobs_off">Notifications are off for Polter, so it cannot tell you when a long job finishes in the background.</string>
+    <string name="setup_jobs_allow">Turn on notifications</string>
     <string name="shortcut_host">Change host</string>
     <string name="leave_title">Leave Polter?</string>
     <string name="leave_message">The session ends when you leave.</string>

@@ -87,9 +87,21 @@ fn section_name(keymap: &str, section: &str) -> Option<String> {
     plain.then(|| name.to_string())
 }
 
+/// The section name of the keymaps the injector uploads.
+const OURS: &str = "polter";
+
+/// The base of the last keymap this process uploaded.
+static LAST_BASE: std::sync::Mutex<Option<Base>> = std::sync::Mutex::new(None);
+
 impl Base {
-    /// The components named in a keymap the compositor sent, where it names them.
+    /// The components named in a keymap the compositor sent, where it names them. While another
+    /// session's virtual keyboard is the seat's, the seat's keymap is one of ours, which names
+    /// no files: its base is the one this process last used, or the default.
     pub(crate) fn from_keymap(keymap: &str) -> Base {
+        if section_name(keymap, "xkb_keycodes").as_deref() == Some(OURS) {
+            let last = LAST_BASE.lock().map(|b| b.clone()).unwrap_or_default();
+            return last.unwrap_or_default();
+        }
         let fallback = Base::default();
         Base {
             keycodes: section_name(keymap, "xkb_keycodes").unwrap_or(fallback.keycodes),
@@ -118,23 +130,30 @@ pub(crate) fn slot_keycodes() -> Vec<u32> {
         .collect()
 }
 
+/// The name of a lent keycode. X key names have at most four characters: Xwayland compiles
+/// the keymap with xkbcomp, which rejects a longer name and keeps the keymap it had.
+fn slot_name(keycode: u32) -> String {
+    format!("P{keycode:03}")
+}
+
 /// The XKB keymap text: the base layout plus the lent characters.
 pub(crate) fn keymap_text(base: &Base, lent: &[(u32, char)]) -> String {
     let mut names = String::new();
     let mut symbols = String::new();
     for &(keycode, c) in lent {
-        names.push_str(&format!("    <PL{keycode}> = {keycode};\n"));
+        let name = slot_name(keycode);
+        names.push_str(&format!("    <{name}> = {keycode};\n"));
         symbols.push_str(&format!(
-            "    key <PL{keycode}> {{ type = \"ONE_LEVEL\", symbols[Group1] = [ U{:04X} ] }};\n",
+            "    key <{name}> {{ type = \"ONE_LEVEL\", symbols[Group1] = [ U{:04X} ] }};\n",
             c as u32
         ));
     }
     format!(
         "xkb_keymap {{\n\
-         xkb_keycodes \"polter\" {{\n    include \"{}\"\n{names}}};\n\
-         xkb_types \"polter\" {{ include \"{}\" }};\n\
-         xkb_compatibility \"polter\" {{ include \"{}\" }};\n\
-         xkb_symbols \"polter\" {{\n    include \"{}\"\n{symbols}}};\n\
+         xkb_keycodes \"{OURS}\" {{\n    include \"{}\"\n{names}}};\n\
+         xkb_types \"{OURS}\" {{ include \"{}\" }};\n\
+         xkb_compatibility \"{OURS}\" {{ include \"{}\" }};\n\
+         xkb_symbols \"{OURS}\" {{\n    include \"{}\"\n{symbols}}};\n\
          }};\n",
         base.keycodes, base.types, base.compat, base.symbols
     )
@@ -294,6 +313,9 @@ impl WaylandInjector {
     fn send_keymap(&mut self) -> Result<(), String> {
         let mut lent = self.slots.lent();
         lent.sort_unstable();
+        if let Ok(mut last) = LAST_BASE.lock() {
+            *last = Some(self.base.clone());
+        }
         let mut text = keymap_text(&self.base, &lent).into_bytes();
         text.push(0);
         // SAFETY: the name is a valid C string; the result is checked before use.
@@ -653,10 +675,15 @@ mod tests {
     fn keymap_text_carries_lent_characters() {
         let text = keymap_text(&Base::default(), &[(210, 'ữ'), (211, '😀')]);
         assert!(text.contains("include \"evdev+aliases(qwerty)\""));
-        assert!(text.contains("<PL210> = 210;"));
-        assert!(text.contains("key <PL210> { type = \"ONE_LEVEL\", symbols[Group1] = [ U1EEF ] };"));
+        assert!(text.contains("<P210> = 210;"));
+        assert!(text.contains("key <P210> { type = \"ONE_LEVEL\", symbols[Group1] = [ U1EEF ] };"));
+        // X key names have at most four characters.
+        assert!(keymap_text(&Base::default(), &[(93, 'a')]).contains("<P093> = 93;"));
         assert!(text.contains("[ U1F600 ]"));
         assert!(text.contains("include \"pc+us+inet(evdev)\""));
+        // Read back from the seat, our keymap names no files to include.
+        let ours = keymap_text(&Base::from_keymap(SENT), &[(93, 'a')]);
+        assert!(!Base::from_keymap(&ours).symbols.contains(OURS));
     }
 
     #[test]
