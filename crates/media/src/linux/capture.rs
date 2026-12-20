@@ -597,7 +597,8 @@ struct Found {
 }
 
 /// Looks `target` up: [`MediaError::DisplayUnavailable`] for a missing display,
-/// [`MediaError::WindowNotFound`] for a missing window and for any window outside X11.
+/// [`MediaError::WindowNotFound`] for a missing window and for any window outside X11 and
+/// wlroots.
 fn resolve(target: Target) -> Result<Found, MediaError> {
     match target {
         Target::Display(display_id) => {
@@ -640,15 +641,17 @@ fn find_output(display_id: u32) -> Result<(Desktop, Output), MediaError> {
     Ok((desktop, output))
 }
 
-/// The X11 desktop and the pixel size of client window `window`.
+/// The desktop and the pixel size of window `window`: an X11 client window, or a wlroots
+/// toplevel.
 #[cfg(target_os = "linux")]
 fn find_window(window: u32) -> Result<(Desktop, u32, u32), MediaError> {
     let desktop = polter_desktop::detect();
-    if desktop != Desktop::X11 {
-        return Err(MediaError::WindowNotFound);
-    }
-    let (width, height) =
-        super::x11::window_size(None, window)?.ok_or(MediaError::WindowNotFound)?;
+    let size = match desktop {
+        Desktop::X11 => super::x11::window_size(None, window)?,
+        Desktop::Wlroots => super::ext_capture::window_size(window)?,
+        _ => None,
+    };
+    let (width, height) = size.ok_or(MediaError::WindowNotFound)?;
     Ok((desktop, width, height))
 }
 

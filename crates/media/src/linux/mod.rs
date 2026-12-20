@@ -14,6 +14,8 @@ mod convert;
 pub mod cursor;
 pub mod encoder;
 #[cfg(target_os = "linux")]
+mod ext_capture;
+#[cfg(target_os = "linux")]
 mod gpu;
 #[cfg(target_os = "linux")]
 mod jpeg;
@@ -32,6 +34,8 @@ mod portal;
 pub(crate) mod source;
 #[cfg(target_os = "linux")]
 pub mod still;
+#[cfg(target_os = "linux")]
+pub mod toplevel;
 #[cfg(target_os = "linux")]
 mod vaapi;
 #[cfg(all(test, target_os = "linux"))]

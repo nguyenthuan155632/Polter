@@ -20,6 +20,7 @@ use crate::{output_id, VirtualSlot};
 const MAGIC: &[u8; 6] = b"i3-ipc";
 const RUN_COMMAND: u32 = 0;
 const GET_OUTPUTS: u32 = 3;
+const GET_TREE: u32 = 4;
 const GET_VERSION: u32 = 7;
 
 /// Largest side of a virtual display in pixels.
@@ -90,7 +91,8 @@ pub(crate) fn command_error(reply: &Value) -> Option<String> {
     })
 }
 
-fn run(command: &str) -> Result<(), String> {
+/// Runs a Sway command (criteria and several commands separated by commas allowed).
+pub(crate) fn run(command: &str) -> Result<(), String> {
     match command_error(&request(RUN_COMMAND, command)?) {
         None => Ok(()),
         Some(e) => Err(format!("Sway: {e}")),
@@ -119,7 +121,12 @@ fn outputs() -> Result<Vec<(String, bool)>, String> {
     Ok(output_names(&request(GET_OUTPUTS, "")?))
 }
 
-fn version() -> Option<(i64, i64)> {
+/// Sway's layout tree (`get_tree`).
+pub(crate) fn tree() -> Result<Value, String> {
+    request(GET_TREE, "")
+}
+
+pub(crate) fn version() -> Option<(i64, i64)> {
     let reply = request(GET_VERSION, "").ok()?;
     let o = reply.as_object()?;
     Some((o.int("major")?, o.int("minor")?))

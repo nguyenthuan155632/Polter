@@ -74,26 +74,31 @@ struct State {
     frame: FrameState,
 }
 
-struct ShmBuffer {
+/// A shared-memory buffer the compositor copies pictures into; also used by the window
+/// capture of `ext_capture.rs`.
+pub(super) struct ShmBuffer {
     pool: wl_shm_pool::WlShmPool,
-    buffer: wl_buffer::WlBuffer,
+    pub(super) buffer: wl_buffer::WlBuffer,
     ptr: *mut u8,
     len: usize,
-    key: (u32, u32, u32, u32),
+    pub(super) key: (u32, u32, u32, u32),
 }
 
 // SAFETY: The mapping is owned by the capture thread; the pointer is never shared.
 unsafe impl Send for ShmBuffer {}
 
 impl ShmBuffer {
-    fn create(
+    pub(super) fn create<D>(
         shm: &wl_shm::WlShm,
-        qh: &QueueHandle<State>,
+        qh: &QueueHandle<D>,
         format: wl_shm::Format,
         width: u32,
         height: u32,
         stride: u32,
-    ) -> Result<ShmBuffer, MediaError> {
+    ) -> Result<ShmBuffer, MediaError>
+    where
+        D: Dispatch<wl_shm_pool::WlShmPool, ()> + Dispatch<wl_buffer::WlBuffer, ()> + 'static,
+    {
         let len = stride as usize * height as usize;
         let size =
             i32::try_from(len).map_err(|_| MediaError::Message("Picture too large.".into()))?;
@@ -143,7 +148,7 @@ impl ShmBuffer {
         })
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(super) fn bytes(&self) -> &[u8] {
         // SAFETY: The mapping is `len` bytes long and lives until `drop`; the compositor has
         // finished writing once `ready` arrived, which is when this is read.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
@@ -366,7 +371,8 @@ impl Session {
     }
 }
 
-fn order_of(format: wl_shm::Format) -> Option<ByteOrder> {
+/// Byte order of a shared-memory format the conversion reads; `None` for any other format.
+pub(super) fn order_of(format: wl_shm::Format) -> Option<ByteOrder> {
     match format {
         wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888 => Some(ByteOrder::Bgrx),
         wl_shm::Format::Xbgr8888 | wl_shm::Format::Abgr8888 => Some(ByteOrder::Rgbx),

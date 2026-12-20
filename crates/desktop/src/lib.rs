@@ -348,6 +348,27 @@ pub fn x11_outputs_on(
     x11::outputs_on(conn, screen_num)
 }
 
+/// Sway's IPC socket (`$SWAYSOCK`), for window sharing on Sway: its layout tree and commands. Each call opens its own connection.
+#[cfg(target_os = "linux")]
+pub mod sway_ipc {
+    use polter_json::Value;
+
+    /// The running Sway's version, major and minor; `None` outside Sway.
+    pub fn version() -> Option<(i64, i64)> {
+        crate::sway::version()
+    }
+
+    /// The layout tree (`get_tree`).
+    pub fn tree() -> Result<Value, String> {
+        crate::sway::tree()
+    }
+
+    /// Runs a command; the first error Sway reports.
+    pub fn run(command: &str) -> Result<(), String> {
+        crate::sway::run(command)
+    }
+}
+
 /// Stable, non-zero identifier for a connector name (32-bit FNV-1a).
 pub fn output_id(name: &str) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
