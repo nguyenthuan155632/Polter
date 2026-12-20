@@ -76,6 +76,9 @@ pub(crate) const NV_ENC_H264_ADAPTIVE_TRANSFORM_DISABLE: i32 = 1;
 pub(crate) const NV_ENC_HEVC_CUSIZE_AUTOSELECT: i32 = 0;
 pub(crate) const CU_MEMORYTYPE_HOST: i32 = 1;
 pub(crate) const CU_MEMORYTYPE_DEVICE: i32 = 2;
+pub(crate) const CU_MEMORYTYPE_ARRAY: i32 = 3;
+/// `CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY`: CUDA only reads the registered GL texture.
+pub(crate) const CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY: c_uint = 1;
 pub(crate) const NV_ENC_CODEC_H264_GUID: GUID = GUID {
     Data1: 0x6bc82762,
     Data2: 0x4e63,
@@ -242,6 +245,19 @@ pub(crate) type FnCuMemAllocPitch =
     unsafe extern "C" fn(*mut CUdeviceptr, *mut usize, usize, usize, c_uint) -> CUresult;
 pub(crate) type FnCuMemFree = unsafe extern "C" fn(CUdeviceptr) -> CUresult;
 pub(crate) type FnCuMemcpy2D = unsafe extern "C" fn(*const CUDA_MEMCPY2D) -> CUresult;
+
+// CUDA and OpenGL interoperability (libcuda.so.1), for the DMA-BUF route on Linux.
+pub(crate) type CUgraphicsResource = *mut c_void;
+pub(crate) type CUarray = *mut c_void;
+pub(crate) type CUstream = *mut c_void;
+pub(crate) type FnCuGraphicsGLRegisterImage =
+    unsafe extern "C" fn(*mut CUgraphicsResource, c_uint, c_uint, c_uint) -> CUresult;
+pub(crate) type FnCuGraphicsUnregisterResource =
+    unsafe extern "C" fn(CUgraphicsResource) -> CUresult;
+pub(crate) type FnCuGraphicsMapResources =
+    unsafe extern "C" fn(c_uint, *mut CUgraphicsResource, CUstream) -> CUresult;
+pub(crate) type FnCuGraphicsSubResourceGetMappedArray =
+    unsafe extern "C" fn(*mut CUarray, CUgraphicsResource, c_uint, c_uint) -> CUresult;
 
 // Encode API entry points (libnvidia-encode.so.1 / nvEncodeAPI64.dll).
 pub(crate) type FnNvEncodeAPIGetMaxSupportedVersion = unsafe extern "C" fn(*mut u32) -> NVENCSTATUS;

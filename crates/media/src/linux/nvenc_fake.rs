@@ -54,6 +54,14 @@ static __thread struct ctx *stack[8]; static __thread int depth;
 struct mem { int alive; uint8_t *data; size_t pitch, height; int registered; };
 static struct mem mems[64];
 
+/* OpenGL interop: GL textures registered with CUDA, read through the GL stand-in's hooks. */
+typedef const uint8_t *(*gl_texture_fn)(unsigned, int *, int *);
+typedef int (*gl_current_fn)(void);
+static gl_texture_fn gl_texture; static gl_current_fn gl_current;
+struct gres { int alive, mapped; unsigned tex; };
+static struct gres gres[8];
+void fake_nv_set_gl(void *texture, void *current) { pthread_mutex_lock(&lock); gl_texture = (gl_texture_fn)texture; gl_current = (gl_current_fn)current; pthread_mutex_unlock(&lock); }
+
 struct session {
   int alive, initialized, closed; struct ctx *ctx; int codec_hevc; uint32_t w, h, fmt;
   int registered_alive, bitstream_alive, mapped_alive;
@@ -93,6 +101,7 @@ void fake_nv_reset(const char *spec) {
   pthread_mutex_lock(&lock);
   for (int i = 0; i < 64; i++) free(mems[i].data);
   memset(mems, 0, sizeof mems); memset(ctxs, 0, sizeof ctxs); memset(sessions, 0, sizeof sessions);
+  memset(gres, 0, sizeof gres); gl_texture = NULL; gl_current = NULL;
   loglen = 0; logbuf[0] = 0; errlen = 0; errbuf[0] = 0; fail_fn[0] = 0; hang_fn[0] = 0; hang_release = 0;
   ncall_names = 0; live = 0; inited = 0; reconf_count = 0; frames = 0; idrs = 0;
   memset(last_init, 0, sizeof last_init); memset(last_config, 0, sizeof last_config);
@@ -156,6 +165,7 @@ int cuCtxDestroy_v2(void *p) {
   struct ctx *c = as_ctx(p, "cuCtxDestroy"); if (!c) RET(CU_FAIL);
   for (int i = 0; i < 8; i++) if (sessions[i].alive && sessions[i].ctx == c) err("cuCtxDestroy with an open encode session");
   for (int i = 0; i < 64; i++) if (mems[i].alive) err("cuCtxDestroy with device memory allocated");
+  for (int i = 0; i < 8; i++) if (gres[i].alive) err("cuCtxDestroy with a GL texture registered");
   for (int i = 0; i < depth; i++) if (stack[i] == c) { err("cuCtxDestroy of a context still pushed"); stack[i] = NULL; }
   c->alive = 0; live--; RET(OK);
 }
@@ -203,14 +213,74 @@ int cuMemcpy2D_v2(const uint8_t *c) {
   if (f) RET(CU_FAIL);
   size_t width = *(const size_t *)(c + O_CP_WidthInBytes), height = *(const size_t *)(c + O_CP_Height);
   size_t spitch = *(const size_t *)(c + O_CP_srcPitch), dpitch = *(const size_t *)(c + O_CP_dstPitch);
-  if (rd32(c, O_CP_srcMemoryType) != 1 || rd32(c, O_CP_dstMemoryType) != 2) err("cuMemcpy2D memory types");
+  uint32_t stype = rd32(c, O_CP_srcMemoryType);
+  if ((stype != 1 && stype != 3) || rd32(c, O_CP_dstMemoryType) != 2) err("cuMemcpy2D memory types");
   const uint8_t *src = rdptr(c, O_CP_srcHost);
   uint64_t dst; memcpy(&dst, c + O_CP_dstDevice, 8);
   struct mem *m = as_mem(dst, "cuMemcpy2D"); if (!m) RET(CU_FAIL);
+  if (stype == 3) {
+    /* From a mapped GL texture: its rows are its width apart. */
+    uintptr_t a = (uintptr_t)rdptr(c, O_CP_srcArray);
+    if (a < 0x5000 || a >= 0x5008 || !gres[a - 0x5000].alive || !gres[a - 0x5000].mapped) { err("cuMemcpy2D from a bad or unmapped array"); RET(CU_FAIL); }
+    int tw = 0, th = 0; const uint8_t *tex = gl_texture ? gl_texture(gres[a - 0x5000].tex, &tw, &th) : NULL;
+    if (!tex) { err("cuMemcpy2D from a texture that is gone"); RET(CU_FAIL); }
+    if (spitch) err("cuMemcpy2D from an array with a source pitch");
+    if (width != (size_t)tw || height != (size_t)th || width > dpitch || dpitch != m->pitch || height > m->height) { err("cuMemcpy2D of %zux%zu from a %dx%d texture into %zux%zu", width, height, tw, th, m->pitch, m->height); RET(CU_FAIL); }
+    for (size_t y = 0; y < height; y++) memcpy(m->data + y * dpitch, tex + y * (size_t)tw, width);
+    RET(OK);
+  }
   if (width > spitch || width > dpitch || dpitch != m->pitch || height > m->height) { err("cuMemcpy2D %zux%zu pitches %zu/%zu into %zux%zu", width, height, spitch, dpitch, m->pitch, m->height); RET(CU_FAIL); }
   /* Read every source byte so a short source shows up under a memory checker. */
   for (size_t y = 0; y < height; y++) memcpy(m->data + y * dpitch, src + y * spitch, width);
   RET(OK);
+}
+
+static struct gres *as_gres(void *p, const char *what) {
+  struct gres *g = p;
+  if (g < gres || g >= gres + 8 || !g->alive) { err("%s: bad graphics resource %p", what, p); return NULL; }
+  return g;
+}
+int cuGraphicsGLRegisterImage(void **res, unsigned tex, unsigned target, unsigned flags) {
+  int f = enter("cuGraphicsGLRegisterImage");
+  if (depth == 0) err("cuGraphicsGLRegisterImage without a current context");
+  if (!gl_current || !gl_current()) err("cuGraphicsGLRegisterImage without a current GL context");
+  if (target != 0x0DE1 || flags != 1) err("cuGraphicsGLRegisterImage target %x flags %u", target, flags);
+  int w, h; if (!gl_texture || !gl_texture(tex, &w, &h)) { err("cuGraphicsGLRegisterImage of texture %u without storage", tex); RET(CU_FAIL); }
+  if (f) RET(CU_FAIL);
+  for (int i = 0; i < 8; i++) if (!gres[i].alive) { gres[i].alive = 1; gres[i].mapped = 0; gres[i].tex = tex; live++; *res = &gres[i]; RET(OK); }
+  RET(CU_FAIL);
+}
+int cuGraphicsUnregisterResource(void *r) {
+  enter("cuGraphicsUnregisterResource"); struct gres *g = as_gres(r, "cuGraphicsUnregisterResource");
+  if (!g) RET(CU_FAIL);
+  /* Accepted without a current context, as the encode API's destroy calls are. */
+  if (g->mapped) err("cuGraphicsUnregisterResource of a mapped resource");
+  g->alive = 0; live--; RET(OK);
+}
+int cuGraphicsMapResources(unsigned n, void **rs, void *stream) {
+  int f = enter("cuGraphicsMapResources");
+  if (n != 1 || stream) err("cuGraphicsMapResources count %u stream %p", n, stream);
+  if (depth == 0) err("cuGraphicsMapResources without a current context");
+  if (!gl_current || !gl_current()) err("cuGraphicsMapResources without a current GL context");
+  struct gres *g = as_gres(rs[0], "cuGraphicsMapResources"); if (!g) RET(CU_FAIL);
+  if (g->mapped) err("cuGraphicsMapResources of a mapped resource");
+  if (f) RET(CU_FAIL);
+  g->mapped = 1; live++; RET(OK);
+}
+int cuGraphicsUnmapResources(unsigned n, void **rs, void *stream) {
+  int f = enter("cuGraphicsUnmapResources");
+  if (n != 1 || stream) err("cuGraphicsUnmapResources count %u stream %p", n, stream);
+  struct gres *g = as_gres(rs[0], "cuGraphicsUnmapResources"); if (!g) RET(CU_FAIL);
+  if (!g->mapped) { err("cuGraphicsUnmapResources of an unmapped resource"); RET(CU_FAIL); }
+  g->mapped = 0; live--; RET(f ? CU_FAIL : OK);
+}
+int cuGraphicsSubResourceGetMappedArray(void **array, void *r, unsigned index, unsigned level) {
+  int f = enter("cuGraphicsSubResourceGetMappedArray"); struct gres *g = as_gres(r, "cuGraphicsSubResourceGetMappedArray");
+  if (!g) RET(CU_FAIL);
+  if (!g->mapped) err("cuGraphicsSubResourceGetMappedArray of an unmapped resource");
+  if (index || level) err("array %u level %u", index, level);
+  if (f) RET(CU_FAIL);
+  *array = (void *)(uintptr_t)(0x5000 + (g - gres)); RET(OK);
 }
 
 /* ---- encode API ---- */
@@ -598,6 +668,7 @@ fn layout_defines() -> Vec<String> {
         off!("O_CP_srcMemoryType", CUDA_MEMCPY2D, srcMemoryType),
         off!("O_CP_dstMemoryType", CUDA_MEMCPY2D, dstMemoryType),
         off!("O_CP_srcHost", CUDA_MEMCPY2D, srcHost),
+        off!("O_CP_srcArray", CUDA_MEMCPY2D, srcArray),
         off!("O_CP_dstDevice", CUDA_MEMCPY2D, dstDevice),
         off!(
             "O_OPEN_deviceType",
@@ -817,7 +888,20 @@ impl FakeNv {
         NvLibNames {
             cuda: self.path.to_str().unwrap().into(),
             encode: self.path.to_str().unwrap().into(),
+            // No GL here: the DMA-BUF route's tests name their own stand-in.
+            gl: super::egl::EglLibNames {
+                egl: "libpolter-no-egl.so".into(),
+                gles: "libpolter-no-gles.so".into(),
+            },
         }
+    }
+
+    /// Lets the CUDA stand-in read the GL stand-in's textures.
+    pub(crate) fn set_gl(&self, hooks: (*const std::ffi::c_void, *const std::ffi::c_void)) {
+        type FnHooks = unsafe extern "C" fn(*const std::ffi::c_void, *const std::ffi::c_void);
+        // SAFETY: control function of the stand-in; the hooks are the GL stand-in's
+        // `fake_egl_texture` and `fake_egl_current`.
+        unsafe { self.lib.function::<FnHooks>("fake_nv_set_gl").unwrap()(hooks.0, hooks.1) }
     }
 
     pub(crate) fn reset(&self, spec: &str) {
@@ -825,7 +909,7 @@ impl FakeNv {
         unsafe { self.lib.function::<FnSpec>("fake_nv_reset").unwrap()(cstr(spec).as_ptr()) }
     }
 
-    fn fail(&self, f: &str, nth: i32) {
+    pub(crate) fn fail(&self, f: &str, nth: i32) {
         // SAFETY: control function of the stand-in.
         unsafe { self.lib.function::<FnFail>("fake_nv_fail").unwrap()(cstr(f).as_ptr(), nth) }
     }
@@ -857,7 +941,7 @@ impl FakeNv {
         self.count("fake_nv_live")
     }
 
-    fn log(&self) -> String {
+    pub(crate) fn log(&self) -> String {
         self.text("fake_nv_log")
     }
 
@@ -876,7 +960,7 @@ impl FakeNv {
     }
 }
 
-fn params(codec: Codec, profile: ProfileLevel, width: u32, height: u32) -> OpenParams {
+pub(crate) fn params(codec: Codec, profile: ProfileLevel, width: u32, height: u32) -> OpenParams {
     OpenParams {
         width,
         height,
@@ -890,7 +974,7 @@ fn params(codec: Codec, profile: ProfileLevel, width: u32, height: u32) -> OpenP
     }
 }
 
-fn high() -> ProfileLevel {
+pub(crate) fn high() -> ProfileLevel {
     ProfileLevel::H264(H264Profile::High, H264Level::L4_0)
 }
 
@@ -940,6 +1024,7 @@ fn probe_reports_codecs_and_sizes() {
     let missing = NvLibNames {
         cuda: "/nonexistent/libcuda.so.1".into(),
         encode: "/nonexistent/libnvidia-encode.so.1".into(),
+        gl: super::egl::EglLibNames::host(),
     };
     assert!(probe_with(&missing).is_err());
     assert_eq!(fake.live(), 0);
@@ -1164,12 +1249,12 @@ fn baseline_hevc_and_low_latency_fallback() {
 
 impl FakeNv {
     /// Pitch of the input buffer last registered.
-    fn input_pitch(&self) -> usize {
+    pub(crate) fn input_pitch(&self) -> usize {
         self.count("fake_nv_input_pitch") as usize
     }
 
     /// The first `len` bytes of the input buffer last registered, as the GPU holds them.
-    fn input(&self, len: usize) -> Vec<u8> {
+    pub(crate) fn input(&self, len: usize) -> Vec<u8> {
         // SAFETY: the stand-in returns the registered device buffer (pitch x rows bytes, never
         // null once registered), which stays allocated until the encoder is dropped; callers
         // read before that and ask for at most its size.

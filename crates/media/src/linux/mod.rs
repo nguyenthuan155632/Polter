@@ -16,6 +16,10 @@ pub mod cursor;
 pub(crate) mod dmabuf;
 pub mod encoder;
 #[cfg(target_os = "linux")]
+mod egl;
+#[cfg(all(test, target_os = "linux"))]
+mod egl_fake;
+#[cfg(target_os = "linux")]
 mod ext_capture;
 #[cfg(target_os = "linux")]
 mod gbm;
@@ -27,6 +31,8 @@ mod gpu;
 mod jpeg;
 #[cfg(target_os = "linux")]
 mod nvenc;
+#[cfg(all(test, target_os = "linux"))]
+mod nvenc_dmabuf_fake;
 #[cfg(all(test, target_os = "linux"))]
 mod nvenc_fake;
 #[cfg(target_os = "linux")]
