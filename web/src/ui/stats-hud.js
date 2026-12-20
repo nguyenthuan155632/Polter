@@ -1,7 +1,14 @@
 // Once-a-second stream sampling: the stats badge text, the network colour of the reveal
 // handle, the relay marker, the Data Saver suggestion on a congested link, and the alert when
 // a long job on the host has finished.
-import { inNativeShell, notifyJobDone, tellShellWorking, watchedInBackground } from '../app/native-shell.js';
+import {
+  inNativeShell,
+  notifyJobDone,
+  onShellTick,
+  tellShellJobWatch,
+  tellShellWorking,
+  watchedInBackground,
+} from '../app/native-shell.js';
 import { nativeVideoLine } from '../app/native-video.js';
 import { byId } from '../core/dom.js';
 import { hostRequest } from '../core/http.js';
@@ -9,11 +16,13 @@ import { t } from '../i18n/translate.js';
 import { paceLine, watchFramePace } from './frame-pace.js';
 import { describeNetworkPath, isRelayPath } from './network-path.js';
 import { PictureMeter, captureBadgeNote, hostQp, pictureBadgeLine, shownScaleOf } from './picture-quality.js';
-import { createQuietWatch, createWorkWatch } from './quiet-watch.js';
+import { alertFor, createQuietWatch, createWorkWatch } from './quiet-watch.js';
 import { StreamMeter, gradeLink } from './stream-meter.js';
 import { createCongestionDetector } from './weak-network.js';
 
 const SAMPLE_EVERY_MS = 1000;
+/** Samples closer than this are one: the page's timer and the app's tick may both ask. */
+const SAMPLE_MIN_GAP_MS = 700;
 /** The host's network path is fetched again after this long. */
 const PATH_MAX_AGE_MS = 5000;
 /** The reveal handle only warns of a link that disturbs use; the badge is stricter. */
@@ -25,8 +34,10 @@ const DONE_BUZZ_MS = [90, 70, 90];
 const DONE_TOAST_MS = 6000;
 
 // The Android app keeps a session alive in the background; sampling goes on there so that a
-// finished job is still noticed.
-const pageIsVisible = () => document.visibilityState === 'visible' || watchedInBackground();
+// finished job is still noticed. A hidden page's timers stop after about a minute, so there the
+// app's once-a-second tick takes the samples.
+const onScreen = () => document.visibilityState === 'visible';
+const pageIsVisible = () => onScreen() || watchedInBackground();
 
 // The reveal handle carries the link quality as a colour and marks relayed connections.
 const handleMarks = {
@@ -79,6 +90,8 @@ export class StatsHud {
   /** Presented frames of the picture, counted only while the badge shows. */
   #pace = watchFramePace(byId('remote-video'));
   #userActive;
+  /** When the last sample was taken (performance.now()). */
+  #sampledAt = -Infinity;
   /** The session the congestion detector has been watching. */
   #watched = null;
   /**
@@ -127,7 +140,11 @@ export class StatsHud {
 
   /** Stops sampling while the page is hidden and restarts it when it shows again. */
   pauseWhileHidden() {
+    onShellTick(() => {
+      if (!onScreen()) this.#sample();
+    });
     document.addEventListener('visibilitychange', () => {
+      this.#quiet.noteVisibility();
       if (pageIsVisible()) {
         if (this.#getPrefs()) this.refresh();
         return;
@@ -140,6 +157,9 @@ export class StatsHud {
 
   async #sample() {
     if (!pageIsVisible()) return;
+    const now = performance.now();
+    if (now - this.#sampledAt < SAMPLE_MIN_GAP_MS) return;
+    this.#sampledAt = now;
     const session = this.#getSession();
     if (!session) {
       this.#showIdle();
@@ -229,23 +249,36 @@ export class StatsHud {
   }
 
   // A picture that kept changing by itself and then went still: the job is probably done.
-  #checkQuiet({ frames, bytes }) {
+  #checkQuiet({ frames, bytes, keyAsks }) {
     const userActive = Boolean(this.#userActive?.());
-    tellShellWorking(this.#work.sample({ frames, bytes, userActive }));
+    tellShellWorking(this.#work.sample({ frames, bytes, keyAsks, userActive }));
     if (this.#getPrefs()?.doneAlert === false) {
       this.#quiet.reset();
       return;
     }
-    const { trigger } = this.#quiet.sample({ frames, bytes, userActive: Boolean(this.#userActive?.()) });
-    if (!trigger) return;
-    // The Android app tells it with a notification of its own, on screen or not.
-    if (inNativeShell()) {
-      notifyJobDone(t('notice.jobDone'));
+    const visible = onScreen();
+    const verdict = this.#quiet.sample({ frames, bytes, keyAsks, userActive, visible, at: performance.now() });
+    const inShell = inNativeShell();
+    const alert = alertFor(verdict, { inShell, visible });
+    if (verdict.event && inShell) {
+      const { event, busy, ranSeconds, quietSeconds, seen } = verdict;
+      tellShellJobWatch({ event, busy, ranSeconds, quietSeconds, seen, visible, alert });
+    }
+    if (alert === 'notify') {
+      notifyJobDone(t('notice.jobDone'), {
+        busySeconds: verdict.busy,
+        ranSeconds: verdict.ranSeconds,
+        quietSeconds: verdict.quietSeconds,
+      });
       return;
     }
-    try {
-      navigator.vibrate?.(DONE_BUZZ_MS);
-    } catch {}
+    if (alert !== 'toast') return;
+    // The app's user is looking at the page: a toast is enough there.
+    if (!inShell) {
+      try {
+        navigator.vibrate?.(DONE_BUZZ_MS);
+      } catch {}
+    }
     const transfer = this.#getTransfer?.();
     if (transfer && !transfer.hasActionToast?.()) transfer.showToast(t('notice.jobDone'), DONE_TOAST_MS);
   }

@@ -34,8 +34,9 @@ export class StreamMeter {
 
   /**
    * Reads one statistics report of `session`. Answers null without incoming video, else
-   * { codec, fps, rttMs, mbps, lossPct, packets, framesDropped, frames, bytes, bufferMs,
-   * decodeMs, compared }. `bufferMs` is the mean wait of a frame in the jitter buffer and
+   * { codec, fps, rttMs, mbps, lossPct, packets, framesDropped, frames, bytes, keyAsks,
+   * bufferMs, decodeMs, compared }. `keyAsks` counts the key frames this browser asked the
+   * host for (picture loss reports), whose answers are large frames that are not new content. `bufferMs` is the mean wait of a frame in the jitter buffer and
    * `decodeMs` the mean time its decoding took.
    * Those from mbps on describe the time since the previous reading of the same session
    * (`frames` and `bytes` per second); `compared` is false (and mbps null, the others 0) when
@@ -56,6 +57,7 @@ export class StreamMeter {
       emitted: video.jitterBufferEmittedCount ?? 0,
       decoding: video.totalDecodeTime ?? 0,
       decoded: video.framesDecoded ?? 0,
+      asks: (video.pliCount ?? 0) + (video.firCount ?? 0),
     };
     const before = this.#last;
     this.#last = counters;
@@ -69,6 +71,7 @@ export class StreamMeter {
       framesDropped: 0,
       frames: 0,
       bytes: 0,
+      keyAsks: 0,
       bufferMs: null,
       decodeMs: null,
       compared: false,
@@ -91,6 +94,7 @@ export class StreamMeter {
       framesDropped: grown(counters.dropped, before.dropped),
       frames: grown(counters.frames, before.frames) / seconds,
       bytes: grown(counters.bytes, before.bytes) / seconds,
+      keyAsks: grown(counters.asks, before.asks),
       bufferMs: perFrame('buffered', 'emitted'),
       decodeMs: perFrame('decoding', 'decoded'),
       compared: true,
