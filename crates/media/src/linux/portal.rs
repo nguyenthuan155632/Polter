@@ -17,6 +17,7 @@ use polter_portal::{Capture, CaptureEvent, CursorUpdate, Session, Stream};
 use super::clock::FrameStamps;
 use super::convert::{blend_cursor, BufferPool, CursorSprite};
 use super::cursor::cursor_image;
+use super::dmabuf::{self, DmaBufFrame, Plane, Route};
 use super::source::{CaptureSource, Control, SourceEvents, SourceOptions, Worker};
 use crate::clock::monotonic_host_ns;
 use crate::error::MediaError;
@@ -112,6 +113,8 @@ struct Inbox {
     resized: Option<(usize, usize)>,
     cursor: Option<CursorUpdate>,
     ended: Option<polter_portal::Error>,
+    /// A picture in GPU memory, its presentation time and its arrival.
+    gpu: Option<(Arc<DmaBufFrame>, i64, i64)>,
 }
 
 struct Mailbox {
@@ -186,9 +189,22 @@ pub(crate) fn start(
         })?
         .id;
     let mailbox = new_mailbox();
-    let capture = session
-        .capture(stream, sink(Arc::clone(&mailbox)))
-        .map_err(portal_error)?;
+    let (capture, gpu) = match gpu_offer() {
+        Some(offer) => {
+            let route = Route::new();
+            let capture = session
+                .capture_gpu(stream, offer, gpu_sink(Arc::clone(&mailbox), &route))
+                .map_err(portal_error)?;
+            let link = GpuLink::new(capture.gpu_switch(), route);
+            (capture, Some(link))
+        }
+        None => (
+            session
+                .capture(stream, sink(Arc::clone(&mailbox)))
+                .map_err(portal_error)?,
+            None,
+        ),
+    };
     spawn(
         control,
         events,
@@ -198,6 +214,7 @@ pub(crate) fn start(
             _session: session,
         },
         Some(stream),
+        gpu,
     )
 }
 
@@ -214,6 +231,7 @@ fn start_virtual(
         events,
         mailbox,
         Feed::Virtual { _viewer: viewer },
+        None,
         None,
     )
 }
@@ -249,6 +267,8 @@ fn sink(mailbox: Arc<Mailbox>) -> impl FnMut(CaptureEvent) + Send + 'static {
                 inbox.cursor = Some(CursorUpdate { shape, ..c });
             }
             CaptureEvent::Ended(e) => inbox.ended = Some(e),
+            // Only a capture started with a GPU offer sends these (see `gpu_sink`).
+            CaptureEvent::GpuFrame(_) => {}
         }
         drop(inbox);
         mailbox.ready.notify_all();
@@ -263,11 +283,12 @@ fn spawn(
     mailbox: Arc<Mailbox>,
     feed: Feed,
     stream: Option<u32>,
+    gpu: Option<GpuLink>,
 ) -> Result<Box<dyn CaptureSource>, MediaError> {
     let thread_box = Arc::clone(&mailbox);
     let thread_control = Arc::clone(&control);
     let worker = Worker::spawn("portal-capture", control, move || {
-        deliver(&thread_control, &thread_box, &*events, stream);
+        deliver(&thread_control, &thread_box, &*events, stream, gpu);
     })?;
     Ok(Box::new(PortalSource {
         worker,
@@ -279,7 +300,16 @@ fn spawn(
 /// The delivery thread: hands the newest picture to `events`, at most at the frame rate, with
 /// the cursor drawn in when it goes into the video (then cursor moves on a still screen redraw
 /// the last picture); otherwise reports the cursor picture for the viewer.
-fn deliver(control: &Control, mailbox: &Mailbox, events: &dyn SourceEvents, stream: Option<u32>) {
+/// With `gpu`, pictures may come in GPU memory: they are sent as they are while the cursor
+/// stays out of the video, and shared memory is asked for while it goes in (the CPU cannot
+/// draw into a GPU buffer) or once the encoder refused GPU pictures.
+fn deliver(
+    control: &Control,
+    mailbox: &Mailbox,
+    events: &dyn SourceEvents,
+    stream: Option<u32>,
+    mut gpu: Option<GpuLink>,
+) {
     let mut cursor = CursorState {
         sprite: stream.and_then(remembered_sprite),
         ..CursorState::default()
@@ -288,6 +318,7 @@ fn deliver(control: &Control, mailbox: &Mailbox, events: &dyn SourceEvents, stre
     events.cursor(reported.clone());
     let mut stamps = FrameStamps::default();
     let mut picture: Option<(Arc<Vec<u8>>, usize, usize)> = None;
+    let mut gpu_picture: Option<Arc<DmaBufFrame>> = None;
     let mut size: Option<(usize, usize)> = None;
     let mut pool = BufferPool::default();
     let mut dirty: Option<i64> = None;
@@ -308,7 +339,8 @@ fn deliver(control: &Control, mailbox: &Mailbox, events: &dyn SourceEvents, stre
         let empty = inbox.frame.is_none()
             && inbox.cursor.is_none()
             && inbox.resized.is_none()
-            && inbox.ended.is_none();
+            && inbox.ended.is_none()
+            && inbox.gpu.is_none();
         if empty && !wait.is_zero() {
             inbox = mailbox
                 .ready
@@ -332,12 +364,31 @@ fn deliver(control: &Control, mailbox: &Mailbox, events: &dyn SourceEvents, stre
             }
         }
         let tolerance = control.frame_interval().as_nanos() as i64;
+        let memory_arrived = taken.frame.as_ref().map(|f| f.4);
         if let Some((bytes, w, h, presented, arrived)) = taken.frame {
             if size != Some((w, h)) {
                 size = Some((w, h));
                 events.resized(w, h);
             }
             picture = Some((bytes, w, h));
+            gpu_picture = None;
+            dirty = Some(stamps.stamp(Some(presented), arrived, tolerance));
+        }
+        // The newer of the two when the buffers just changed kind.
+        if let Some((frame, presented, arrived)) = taken
+            .gpu
+            .filter(|g| memory_arrived.is_none_or(|at| g.2 > at))
+        {
+            let (w, h) = (frame.width as usize, frame.height as usize);
+            if size != Some((w, h)) {
+                size = Some((w, h));
+                events.resized(w, h);
+            }
+            gpu_picture = Some(frame);
+            // A late GPU picture after the switch to memory leaves the picture in memory.
+            if gpu.as_ref().is_some_and(|link| link.on_gpu) {
+                picture = None;
+            }
             dirty = Some(stamps.stamp(Some(presented), arrived, tolerance));
         }
         let mut moved = false;
@@ -381,6 +432,16 @@ fn deliver(control: &Control, mailbox: &Mailbox, events: &dyn SourceEvents, stre
             events.cursor(reported.clone());
         }
         let draw_in = cursor.in_video(control.show_cursor());
+        if let Some(memory) = gpu
+            .as_mut()
+            .and_then(|link| link.steer(draw_in, &mut gpu_picture))
+        {
+            // The last GPU picture read back: it takes the cursor like any picture in memory.
+            picture = Some(memory);
+            if dirty.is_none() {
+                dirty = Some(stamps.stamp(None, monotonic_host_ns(), tolerance));
+            }
+        }
         // Redraw the still picture when the cursor in it moved, or it goes in or out.
         if ((draw_in && moved) || draw_in != drawn_in) && picture.is_some() && dirty.is_none() {
             dirty = Some(stamps.stamp(None, monotonic_host_ns(), tolerance));
@@ -390,6 +451,16 @@ fn deliver(control: &Control, mailbox: &Mailbox, events: &dyn SourceEvents, stre
         };
         let now = Instant::now();
         if now < next_at {
+            continue;
+        }
+        if let Some(frame) = &gpu_picture {
+            // Sent only while GPU pictures are wanted; else it waits for shared memory.
+            dirty = None;
+            if gpu.as_ref().is_some_and(|link| link.on_gpu) {
+                next_at = now + control.frame_interval();
+                drawn_in = draw_in;
+                events.frame(PixelBuffer::from_dmabuf(Arc::clone(frame)), stamp);
+            }
             continue;
         }
         let Some((bytes, w, h)) = &picture else {
@@ -424,6 +495,155 @@ fn deliver(control: &Control, mailbox: &Mailbox, events: &dyn SourceEvents, stre
             PixelBuffer::from_bgrx(*w, *h, w * 4, Arc::clone(bytes))
         };
         events.frame(image, stamp);
+    }
+}
+
+/// What the encoder imports, as an offer to the producer: only when this is the machine's
+/// only GPU, because PipeWire does not say which GPU its buffers come from.
+fn gpu_offer() -> Option<polter_portal::GpuOffer> {
+    let caps = dmabuf::import_caps()?;
+    if !caps.only_gpu {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            eprintln!(
+                "Screen capture uses shared memory: PipeWire does not say which of the GPUs \
+                 its buffers are on"
+            )
+        });
+        return None;
+    }
+    let formats: Vec<(u32, Vec<u64>)> = caps
+        .fourccs()
+        .into_iter()
+        .map(|f| (f, caps.modifiers(f)))
+        .collect();
+    (!formats.is_empty()).then_some(polter_portal::GpuOffer { formats })
+}
+
+/// The capture callback of a capture with a GPU offer: GPU pictures become [`DmaBufFrame`]s
+/// of the capture's route; everything else goes to [`sink`].
+fn gpu_sink(
+    mailbox: Arc<Mailbox>,
+    route: &Arc<Route>,
+) -> impl FnMut(CaptureEvent) + Send + 'static {
+    let route = Arc::clone(route);
+    let mut rest = sink(Arc::clone(&mailbox));
+    move |event| match event {
+        CaptureEvent::GpuFrame(frame) => {
+            let presented = frame.timestamp_ns;
+            let Some(frame) = dmabuf_frame(frame, &route) else {
+                return;
+            };
+            let arrived = monotonic_host_ns();
+            let mut inbox = lock(&mailbox.inbox);
+            // The picture this one replaces gives its buffer back here.
+            inbox.gpu = Some((frame, presented, arrived));
+            drop(inbox);
+            mailbox.ready.notify_all();
+        }
+        other => rest(other),
+    }
+}
+
+/// A portal GPU picture as a [`DmaBufFrame`] of `route`.
+fn dmabuf_frame(
+    frame: Arc<polter_portal::GpuFrame>,
+    route: &Arc<Route>,
+) -> Option<Arc<DmaBufFrame>> {
+    let (width, height, fourcc, modifier) =
+        (frame.width, frame.height, frame.fourcc, frame.modifier);
+    // Normally the only reference; if a clone was kept, the descriptors are duplicated and
+    // the clone holds the buffer.
+    let (planes, hold): (Vec<Plane>, Box<dyn Send + Sync>) = match Arc::try_unwrap(frame) {
+        Ok(f) => (
+            f.planes
+                .into_iter()
+                .map(|p| Plane {
+                    fd: p.fd,
+                    offset: p.offset,
+                    pitch: p.stride,
+                })
+                .collect(),
+            f.hold,
+        ),
+        Err(shared) => {
+            let planes = shared
+                .planes
+                .iter()
+                .map(|p| {
+                    Some(Plane {
+                        fd: p.fd.try_clone().ok()?,
+                        offset: p.offset,
+                        pitch: p.stride,
+                    })
+                })
+                .collect::<Option<_>>()?;
+            (planes, Box::new(shared))
+        }
+    };
+    Some(Arc::new(DmaBufFrame {
+        width,
+        height,
+        fourcc,
+        modifier,
+        planes,
+        device: None,
+        route: Arc::clone(route),
+        hold: Some(hold),
+    }))
+}
+
+/// The GPU side of a capture: which buffers it asks for, and the way back from the encoder.
+struct GpuLink {
+    /// Asks the capture for GPU buffers (`true`) or shared memory.
+    switch: Box<dyn Fn(bool) + Send>,
+    route: Arc<Route>,
+    /// GPU buffers are asked for.
+    on_gpu: bool,
+}
+
+impl GpuLink {
+    fn new(switch: polter_portal::GpuSwitch, route: Arc<Route>) -> GpuLink {
+        GpuLink {
+            switch: Box::new(move |gpu| {
+                if gpu {
+                    switch.use_gpu()
+                } else {
+                    switch.use_memory()
+                }
+            }),
+            route,
+            on_gpu: true,
+        }
+    }
+
+    /// Asks for GPU buffers while they can be sent (cursor out of the video, route not
+    /// refused), else for shared memory. While they cannot be sent, the last GPU picture is
+    /// read back when the CPU can read its layout (the result); a tiled one waits for the first
+    /// picture in shared memory (the compositor sends one when the screen changes), or is
+    /// dropped when the route was refused.
+    fn steer(
+        &mut self,
+        draw_in: bool,
+        gpu_picture: &mut Option<Arc<DmaBufFrame>>,
+    ) -> Option<(Arc<Vec<u8>>, usize, usize)> {
+        let refused = self.route.refused();
+        let want = !refused && !draw_in;
+        if want != self.on_gpu {
+            self.on_gpu = want;
+            (self.switch)(want);
+        }
+        if self.on_gpu {
+            return None;
+        }
+        let frame = gpu_picture.as_ref()?;
+        let memory = PixelBuffer::from_dmabuf(Arc::clone(frame))
+            .to_memory()
+            .filter(|m| m.stride() == m.width() * 4);
+        if memory.is_some() || refused {
+            *gpu_picture = None;
+        }
+        memory.map(|m| (Arc::clone(m.shared_bytes()), m.width(), m.height()))
     }
 }
 
@@ -489,6 +709,175 @@ mod tests {
         remember_sprite(9001, &small);
         assert!(remembered_sprite(9001).is_some_and(|s| s.image == small.image));
         assert!(remembered_sprite(9002).is_none());
+    }
+
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::super::source::SourceOptions;
+
+    /// What the delivery thread reported.
+    #[derive(Default)]
+    struct Seen {
+        frames: Mutex<Vec<PixelBuffer>>,
+    }
+
+    impl SourceEvents for Seen {
+        fn frame(&self, image: PixelBuffer, _timestamp_ns: i64) {
+            lock(&self.frames).push(image);
+        }
+        fn cursor(&self, _report: CursorReport) {}
+        fn resized(&self, _width: usize, _height: usize) {}
+        fn failed(&self, _error: MediaError) {}
+    }
+
+    /// Counts the buffers given back to the producer.
+    struct Returned(Arc<AtomicUsize>);
+
+    impl Drop for Returned {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn memfd(bytes: &[u8]) -> OwnedFd {
+        // SAFETY: memfd_create with a valid name; checked below.
+        let fd = unsafe { libc::memfd_create(c"portal-test".as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0);
+        // SAFETY: a new descriptor owned by nothing else.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: writes from a live slice into our memfd.
+        let n = unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+        assert_eq!(n as usize, bytes.len());
+        fd
+    }
+
+    /// A 2x2 GPU picture of one colour, as the portal crate hands it out.
+    fn gpu_frame(modifier: u64, colour: u8, returned: &Arc<AtomicUsize>) -> CaptureEvent {
+        CaptureEvent::GpuFrame(Arc::new(polter_portal::GpuFrame {
+            stream: 1,
+            width: 2,
+            height: 2,
+            fourcc: dmabuf::DRM_FORMAT_XRGB8888,
+            modifier,
+            planes: vec![polter_portal::GpuPlane {
+                fd: memfd(&[colour; 16]),
+                offset: 0,
+                stride: 8,
+            }],
+            timestamp_ns: monotonic_host_ns(),
+            hold: Box::new(Returned(Arc::clone(returned))),
+        }))
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < until, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn gpu_pictures_go_out_until_the_cursor_or_the_encoder_needs_memory() {
+        let control = Control::new(SourceOptions {
+            fps: 1000,
+            show_cursor: false,
+        })
+        .unwrap();
+        let mailbox = new_mailbox();
+        let seen = Arc::new(Seen::default());
+        let route = Route::new();
+        let asked: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let link = GpuLink {
+            switch: Box::new({
+                let asked = Arc::clone(&asked);
+                move |gpu| lock(&asked).push(gpu)
+            }),
+            route: Arc::clone(&route),
+            on_gpu: true,
+        };
+        let thread = {
+            let (control, mailbox, seen) = (control.clone(), mailbox.clone(), seen.clone());
+            std::thread::spawn(move || deliver(&control, &mailbox, &*seen, None, Some(link)))
+        };
+        let returned = Arc::new(AtomicUsize::new(0));
+        let mut feed = gpu_sink(Arc::clone(&mailbox), &route);
+        let count = || lock(&seen.frames).len();
+
+        // Cursor out of the video: the GPU picture goes out as it is.
+        feed(gpu_frame(dmabuf::DRM_FORMAT_MOD_LINEAR, 7, &returned));
+        wait_for("a GPU picture", || count() == 1);
+        assert!(lock(&seen.frames)[0].dmabuf().is_some());
+        // A newer picture replaces it; the encoder side drops what it was given.
+        feed(gpu_frame(dmabuf::DRM_FORMAT_MOD_LINEAR, 9, &returned));
+        wait_for("the second GPU picture", || count() == 2);
+        lock(&seen.frames).clear();
+        wait_for("the first buffer back", || {
+            returned.load(Ordering::SeqCst) == 1
+        });
+
+        // The cursor goes into the video: shared memory is asked for, and the last (linear)
+        // picture is read back and sent from memory right away.
+        control.set_show_cursor(true);
+        mailbox.ready.notify_all();
+        wait_for("a picture read back", || count() == 1);
+        assert_eq!(*lock(&asked), [false]);
+        {
+            let frames = lock(&seen.frames);
+            assert!(frames[0].dmabuf().is_none());
+            assert_eq!(frames[0].bytes(), &[9; 16]);
+        }
+        // Its buffer went back once it was read.
+        wait_for("the second buffer back", || {
+            returned.load(Ordering::SeqCst) == 2
+        });
+
+        // A tiled picture still in flight cannot be read: nothing goes out until shared memory
+        // brings one.
+        feed(gpu_frame(0x0100_0000_0000_0002, 3, &returned));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(count(), 1);
+        feed(CaptureEvent::Frame(polter_portal::Frame {
+            stream: 1,
+            width: 2,
+            height: 2,
+            stride: 8,
+            bytes: vec![5; 16],
+            timestamp_ns: monotonic_host_ns(),
+        }));
+        wait_for("the picture in memory", || count() == 2);
+        assert_eq!(
+            returned.load(Ordering::SeqCst),
+            3,
+            "the tiled buffer went back"
+        );
+
+        // Cursor out again: GPU buffers are asked for again.
+        control.set_show_cursor(false);
+        mailbox.ready.notify_all();
+        wait_for("the switch back", || lock(&asked).len() == 2);
+        assert_eq!(*lock(&asked), [false, true]);
+        feed(gpu_frame(0x0100_0000_0000_0002, 4, &returned));
+        wait_for("a tiled GPU picture", || count() == 4);
+        assert!(lock(&seen.frames)[3].dmabuf().is_some());
+
+        // The encoder refuses the route: shared memory for good, and the held tiled picture
+        // is let go.
+        lock(&seen.frames).clear();
+        route.refuse("test");
+        feed(gpu_frame(0x0100_0000_0000_0002, 6, &returned));
+        wait_for("memory after the refusal", || lock(&asked).len() == 3);
+        assert_eq!(*lock(&asked), [false, true, false]);
+        control.set_show_cursor(true);
+        control.set_show_cursor(false);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(lock(&asked).len(), 3, "no way back after a refusal");
+        assert!(lock(&seen.frames).iter().all(|f| f.dmabuf().is_none()));
+
+        control.stop();
+        mailbox.ready.notify_all();
+        thread.join().unwrap();
     }
 
     #[test]
