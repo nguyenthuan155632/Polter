@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::dbus::{lock, Message, Value, CALL_TIMEOUT};
+use crate::ei::Eis;
 use crate::session::{bus_error, DEST, DEVICE_KEYBOARD, DEVICE_POINTER, PATH, REMOTE_DESKTOP};
 use crate::{Axis, Error, Session};
 
@@ -97,7 +98,56 @@ impl Session {
         }
     }
 
+    /// The EIS connection when input goes through it (after checking the session is open).
+    fn eis_input(&self) -> Result<Option<&Eis>, Error> {
+        let Some(eis) = &self.eis else {
+            return Ok(None);
+        };
+        self.check_open()?;
+        *lock(&self.last_input) = Some(Instant::now());
+        Ok(Some(eis))
+    }
+
+    /// Caps Lock as the desktop reports it; `None` where the session cannot learn it (input
+    /// through the Notify methods).
+    pub fn caps_lock(&self) -> Option<bool> {
+        self.eis.as_ref()?.caps_lock()
+    }
+
+    /// Presses Caps Lock when the desktop reports the other state, and returns the state the
+    /// desktop reports afterwards; `None` (and nothing pressed) where the session cannot learn
+    /// the state.
+    pub fn set_caps_lock(&self, on: bool) -> Result<Option<bool>, Error> {
+        self.need(DEVICE_KEYBOARD)?;
+        match self.eis_input()? {
+            Some(eis) => eis.set_caps_lock(on).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Runs `f` on Mutter's session for finger scrolling, opening it first; `None` where Mutter
+    /// offers none, so EIS scrolls (as a wheel) instead.
+    fn with_finger_scroll(
+        &self,
+        f: impl FnOnce(&crate::mutter::FingerScroll) -> Result<(), Error>,
+    ) -> Option<Result<(), Error>> {
+        let mut finger = lock(&self.finger_scroll);
+        if finger
+            .as_ref()
+            .is_some_and(|f| f.as_ref().is_some_and(|f| f.is_closed()))
+        {
+            *finger = None;
+        }
+        let scroll = finger
+            .get_or_insert_with(|| crate::mutter::FingerScroll::open().ok())
+            .as_ref()?;
+        Some(f(scroll))
+    }
+
     fn need(&self, device: u32) -> Result<(), Error> {
+        if let Some(e) = &self.input_broken {
+            return Err(e.clone());
+        }
         if self.devices & device == 0 {
             Err(Error::InputNotAllowed)
         } else {
@@ -111,6 +161,10 @@ impl Session {
         let s = self.stream(stream)?;
         let x = x.clamp(0.0, (s.width.max(1) - 1) as f64);
         let y = y.clamp(0.0, (s.height.max(1) - 1) as f64);
+        if let Some(eis) = self.eis_input()? {
+            let mapping = self.mapping_ids.get(&stream).map(String::as_str);
+            return eis.pointer_absolute(mapping, (s.x, s.y, s.width, s.height), x, y);
+        }
         self.notify(
             "NotifyPointerMotionAbsolute",
             vec![Value::U32(stream), Value::F64(x), Value::F64(y)],
@@ -121,6 +175,9 @@ impl Session {
     /// Moves the pointer by `(dx, dy)` logical pixels.
     pub fn pointer_move_relative(&self, dx: f64, dy: f64) -> Result<(), Error> {
         self.need(DEVICE_POINTER)?;
+        if let Some(eis) = self.eis_input()? {
+            return eis.pointer_relative(dx, dy);
+        }
         self.notify(
             "NotifyPointerMotion",
             vec![Value::F64(dx), Value::F64(dy)],
@@ -132,6 +189,9 @@ impl Session {
     pub fn pointer_button(&self, button: u32, pressed: bool) -> Result<(), Error> {
         self.need(DEVICE_POINTER)?;
         let code = i32::try_from(button).map_err(|_| Error::Portal("bad button".into()))?;
+        if let Some(eis) = self.eis_input()? {
+            return eis.button(button, pressed);
+        }
         self.notify(
             "NotifyPointerButton",
             vec![Value::I32(code), Value::U32(pressed.into())],
@@ -142,6 +202,12 @@ impl Session {
     /// Smooth scrolling by `(dx, dy)` logical pixels (positive y scrolls down).
     pub fn scroll(&self, dx: f64, dy: f64) -> Result<(), Error> {
         self.need(DEVICE_POINTER)?;
+        if let Some(eis) = self.eis_input()? {
+            return match self.with_finger_scroll(|f| f.axis(dx, dy, false)) {
+                Some(done) => done,
+                None => eis.scroll(dx, dy),
+            };
+        }
         self.notify(
             "NotifyPointerAxis",
             vec![Value::F64(dx), Value::F64(dy)],
@@ -152,6 +218,12 @@ impl Session {
     /// Ends a smooth scroll sequence (lets kinetic scrolling start).
     pub fn scroll_stop(&self) -> Result<(), Error> {
         self.need(DEVICE_POINTER)?;
+        if let Some(eis) = self.eis_input()? {
+            return match self.with_finger_scroll(|f| f.axis(0.0, 0.0, true)) {
+                Some(done) => done,
+                None => eis.scroll_stop(),
+            };
+        }
         self.check_open()?;
         let body = vec![
             Value::path(&self.path),
@@ -177,6 +249,13 @@ impl Session {
             Axis::Vertical => 0,
             Axis::Horizontal => 1,
         };
+        if let Some(eis) = self.eis_input()? {
+            let clicks = steps.saturating_mul(120);
+            return match axis {
+                0 => eis.scroll_discrete(0, clicks),
+                _ => eis.scroll_discrete(clicks, 0),
+            };
+        }
         self.notify(
             "NotifyPointerAxisDiscrete",
             vec![Value::U32(axis), Value::I32(steps)],
@@ -188,6 +267,9 @@ impl Session {
     pub fn key(&self, keycode: u32, pressed: bool) -> Result<(), Error> {
         self.need(DEVICE_KEYBOARD)?;
         let code = i32::try_from(keycode).map_err(|_| Error::Portal("bad key code".into()))?;
+        if let Some(eis) = self.eis_input()? {
+            return eis.key(keycode, pressed);
+        }
         self.notify(
             "NotifyKeyboardKeycode",
             vec![Value::I32(code), Value::U32(pressed.into())],
@@ -198,6 +280,9 @@ impl Session {
     /// Presses or releases a key by X keysym.
     pub fn keysym(&self, keysym: u32, pressed: bool) -> Result<(), Error> {
         self.need(DEVICE_KEYBOARD)?;
+        if let Some(eis) = self.eis_input()? {
+            return eis.keysym(keysym, pressed);
+        }
         self.notify(
             "NotifyKeyboardKeysym",
             vec![Value::I32(keysym as i32), Value::U32(pressed.into())],
@@ -237,15 +322,25 @@ impl Session {
     /// application does not ask for the text within a moment, Ctrl+V follows. Pasting needs the
     /// clipboard ([`Session::clipboard_available`]). Keysyms pass through the computer's input
     /// method, if one is active.
+    ///
+    /// With input through EIS (GNOME), every character the keyboard layout has is typed on its
+    /// key, and the others go as text where the compositor offers EIS's text interface, else
+    /// they are pasted.
     pub fn type_text(&self, text: &str) -> Result<(), Error> {
         self.need(DEVICE_KEYBOARD)?;
         let _one_at_a_time = lock(&self.typing);
+        let eis = self.eis_input()?;
         let runs = if kwin_types_any_keysym() {
             split_plain(text, typed_on_kde)
+        } else if let Some(eis) = eis {
+            split_runs_with(text, |c| {
+                typed_control(c) || !c.is_control() && eis.has_keysym(keysym_for(c))
+            })
         } else {
             split_runs(text)
         };
-        let needs_paste = runs.iter().any(|r| matches!(r, Run::Paste(_)));
+        let as_text = eis.is_some_and(Eis::has_text);
+        let needs_paste = !as_text && runs.iter().any(|r| matches!(r, Run::Paste(_)));
         if needs_paste && !self.clipboard_available() {
             return Err(Error::CannotType(
                 "it has characters the keyboard layout may lack, and the desktop does not share \
@@ -263,7 +358,10 @@ impl Session {
                 self.keysym(k, true)?;
                 self.keysym(k, false)
             }),
-            Run::Paste(piece) => self.paste(piece),
+            Run::Paste(piece) => match eis {
+                Some(eis) if as_text => eis.text(piece),
+                _ => self.paste(piece),
+            },
         });
         if let Some(old) = saved {
             if !old.is_empty() {
@@ -381,12 +479,15 @@ enum Run {
 /// ASCII between two pasted pieces is pasted with them, so a Vietnamese sentence becomes one
 /// paste rather than one per word.
 fn split_runs(text: &str) -> Vec<Run> {
-    let mut merged: Vec<Run> = Vec::new();
-    let mut runs = split_plain(text, |c| {
+    split_runs_with(text, |c| {
         c.is_ascii_graphic() || c == ' ' || typed_control(c)
     })
-    .into_iter()
-    .peekable();
+}
+
+/// As [`split_runs`], typing the characters `typed` accepts.
+fn split_runs_with(text: &str, typed: impl Fn(char) -> bool) -> Vec<Run> {
+    let mut merged: Vec<Run> = Vec::new();
+    let mut runs = split_plain(text, typed).into_iter().peekable();
     while let Some(run) = runs.next() {
         let between = matches!(merged.last(), Some(Run::Paste(_)))
             && matches!(runs.peek(), Some(Run::Paste(_)));

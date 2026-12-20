@@ -3,6 +3,7 @@
 (window = desktop logical coordinates), buttons, scrolling, keys and the text of its text view.
 It is the independent witness for the input tests."""
 import json
+import os
 import sys
 import time
 
@@ -51,6 +52,7 @@ def build(app):
     GLib.timeout_add(500, lambda: out(ev="ready", width=win.get_width(), height=win.get_height()) and False)
 
 
-app = Gtk.Application(application_id="org.polter.InputLog")
+# INPUTLOG_ID lets a second witness run beside the first.
+app = Gtk.Application(application_id=os.environ.get("INPUTLOG_ID", "org.polter.InputLog"))
 app.connect("activate", build)
 sys.exit(app.run([]))

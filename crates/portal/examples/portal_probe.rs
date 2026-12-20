@@ -5,6 +5,8 @@
 //!   streams | capture SECONDS [PPM_PREFIX] | move STREAM X Y | rel DX DY | button CODE 0|1
 //!   click CODE | scroll DX DY | scrollstop | wheel V|H STEPS | key CODE | keysym HEX | type TEXT
 //!   combo HEX... (keysyms held together) | clipset TEXT | clipget | cliptypes | sleep SECONDS | closed | quit
+//!   caps (prints CAPS and the state the desktop reports) | setcaps 0|1
+//!   vmon W H (a GNOME virtual display made by this process) | vmove X Y (pointer onto it)
 #[cfg(target_os = "linux")]
 fn main() {
     linux::main();
@@ -62,13 +64,14 @@ mod linux {
             }
         };
         println!(
-            "OPENED in {} ms persistent={} input={} clipboard={} cursor_meta={} token={}",
+            "OPENED in {} ms persistent={} input={} clipboard={} cursor_meta={} token={} eis={}",
             started.elapsed().as_millis(),
             session.persistent(),
             session.input_allowed(),
             session.clipboard_available(),
             session.cursor_as_metadata(),
-            session.restore_token().is_some()
+            session.restore_token().is_some(),
+            session.input_through_eis()
         );
         if let (Some(p), Some(t)) = (&token_file, session.restore_token()) {
             let _ = std::fs::write(p, t);
@@ -76,6 +79,7 @@ mod linux {
         for s in session.streams() {
             println!("STREAM {s:?}");
         }
+        let mut vmon: Option<std::sync::Arc<polter_portal::mutter::VirtualMonitor>> = None;
         let stdin = std::io::stdin();
         for line in stdin.lock().lines() {
             let Ok(line) = line else { break };
@@ -162,6 +166,22 @@ mod linux {
                     std::thread::sleep(Duration::from_secs_f64(num(0)));
                     Ok(())
                 }
+                "vmon" => polter_portal::mutter::VirtualMonitor::open(num(0) as u32, num(1) as u32)
+                    .map(|m| {
+                        println!("VMON {}", m.connector());
+                        vmon = Some(m);
+                    }),
+                "vmove" => match &vmon {
+                    Some(m) => m.pointer_move(num(0), num(1)),
+                    None => Err(polter_portal::Error::Portal("no virtual display".into())),
+                },
+                "caps" => {
+                    println!("CAPS {:?}", session.caps_lock());
+                    Ok(())
+                }
+                "setcaps" => session
+                    .set_caps_lock(num(0) != 0.0)
+                    .map(|now| println!("SETCAPS {now:?}")),
                 "closed" => {
                     println!("CLOSED {}", session.is_closed());
                     Ok(())

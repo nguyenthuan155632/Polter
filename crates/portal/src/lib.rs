@@ -23,6 +23,10 @@
 //!   [`Session::key`] (evdev key codes), [`Session::keysym`] and [`Session::type_text`]
 //!   (exact Unicode text: ASCII as keysyms, everything else pasted through the clipboard with
 //!   Ctrl+V, because GNOME drops keysyms missing from the keyboard layout).
+//! - On GNOME the session's input goes through EIS (the portal's `ConnectToEIS`), which tells
+//!   the keymap and the lock state: [`Session::caps_lock`] and [`Session::set_caps_lock`]
+//!   follow Caps Lock there, and [`Session::type_text`] types every character the layout has
+//!   on its key. Where the portal has no EIS, and on KDE Plasma, the Notify methods stay.
 //! - The capture callback can also run on the bus thread once, with `Ended`, when the session
 //!   closes. Never drop the [`Capture`] or the [`Session`] from inside it.
 //! - Clipboard (when [`Session::clipboard_available`]): [`Session::set_clipboard`],
@@ -44,6 +48,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod clipboard;
+mod ei;
 mod input;
 pub mod kwin;
 pub mod mutter;
