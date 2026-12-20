@@ -97,19 +97,19 @@ impl<S: DisplaySettingsStore> Displays for ScreenSet<S> {
     fn revert_physical(&mut self) {
         ScreenSet::revert_physical(self)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn virtual_id(&self) -> Option<u32> {
         ScreenSet::virtual_screen_id(self)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn room_id(&self) -> Option<u32> {
         ScreenSet::room_screen_id(self)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn ensure_room(&mut self, side: i64, retina: bool) -> Result<u32, SystemError> {
         ScreenSet::ensure_room(self, side, retina)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn drop_room(&mut self) {
         ScreenSet::drop_room(self)
     }

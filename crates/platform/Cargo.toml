@@ -25,7 +25,7 @@ wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-x11rb = { version = "0.13", default-features = false, features = ["screensaver"] }
+x11rb = { version = "0.13", default-features = false, features = ["randr", "screensaver"] }
 
 [[test]]
 name = "main_thread"

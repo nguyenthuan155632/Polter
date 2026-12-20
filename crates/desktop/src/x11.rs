@@ -63,7 +63,7 @@ pub(crate) fn outputs_on(conn: &impl Connection, screen_num: usize) -> Result<Ve
         primary: true,
     };
     match randr_outputs(conn, screen.root) {
-        Ok(list) if !list.is_empty() => Ok(list),
+        Ok(list) if !list.is_empty() => Ok(split_widened(conn, screen.root, list)),
         // No RandR 1.3 or no active CRTC: the root window is the only screen.
         _ => Ok(vec![whole]),
     }
@@ -106,7 +106,8 @@ fn randr_outputs(conn: &impl Connection, root: u32) -> Result<Vec<Output>, Strin
         else {
             continue;
         };
-        if info.connection != randr::Connection::CONNECTED || info.crtc == 0 {
+        // A disconnected output that shows a picture is a virtual display.
+        if info.crtc == 0 {
             continue;
         }
         let Ok(crtc) = conn
@@ -142,6 +143,36 @@ fn randr_outputs(conn: &impl Connection, root: u32) -> Result<Vec<Output>, Strin
     Ok(list)
 }
 
+/// The list with a widened output cut into its original part and its virtual displays.
+fn split_widened(conn: &impl Connection, root: u32, mut list: Vec<Output>) -> Vec<Output> {
+    let Some((output, parts)) = crate::x11_virtual::wide_outputs(conn, root) else {
+        return list;
+    };
+    let name = conn
+        .randr_get_output_info(output, x11rb::CURRENT_TIME)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map(|i| String::from_utf8_lossy(&i.name).into_owned());
+    let Some(index) = name.and_then(|n| list.iter().position(|o| o.name == n)) else {
+        return list;
+    };
+    let whole = list[index].clone();
+    for (i, (name, x, y, w, h)) in parts.into_iter().enumerate() {
+        let mut part = whole.clone();
+        (part.x, part.y, part.width, part.height) = (x, y, w, h);
+        (part.pixel_width, part.pixel_height) = (w, h);
+        if i == 0 {
+            list[index] = part;
+        } else {
+            part.id = output_id(&name);
+            part.name = name;
+            part.primary = false;
+            list.push(part);
+        }
+    }
+    list
+}
+
 /// Refresh rate of a RandR mode in millihertz.
 pub(crate) fn refresh_mhz(mode: &randr::ModeInfo) -> u32 {
     let mut vtotal = u64::from(mode.vtotal);
@@ -161,6 +192,7 @@ pub(crate) fn refresh_mhz(mode: &randr::ModeInfo) -> u32 {
 /// RandR state of one output found by id.
 struct Found {
     root: u32,
+    output: u32,
     res: randr::GetScreenResourcesCurrentReply,
     info: randr::GetOutputInfoReply,
     crtc: randr::GetCrtcInfoReply,
@@ -189,6 +221,7 @@ fn find(conn: &impl Connection, root: u32, id: u32) -> Result<Found, String> {
             .map_err(|e| err(&e))?;
         return Ok(Found {
             root,
+            output,
             res,
             info,
             crtc,
@@ -235,6 +268,30 @@ pub(crate) fn mode_list(id: u32) -> Result<ModeList, String> {
         }
         Err(e) => return Err(e),
     };
+    if let Some((output, parts)) = crate::x11_virtual::wide_outputs(&conn, root) {
+        if let Some(&(_, _, _, w, h)) = parts.first().filter(|_| output == found.output) {
+            // The widened output: only its original part is shown, and it keeps its mode.
+            let refresh = found
+                .res
+                .modes
+                .iter()
+                .find(|m| m.id == found.crtc.mode)
+                .map(refresh_mhz)
+                .unwrap_or(0);
+            return Ok(ModeList {
+                modes: vec![OutputMode {
+                    id: found.crtc.mode,
+                    width: w,
+                    height: h,
+                    refresh_mhz: refresh,
+                    current: true,
+                    preferred: true,
+                }],
+                quarter_turn: false,
+                can_switch: false,
+            });
+        }
+    }
     let preferred = usize::from(found.info.num_preferred);
     let modes = found
         .info
