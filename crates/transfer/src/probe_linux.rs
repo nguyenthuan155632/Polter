@@ -1,12 +1,15 @@
 //! Drop-target probing on Linux and Windows.
 //!
-//! On X11 the probe looks at the window under the point: the root window or a desktop window
+//! The probe looks at the window under the point. On X11 the root window or a desktop window
 //! (`_NET_WM_WINDOW_TYPE_DESKTOP`) is the desktop, a file manager whose title is the path of a
 //! writable folder is that folder, a dock or panel is Downloads, and any other window is an
 //! app, which the files reach by paste-at-point (a click there, then the paste shortcut,
-//! through the paster the host gives the probe). Wayland offers no way to ask which window lies
-//! under a point, so there (and on Windows, which does not ask yet) every probe answers
-//! Downloads and paste-at-point reports that it did not paste.
+//! through the paster the host gives the probe). On Sway the layout tree from its IPC socket
+//! says which window is there (a Wayland app id, or an X client's class) in the same way; an
+//! empty workspace or a bar is Downloads, since a tiling desktop shows no files on its
+//! background and a file put in `~/Desktop` would be out of sight. Other Wayland compositors
+//! offer no way to ask which window lies under a point, so there (and on Windows, which does
+//! not ask yet) every probe answers Downloads and paste-at-point reports that it did not paste.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -73,6 +76,8 @@ enum Under {
     Desktop,
     /// A dock or panel.
     Dock,
+    /// A workspace of a tiling compositor where no window is.
+    Workspace,
     /// An application window: `WM_CLASS` (instance, class) and title.
     Window {
         class: (String, String),
@@ -84,7 +89,7 @@ enum Under {
 fn target_for(under: &Under, folder: &dyn Fn(&Path) -> Option<PathBuf>) -> DropTargetResult {
     match under {
         Under::Desktop => DropTargetResult::desktop(),
-        Under::Dock => DropTargetResult::downloads(),
+        Under::Dock | Under::Workspace => DropTargetResult::downloads(),
         Under::Window { class, title } => {
             if is_file_manager(class) {
                 if let Some(dir) = title_paths(title).iter().find_map(|p| folder(p)) {
@@ -237,20 +242,58 @@ fn app_label(class: &(String, String), title: &str) -> String {
 }
 
 /// What lies under normalized `(unit_x, unit_y)` of `display_id`; `None` where that cannot be
-/// known (Wayland, Windows, no X server).
+/// known (Wayland but Sway, Windows, no display server).
 #[cfg(target_os = "linux")]
 fn under_point(unit_x: f64, unit_y: f64, display_id: u32) -> Option<Under> {
-    if polter_desktop::detect() != polter_desktop::Desktop::X11 {
-        return None;
+    match polter_desktop::detect() {
+        polter_desktop::Desktop::X11 => {
+            let outputs = polter_desktop::outputs().ok()?;
+            let output = outputs
+                .iter()
+                .find(|o| o.id == display_id)
+                .or_else(|| outputs.iter().find(|o| o.primary))
+                .or_else(|| outputs.first())?;
+            let (x, y) = x11::root_point(output, unit_x, unit_y)?;
+            x11::under(x, y)
+        }
+        polter_desktop::Desktop::Wlroots => {
+            let layout = polter_desktop::sway_ipc::layout().ok()?;
+            sway_under(&layout, unit_x, unit_y, display_id)
+        }
+        _ => None,
     }
-    let outputs = polter_desktop::outputs().ok()?;
-    let output = outputs
-        .iter()
-        .find(|o| o.id == display_id)
-        .or_else(|| outputs.iter().find(|o| o.primary))
-        .or_else(|| outputs.first())?;
-    let (x, y) = x11::root_point(output, unit_x, unit_y)?;
-    x11::under(x, y)
+}
+
+/// What lies under normalized `(unit_x, unit_y)` of `display_id` (else of the focused output)
+/// in Sway's layout. Windows of this process are passed over.
+#[cfg(target_os = "linux")]
+fn sway_under(
+    layout: &polter_desktop::sway_ipc::SwayLayout,
+    unit_x: f64,
+    unit_y: f64,
+    display_id: u32,
+) -> Option<Under> {
+    use polter_desktop::sway_ipc::{layout_point, SwayUnder};
+    let screen = layout
+        .screen(display_id)
+        .or_else(|| layout.screens.first())?;
+    let (x, y) = layout_point(screen, unit_x, unit_y)?;
+    let me = i32::try_from(std::process::id()).unwrap_or(0);
+    Some(match layout.under(screen, x, y, me) {
+        SwayUnder::Window(view) => {
+            let class = if view.app_id.is_empty() {
+                (view.instance.clone(), view.class.clone())
+            } else {
+                (view.app_id.clone(), view.app_id.clone())
+            };
+            Under::Window {
+                class,
+                title: view.title.clone(),
+            }
+        }
+        SwayUnder::Workspace => Under::Workspace,
+        SwayUnder::Bar => Under::Dock,
+    })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -597,6 +640,54 @@ mod tests {
             assert!(!probe.paste_at(0.5, 0.5, 0));
             assert_eq!(*calls.lock().unwrap(), 0);
         }
+    }
+
+    /// Sway's tree read for a drop: an app id or an X class, terminals told apart, a file
+    /// manager showing a folder, and Downloads where no window is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sway_windows_under_a_point() {
+        let tree = br#"{"type": "root", "focus": [3], "nodes": [
+          {"id": 3, "type": "output", "name": "HEADLESS-1", "current_workspace": "1",
+           "rect": {"x": 0, "y": 0, "width": 1000, "height": 500}, "focus": [4],
+           "nodes": [{"id": 4, "type": "workspace", "name": "1", "num": 1, "focus": [5, 6],
+             "rect": {"x": 0, "y": 20, "width": 1000, "height": 480},
+             "nodes": [
+               {"id": 5, "type": "con", "pid": 70, "app_id": "foot", "name": "~",
+                "border": "pixel", "visible": true,
+                "rect": {"x": 0, "y": 20, "width": 400, "height": 480},
+                "window_rect": {"x": 0, "y": 0, "width": 400, "height": 480}},
+               {"id": 6, "type": "con", "pid": 71, "app_id": null, "name": "/tmp - File Manager",
+                "window_properties": {"class": "Thunar", "instance": "thunar"},
+                "border": "pixel", "visible": true,
+                "rect": {"x": 400, "y": 20, "width": 300, "height": 480},
+                "window_rect": {"x": 0, "y": 0, "width": 300, "height": 480}}],
+             "floating_nodes": []}]}]}"#;
+        let layout =
+            polter_desktop::sway_ipc::SwayLayout::parse(&polter_json::parse(tree).unwrap());
+        let display = polter_desktop::output_id("HEADLESS-1");
+        let foot = sway_under(&layout, 0.2, 0.5, display).unwrap();
+        assert_eq!(foot, window("foot", "foot", "~"));
+        let Under::Window { class, .. } = &foot else {
+            unreachable!()
+        };
+        assert!(is_terminal(class));
+        assert_eq!(target_for(&foot, &known_folder).label, "Foot");
+        let thunar = sway_under(&layout, 0.5, 0.5, 0).unwrap();
+        assert_eq!(thunar, window("thunar", "Thunar", "/tmp - File Manager"));
+        let tmp = writable_folder(Path::new("/tmp")).unwrap();
+        let found = target_for(&thunar, &|p| (p == Path::new("/tmp")).then(|| tmp.clone()));
+        assert_eq!(found.kind, "folder");
+        assert_eq!(
+            sway_under(&layout, 0.9, 0.5, display),
+            Some(Under::Workspace)
+        );
+        assert_eq!(sway_under(&layout, 0.9, 0.0, display), Some(Under::Dock));
+        assert_eq!(
+            target_for(&Under::Workspace, &known_folder).kind,
+            "downloads"
+        );
+        assert_eq!(sway_under(&layout, f64::NAN, 0.5, display), None);
     }
 
     /// The window under a point on a bare X server (Xvfb in the development container, no

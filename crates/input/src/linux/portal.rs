@@ -6,8 +6,13 @@ use std::time::Instant;
 
 use polter_desktop::Output;
 use polter_portal::{Axis, Session};
+use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::protocol::wl_registry;
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
+use wayland_protocols_plasma::keystate::client::org_kde_kwin_keystate::{self, OrgKdeKwinKeystate};
 
 use super::backend::{Button, FingerScroll, Injector, Scroll};
+use super::keys::KEY_CAPSLOCK;
 
 /// Pixels of a smooth scroll per wheel notch (as in the other injectors).
 const PIXELS_PER_NOTCH: f64 = 48.0;
@@ -25,12 +30,105 @@ fn units_per_notch() -> f64 {
     }
 }
 
+/// `org_kde_kwin_keystate` key and state values.
+const KEYSTATE_CAPS_LOCK: u32 = 0;
+const KEYSTATE_LATCHED: u32 = 1;
+const KEYSTATE_LOCKED: u32 = 2;
+
+/// The Caps Lock state as KWin reports it through `org_kde_kwin_keystate`, a global any
+/// client may bind and that tells lock changes without keyboard focus. The portal itself has
+/// no way to ask, and GNOME offers nothing like it (mutter sends the lock state only to the
+/// focused window's `wl_keyboard`).
+struct KeyState {
+    _conn: Connection,
+    queue: EventQueue<Locks>,
+    locks: Locks,
+    keystate: OrgKdeKwinKeystate,
+}
+
+#[derive(Default)]
+struct Locks {
+    caps: Option<bool>,
+}
+
+impl Locks {
+    fn note(&mut self, key: u32, state: u32) {
+        if key == KEYSTATE_CAPS_LOCK {
+            self.caps = Some(matches!(state, KEYSTATE_LATCHED | KEYSTATE_LOCKED));
+        }
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Locks {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<OrgKdeKwinKeystate, ()> for Locks {
+    fn event(
+        locks: &mut Self,
+        _: &OrgKdeKwinKeystate,
+        event: org_kde_kwin_keystate::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let org_kde_kwin_keystate::Event::StateChanged { key, state } = event {
+            locks.note(key, state);
+        }
+    }
+}
+
+impl KeyState {
+    /// Binds KWin's key states; `None` where the compositor has none (GNOME) or there is no
+    /// Wayland display.
+    fn open() -> Option<Self> {
+        let conn = Connection::connect_to_env().ok()?;
+        let (globals, mut queue) = registry_queue_init::<Locks>(&conn).ok()?;
+        // Version 4 adds the destructor; later ones only add modifier keys.
+        let keystate: OrgKdeKwinKeystate = globals.bind(&queue.handle(), 1..=4, ()).ok()?;
+        keystate.fetchStates();
+        let mut locks = Locks::default();
+        queue.roundtrip(&mut locks).ok()?;
+        Some(Self {
+            _conn: conn,
+            queue,
+            locks,
+            keystate,
+        })
+    }
+
+    /// The current Caps Lock state, after the changes KWin has sent so far.
+    fn caps_lock(&mut self) -> Option<bool> {
+        self.queue.roundtrip(&mut self.locks).ok()?;
+        self.locks.caps
+    }
+}
+
+impl Drop for KeyState {
+    fn drop(&mut self) {
+        if self.keystate.version() >= 4 {
+            self.keystate.destroy();
+        }
+        let _ = self.queue.flush();
+    }
+}
+
 pub(crate) struct PortalInjector {
     session: Arc<Session>,
     held_keys: Vec<u32>,
     held_buttons: Vec<u32>,
     units_per_notch: f64,
     finger: FingerScroll,
+    /// KWin's key states, bound on the first Caps Lock change; `Some(None)` where there are none.
+    keystate: Option<Option<KeyState>>,
 }
 
 fn err(e: polter_portal::Error) -> String {
@@ -50,6 +148,7 @@ impl PortalInjector {
             held_buttons: Vec::new(),
             units_per_notch: units_per_notch(),
             finger: FingerScroll::default(),
+            keystate: None,
         })
     }
 
@@ -176,6 +275,30 @@ impl Injector for PortalInjector {
         self.live()?.type_text(text).map_err(err)
     }
 
+    /// Presses Caps Lock when KWin reports the other state; nothing where the state cannot be
+    /// learned (GNOME).
+    fn set_caps_lock(&mut self, on: bool) -> Result<(), String> {
+        self.live()?;
+        let Some(keystate) = self.keystate.get_or_insert_with(KeyState::open) else {
+            return Ok(());
+        };
+        let Some(current) = keystate.caps_lock() else {
+            self.keystate = Some(None);
+            return Ok(());
+        };
+        if current == on {
+            return Ok(());
+        }
+        let session = self.live()?;
+        session.key(KEY_CAPSLOCK, true).map_err(err)?;
+        session.key(KEY_CAPSLOCK, false).map_err(err)?;
+        // KWin's report of the press may come later; until then this is the state.
+        if let Some(keystate) = self.keystate.as_mut().and_then(Option::as_mut) {
+            keystate.locks.caps = Some(on);
+        }
+        Ok(())
+    }
+
     fn release_all(&mut self) -> Result<(), String> {
         self.live()?;
         let session = Arc::clone(&self.session);
@@ -205,5 +328,41 @@ impl Injector for PortalInjector {
 impl Drop for PortalInjector {
     fn drop(&mut self) {
         let _ = self.release_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caps_lock_follows_kwin_key_states() {
+        let mut locks = Locks::default();
+        assert_eq!(locks.caps, None);
+        // Num Lock (1) and Scroll Lock (2) leave Caps Lock unknown.
+        locks.note(1, KEYSTATE_LOCKED);
+        locks.note(2, KEYSTATE_LOCKED);
+        assert_eq!(locks.caps, None);
+        locks.note(KEYSTATE_CAPS_LOCK, KEYSTATE_LOCKED);
+        assert_eq!(locks.caps, Some(true));
+        locks.note(KEYSTATE_CAPS_LOCK, 0);
+        assert_eq!(locks.caps, Some(false));
+        locks.note(KEYSTATE_CAPS_LOCK, KEYSTATE_LATCHED);
+        assert_eq!(locks.caps, Some(true));
+        // Held down without being locked (version 5's "pressed") is off.
+        locks.note(KEYSTATE_CAPS_LOCK, 3);
+        assert_eq!(locks.caps, Some(false));
+    }
+
+    /// Live on KDE Plasma (packaging/linux/portal/kde-session.sh); skips elsewhere.
+    #[test]
+    fn kwin_tells_caps_lock_without_focus() {
+        let Some(mut keystate) = KeyState::open() else {
+            eprintln!("skipped: no org_kde_kwin_keystate on this display");
+            return;
+        };
+        let caps = keystate.caps_lock();
+        eprintln!("CAPS {caps:?}");
+        assert!(caps.is_some());
     }
 }
