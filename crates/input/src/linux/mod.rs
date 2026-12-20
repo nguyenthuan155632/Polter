@@ -19,9 +19,13 @@ pub use session::{PlatformInputSession, WindowFrame, WindowTarget};
 
 use crate::service::DaemonServiceError;
 
-/// The macOS Lock Screen helper. Linux has no such helper: input reaches the lock screen of an
-/// X11 or wlroots session the same way as any other window, so it is never enabled. Neither has
-/// Windows: its sign-in and UAC screens are secure desktops that no user program may drive.
+/// The macOS Lock Screen helper. Linux has no such helper: injected input reaches the lock screen
+/// the same way as any other window, so it is never enabled. Checked with XTEST under i3lock,
+/// xscreensaver and xsecurelock (packaging/linux/e2e/lock-test.sh), the wlroots virtual keyboard
+/// under swaylock with the input inhibitor and with ext-session-lock, and the RemoteDesktop
+/// portal under GNOME Shell's lock screen, whose session and frames carry on while locked
+/// (packaging/linux/portal/gnome-lock-test.sh). Neither has Windows: its sign-in and UAC screens
+/// are secure desktops that no user program may drive.
 pub struct PrivilegedDaemonService;
 
 impl PrivilegedDaemonService {
@@ -44,7 +48,9 @@ pub fn run_daemon() -> ! {
     std::process::exit(2);
 }
 
-/// Whether a password prompt has grabbed the keyboard; never known on Linux.
+/// Whether a password prompt has grabbed the keyboard so that only a helper reaches it; never on
+/// Linux, where injected input reaches the lock screen itself. The viewer learns of a lock from
+/// the window watch (`locked`), which shows the whole screen while it lasts.
 #[cfg(target_os = "linux")]
 pub fn secure_typing_active() -> bool {
     false
