@@ -71,15 +71,15 @@ test('a long field is emptied at a word boundary and typing continues', () => {
   assert.deepEqual(sent, [long, 'y']);
 });
 
-test('a plain composed word is held back until it is committed', () => {
+test('a plain composed word goes out as it is typed, and once', () => {
   const { sent, textSink, type } = setup();
   type('la', true);
   type('lan', true);
   return new Promise((resolve) => setTimeout(() => {
-    assert.deepEqual(sent, [], 'no accented letter yet: it may be romaji or pinyin');
+    assert.deepEqual(sent, ['lan'], 'sent before the word ends');
     textSink.dispatchEvent(new Event('compositionend'));
     setTimeout(() => {
-      assert.deepEqual(sent, ['lan']);
+      assert.deepEqual(sent, ['lan'], 'the commit sends nothing again');
       resolve();
     }, 5);
   }, 5));

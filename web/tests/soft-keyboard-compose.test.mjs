@@ -302,8 +302,23 @@ test('recomposing an earlier word sends the change from the first difference', a
   assert.equal(page.host, 'tiếng Viết ');
 });
 
-test('plain words of a non-Vietnamese viewer wait for the commit, then go out live', async () => {
-  const page = keyboard({ languages: ['en-US'] });
+test('plain words of an English viewer go out from their first letter', async () => {
+  const page = keyboard({ languages: ['en-GB', 'en-US'] });
+  page.start();
+  page.compose('f');
+  page.compose('fd');
+  await tick();
+  assert.equal(page.host, 'fd', 'a word that never ends is not held back');
+  await page.commit('fd');
+  page.plain(' ');
+  page.start();
+  page.compose('c');
+  await tick();
+  assert.equal(page.host, 'fd c');
+});
+
+test('a Japanese viewer\'s plain letters wait until an accented letter shows a live script', async () => {
+  const page = keyboard({ languages: ['ja-JP', 'en-US'] });
   page.start();
   page.compose('t');
   page.compose('ti');
