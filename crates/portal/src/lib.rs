@@ -36,6 +36,8 @@
 //!   portal does not offer.
 //! - [`window_picker()`]: single windows the user at the computer picks in the desktop's
 //!   sharing dialog, each in a session of its own ([`Session::open_window`]).
+//! - [`kwin`]: virtual outputs of KDE Plasma made through KWin's own Wayland protocols, which
+//!   the portal offers only behind a question at the computer.
 //! - [`shared()`]: the one session of the process that capture, input and the clipboard use
 //!   together; it saves restore tokens through a [`TokenStore`] and reports a [`Status`].
 #![cfg(target_os = "linux")]
@@ -43,6 +45,7 @@
 
 mod clipboard;
 mod input;
+pub mod kwin;
 pub mod mutter;
 mod session;
 pub mod shared;

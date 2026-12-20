@@ -7,5 +7,7 @@ description = "Screen capture, input and clipboard through xdg-desktop-portal an
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 
 [workspace]

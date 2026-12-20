@@ -14,6 +14,7 @@ unit_dir=$config/systemd/user
 bin=$bin_dir/polter
 icon=$data/icons/hicolor/512x512/apps/polter.png
 desktop=$data/applications/polter.desktop
+host_desktop=$data/applications/polter-host.desktop
 
 user_systemd() {
   command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1
@@ -25,7 +26,7 @@ case ${1:-} in
     systemctl --user disable --now polter.service >/dev/null 2>&1 || true
   fi
   [ -x "$bin" ] && "$bin" stop >/dev/null 2>&1 || true
-  rm -f "$bin" "$unit_dir/polter.service" "$desktop" "$icon"
+  rm -f "$bin" "$unit_dir/polter.service" "$desktop" "$host_desktop" "$icon"
   user_systemd && systemctl --user daemon-reload || true
   echo "Polter is removed. Its settings stay in $config/polter."
   exit 0
@@ -44,6 +45,8 @@ chmod 755 "$bin.new"
 mv -f "$bin.new" "$bin"
 sed "s|@BIN@|$bin|g" "$here/share/polter.service.in" >"$unit_dir/polter.service"
 sed "s|@BIN@|$bin|g" "$here/share/polter.desktop.in" >"$desktop"
+# Hidden entry naming the program itself, which KDE Plasma needs to give it a virtual display.
+sed "s|@BIN@|$bin|g" "$here/share/polter-host.desktop.in" >"$host_desktop"
 cp "$here/share/polter.png" "$icon"
 echo "Installed $bin"
 case ":$PATH:" in

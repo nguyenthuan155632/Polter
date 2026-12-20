@@ -200,6 +200,22 @@ fn load() -> Result<Lib, String> {
     })
 }
 
+/// A connection to the session's PipeWire daemon (`$PIPEWIRE_REMOTE`, else `pipewire-0` in
+/// `$XDG_RUNTIME_DIR`), for streams a compositor offers outside the portal.
+pub(crate) fn daemon_socket() -> Result<OwnedFd, Error> {
+    let remote = std::env::var("PIPEWIRE_REMOTE").unwrap_or_else(|_| "pipewire-0".into());
+    let path = if remote.starts_with('/') {
+        remote
+    } else {
+        let dir = std::env::var("XDG_RUNTIME_DIR")
+            .map_err(|_| Error::PipeWire("XDG_RUNTIME_DIR is not set".into()))?;
+        format!("{dir}/{remote}")
+    };
+    std::os::unix::net::UnixStream::connect(&path)
+        .map(OwnedFd::from)
+        .map_err(|e| Error::PipeWire(format!("cannot reach PipeWire at {path}: {e}")))
+}
+
 /// Monotonic clock in nanoseconds.
 pub fn monotonic_ns() -> i64 {
     let mut ts = libc::timespec {
