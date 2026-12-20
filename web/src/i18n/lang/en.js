@@ -129,6 +129,8 @@ export default {
     fullscreen: 'Full screen',
     leaveFullscreen: 'Leave full screen',
     fullscreenLabel: 'Switch full screen on or off',
+    computers: 'Computers',
+    computersLabel: 'Back to your computers',
     reveal: 'Show controls',
     typing: 'Type on the remote desktop',
   },

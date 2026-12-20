@@ -129,6 +129,8 @@ export default {
     fullscreen: 'Vollbild',
     leaveFullscreen: 'Vollbild beenden',
     fullscreenLabel: 'Vollbild ein- oder ausschalten',
+    computers: 'Computer',
+    computersLabel: 'Zurück zu deinen Computern',
     reveal: 'Steuerung einblenden',
     typing: 'Auf dem entfernten Desktop tippen',
   },

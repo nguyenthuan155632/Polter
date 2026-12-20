@@ -4,7 +4,7 @@
 // missing and every function below does nothing.
 //
 // Messages are JSON. To the app: hello, session {live}, jobDone {text}, keyboard {mode},
-// clipboard {id}. From the app: state {keyboard, watched, nativeVideo, arrayBuffers},
+// clipboard {id}, computers. From the app: state {keyboard, watched, nativeVideo, arrayBuffers, computers},
 // clipboard {id, text}. Native video (app/native-video.js) adds its own messages both ways
 // and sends encoded frames as ArrayBuffers.
 
@@ -22,7 +22,7 @@ export const KEYBOARD_MODES = Object.freeze(['terminal', 'normal']);
 export function createNativeShell(port = globalThis.PolterShell, { timers = globalThis } = {}) {
   const present = typeof port?.postMessage === 'function';
   // `known` turns true with the app's first state message.
-  const state = { keyboard: 'terminal', watched: false, nativeVideo: false, arrayBuffers: false, known: false };
+  const state = { keyboard: 'terminal', watched: false, nativeVideo: false, arrayBuffers: false, computers: false, known: false };
   const clipboardReads = new Map();
   /** Handlers of the other message types, by type; 'state' handlers hear each state message. */
   const handlers = new Map();
@@ -54,6 +54,7 @@ export function createNativeShell(port = globalThis.PolterShell, { timers = glob
       state.watched = message.watched === true;
       state.nativeVideo = message.nativeVideo === true;
       state.arrayBuffers = message.arrayBuffers === true;
+      state.computers = message.computers === true;
       state.known = true;
       for (const handler of handlers.get('state') || []) handler({ ...state });
     } else if (message?.type === 'keyboardCover') {
@@ -111,6 +112,14 @@ export function createNativeShell(port = globalThis.PolterShell, { timers = glob
     /** A long job finished: the app raises a notification if it is not on screen. */
     notifyJobDone(text) {
       post({ type: 'jobDone', text: String(text ?? '') });
+    },
+
+    /** Whether the app keeps a list of computers it can show (older apps do not). */
+    listsComputers: () => present && state.computers,
+
+    /** Asks the app for its list of computers, to switch to another one. */
+    showComputers() {
+      if (present && state.computers) post({ type: 'computers' });
     },
 
     /** 'terminal' (no suggestions, autocorrect or auto spacing) or 'normal'. */
@@ -178,6 +187,12 @@ export const startNativeShell = shell.start;
 export const watchedInBackground = shell.watchedInBackground;
 export const notifyJobDone = shell.notifyJobDone;
 export const tellShellWorking = shell.setWorking;
+export const showShellComputers = shell.showComputers;
+/** Calls `handler(listed)` now and whenever the app says whether it lists computers. */
+export const onShellComputers = (handler) => {
+  handler(shell.listsComputers());
+  return shell.on('state', () => handler(shell.listsComputers()));
+};
 export const keyboardMode = shell.keyboardMode;
 export const setKeyboardMode = shell.setKeyboardMode;
 export const readShellClipboard = shell.readClipboard;

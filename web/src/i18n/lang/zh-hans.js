@@ -129,6 +129,8 @@ export default {
     fullscreen: '全屏',
     leaveFullscreen: '退出全屏',
     fullscreenLabel: '切换全屏',
+    computers: '电脑',
+    computersLabel: '返回你的电脑列表',
     reveal: '显示控制栏',
     typing: '在远程桌面上输入',
   },

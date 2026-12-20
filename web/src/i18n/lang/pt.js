@@ -129,6 +129,8 @@ export default {
     fullscreen: 'Tela cheia',
     leaveFullscreen: 'Sair da tela cheia',
     fullscreenLabel: 'Ativar ou desativar a tela cheia',
+    computers: 'Computadores',
+    computersLabel: 'Voltar aos seus computadores',
     reveal: 'Mostrar controles',
     typing: 'Digitar na área de trabalho remota',
   },

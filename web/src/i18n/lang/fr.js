@@ -129,6 +129,8 @@ export default {
     fullscreen: 'Plein écran',
     leaveFullscreen: 'Quitter le plein écran',
     fullscreenLabel: 'Activer ou désactiver le plein écran',
+    computers: 'Ordinateurs',
+    computersLabel: 'Retour à vos ordinateurs',
     reveal: 'Afficher les commandes',
     typing: 'Saisir sur le bureau distant',
   },

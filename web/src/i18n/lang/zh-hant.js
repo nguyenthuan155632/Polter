@@ -129,6 +129,8 @@ export default {
     fullscreen: '全螢幕',
     leaveFullscreen: '結束全螢幕',
     fullscreenLabel: '切換全螢幕',
+    computers: '電腦',
+    computersLabel: '返回你的電腦列表',
     reveal: '顯示控制列',
     typing: '在遠端桌面上輸入',
   },

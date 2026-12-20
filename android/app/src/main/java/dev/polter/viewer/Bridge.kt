@@ -12,8 +12,9 @@ import org.json.JSONObject
  * `window.PolterShell` in the viewer: JSON messages both ways, offered only to pages from the
  * configured host's origin (the WebView itself enforces the allow-list).
  *
- * From the page: hello, session {live}, working {on}, jobDone {text}, keyboard {mode}, clipboard {id}.
- * To the page: state {keyboard, watched, nativeVideo, arrayBuffers}, clipboard {id, text},
+ * From the page: hello, session {live}, working {on}, jobDone {text}, keyboard {mode}, clipboard {id},
+ * computers.
+ * To the page: state {keyboard, watched, nativeVideo, arrayBuffers, computers}, clipboard {id, text},
  * keyboardCover {px}.
  *
  * Native video ([NativeVideo]) adds: from the page video, videoPlace, videoFrame (base64),
@@ -29,6 +30,8 @@ class Bridge(private val handler: Handler) {
         /** Something is running on the remote screen, or it has gone quiet. */
         fun onWorking(on: Boolean)
         fun onKeyboardMode(mode: KeyboardMode)
+        /** The page's button back to the list of computers. */
+        fun onShowComputers()
         fun readClipboard(): String?
         fun state(): JSONObject
         fun onVideoMessage(type: String, body: JSONObject)
@@ -76,6 +79,7 @@ class Bridge(private val handler: Handler) {
             "jobDone" -> handler.onJobDone(body.optString("text"))
             "working" -> handler.onWorking(body.optBoolean("on"))
             "keyboard" -> handler.onKeyboardMode(KeyboardMode.from(body.optString("mode")))
+            "computers" -> handler.onShowComputers()
             "clipboard" -> send(
                 JSONObject()
                     .put("type", "clipboard")

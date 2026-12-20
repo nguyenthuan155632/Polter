@@ -129,6 +129,8 @@ export default {
     fullscreen: 'Pantalla completa',
     leaveFullscreen: 'Salir de pantalla completa',
     fullscreenLabel: 'Activar o desactivar pantalla completa',
+    computers: 'Equipos',
+    computersLabel: 'Volver a tus equipos',
     reveal: 'Mostrar controles',
     typing: 'Escribir en el escritorio remoto',
   },

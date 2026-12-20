@@ -129,6 +129,8 @@ export default {
     fullscreen: '전체 화면',
     leaveFullscreen: '전체 화면 끝내기',
     fullscreenLabel: '전체 화면 전환',
+    computers: '컴퓨터',
+    computersLabel: '내 컴퓨터 목록으로 돌아가기',
     reveal: '컨트롤 보이기',
     typing: '원격 데스크탑에 입력',
   },

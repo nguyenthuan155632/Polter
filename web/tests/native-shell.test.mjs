@@ -121,7 +121,7 @@ test('the state carries native video, and other messages reach their handlers', 
   const states = [];
   shell.on('state', (state) => states.push(state.nativeVideo));
   port.answer({ type: 'state', keyboard: 'terminal', watched: false, nativeVideo: true, arrayBuffers: true });
-  assert.deepEqual(shell.state(), { keyboard: 'terminal', watched: false, nativeVideo: true, arrayBuffers: true, known: true });
+  assert.deepEqual(shell.state(), { keyboard: 'terminal', watched: false, nativeVideo: true, arrayBuffers: true, computers: false, known: true });
   assert.deepEqual(states, [true]);
   const heard = [];
   const stop = shell.on('videoStats', (message) => heard.push(message.rendered));
@@ -146,4 +146,17 @@ test('the keyboard the app draws over the page is told in CSS pixels', () => {
   port.answer({ type: 'keyboardCover', px: -4 });
   assert.deepEqual(heard, [312.5, 0]);
   assert.equal(shell.keyboardCover(), 0);
+});
+
+test('the list of computers is asked for only where the app keeps one', () => {
+  const port = fakePort();
+  const shell = createNativeShell(port, { timers: fakeTimers() });
+  assert.equal(shell.listsComputers(), false);
+  shell.showComputers();
+  assert.deepEqual(port.posted, [], 'an older app is not asked');
+  port.answer({ type: 'state', keyboard: 'terminal', computers: true });
+  assert.equal(shell.listsComputers(), true);
+  shell.showComputers();
+  assert.deepEqual(port.posted, [{ type: 'computers' }]);
+  assert.equal(createNativeShell(undefined).listsComputers(), false);
 });

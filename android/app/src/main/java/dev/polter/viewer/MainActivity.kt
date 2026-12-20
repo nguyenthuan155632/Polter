@@ -425,6 +425,12 @@ class MainActivity : ComponentActivity(), Bridge.Handler {
         .put("watched", sessionLive)
         .put("nativeVideo", settings.nativeVideo)
         .put("arrayBuffers", Bridge.arrayBuffersSupported())
+        .put("computers", true)
+
+    // The session goes on behind the list; picking a computer there loads it here.
+    override fun onShowComputers() {
+        startActivity(Intent(this, SetupActivity::class.java))
+    }
 
     override fun onVideoMessage(type: String, body: JSONObject) = nativeVideo.onMessage(type, body)
 
