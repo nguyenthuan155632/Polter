@@ -1,6 +1,7 @@
 //! Drives a real input session on the running X11 or Wayland desktop, for behaviour tests:
 //! `live type FILE [CHUNK]`, `live press CODE...`, `live say TEXT`, `live mixed`, `live move X Y [DISPLAY]`, `live click X Y`,
 //! `live double X Y`, `live drag X1 Y1 X2 Y2`, `live scroll DX DY [lines]`, `live keys`,
+//! `live paste X Y [terminal]`,
 //! `live hold-and-drop`. Coordinates are normalized (0 to 1).
 
 #[cfg(target_os = "linux")]
@@ -129,6 +130,12 @@ fn main() {
                     std::thread::sleep(Duration::from_millis(200));
                 }
             }
+        }
+        Some("paste") => {
+            // A paste-at-point as a dropped file's: a click, then the paste shortcut (the
+            // terminal one with `terminal`).
+            let terminal = args.get(3).is_some_and(|a| a == "terminal");
+            println!("pasted: {}", s.click_and_paste(num(1), num(2), terminal));
         }
         Some("click") => {
             s.handle(&mv(num(1), num(2)));
