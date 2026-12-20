@@ -64,15 +64,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Let the build image's user write here
-        run: |
-          mkdir -p packaging/build "$RUNNER_TEMP/polter-cache"
-          chmod -R a+rwX . "$RUNNER_TEMP/polter-cache"
       - uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/polter-cache
           key: linux-cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('crates/*/Cargo.lock') }}
           restore-keys: linux-cargo-${{ env.RUST_TOOLCHAIN }}-
+      # After the cache is restored: its files come back owned by the runner's user.
+      - name: Let the build image's user write here
+        run: |
+          mkdir -p packaging/build "$RUNNER_TEMP/polter-cache"
+          sudo chmod -R a+rwX . "$RUNNER_TEMP/polter-cache"
       - name: Build the tar.gz and .deb for x86_64 and aarch64
         run: POLTER_CACHE="$RUNNER_TEMP/polter-cache" packaging/linux/release/build.sh
       - name: Let the cache be saved
