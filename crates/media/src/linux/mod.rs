@@ -53,6 +53,8 @@ mod vaapi_headers;
 #[cfg(target_os = "linux")]
 mod vaapi_sys;
 #[cfg(target_os = "linux")]
+mod wl_dmabuf;
+#[cfg(target_os = "linux")]
 mod wlr;
 #[cfg(target_os = "linux")]
 mod x11;
