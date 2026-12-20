@@ -55,3 +55,8 @@ host screen then shows it for you to confirm.
 
 To change the host or the keyboard mode later, press Back until Polter asks whether to leave,
 then tap **Settings** — or long-press the app icon and choose **Change host**.
+
+The app remembers the computers it has opened (up to eight). They are listed under **Your
+computers** on that screen: tap one to switch to it, touch and hold one to forget it. The
+others also appear in the menu of the app icon (touch and hold the icon), for a switch from
+the home screen.

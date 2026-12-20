@@ -7,6 +7,13 @@
     <string name="setup_paste">Paste</string>
     <string name="setup_open">Open</string>
     <string name="setup_bad_link">That does not look like an http:// or https:// link.</string>
+    <string name="setup_hosts">Your computers</string>
+    <string name="setup_hosts_note">Tap one to open it. Touch and hold to forget it.</string>
+    <string name="setup_host_current">%1$s · open now</string>
+    <string name="forget_host_title">Forget %1$s?</string>
+    <string name="forget_host_message">Its link is removed from this phone. Paste it again to come back.</string>
+    <string name="forget">Forget</string>
+    <string name="cancel">Cancel</string>
     <string name="setup_keyboard">Keyboard</string>
     <string name="setup_keyboard_terminal">Terminal: no suggestions or auto spacing</string>
     <string name="setup_keyboard_normal">Normal: as in a browser</string>

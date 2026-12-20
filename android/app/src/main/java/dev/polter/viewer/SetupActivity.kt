@@ -1,14 +1,19 @@
 package dev.polter.viewer
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
+import android.graphics.drawable.Icon
 import android.os.Bundle
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.RadioGroup
 import android.widget.TextView
 
@@ -21,6 +26,14 @@ class SetupActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
+        // A computer picked from the app icon's menu: opened at once, if it is still known.
+        if (intent.action == ACTION_SWITCH) {
+            val known = settings.hosts.firstOrNull { it.key == intent.getStringExtra(EXTRA_HOST) }
+            if (known != null) {
+                openHost(known.url)
+                return
+            }
+        }
         setContentView(R.layout.setup)
         link = findViewById(R.id.host_url)
         error = findViewById(R.id.host_error)
@@ -29,6 +42,7 @@ class SetupActivity : Activity() {
             ?: Settings.linkIn(intent.takeIf { it.action == Intent.ACTION_SEND }?.getStringExtra(Intent.EXTRA_TEXT))
         if (savedInstanceState == null) link.setText(offered ?: settings.hostUrl.orEmpty())
 
+        showHosts()
         findViewById<Button>(R.id.paste).setOnClickListener { paste() }
         findViewById<Button>(R.id.open).setOnClickListener { open() }
         link.setOnEditorActionListener { _, action, _ ->
@@ -65,7 +79,51 @@ class SetupActivity : Activity() {
             return
         }
         error.visibility = View.GONE
-        settings.hostUrl = clean
+        openHost(clean)
+    }
+
+    /** The computers opened before: tap to open, touch and hold to forget. */
+    private fun showHosts() {
+        val hosts = settings.hosts
+        val list = findViewById<LinearLayout>(R.id.hosts)
+        val shown = if (hosts.isEmpty()) View.GONE else View.VISIBLE
+        list.visibility = shown
+        findViewById<View>(R.id.hosts_title).visibility = shown
+        findViewById<View>(R.id.hosts_note).visibility = shown
+        list.removeAllViews()
+        val current = settings.hostUrl?.let(SavedHost::keyOf)
+        val density = resources.displayMetrics.density
+        for (host in hosts) {
+            val row = TextView(this)
+            row.text = if (host.key == current) getString(R.string.setup_host_current, host.label) else host.label
+            row.setTextColor(getColor(if (host.key == current) R.color.ghost else R.color.text))
+            row.textSize = 16f
+            row.minHeight = (52 * density).toInt()
+            row.gravity = android.view.Gravity.CENTER_VERTICAL
+            row.setPadding((16 * density).toInt(), 0, (16 * density).toInt(), 0)
+            row.isClickable = true
+            row.isFocusable = true
+            row.setOnClickListener { openHost(host.url) }
+            row.setOnLongClickListener {
+                AlertDialog.Builder(this)
+                    .setTitle(getString(R.string.forget_host_title, host.label))
+                    .setMessage(R.string.forget_host_message)
+                    .setPositiveButton(R.string.forget) { _, _ ->
+                        settings.forgetHost(host.key)
+                        publishShortcuts()
+                        showHosts()
+                    }
+                    .setNegativeButton(R.string.cancel, null)
+                    .show()
+                true
+            }
+            list.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+    }
+
+    private fun openHost(url: String) {
+        settings.hostUrl = url
+        publishShortcuts()
         startActivity(
             Intent(this, MainActivity::class.java)
                 .putExtra(MainActivity.EXTRA_RELOAD, true)
@@ -74,7 +132,24 @@ class SetupActivity : Activity() {
         finish()
     }
 
+    /** The other computers in the menu of the app icon (touch and hold it), for a quick switch. */
+    private fun publishShortcuts() {
+        val manager = getSystemService(ShortcutManager::class.java) ?: return
+        val current = settings.hostUrl?.let(SavedHost::keyOf)
+        val room = (manager.maxShortcutCountPerActivity - 1).coerceIn(0, 3)
+        val others = settings.hosts.filter { it.key != current }.take(room).map { host ->
+            ShortcutInfo.Builder(this, "host:" + host.key)
+                .setShortLabel(host.label)
+                .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
+                .setIntent(Intent(this, SetupActivity::class.java).setAction(ACTION_SWITCH).putExtra(EXTRA_HOST, host.key))
+                .build()
+        }
+        runCatching { manager.dynamicShortcuts = others }
+    }
+
     companion object {
+        const val ACTION_SWITCH = "dev.polter.viewer.SWITCH"
+        const val EXTRA_HOST = "dev.polter.viewer.HOST"
         const val EXTRA_LINK = "dev.polter.viewer.LINK"
     }
 }
