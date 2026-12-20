@@ -225,7 +225,9 @@ export function createDisplayPicker({ view, device, labels, parts }) {
       leaveWindow(t('windows.gone'));
       return;
     }
+    const wasInRoom = view.window.virtualDisplay === true;
     follow(shown);
+    if (!wasInRoom && shown.virtualDisplay === true) notify(t('windows.roomMoved'));
     parts.tabStrip?.answer(answer);
     // The host's usable area may change the Sharp factor. The host has already shrunk a fit
     // that was too large, keeping its shape, so a refit follows only when the size really
@@ -328,6 +330,13 @@ export function createDisplayPicker({ view, device, labels, parts }) {
   /** The window text or room choice changed: refit the shared window in the running session. */
   function windowTextChanged() {
     if (view.window && live.session) refit();
+  }
+
+  /** Asks again for the shared window without extra room, even when nothing seems changed. */
+  function bringWindowBack() {
+    if (!view.window || !live.session) return;
+    view.sentFit = null;
+    refit();
   }
 
   /**
@@ -500,6 +509,7 @@ export function createDisplayPicker({ view, device, labels, parts }) {
     refreshView,
     followWindow,
     windowTextChanged,
+    bringWindowBack,
     adoptWindowAnswer,
     windowGone,
     useLighterStream,

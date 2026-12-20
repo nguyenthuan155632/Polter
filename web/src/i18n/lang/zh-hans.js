@@ -163,6 +163,9 @@ export default {
     roomOff: '关',
     roomNote: '清晰模式下，比 Mac 屏幕还高的窗口在共享时会移到虚拟显示器上，保持 1:1。共享结束后会移回。',
     roomSaver: '开启省流量模式时不使用：较小的画面会让放大的窗口变模糊。',
+    inRoom: '位于虚拟显示器',
+    bringBack: '移回',
+    roomMoved: '窗口已移到虚拟显示器以获得更多空间。显示 → 移回可将其带回。',
   },
   stream: {
     picture: '画面',
