@@ -126,5 +126,7 @@ jobs:
         run: |
           cd dist
           sha256sum -- * > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+          # A tag with a suffix (v2.0.0-rc.1) is published as a pre-release.
+          pre=; case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag $pre \
             --title "Polter ${GITHUB_REF_NAME#v}" --generate-notes ./*
