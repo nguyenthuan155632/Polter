@@ -6,6 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::convert::{ByteOrder, Transform};
 use crate::policy::CursorImage;
 
 /// Largest cursor picture sent to the viewer; browsers ignore larger cursor images.
@@ -199,6 +200,80 @@ pub(crate) fn cursor_image(
     }))
 }
 
+/// The viewer's cursor picture from a compositor's cursor buffer (ext-image-copy-capture cursor
+/// sessions): `height` rows `stride` bytes apart of `width` pixels in `order`, with alpha in
+/// the fourth byte when `alpha` (else opaque) and premultiplied as Wayland buffers are. The
+/// picture is turned upright by undoing `transform` and cut down to its visible part plus the
+/// hot spot `hot` (buffer pixels): cursor planes are often 64x64 or 256x256 with a small cursor
+/// in a corner. A wholly transparent (hidden) cursor becomes one transparent pixel. `None` when
+/// the visible part is larger than [`CURSOR_IMAGE_LIMIT`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cursor_from_buffer(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    order: ByteOrder,
+    alpha: bool,
+    transform: Transform,
+    hot: (i32, i32),
+) -> Option<Arc<CursorImage>> {
+    if width == 0
+        || height == 0
+        || stride < width * 4
+        || src.len() < stride * (height - 1) + width * 4
+    {
+        return None;
+    }
+    let (w, h) = if transform.swaps() {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let mut upright = vec![0u8; w * h * 4];
+    let mut hot_up = (hot.0.clamp(0, w as i32 - 1), hot.1.clamp(0, h as i32 - 1));
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = transform.source(x, y, w, h);
+            if (sx as i32, sy as i32) == hot {
+                hot_up = (x as i32, y as i32);
+            }
+            let p = &src[sy * stride + sx * 4..sy * stride + sx * 4 + 4];
+            let a = if alpha { p[3] } else { 255 };
+            let bgra = match order {
+                ByteOrder::Bgrx => [p[0], p[1], p[2], a],
+                ByteOrder::Rgbx => [p[2], p[1], p[0], a],
+            };
+            upright[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&bgra);
+            if a != 0 {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+            }
+        }
+    }
+    if x0 >= x1 {
+        return cursor_image(1, 1, 0, 0, &[0; 4], true);
+    }
+    let (hx, hy) = (hot_up.0 as usize, hot_up.1 as usize);
+    let (x0, y0, x1, y1) = (x0.min(hx), y0.min(hy), x1.max(hx + 1), y1.max(hy + 1));
+    let (cw, ch) = (x1 - x0, y1 - y0);
+    if cw > CURSOR_IMAGE_LIMIT as usize || ch > CURSOR_IMAGE_LIMIT as usize {
+        return None;
+    }
+    let mut cut = Vec::with_capacity(cw * ch * 4);
+    for y in y0..y1 {
+        cut.extend_from_slice(&upright[(y * w + x0) * 4..(y * w + x1) * 4]);
+    }
+    cursor_image(
+        cw as u32,
+        ch as u32,
+        (hx - x0) as i32,
+        (hy - y0) as i32,
+        &cut,
+        true,
+    )
+}
+
 /// CRC-32 (ISO-HDLC) as PNG chunks use it.
 fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
@@ -322,6 +397,85 @@ mod tests {
         let c = cursor_image(1, 1, 0, 0, &[128, 128, 128, 255], true).unwrap();
         assert_ne!(a.id, c.id);
         assert_ne!(a.png_base64, c.png_base64);
+    }
+
+    #[test]
+    fn cursor_buffers_are_cut_to_the_visible_part() {
+        // A 64x64 plane with a 2x3 opaque red block at (1, 2) and the hot spot at (1, 2).
+        let (w, h, stride) = (64, 64, 64 * 4 + 16);
+        let mut plane = vec![0u8; stride * h];
+        for y in 2..5 {
+            for x in 1..3 {
+                plane[y * stride + x * 4..y * stride + x * 4 + 4]
+                    .copy_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+        let image = |order, alpha, transform, hot| {
+            cursor_from_buffer(&plane, w, h, stride, order, alpha, transform, hot).unwrap()
+        };
+        let red = image(ByteOrder::Bgrx, true, Transform::Normal, (1, 2));
+        assert_eq!((red.hot_x, red.hot_y), (0, 0));
+        assert_eq!(
+            red.id,
+            cursor_image(2, 3, 0, 0, &[0, 0, 255, 255].repeat(6), true)
+                .unwrap()
+                .id
+        );
+        // The hot spot stays inside the picture even off the visible part.
+        let wide = image(ByteOrder::Bgrx, true, Transform::Normal, (0, 0));
+        assert_eq!((wide.hot_x, wide.hot_y), (0, 0));
+        assert_ne!(wide.id, red.id);
+        // The other byte order is blue; a rotated plane keeps the hot spot on the same pixel.
+        let blue = image(ByteOrder::Rgbx, true, Transform::Normal, (1, 2));
+        assert_eq!(
+            blue.id,
+            cursor_image(2, 3, 0, 0, &[255, 0, 0, 255].repeat(6), true)
+                .unwrap()
+                .id
+        );
+        let turned = image(ByteOrder::Bgrx, true, Transform::R90, (1, 2));
+        assert_ne!(turned.id, red.id);
+        assert!(turned.hot_x < 3 && turned.hot_y < 2);
+        // Without alpha the whole plane is visible; too large a cursor has no picture; a
+        // hidden cursor is one clear pixel.
+        assert!(cursor_from_buffer(
+            &plane,
+            w,
+            h,
+            stride,
+            ByteOrder::Bgrx,
+            false,
+            Transform::Normal,
+            (0, 0)
+        )
+        .is_some());
+        let big = vec![255u8; 200 * 4 * 200];
+        assert!(cursor_from_buffer(
+            &big,
+            200,
+            200,
+            800,
+            ByteOrder::Bgrx,
+            true,
+            Transform::Normal,
+            (0, 0)
+        )
+        .is_none());
+        let hidden = cursor_from_buffer(
+            &[0; 64],
+            4,
+            4,
+            16,
+            ByteOrder::Bgrx,
+            true,
+            Transform::Normal,
+            (2, 2),
+        )
+        .unwrap();
+        assert_eq!(
+            hidden.id,
+            cursor_image(1, 1, 0, 0, &[0; 4], true).unwrap().id
+        );
     }
 
     #[test]
