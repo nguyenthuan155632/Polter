@@ -224,11 +224,13 @@ impl Session {
 
     /// Types text exactly and in order.
     ///
-    /// ASCII goes as keysyms. GNOME (mutter) silently drops keysyms that the active keyboard
-    /// layout lacks, which includes every Vietnamese letter with a diacritic on common layouts,
-    /// so other characters are pasted: the session takes the clipboard with that piece of text,
-    /// presses a paste shortcut, waits until the application has fetched it, and puts the
-    /// previous clipboard back at the end.
+    /// On KDE Plasma every printable character goes as a keysym: KWin gives a keysym the
+    /// layout lacks a spare keycode of its own for that one press. Elsewhere ASCII goes as
+    /// keysyms, and GNOME (mutter) silently drops keysyms that the active keyboard layout lacks,
+    /// which includes every Vietnamese letter with a diacritic on common layouts, so other
+    /// characters are pasted: the session takes the clipboard with that piece of text, presses
+    /// a paste shortcut, waits until the application has fetched it, and puts the previous
+    /// clipboard back at the end.
     ///
     /// The shortcut is Ctrl+Shift+V first, which terminals need (their Ctrl+V sends a control
     /// character to the program inside) and browsers treat as a plain paste; when the
@@ -238,7 +240,11 @@ impl Session {
     pub fn type_text(&self, text: &str) -> Result<(), Error> {
         self.need(DEVICE_KEYBOARD)?;
         let _one_at_a_time = lock(&self.typing);
-        let runs = split_runs(text);
+        let runs = if kwin_types_any_keysym() {
+            split_plain(text, typed_on_kde)
+        } else {
+            split_runs(text)
+        };
         let needs_paste = runs.iter().any(|r| matches!(r, Run::Paste(_)));
         if needs_paste && !self.clipboard_available() {
             return Err(Error::CannotType(
@@ -338,6 +344,31 @@ impl Session {
     }
 }
 
+/// Whether the desktop behind the portal is KDE Plasma, whose KWin types any keysym: one the
+/// keyboard layout lacks goes on a spare keycode that KWin maps to it for that press
+/// (`org_kde_kwin_fake_input.keyboard_keysym`, which xdg-desktop-portal-kde forwards
+/// `NotifyKeyboardKeysym` to). Mutter drops such keysyms instead.
+fn kwin_types_any_keysym() -> bool {
+    static KDE: OnceLock<bool> = OnceLock::new();
+    *KDE.get_or_init(|| std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| names_kde(&d)))
+}
+
+/// Whether an `XDG_CURRENT_DESKTOP` value names KDE (and not GNOME as well).
+fn names_kde(desktops: &str) -> bool {
+    let has = |name: &str| desktops.split(':').any(|p| p.eq_ignore_ascii_case(name));
+    has("kde") && !has("gnome")
+}
+
+/// The control characters that have a key of their own: Return, Tab and BackSpace.
+fn typed_control(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\t' | '\u{8}')
+}
+
+/// What KWin types as keysyms: every character but control characters without a key.
+fn typed_on_kde(c: char) -> bool {
+    !c.is_control() || typed_control(c)
+}
+
 /// A piece of text to type: keysyms, or text to paste.
 #[derive(Debug, PartialEq)]
 enum Run {
@@ -351,7 +382,11 @@ enum Run {
 /// paste rather than one per word.
 fn split_runs(text: &str) -> Vec<Run> {
     let mut merged: Vec<Run> = Vec::new();
-    let mut runs = split_plain(text).into_iter().peekable();
+    let mut runs = split_plain(text, |c| {
+        c.is_ascii_graphic() || c == ' ' || typed_control(c)
+    })
+    .into_iter()
+    .peekable();
     while let Some(run) = runs.next() {
         let between = matches!(merged.last(), Some(Run::Paste(_)))
             && matches!(runs.peek(), Some(Run::Paste(_)));
@@ -373,7 +408,9 @@ fn split_runs(text: &str) -> Vec<Run> {
     merged
 }
 
-fn split_plain(text: &str) -> Vec<Run> {
+/// Splits text into keysym runs of the characters `typed` accepts and paste runs of the rest.
+/// CR LF counts as one Return.
+fn split_plain(text: &str, typed: impl Fn(char) -> bool) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     let mut prev_cr = false;
     for c in text.chars() {
@@ -382,8 +419,7 @@ fn split_plain(text: &str) -> Vec<Run> {
             continue;
         }
         prev_cr = c == '\r';
-        let typed = c.is_ascii_graphic() || matches!(c, ' ' | '\n' | '\r' | '\t' | '\u{8}');
-        match (typed, runs.last_mut()) {
+        match (typed(c), runs.last_mut()) {
             (true, Some(Run::Keys(k))) => k.push(keysym_for(c)),
             (true, _) => runs.push(Run::Keys(vec![keysym_for(c)])),
             (false, Some(Run::Paste(p))) => p.push(c),
@@ -426,6 +462,37 @@ mod tests {
             ]
         );
         assert!(split_runs("").is_empty());
+    }
+
+    #[test]
+    fn kde_types_every_printable_character() {
+        let kde = |text| split_plain(text, typed_on_kde);
+        assert_eq!(
+            kde("Việt\r\nđ€"),
+            vec![Run::Keys(vec![
+                0x56,
+                0x69,
+                0x0100_1ec7,
+                0x74,
+                XK_RETURN,
+                keysym_for('đ'),
+                keysym_for('€'),
+            ])]
+        );
+        // A control character without a key of its own is still pasted.
+        assert_eq!(
+            kde("a\u{1b}b"),
+            vec![
+                Run::Keys(vec![0x61]),
+                Run::Paste("\u{1b}".into()),
+                Run::Keys(vec![0x62]),
+            ]
+        );
+        assert!(names_kde("KDE"));
+        assert!(names_kde("ubuntu:kde"));
+        assert!(!names_kde("ubuntu:GNOME"));
+        assert!(!names_kde("GNOME:KDE"));
+        assert!(!names_kde(""));
     }
 
     #[test]
