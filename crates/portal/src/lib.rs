@@ -279,6 +279,8 @@ pub enum Error {
     PipeWireMissing(String),
     /// Video stream failure.
     PipeWire(String),
+    /// The shared window was closed: the normal end of a window's stream.
+    WindowClosed,
     /// The portal has no clipboard support, or the user did not allow it.
     ClipboardUnavailable,
     /// A stream id that is not part of this session.
@@ -319,6 +321,7 @@ impl std::fmt::Display for Error {
             ),
             Error::PipeWireMissing(why) => write!(f, "Screen capture needs PipeWire: {why}."),
             Error::PipeWire(why) => write!(f, "Screen capture failed: {why}."),
+            Error::WindowClosed => f.write_str("The shared window was closed."),
             Error::ClipboardUnavailable => f.write_str(
                 "The desktop does not share its clipboard with this session (needs a desktop \
                  portal with clipboard support, GNOME 45 or newer, KDE Plasma 6.1 or newer).",

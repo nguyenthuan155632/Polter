@@ -100,10 +100,17 @@ fn target_for(under: &Under, folder: &dyn Fn(&Path) -> Option<PathBuf>) -> DropT
                     return DropTargetResult::with_path("folder", &label, &dir.to_string_lossy());
                 }
             }
-            DropTargetResult::new("app", &app_label(class, title))
+            let mut app = DropTargetResult::new("app", &app_label(class, title));
+            if is_terminal(class) {
+                app.paste_keys = TERMINAL_PASTE_SHORTCUT.to_string();
+            }
+            app
         }
     }
 }
+
+/// The paste shortcut of terminals, which paste-at-point presses in them.
+const TERMINAL_PASTE_SHORTCUT: &str = "Ctrl+Shift+V";
 
 /// Lower-case `WM_CLASS` names (instance or class) of file managers.
 const FILE_MANAGERS: &[&str] = &[
@@ -529,14 +536,18 @@ mod tests {
         assert_eq!(desktop.label, "Desktop");
         assert_eq!(target_for(&Under::Dock, &known_folder).kind, "downloads");
 
-        let app = target_for(&window("xterm", "XTerm", "bash"), &known_folder);
+        let app = target_for(&window("gedit", "Gedit", "notes"), &known_folder);
         assert_eq!(app.kind, "app");
-        assert_eq!(app.label, "XTerm");
+        assert_eq!(app.label, "Gedit");
         assert_eq!(app.path, None);
         assert_eq!(
             app.to_json(),
-            "{\"kind\":\"app\",\"label\":\"XTerm\",\"pasteShortcut\":\"Ctrl+V\"}"
+            "{\"kind\":\"app\",\"label\":\"Gedit\",\"pasteShortcut\":\"Ctrl+V\"}"
         );
+        // A terminal shows the shortcut paste-at-point presses there.
+        let terminal = target_for(&window("xterm", "XTerm", "bash"), &known_folder);
+        assert_eq!(terminal.label, "XTerm");
+        assert_eq!(terminal.paste_keys, "Ctrl+Shift+V");
         // An app whose title is a folder is still an app.
         let editor = target_for(&window("gedit", "Gedit", "/srv/share"), &known_folder);
         assert_eq!(editor.kind, "app");

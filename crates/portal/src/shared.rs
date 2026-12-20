@@ -279,6 +279,8 @@ pub struct WindowPick {
     stream: u32,
     /// Picture size in pixels, as the capture last saw it.
     size: Mutex<(u32, u32)>,
+    /// Picture pixels per point of the window (the scale of its monitor).
+    scale: Mutex<f64>,
     ended: AtomicBool,
 }
 
@@ -305,6 +307,14 @@ impl WindowPick {
         }
     }
 
+    /// The window's pictures have `pixels_per_point` pixels per point (the scale of the
+    /// monitor it is on, which the portal does not give; the capture works it out).
+    pub fn set_scale(&self, pixels_per_point: f64) {
+        if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+            *lock(&self.scale) = pixels_per_point;
+        }
+    }
+
     /// The pointer can be moved on the window (else it may only be watched).
     pub fn controllable(&self) -> bool {
         self.session.input_allowed()
@@ -326,11 +336,18 @@ impl WindowPick {
         if !self.alive() {
             return Err(Error::SessionClosed);
         }
-        let (w, h) = self.size();
-        let x = x.clamp(0.0, f64::from(w.max(1) - 1));
-        let y = y.clamp(0.0, f64::from(h.max(1) - 1));
+        let (x, y) = stream_point(self.size(), *lock(&self.scale), x, y);
         self.session.pointer_move(self.stream, x, y)
     }
+}
+
+/// The point of a window stream for `(x, y)` in its picture pixels, the picture being `size`
+/// pixels at `scale` pixels per point: mutter takes motion on a window stream in the window's
+/// points (from the picture's top left corner), while the picture is in the monitor's pixels.
+fn stream_point(size: (u32, u32), scale: f64, x: f64, y: f64) -> (f64, f64) {
+    let x = x.clamp(0.0, f64::from(size.0.max(1) - 1));
+    let y = y.clamp(0.0, f64::from(size.1.max(1) - 1));
+    (x / scale, y / scale)
 }
 
 /// Size of the first picture of a window stream. Mutter's window streams negotiate a buffer of
@@ -426,6 +443,7 @@ impl WindowPicker {
             session: Arc::new(session),
             stream: stream.id,
             size: Mutex::new(size),
+            scale: Mutex::new(1.0),
             ended: AtomicBool::new(false),
         });
         let mut picks = lock(&self.picks);
@@ -463,6 +481,17 @@ impl WindowPicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_pointer_points_are_in_the_window_s_points() {
+        assert_eq!(stream_point((800, 600), 1.0, 228.0, 302.0), (228.0, 302.0));
+        // Scale 2: picture pixels are halved (seen on GNOME 50: picture pixel (228, 302) of a
+        // window on a scale 2 monitor lands at point (114, 151) of the window).
+        assert_eq!(stream_point((1256, 858), 2.0, 228.0, 302.0), (114.0, 151.0));
+        assert_eq!(stream_point((1256, 858), 1.5, 300.0, 150.0), (200.0, 100.0));
+        // Outside the picture: kept to its edge.
+        assert_eq!(stream_point((1256, 858), 2.0, 5000.0, -3.0), (627.5, 0.0));
+    }
 
     #[test]
     fn only_gnome_lets_a_picked_window_take_the_pointer() {

@@ -169,3 +169,44 @@ fn files_dropped_on_a_file_manager_arrive_in_its_folder() {
     assert!(dropped, "Nautilus did not take the drop");
     assert!(arrived, "the file did not arrive");
 }
+
+/// An X client under Xwayland (`xwayland enable`): the probe finds xterm by its X class as an
+/// app, a terminal, and paste-at-point asks for the terminal paste shortcut. Skipped without
+/// xterm.
+#[test]
+fn an_xterm_under_xwayland_is_a_terminal_app() {
+    if !sway_ready() {
+        return;
+    }
+    if Command::new("xterm").arg("-version").output().is_err() {
+        eprintln!("xterm is not installed: skipped");
+        return;
+    }
+    let title = format!("polter-xterm-{}", std::process::id());
+    polter_desktop::sway_ipc::run("workspace xterm").unwrap();
+    // Started by Sway, so it gets Sway's Xwayland display.
+    polter_desktop::sway_ipc::run(&format!("exec xterm -T {title} -e sleep 30")).unwrap();
+    let shown = wait_for(Duration::from_secs(15), || middle_of(&title).is_some());
+    let (ux, uy, display) = middle_of(&title).unwrap_or_default();
+    let found = DropTargetProbe::new().probe(ux, uy, display);
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let paster = {
+        let asked = asked.clone();
+        std::sync::Arc::new(move |_x: f64, _y: f64, _display: u32, terminal: bool| {
+            asked.lock().unwrap().push(terminal);
+            true
+        })
+    };
+    let pasted = DropTargetProbe::new()
+        .with_paster(paster)
+        .paste_at(ux, uy, display);
+    let _ = polter_desktop::sway_ipc::run(&format!("[title=\"{title}\"] kill"));
+    assert!(shown, "no xterm window");
+    assert_eq!(
+        (found.kind.as_str(), found.label.as_str()),
+        ("app", "XTerm")
+    );
+    assert_eq!(found.paste_keys, "Ctrl+Shift+V");
+    assert!(pasted);
+    assert_eq!(*asked.lock().unwrap(), [true], "the terminal shortcut");
+}
