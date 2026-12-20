@@ -281,6 +281,8 @@ pub(crate) fn start_window(
         },
         // Its own session, new at every pick: no earlier cursor picture to start from.
         None,
+        // The window's size in points is not known here: the cursor picture is taken as 1:1.
+        (0, 0),
     )
 }
 
