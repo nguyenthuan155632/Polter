@@ -209,7 +209,7 @@ phone on the same network can reach.
 **Graphics cards:** NVIDIA (NVENC) and Intel or AMD (VA-API) encoders are used when their drivers
 are installed, with H.265 where the card has it, and its 4:4:4 form where the card encodes
 that; otherwise openh264 encodes H.264 in software. With two cards, each session opens on the
-one that can encode what the viewer was granted. With VA-API the captured picture stays in
+one that can encode what the viewer was granted. With VA-API and NVENC the captured picture stays in
 graphics memory from the compositor to the encoder where the desktop offers that (stats show
 `captureMemory`; `POLTER_CAPTURE_DMABUF=0` turns it off). The hardware encoders and this path
 are not yet tested on real hardware.
