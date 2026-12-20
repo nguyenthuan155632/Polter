@@ -1093,6 +1093,11 @@ impl LiveViewer {
             "captureScale".into(),
             Value::Double(crate::ladder::step_scale(step)),
         );
+        #[cfg(target_os = "linux")]
+        stats.insert(
+            "captureMemory".into(),
+            Value::Str(self.capture.capture_memory().to_string()),
+        );
         let priority = *lock(&self.ladder.priority);
         stats.insert(
             "contentPriority".into(),
@@ -2290,6 +2295,8 @@ mod tests {
         rig.viewer.add_ladder_stats(&mut stats);
         assert_eq!(stats.get("captureStep"), Some(&Value::Int(0)));
         assert_eq!(stats.get("captureScale"), Some(&Value::Double(1.0)));
+        #[cfg(target_os = "linux")]
+        assert_eq!(stats.get("captureMemory"), Some(&Value::Str("shm".into())));
         assert_eq!(
             stats.get("contentPriority"),
             Some(&Value::Str("text".into()))

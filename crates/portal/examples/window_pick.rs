@@ -72,7 +72,7 @@ mod linux {
                     }
                 }
             }
-            CaptureEvent::Cursor(_) => {}
+            CaptureEvent::Cursor(_) | CaptureEvent::GpuFrame(_) => {}
             CaptureEvent::Ended(why) => {
                 watched.end();
                 println!("ENDED {why:?}");

@@ -883,9 +883,16 @@ impl Worker {
 
         self.out.data.clear();
         self.out.key_frame = false;
+        let Some(frame) = picture_for(session.backend.as_ref(), &job.frame) else {
+            // A GPU picture this backend cannot read: the capture goes back to memory, and
+            // the first picture from there is a key frame.
+            self.shared.arm_key_frame();
+            self.shared.report_skip();
+            return Ok(());
+        };
         let produced = session
             .backend
-            .encode(&job.frame, key_frame, &mut self.out)
+            .encode(&frame, key_frame, &mut self.out)
             .map_err(|e| e.to_string())?;
         if lock(&self.shared.mailbox).generation != self.generation {
             return Ok(());
@@ -987,6 +994,30 @@ impl Worker {
             stats.note_qp(qp);
         }
     }
+}
+
+/// The picture `backend` encodes for `frame`: the frame itself, or a GPU picture read back
+/// into memory for a backend that cannot take it. `None` when it cannot be read back; the
+/// picture's capture is then told to send pictures in memory.
+#[cfg(target_os = "linux")]
+fn picture_for(backend: &dyn EncoderBackend, frame: &PixelBuffer) -> Option<PixelBuffer> {
+    let Some(gpu) = frame.dmabuf() else {
+        return Some(frame.clone());
+    };
+    if backend.takes_gpu_picture(frame) {
+        return Some(frame.clone());
+    }
+    gpu.route.refuse(&format!(
+        "the {} encoder reads pictures from memory",
+        backend.name()
+    ));
+    frame.to_memory()
+}
+
+/// Pictures on Windows go to the backend as they are.
+#[cfg(not(target_os = "linux"))]
+fn picture_for(_backend: &dyn EncoderBackend, frame: &PixelBuffer) -> Option<PixelBuffer> {
+    Some(frame.clone())
 }
 
 /// The colour format an open backend delivers and the stream format it writes.
@@ -1383,6 +1414,8 @@ mod tests {
         use super::*;
 
         pub(super) static CALLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        /// Held by each test that reads `CALLS`.
+        pub(super) static SERIAL: Mutex<()> = Mutex::new(());
 
         fn note(call: String) {
             lock(&CALLS).push(call);
@@ -1402,10 +1435,15 @@ mod tests {
             }
             fn encode(
                 &mut self,
-                _frame: &PixelBuffer,
+                frame: &PixelBuffer,
                 force_idr: bool,
                 out: &mut EncodedUnit,
             ) -> Result<bool, BackendError> {
+                if frame.dmabuf().is_some() {
+                    note("a GPU picture".to_string());
+                } else if frame.bytes().len() < frame.width() * frame.height() * 4 {
+                    note("a picture without its pixels".to_string());
+                }
                 note(format!("encode idr={force_idr}"));
                 if force_idr {
                     self.frame_num = 0;
@@ -2055,6 +2093,8 @@ mod tests {
 
     #[test]
     fn tuning_priority_qp_and_colour_reach_the_backend() {
+        let _serial = lock(&rec::SERIAL);
+        lock(&rec::CALLS).clear();
         let sink = recorder();
         let encoder = VideoEncoder::with_backends(Some(sink.clone()), rec::backends, Vec::new);
         encoder.configure_bitrate(25_000_000, None, 4_000_000);
@@ -2117,6 +2157,71 @@ mod tests {
         );
         assert_eq!(encoder.stats().colour, ColourFormat::Standard);
         assert_eq!(lock(&sink.frames).len(), 8);
+        encoder.close();
+    }
+
+    #[test]
+    fn gpu_pictures_reach_a_memory_backend_read_back_or_not_at_all() {
+        use super::super::dmabuf::{DmaBufFrame, Plane, Route, DRM_FORMAT_XRGB8888};
+        use std::os::fd::{FromRawFd, OwnedFd};
+        let gpu = |modifier: u64, route: &Arc<Route>| {
+            // SAFETY: memfd_create with a valid name; checked below.
+            let fd = unsafe { libc::memfd_create(c"gpu-picture".as_ptr(), libc::MFD_CLOEXEC) };
+            assert!(fd >= 0);
+            // SAFETY: a new descriptor owned by nothing else.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            // SAFETY: sizes our own memfd.
+            assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 128 * 96 * 4) }, 0);
+            PixelBuffer::from_dmabuf(Arc::new(DmaBufFrame {
+                width: 128,
+                height: 96,
+                fourcc: DRM_FORMAT_XRGB8888,
+                modifier,
+                planes: vec![Plane {
+                    fd,
+                    offset: 0,
+                    pitch: 128 * 4,
+                }],
+                device: None,
+                route: Arc::clone(route),
+                hold: None,
+            }))
+            .sized(64, 48)
+        };
+        use std::os::fd::AsRawFd;
+        let _serial = lock(&rec::SERIAL);
+        lock(&rec::CALLS).clear();
+        let encoder = VideoEncoder::with_backends(Some(recorder()), rec::backends, Vec::new);
+        encoder.configure_bitrate(25_000_000, None, 4_000_000);
+        encoder.configure_codec(
+            false,
+            30,
+            ProfileLevel::H264(H264Profile::High, H264Level::L4_0),
+        );
+        let push = |frame: &PixelBuffer, key: bool| {
+            encoder.push_video_frame(frame, 0, key);
+            encoder.wait_idle();
+            std::mem::take(&mut *lock(&rec::CALLS))
+                .into_iter()
+                .filter(|c| !c.starts_with("fps") && !c.starts_with("bitrate"))
+                .collect::<Vec<_>>()
+        };
+        // A linear buffer is read back and scaled to the size asked; its stream goes back to
+        // memory.
+        let route = Route::new();
+        let calls = push(&gpu(0, &route), true);
+        assert_eq!(calls.last().map(String::as_str), Some("encode idr=true"));
+        assert!(!calls.iter().any(|c| c.contains("picture")), "{calls:?}");
+        assert!(route.refused());
+        // A tiled buffer cannot be read: nothing is encoded, and the next picture is a key
+        // frame.
+        let route = Route::new();
+        assert_eq!(
+            push(&gpu(0x0100_0000_0000_0002, &route), false),
+            Vec::<String>::new()
+        );
+        assert!(route.refused());
+        assert_eq!(push(&desktop(64, 48, 0, 0), false), ["encode idr=true"]);
         encoder.close();
     }
 

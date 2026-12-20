@@ -143,6 +143,15 @@ pub(crate) trait EncoderBackend: Send {
     fn chroma444(&self) -> bool {
         false
     }
+
+    /// Whether `encode` takes this picture as it is when it is in GPU memory (a DMA-BUF on
+    /// Linux). Backends that say no get it read back into memory, or not at all (then the
+    /// capture is told to go back to memory). A backend that says yes and then fails to import
+    /// the picture refuses the picture's route itself, skips or reads it back, and makes the
+    /// next picture it encodes a key frame.
+    fn takes_gpu_picture(&self, _frame: &PixelBuffer) -> bool {
+        false
+    }
 }
 
 /// A kind of backend: how to probe it and how to open it.

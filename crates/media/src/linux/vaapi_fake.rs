@@ -8,9 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::backend::{BackendError, Codec, EncodedUnit, EncoderBackend, OpenParams};
+use super::dmabuf::{self, DmaBufFrame, Route, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888};
 use super::encoder::encodes_chroma444;
+use super::gbm::GbmDevice;
+use super::gbm_fake::FakeGbm;
 use super::gpu::{self, Library};
-use super::vaapi::{probe_system, VaEncoder, VaSystem};
+use super::vaapi::{import_caps_with, probe_system, VaEncoder, VaSystem};
 use super::vaapi_sys::*;
 use crate::limits::{H264Level, H264Profile, ProfileLevel};
 use crate::pixel::PixelBuffer;
@@ -23,6 +26,9 @@ const FAKE_VA_C: &str = r#"
 #include <stdarg.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <stddef.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 typedef int VAStatus;
 #define OK 0
@@ -39,7 +45,19 @@ struct obj {
   /* surface */ uint32_t rt, fourcc; int sw, sh;
   /* buffer */ uint32_t context; int type; uint8_t *data; size_t size; int mapped; void *segment;
   /* image */ uint32_t image_buf, img_fourcc, surface; int derived;
+  /* imported surface */ int imported, import_fd; uint64_t import_mod;
 };
+/* VADRMPRIMESurfaceDescriptor, checked against the Rust struct. */
+struct drm_obj { int fd; uint32_t size; uint64_t modifier; };
+struct drm_layer { uint32_t drm_format, num_planes, object_index[4], offset[4], pitch[4]; };
+struct drm_desc { uint32_t fourcc, width, height, num_objects; struct drm_obj objects[4]; uint32_t num_layers; struct drm_layer layers[4]; };
+_Static_assert(sizeof(struct drm_desc) == SZ_DRM_DESC, "descriptor size");
+_Static_assert(offsetof(struct drm_desc, num_layers) == OFF_DRM_NUM_LAYERS, "descriptor layers");
+_Static_assert(offsetof(struct drm_desc, layers) == OFF_DRM_LAYERS, "descriptor layers");
+struct rect { int16_t x, y; uint16_t w, h; };
+#define BGRX 0x58524742u
+#define DRM_XR24 0x34325258u
+#define DRM_XB24 0x34324258u
 static struct obj objs[MAXOBJ];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static char logbuf[1 << 20]; static size_t loglen;
@@ -59,6 +77,10 @@ static int dpy_ids[16];
 static uint32_t pic_target; static int in_picture; static uint32_t pic_context;
 static uint32_t pic_bufs[64]; static int npic_bufs;
 static uint32_t last_curr = INVALID; static int pictures_done; static int idr_done;
+/* DMA-BUF imports: modifiers the driver refuses, failing conversions, counters. */
+static uint64_t cfg_reject_mods[16]; static int cfg_nreject; static int cfg_import_vpp_fails;
+static int stat_imports, stat_import_fds, stat_image_maps, stat_put_images, stat_import_vpp;
+static int last_vpp[8];
 static uint8_t out[1 << 20]; static size_t outlen;
 
 static void err(const char *f, ...) {
@@ -100,9 +122,13 @@ static uint32_t rd32(const uint8_t *p, size_t off) { uint32_t v; memcpy(&v, p + 
 static void parse_list(const char *v, int *list, int *n, int max) {
   *n = 0; while (*v && *n < max) { list[(*n)++] = (int)strtol(v, (char **)&v, 0); if (*v == ',') v++; else break; }
 }
+void fake_va_config(const char *spec);
 void fake_va_reset(const char *spec) {
   pthread_mutex_lock(&lock);
-  for (int i = 0; i < MAXOBJ; i++) { free(objs[i].data); free(objs[i].segment); }
+  for (int i = 0; i < MAXOBJ; i++) {
+    free(objs[i].data); free(objs[i].segment);
+    if (objs[i].alive && objs[i].imported) close(objs[i].import_fd);
+  }
   memset(objs, 0, sizeof objs);
   loglen = 0; logbuf[0] = 0; errlen = 0; errbuf[0] = 0;
   fail_fn[0] = 0; fail_nth = 0; hang_fn[0] = 0; hang_release = 0; ncall_names = 0;
@@ -113,6 +139,15 @@ void fake_va_reset(const char *spec) {
   cfg_maxw = 4096; cfg_maxh = 4096; cfg_vpp = 1; cfg_derive = 1; cfg_emit_ps = 0; cfg_vpp_fails = 0;
   cfg_full = 0; memset(last_rc, 0, sizeof last_rc);
   cfg_features = cfg_blocks = cfg_pred = NOT_SUPPORTED;
+  cfg_nreject = 0; cfg_import_vpp_fails = 0;
+  stat_imports = stat_import_fds = stat_image_maps = stat_put_images = stat_import_vpp = 0;
+  memset(last_vpp, 0, sizeof last_vpp);
+  pthread_mutex_unlock(&lock);
+  fake_va_config(spec);
+}
+/* Changes settings without resetting anything else. */
+void fake_va_config(const char *spec) {
+  pthread_mutex_lock(&lock);
   char buf[1024]; snprintf(buf, sizeof buf, "%s", spec ? spec : "");
   for (char *save = NULL, *tok = strtok_r(buf, ";", &save); tok; tok = strtok_r(NULL, ";", &save)) {
     char *eq = strchr(tok, '='); if (!eq) continue; *eq = 0; const char *k = tok, *v = eq + 1;
@@ -131,6 +166,11 @@ void fake_va_reset(const char *spec) {
     else if (!strcmp(k, "features")) cfg_features = strtoul(v, 0, 0);
     else if (!strcmp(k, "blocks")) cfg_blocks = strtoul(v, 0, 0);
     else if (!strcmp(k, "pred")) cfg_pred = strtoul(v, 0, 0);
+    else if (!strcmp(k, "import_vpp_fails")) cfg_import_vpp_fails = atoi(v);
+    else if (!strcmp(k, "reject_mods")) {
+      cfg_nreject = 0;
+      while (*v && cfg_nreject < 16) { cfg_reject_mods[cfg_nreject++] = strtoull(v, (char **)&v, 0); if (*v == ',') v++; else break; }
+    }
   }
   pthread_mutex_unlock(&lock);
 }
@@ -140,6 +180,16 @@ void fake_va_release_hang(void) { hang_release = 1; }
 const char *fake_va_log(void) { return logbuf; }
 const char *fake_va_errors(void) { return errbuf; }
 const uint8_t *fake_va_last_rc(void) { return last_rc; }
+int fake_va_stat(const char *k) {
+  if (!strcmp(k, "imports")) return stat_imports;
+  if (!strcmp(k, "import_fds")) return stat_import_fds;
+  if (!strcmp(k, "image_maps")) return stat_image_maps;
+  if (!strcmp(k, "put_images")) return stat_put_images;
+  if (!strcmp(k, "import_vpp")) return stat_import_vpp;
+  static const char *names[8] = {"src_w", "src_h", "out_w", "out_h", "filter", "src_fourcc", "src_imported", "out_range"};
+  for (int i = 0; i < 8; i++) if (!strcmp(k, names[i])) return last_vpp[i];
+  return -1;
+}
 int fake_va_live(void) {
   int n = displays_alive;
   for (int i = 1; i < MAXOBJ; i++) if (objs[i].alive) n++;
@@ -244,10 +294,40 @@ VAStatus vaCreateSurfaces(void *dpy, unsigned rt, unsigned w, unsigned h, uint32
   if (failing) END(FAIL);
   if (w > cfg_maxw || h > cfg_maxh || w == 0 || h == 0) { err("vaCreateSurfaces: size %ux%u", w, h); END(FAIL); }
   uint32_t fourcc = rt == 1 ? 0x3231564e : rt == 0x400 ? Y410 : 0x58524742;
-  for (unsigned i = 0; i < na; i++) if (a[i].type == 1) {
-    fourcc = (uint32_t)a[i].v.i;
-    if (a[i].flags != 2 || a[i].vtype != 1) err("vaCreateSurfaces: attribute flags %u type %d", a[i].flags, a[i].vtype);
+  uint32_t memtype = 0; struct drm_desc *desc = NULL; int has_fourcc = 0;
+  for (unsigned i = 0; i < na; i++) {
+    int vtype = a[i].type == 7 ? 3 : 1;
+    if (a[i].type != 1 && a[i].type != 6 && a[i].type != 7) err("vaCreateSurfaces: attribute type %d", a[i].type);
+    if (a[i].flags != 2 || a[i].vtype != vtype) err("vaCreateSurfaces: attribute %d flags %u type %d", a[i].type, a[i].flags, a[i].vtype);
+    if (a[i].type == 1) { fourcc = (uint32_t)a[i].v.i; has_fourcc = 1; }
+    if (a[i].type == 6) memtype = (uint32_t)a[i].v.i;
+    if (a[i].type == 7) desc = a[i].v.p;
   }
+  if (memtype == 0x40000000) {
+    /* Import of one DMA-BUF RGB picture: one object, one layer, one plane. */
+    if (!desc) { err("vaCreateSurfaces: import without a descriptor"); END(FAIL); }
+    if (n != 1) err("vaCreateSurfaces: import of %u surfaces", n);
+    if (rt != 0x20000) err("vaCreateSurfaces: import with rt %u", rt);
+    if (desc->fourcc != BGRX && desc->fourcc != RGBX) { err("vaCreateSurfaces: import fourcc %x", desc->fourcc); END(FAIL); }
+    if (has_fourcc && fourcc != desc->fourcc) err("vaCreateSurfaces: import pixel format %x, descriptor %x", fourcc, desc->fourcc);
+    if (desc->width != w || desc->height != h) err("vaCreateSurfaces: import %ux%u, descriptor %ux%u", w, h, desc->width, desc->height);
+    struct drm_layer *l = &desc->layers[0];
+    if (desc->num_objects != 1 || desc->num_layers != 1 || l->num_planes != 1 || l->object_index[0] != 0) {
+      err("vaCreateSurfaces: import of %u objects, %u layers, %u planes", desc->num_objects, desc->num_layers, l->num_planes); END(FAIL); }
+    if (l->drm_format != (desc->fourcc == BGRX ? DRM_XR24 : DRM_XB24)) err("vaCreateSurfaces: DRM format %x for %x", l->drm_format, desc->fourcc);
+    int fd = desc->objects[0].fd; struct stat st;
+    if (fd < 0 || fcntl(fd, F_GETFD) == -1 || fstat(fd, &st) != 0) { err("vaCreateSurfaces: import descriptor %d is not open", fd); END(FAIL); }
+    uint64_t need = (uint64_t)l->offset[0] + (uint64_t)l->pitch[0] * h;
+    if (l->pitch[0] < w * 4 || need > desc->objects[0].size || desc->objects[0].size > (uint64_t)st.st_size)
+      err("vaCreateSurfaces: import pitch %u, object %u bytes, file %lld bytes", l->pitch[0], desc->objects[0].size, (long long)st.st_size);
+    uint64_t mod = desc->objects[0].modifier;
+    for (int i = 0; i < cfg_nreject; i++) if (cfg_reject_mods[i] == mod) END(FAIL);
+    uint32_t o = new_obj(K_SURFACE, di); objs[o].rt = rt; objs[o].fourcc = desc->fourcc; objs[o].sw = w; objs[o].sh = h;
+    objs[o].imported = 1; objs[o].import_fd = dup(fd); objs[o].import_mod = mod;
+    stat_imports++; stat_import_fds++; ids[0] = o;
+    END(OK);
+  }
+  if (memtype || desc) err("vaCreateSurfaces: memory type %x", memtype);
   if ((rt == 1) != (fourcc == 0x3231564e) || (rt == 0x400) != (fourcc == Y410)) err("vaCreateSurfaces: rt %u with fourcc %x", rt, fourcc);
   for (unsigned i = 0; i < n; i++) {
     uint32_t o = new_obj(K_SURFACE, di); objs[o].rt = rt; objs[o].fourcc = fourcc; objs[o].sw = w; objs[o].sh = h; ids[i] = o; }
@@ -260,6 +340,7 @@ VAStatus vaDestroySurfaces(void *dpy, uint32_t *ids, int n) {
     for (int i = 1; i < MAXOBJ; i++) if (objs[i].alive && objs[i].kind == K_CONTEXT)
       for (int t = 0; t < objs[i].ntargets; t++) if (objs[i].targets[t] == ids[k]) err("vaDestroySurfaces: context %d still renders to %u", i, ids[k]);
     for (int i = 1; i < MAXOBJ; i++) if (objs[i].alive && objs[i].kind == K_IMAGE && objs[i].derived && objs[i].surface == ids[k]) err("vaDestroySurfaces: derived image %d alive", i);
+    if (o->imported) { close(o->import_fd); stat_import_fds--; }
     o->alive = 0;
   }
   END(OK);
@@ -325,6 +406,7 @@ VAStatus vaMapBuffer(void *dpy, uint32_t id, void **p) {
   struct obj *o = get(id, K_BUFFER, "vaMapBuffer"); if (!o) END(FAIL);
   if (o->mapped) err("vaMapBuffer: %u mapped twice", id);
   o->mapped = 1;
+  if (o->type == 1000) stat_image_maps++;
   if (o->type == 21) {
     free(o->segment); o->segment = calloc(1, SZ_SEGMENT);
     uint8_t *s = o->segment; uint32_t sz = (uint32_t)outlen; memcpy(s, &sz, 4);
@@ -454,26 +536,44 @@ static void check_encode(struct obj *c) {
   static const uint8_t data[16] = {0x88, 0x84, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x80};
   emit(data, sizeof data);
 }
-static void check_vpp(void) {
+/* Checks a video processing picture; nonzero when it must fail. */
+static int check_vpp(void) {
+  int bad = 0;
+  struct obj *t = get(pic_target, K_SURFACE, "pipeline target");
   for (int i = 0; i < npic_bufs; i++) {
     struct obj *b = &objs[pic_bufs[i]];
     if (!b->alive || b->type != 41) { err("video processing picture with buffer type %d", b->type); continue; }
     uint32_t src = rd32(b->data, 0);
     struct obj *s = get(src, K_SURFACE, "pipeline surface");
-    if (s && s->fourcc != 0x58524742) err("pipeline source is not BGRX");
-    void *region; memcpy(&region, b->data + OFF_PIPE_REGION, sizeof region);
-    if (!region) err("pipeline without a source region");
+    if (s && s->fourcc != BGRX && !(s->imported && s->fourcc == RGBX)) err("pipeline source %x is not BGRX (or imported RGBX)", s->fourcc);
+    const struct rect *sr, *orr;
+    memcpy(&sr, b->data + OFF_PIPE_REGION, sizeof sr); memcpy(&orr, b->data + OFF_PIPE_OUT_REGION, sizeof orr);
+    if (!sr || !orr) { err("pipeline without a source or output region"); continue; }
+    if (s && (sr->x < 0 || sr->y < 0 || sr->x + sr->w > s->sw || sr->y + sr->h > s->sh || !sr->w || !sr->h))
+      err("source region %ux%u at %d,%d outside the %dx%d source", sr->w, sr->h, sr->x, sr->y, s->sw, s->sh);
+    if (t && (orr->x < 0 || orr->y < 0 || orr->x + orr->w > t->sw || orr->y + orr->h > t->sh || !orr->w || !orr->h))
+      err("output region %ux%u at %d,%d outside the %dx%d target", orr->w, orr->h, orr->x, orr->y, t->sw, t->sh);
+    if (rd32(b->data, OFF_PIPE_IN_STD) != 8) err("pipeline input is not sRGB");
+    if (b->data[OFF_PIPE_IN_RANGE] != 2) err("pipeline input range is %d", b->data[OFF_PIPE_IN_RANGE]);
     if (rd32(b->data, OFF_PIPE_OUT_STD) != 2) err("pipeline output is not BT.709");
     if (b->data[OFF_PIPE_OUT_RANGE] != (cfg_full ? 2 : 1)) err("pipeline output range is %d", b->data[OFF_PIPE_OUT_RANGE]);
+    uint32_t filter = rd32(b->data, OFF_PIPE_FILTER);
+    int scaled = sr->w != orr->w || sr->h != orr->h;
+    if (filter != (scaled ? 0x200u : 0u)) err("pipeline filter flags %x for %ux%u to %ux%u", filter, sr->w, sr->h, orr->w, orr->h);
+    int rec[8] = {sr->w, sr->h, orr->w, orr->h, (int)filter, s ? (int)s->fourcc : 0, s ? s->imported : 0, b->data[OFF_PIPE_OUT_RANGE]};
+    memcpy(last_vpp, rec, sizeof rec);
+    if (s && s->imported) { stat_import_vpp++; if (cfg_import_vpp_fails) bad = 1; }
   }
+  return bad;
 }
 VAStatus vaEndPicture(void *dpy, uint32_t ctx) {
   BEGIN("vaEndPicture");
   if (!in_picture || ctx != pic_context) err("vaEndPicture without vaBeginPicture");
   struct obj *c = get(ctx, K_CONTEXT, "vaEndPicture");
-  if (c && !failing) { if (objs[c->config].profile == -1) check_vpp(); else check_encode(c); }
+  int bad = 0;
+  if (c && !failing) { if (objs[c->config].profile == -1) bad = check_vpp(); else check_encode(c); }
   in_picture = 0;
-  END(failing ? FAIL : OK);
+  END(failing || bad ? FAIL : OK);
 }
 VAStatus vaSyncSurface(void *dpy, uint32_t s) {
   BEGIN("vaSyncSurface");
@@ -529,6 +629,7 @@ VAStatus vaPutImage(void *dpy, uint32_t surface, uint32_t image, int sx, int sy,
   if (failing) END(FAIL);
   struct obj *s = get(surface, K_SURFACE, "vaPutImage"); struct obj *i = get(image, K_IMAGE, "vaPutImage image");
   if (!s || !i) END(FAIL);
+  stat_put_images++;
   if (s->fourcc != i->img_fourcc) err("vaPutImage: image %x into surface %x", i->img_fourcc, s->fourcc);
   if (sx || sy || dx || dy || sw != dw || sh != dh || (int)sw > i->sw || (int)sh > i->sh || (int)dw > s->sw || (int)dh > s->sh)
     err("vaPutImage: rectangle %ux%u into %dx%d", sw, sh, s->sw, s->sh);
@@ -639,6 +740,33 @@ fn layout_defines() -> Vec<String> {
             offset_of!(VAProcPipelineParameterBuffer, surface_region),
         ),
         d(
+            "OFF_PIPE_OUT_REGION",
+            offset_of!(VAProcPipelineParameterBuffer, output_region),
+        ),
+        d(
+            "OFF_PIPE_IN_STD",
+            offset_of!(VAProcPipelineParameterBuffer, surface_color_standard),
+        ),
+        d(
+            "OFF_PIPE_FILTER",
+            offset_of!(VAProcPipelineParameterBuffer, filter_flags),
+        ),
+        d(
+            "OFF_PIPE_IN_RANGE",
+            offset_of!(VAProcPipelineParameterBuffer, input_color_properties)
+                + offset_of!(VAProcColorProperties, color_range),
+        ),
+        d("SZ_DRM_DESC", size_of::<VADRMPRIMESurfaceDescriptor>()),
+        d(
+            "OFF_DRM_NUM_LAYERS",
+            offset_of!(VADRMPRIMESurfaceDescriptor, num_layers),
+        ),
+        d(
+            "OFF_DRM_LAYERS",
+            offset_of!(VADRMPRIMESurfaceDescriptor, layers),
+        ),
+        d("RGBX", VA_FOURCC_RGBX as usize),
+        d(
             "OFF_PIPE_OUT_STD",
             offset_of!(VAProcPipelineParameterBuffer, output_color_standard),
         ),
@@ -717,6 +845,27 @@ impl FakeVa {
     pub(crate) fn reset(&self, spec: &str) {
         // SAFETY: control function of the stand-in.
         unsafe { self.lib.function::<FnSpec>("fake_va_reset").unwrap()(cstr(spec).as_ptr()) }
+    }
+
+    /// Changes settings of the stand-in (keys as in [`Self::reset`]) without resetting it.
+    pub(crate) fn config(&self, spec: &str) {
+        // SAFETY: control function of the stand-in.
+        unsafe { self.lib.function::<FnSpec>("fake_va_config").unwrap()(cstr(spec).as_ptr()) }
+    }
+
+    /// A counter or a value of the last video-processing picture: `imports`, `import_fds`
+    /// (open descriptors of imported surfaces), `image_maps`, `put_images`, `import_vpp`
+    /// (pictures converted from imported surfaces), `src_w`, `src_h`, `out_w`, `out_h`,
+    /// `filter`, `src_fourcc`, `src_imported`, `out_range`.
+    pub(crate) fn stat(&self, name: &str) -> i32 {
+        // SAFETY: control function of the stand-in.
+        unsafe {
+            self.lib
+                .function::<unsafe extern "C" fn(*const std::ffi::c_char) -> std::ffi::c_int>(
+                    "fake_va_stat",
+                )
+                .unwrap()(cstr(name).as_ptr())
+        }
     }
 
     fn fail(&self, f: &str, nth: i32) {
@@ -1365,4 +1514,392 @@ fn every_failing_call_is_survived_without_leaks() {
             assert_eq!(fake.errors(), "", "{spec}: failing {f}#{n}: {r:?}");
         }
     }
+}
+
+const MOD_4_TILED: u64 = 0x0100_0000_0000_0009;
+const MOD_Y_TILED: u64 = 0x0100_0000_0000_0002;
+
+/// Clears the process-wide DMA-BUF failures when made and when dropped (made after the
+/// stand-ins' guards, so dropped before them).
+struct CleanFailures;
+
+impl CleanFailures {
+    fn new() -> CleanFailures {
+        dmabuf::clear_failures();
+        CleanFailures
+    }
+}
+
+impl Drop for CleanFailures {
+    fn drop(&mut self) {
+        dmabuf::clear_failures();
+    }
+}
+
+/// A DMA-BUF picture in a new buffer of the stand-in GBM, and its route.
+fn gpu_frame(
+    gbm: &Arc<GbmDevice>,
+    (width, height): (u32, u32),
+    fourcc: u32,
+    modifier: u64,
+    device: Option<u64>,
+) -> (PixelBuffer, Arc<Route>) {
+    let buffer = gbm.allocate(width, height, fourcc, &[modifier]).unwrap();
+    assert_eq!(buffer.modifier, modifier);
+    let planes = buffer.export().unwrap();
+    let route = Route::new();
+    let frame = DmaBufFrame {
+        width,
+        height,
+        fourcc,
+        modifier,
+        planes,
+        device,
+        route: Arc::clone(&route),
+        hold: Some(Box::new(buffer)),
+    };
+    (PixelBuffer::from_dmabuf(Arc::new(frame)), route)
+}
+
+/// Checks that nothing of the session or the probe is left in either stand-in.
+fn all_freed(fake: &FakeVa, gbm: &FakeGbm, what: &str) {
+    assert_eq!(fake.errors(), "", "{what}");
+    assert_eq!(fake.live(), 0, "{what}: leaked objects\n{}", fake.log());
+    assert_eq!(
+        fake.stat("import_fds"),
+        0,
+        "{what}: imported buffers left open"
+    );
+    assert_eq!(gbm.live(), 0, "{what}: {}", gbm.log());
+}
+
+#[test]
+fn dmabuf_probe_keeps_the_layouts_that_import() {
+    let (_g, fake) = FakeVa::get();
+    let (_gg, gbm) = FakeGbm::get();
+    let _clean = CleanFailures::new();
+    // GBM cannot make X tiling; the driver refuses Y tiling.
+    gbm.reset(&format!("mods={MOD_4_TILED:#x},{MOD_Y_TILED:#x},0"));
+    fake.reset(&format!("reject_mods={MOD_Y_TILED:#x}"));
+    let sys = fake.system(2);
+    let caps = import_caps_with(&sys, gbm.library()).unwrap();
+    assert_eq!(caps.node, sys.nodes[0].0);
+    assert_eq!(Some(caps.device), dmabuf::device_of(&sys.nodes[0].0));
+    assert_eq!(
+        caps.formats,
+        [
+            (DRM_FORMAT_XRGB8888, vec![MOD_4_TILED, 0]),
+            (DRM_FORMAT_XBGR8888, vec![MOD_4_TILED, 0])
+        ]
+    );
+    assert!(!caps.only_gpu, "two render nodes");
+    assert_eq!(fake.stat("imports"), 4);
+    assert_eq!(fake.stat("import_vpp"), 4);
+    all_freed(&fake, &gbm, "probe");
+
+    // One node, not Intel: linear buffers only.
+    fake.reset("");
+    let mut sys = fake.system(1);
+    sys.nodes[0].1 = Some(0x1002);
+    let caps = import_caps_with(&sys, gbm.library()).unwrap();
+    assert!(caps.only_gpu);
+    assert_eq!(
+        caps.formats,
+        [
+            (DRM_FORMAT_XRGB8888, vec![0]),
+            (DRM_FORMAT_XBGR8888, vec![0])
+        ]
+    );
+    all_freed(&fake, &gbm, "linear probe");
+
+    // Nothing to offer: no video processor, every layout refused, conversions that fail,
+    // no GBM.
+    for (va, gbm_spec, why) in [
+        ("vpp=0", "", "video processor"),
+        ("vpp_fails=1", "", "vaCreateContext"),
+        (
+            &format!("reject_mods={MOD_4_TILED:#x},{MOD_Y_TILED:#x},0") as &str,
+            "",
+            "imports no",
+        ),
+        ("import_vpp_fails=1", "", "imports no"),
+        ("", "fail_device=1", "gbm_create_device"),
+    ] {
+        fake.reset(va);
+        gbm.reset(&format!(
+            "mods={MOD_4_TILED:#x},{MOD_Y_TILED:#x},0;{gbm_spec}"
+        ));
+        let e = import_caps_with(&fake.system(1), gbm.library()).unwrap_err();
+        assert!(e.contains(why), "{va}: {e}");
+        all_freed(&fake, &gbm, va);
+    }
+}
+
+#[test]
+fn dmabuf_pictures_are_imported_converted_and_scaled_on_the_gpu() {
+    let (_g, fake) = FakeVa::get();
+    let (_gg, gbm) = FakeGbm::get();
+    let _clean = CleanFailures::new();
+    gbm.reset(&format!("mods={MOD_4_TILED:#x},0"));
+    for (full, fourcc, size) in [
+        (false, DRM_FORMAT_XRGB8888, (1280, 720)),
+        (true, DRM_FORMAT_XBGR8888, (1280, 720)),
+        (false, DRM_FORMAT_XRGB8888, (640, 360)),
+    ] {
+        let what = format!("full {full}, {fourcc:08x}, {size:?}");
+        fake.reset(if full { "full=1" } else { "" });
+        let dev = gbm.device();
+        let (full_size, route) = gpu_frame(&dev, (1280, 720), fourcc, MOD_4_TILED, None);
+        // The size ladder: the encoder scales the picture to the session size.
+        let picture = full_size.sized(size.0 as usize, size.1 as usize);
+        drop(full_size);
+        let mut p = params(Codec::H264, high(), size.0, size.1);
+        p.full_range = full;
+        let mut enc = VaEncoder::open(&fake.system(1), &p).unwrap();
+        assert!(enc.takes_gpu_picture(&picture), "{what}");
+        let mut units = Vec::new();
+        for i in 0..4 {
+            let mut unit = EncodedUnit::default();
+            assert!(enc.encode(&picture, i == 2, &mut unit).unwrap(), "{what}");
+            units.push(unit);
+        }
+        let keys: Vec<bool> = units.iter().map(|u| u.key_frame).collect();
+        assert_eq!(keys, [true, false, true, false], "{what}");
+        assert_eq!(
+            fake.stat("imports"),
+            1,
+            "{what}: the same buffer imports once"
+        );
+        assert_eq!(fake.stat("import_vpp"), 4, "{what}");
+        // No copy through the CPU.
+        assert_eq!(fake.stat("image_maps"), 0, "{what}");
+        assert_eq!(fake.stat("put_images"), 0, "{what}");
+        let scaled = size != (1280, 720);
+        assert_eq!(
+            [fake.stat("src_w"), fake.stat("src_h")],
+            [1280, 720],
+            "{what}"
+        );
+        assert_eq!(
+            [fake.stat("out_w"), fake.stat("out_h")],
+            [size.0 as i32, size.1 as i32],
+            "{what}"
+        );
+        assert_eq!(
+            fake.stat("filter"),
+            if scaled { 0x200 } else { 0 },
+            "{what}"
+        );
+        let va_fourcc = if fourcc == DRM_FORMAT_XRGB8888 {
+            VA_FOURCC_BGRX
+        } else {
+            VA_FOURCC_RGBX
+        };
+        assert_eq!(fake.stat("src_fourcc") as u32, va_fourcc, "{what}");
+        assert_eq!(fake.stat("src_imported"), 1);
+        assert_eq!(fake.stat("out_range"), if full { 2 } else { 1 }, "{what}");
+        assert!(!route.refused(), "{what}: {:?}", route.reason());
+        assert_eq!(fake.stat("import_fds"), 1);
+        drop(enc);
+        drop((picture, dev));
+        all_freed(&fake, &gbm, &what);
+        let path = write_stream("va-dmabuf.h264", &units);
+        if let Some(trace) = trace_headers(&path, "h264") {
+            assert_eq!(
+                traced(&trace, "video_full_range_flag"),
+                Some(i64::from(full)),
+                "{trace}"
+            );
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+#[test]
+fn imported_buffers_are_kept_for_a_capture_cycling_through_them() {
+    let (_g, fake) = FakeVa::get();
+    let (_gg, gbm) = FakeGbm::get();
+    let _clean = CleanFailures::new();
+    gbm.reset("mods=0");
+    fake.reset("");
+    let dev = gbm.device();
+    let pictures: Vec<PixelBuffer> = (0..9)
+        .map(|_| gpu_frame(&dev, (320, 240), DRM_FORMAT_XRGB8888, 0, None).0)
+        .collect();
+    let mut enc = VaEncoder::open(&fake.system(1), &params(Codec::H264, high(), 320, 240)).unwrap();
+    let mut unit = EncodedUnit::default();
+    for _ in 0..3 {
+        for p in &pictures[..8] {
+            assert!(enc.encode(p, false, &mut unit).unwrap());
+        }
+    }
+    assert_eq!(fake.stat("imports"), 8);
+    // A ninth buffer pushes out the least recently used one.
+    assert!(enc.encode(&pictures[8], false, &mut unit).unwrap());
+    assert!(enc.encode(&pictures[1], false, &mut unit).unwrap());
+    assert_eq!(fake.stat("imports"), 9);
+    assert_eq!(fake.stat("import_fds"), 8);
+    assert!(enc.encode(&pictures[0], false, &mut unit).unwrap());
+    assert_eq!(fake.stat("imports"), 10);
+    assert_eq!(fake.stat("import_fds"), 8);
+    drop(enc);
+    drop((pictures, dev));
+    all_freed(&fake, &gbm, "cache");
+}
+
+#[test]
+fn gpu_pictures_the_session_cannot_import_are_not_taken() {
+    let (_g, fake) = FakeVa::get();
+    let (_gg, gbm) = FakeGbm::get();
+    let _clean = CleanFailures::new();
+    gbm.reset("mods=0");
+    fake.reset("");
+    let dev = gbm.device();
+    let one = fake.system(1);
+    let ours = dmabuf::device_of(&one.nodes[0].0);
+    let size = (640, 480);
+    let (same, _) = gpu_frame(&dev, size, DRM_FORMAT_XRGB8888, 0, ours);
+    let (other, _) = gpu_frame(&dev, size, DRM_FORMAT_XRGB8888, 0, Some(0xfff0_0001));
+    let (unknown, _) = gpu_frame(&dev, size, DRM_FORMAT_XRGB8888, 0, None);
+    let p = params(Codec::H264, high(), 640, 480);
+    let enc = VaEncoder::open(&one, &p).unwrap();
+    assert!(enc.takes_gpu_picture(&same));
+    assert!(!enc.takes_gpu_picture(&other), "another GPU's buffer");
+    assert!(enc.takes_gpu_picture(&unknown), "the only GPU");
+    assert!(
+        !enc.takes_gpu_picture(&frame(640, 480)),
+        "a picture in memory"
+    );
+    // A layout that failed before is not imported again.
+    dmabuf::forbid_layout(DRM_FORMAT_XRGB8888, 0);
+    assert!(!enc.takes_gpu_picture(&same));
+    dmabuf::clear_failures();
+    drop(enc);
+    // With two GPUs, a buffer that does not say where it comes from stays in memory.
+    let enc = VaEncoder::open(&fake.system(2), &p).unwrap();
+    assert!(!enc.takes_gpu_picture(&unknown));
+    assert!(enc.takes_gpu_picture(&same));
+    drop(enc);
+    // No video processor, or a 4:4:4 session: the CPU converts.
+    fake.reset("vpp=0");
+    let enc = VaEncoder::open(&one, &p).unwrap();
+    assert!(!enc.takes_gpu_picture(&same));
+    drop(enc);
+    fake.reset("profiles=27,17");
+    let mut p444 = params(Codec::Hevc, ProfileLevel::HevcMainAuto, 640, 480);
+    p444.chroma444 = true;
+    let enc = VaEncoder::open(&one, &p444).unwrap();
+    assert!(enc.chroma444() && !enc.takes_gpu_picture(&same));
+    drop(enc);
+    drop((same, other, unknown, dev));
+    all_freed(&fake, &gbm, "not taken");
+}
+
+#[test]
+fn a_failed_import_goes_back_to_memory_and_keeps_the_session() {
+    let (_g, fake) = FakeVa::get();
+    let (_gg, gbm) = FakeGbm::get();
+    let _clean = CleanFailures::new();
+    gbm.reset(&format!("mods={MOD_4_TILED:#x},0"));
+    let dev = gbm.device();
+    let p = params(Codec::H264, high(), 640, 480);
+    let size = (640, 480);
+
+    // The conversion of a linear buffer fails mid-stream: it is read back and the picture is
+    // a key frame.
+    fake.reset("");
+    let (linear, route) = gpu_frame(&dev, size, DRM_FORMAT_XRGB8888, 0, None);
+    let mut enc = VaEncoder::open(&fake.system(1), &p).unwrap();
+    let mut unit = EncodedUnit::default();
+    assert!(enc.encode(&linear, false, &mut unit).unwrap() && unit.key_frame);
+    assert!(enc.encode(&linear, false, &mut unit).unwrap() && !unit.key_frame);
+    fake.config("import_vpp_fails=1");
+    assert!(enc.encode(&linear, false, &mut unit).unwrap());
+    assert!(unit.key_frame, "the read-back picture starts over");
+    assert!(route.refused());
+    assert!(!dmabuf::layout_allowed(DRM_FORMAT_XRGB8888, 0));
+    assert!(dmabuf::layout_allowed(DRM_FORMAT_XRGB8888, MOD_4_TILED));
+    assert!(
+        !enc.takes_gpu_picture(&linear),
+        "no more imports in this session"
+    );
+    assert!(fake.stat("image_maps") > 0, "read back and uploaded");
+    assert_eq!(fake.stat("import_fds"), 0, "imports dropped");
+    assert!(enc.encode(&frame(640, 480), false, &mut unit).unwrap() && !unit.key_frame);
+    drop(enc);
+    assert_eq!(fake.errors(), "");
+    assert_eq!(fake.live(), 0);
+    dmabuf::clear_failures();
+
+    // A tiled buffer the driver refuses cannot be read back: it is skipped and the next
+    // picture (from memory) is a key frame.
+    fake.reset("");
+    let (first, _) = gpu_frame(&dev, size, DRM_FORMAT_XRGB8888, MOD_4_TILED, None);
+    let (second, route) = gpu_frame(&dev, size, DRM_FORMAT_XRGB8888, MOD_4_TILED, None);
+    let mut enc = VaEncoder::open(&fake.system(1), &p).unwrap();
+    assert!(enc.encode(&first, false, &mut unit).unwrap());
+    assert!(enc.encode(&first, false, &mut unit).unwrap());
+    fake.config(&format!("reject_mods={MOD_4_TILED:#x}"));
+    assert!(enc.takes_gpu_picture(&second));
+    assert!(!enc.encode(&second, false, &mut unit).unwrap(), "skipped");
+    assert!(route.refused());
+    assert!(!dmabuf::layout_allowed(DRM_FORMAT_XRGB8888, MOD_4_TILED));
+    assert!(enc.encode(&frame(640, 480), false, &mut unit).unwrap() && unit.key_frame);
+    assert!(enc.encode(&frame(640, 480), false, &mut unit).unwrap() && !unit.key_frame);
+    drop(enc);
+    drop((linear, first, second, dev));
+    all_freed(&fake, &gbm, "failed import");
+}
+
+/// As `every_failing_call_is_survived_without_leaks`, for a session fed DMA-BUF pictures: no
+/// failure of an import is an error of the session, and nothing is left open.
+#[test]
+fn every_failing_call_of_a_gpu_picture_session_is_survived_without_leaks() {
+    let (_g, fake) = FakeVa::get();
+    let (_gg, gbm) = FakeGbm::get();
+    let _clean = CleanFailures::new();
+    gbm.reset(&format!("mods={MOD_4_TILED:#x},0"));
+    let dev = gbm.device();
+    let pictures = [
+        gpu_frame(&dev, (640, 480), DRM_FORMAT_XRGB8888, MOD_4_TILED, None).0,
+        gpu_frame(&dev, (640, 480), DRM_FORMAT_XRGB8888, 0, None).0,
+    ];
+    let session = |fake: &FakeVa| -> Result<(), BackendError> {
+        let mut enc = VaEncoder::open(&fake.system(1), &params(Codec::H264, high(), 320, 240))?;
+        let mut unit = EncodedUnit::default();
+        for i in 0..4 {
+            let picture = pictures[i % 2].sized(320, 240);
+            if !enc.takes_gpu_picture(&picture) {
+                continue;
+            }
+            enc.encode(&picture, i == 2, &mut unit)?;
+        }
+        Ok(())
+    };
+    fake.reset("");
+    session(&fake).unwrap();
+    assert_eq!(fake.stat("imports"), 2);
+    let calls: Vec<(String, i32)> = fake
+        .log()
+        .lines()
+        .filter_map(|l| {
+            let (f, n) = l.split_once('#')?;
+            Some((f.to_string(), n.parse().ok()?))
+        })
+        .collect();
+    for (f, n) in calls {
+        dmabuf::clear_failures();
+        fake.reset("");
+        fake.fail(&f, n);
+        let r = session(&fake);
+        assert_eq!(fake.live(), 0, "failing {f}#{n} leaked\n{}", fake.log());
+        assert_eq!(fake.stat("import_fds"), 0, "failing {f}#{n}");
+        assert_eq!(fake.errors(), "", "failing {f}#{n}: {r:?}");
+        // An import failure is never an error of the session.
+        if f == "vaCreateSurfaces" && n > 2 {
+            assert!(r.is_ok(), "failing {f}#{n}: {r:?}");
+        }
+    }
+    drop((pictures, dev));
+    assert_eq!(gbm.live(), 0);
 }

@@ -140,6 +140,8 @@ impl Shared {
                 v.cursor = Some(CursorUpdate { shape, ..c.clone() });
             }
             CaptureEvent::Ended(e) => v.ended = Some(e.clone()),
+            // The virtual output's stream is started for shared memory only.
+            CaptureEvent::GpuFrame(_) => {}
         }
         for (_, sink) in v.sinks.iter_mut() {
             sink(event.clone());
