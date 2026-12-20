@@ -4,11 +4,12 @@
 # pointer on sway). For each locker and each way of typing (key codes as a hardware keyboard
 # sends them, a text message as a phone keyboard sends it):
 #   - the capture shows the lock screen, not the desktop under it;
+#   - the host reads the screen as covered while locked and not after;
 #   - a click wakes the locker's prompt;
 #   - a wrong password leaves the screen locked;
 #   - the right password unlocks it.
 # Lockers that are not installed are skipped. Runs in the image of Dockerfile.lock, with the
-# examples of crates/input and crates/media built in $EXAMPLES:
+# examples of crates/input, crates/media and crates/platform built in $EXAMPLES:
 #
 #   docker run --rm -v "$PWD:/src" -v CACHE:/cache polter-lock-test packaging/linux/e2e/lock-test.sh x11|sway
 set -u
@@ -109,6 +110,9 @@ wait_unlocked() {
   return 1
 }
 
+# What the host says about the screen: `covered true` or `covered false`.
+cover() { "$EX/screen_covered" 0.5 2>/dev/null | tail -1; }
+
 # Whether the capture shows something other than the desktop in the middle and a corner.
 lock_shown() {
   "$EX/capture_probe" sleep:300 dump:"$OUT/$1.raw" >"$OUT/$1.capture.log" 2>&1 || return 1
@@ -141,6 +145,7 @@ for locker in $lockers; do
     fi
     lock_shown "$locker-$way"
     shown=$?
+    seen=$(cover)
     # A click wakes the prompt; some lockers lose keys typed before it shows.
     live click 0.5 0.5
     sleep 1
@@ -154,10 +159,13 @@ for locker in $lockers; do
     sleep 1
     type_password "$way" "$PASSWORD"
     if wait_unlocked "$locker" 10; then
-      if [ $shown = 0 ]; then
-        record "$name" 1 "(lock screen captured, wrong password refused, unlocked)"
-      else
+      sleep 0.5
+      if [ $shown != 0 ]; then
         record "$name" 0 "(unlocked, but the capture showed the desktop under the lock screen)"
+      elif [ "$seen" != "covered true" ] || [ "$(cover)" != "covered false" ]; then
+        record "$name" 0 "(unlocked, but the host did not see the lock come and go)"
+      else
+        record "$name" 1 "(lock screen captured and seen, wrong password refused, unlocked)"
       fi
     else
       record "$name" 0 "(still locked after the right password)"
