@@ -784,7 +784,8 @@ fn layout_defines() -> Vec<String> {
     v
 }
 
-struct FakeNv {
+/// Calls into the stand-in's control functions.
+pub(crate) struct FakeNv {
     lib: Library,
     path: PathBuf,
 }
@@ -801,7 +802,7 @@ fn cstr(s: &str) -> std::ffi::CString {
 }
 
 impl FakeNv {
-    fn get() -> (MutexGuard<'static, ()>, FakeNv) {
+    pub(crate) fn get() -> (MutexGuard<'static, ()>, FakeNv) {
         static SERIAL: Mutex<()> = Mutex::new(());
         static PATH: OnceLock<PathBuf> = OnceLock::new();
         let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -812,14 +813,14 @@ impl FakeNv {
         (guard, FakeNv { lib, path })
     }
 
-    fn names(&self) -> NvLibNames {
+    pub(crate) fn names(&self) -> NvLibNames {
         NvLibNames {
             cuda: self.path.to_str().unwrap().into(),
             encode: self.path.to_str().unwrap().into(),
         }
     }
 
-    fn reset(&self, spec: &str) {
+    pub(crate) fn reset(&self, spec: &str) {
         // SAFETY: control function of the stand-in.
         unsafe { self.lib.function::<FnSpec>("fake_nv_reset").unwrap()(cstr(spec).as_ptr()) }
     }
@@ -852,7 +853,7 @@ impl FakeNv {
         unsafe { self.lib.function::<FnCount>(f).unwrap()() }
     }
 
-    fn live(&self) -> i32 {
+    pub(crate) fn live(&self) -> i32 {
         self.count("fake_nv_live")
     }
 
@@ -860,7 +861,7 @@ impl FakeNv {
         self.text("fake_nv_log")
     }
 
-    fn errors(&self) -> String {
+    pub(crate) fn errors(&self) -> String {
         self.text("fake_nv_errors")
     }
 
