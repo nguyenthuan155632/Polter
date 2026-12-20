@@ -1,31 +1,42 @@
-//! Small stills of one window for the window switcher, on X11: the window's own pixels are read
-//! (through Composite when the server has it), scaled down and encoded as JPEG in memory.
-//! Nothing is written to disk. Wayland sessions have no window stills.
+//! Small stills of one window for the window switcher: on X11 the window's own pixels are read
+//! (through Composite when the server has it), on wlroots the compositor copies the toplevel
+//! (ext-image-copy-capture); either is scaled down and encoded as JPEG in memory. Nothing is
+//! written to disk. Other Wayland sessions have no window stills.
 
 use polter_desktop::Desktop;
 
 use super::convert::{scale, BufferPool};
 use crate::error::MediaError;
 use crate::limits::still_size;
+use crate::pixel::PixelBuffer;
 
 /// JPEG quality of a still, as on macOS.
 pub const STILL_QUALITY: f64 = 0.7;
 
-/// Whether this session can take window stills (an X11 session).
+/// Whether this session can take window stills: an X11 session, or a wlroots compositor that
+/// lists its toplevels and copies one of them.
 pub fn stills_supported() -> bool {
-    matches!(polter_desktop::detect(), Desktop::X11)
+    match polter_desktop::detect() {
+        Desktop::X11 => true,
+        Desktop::Wlroots => super::toplevel::offered(),
+        _ => false,
+    }
 }
 
-/// A JPEG of client window `window_id` (an X11 window id as listed in `_NET_CLIENT_LIST`)
-/// alone, without its frame, at most `max_width` pixels wide. [`MediaError::WindowNotFound`]
-/// when the window is not listed or not shown now.
+/// A JPEG of window `window_id` alone, without its frame, at most `max_width` pixels wide: an
+/// X11 client window (as listed in `_NET_CLIENT_LIST`), or a wlroots toplevel (a number from
+/// `toplevel::list`). [`MediaError::WindowNotFound`] when the window is not listed or not
+/// shown now.
 pub fn window_still(window_id: u32, max_width: u32) -> Result<Vec<u8>, MediaError> {
-    if !stills_supported() {
-        return Err(MediaError::Message(
-            "Window stills need an X11 session.".into(),
-        ));
+    match polter_desktop::detect() {
+        Desktop::X11 => still_of(None, window_id, max_width),
+        Desktop::Wlroots if super::toplevel::offered() => {
+            small_jpeg(&super::ext_capture::window_picture(window_id)?, max_width)
+        }
+        _ => Err(MediaError::Message(
+            "Window stills need an X11 session or a wlroots compositor that copies windows.".into(),
+        )),
     }
-    still_of(None, window_id, max_width)
 }
 
 /// [`window_still`] on the X display `display` (`None`: `DISPLAY`).
@@ -34,7 +45,11 @@ pub(crate) fn still_of(
     window_id: u32,
     max_width: u32,
 ) -> Result<Vec<u8>, MediaError> {
-    let picture = super::x11::window_picture(display, window_id)?;
+    small_jpeg(&super::x11::window_picture(display, window_id)?, max_width)
+}
+
+/// `picture` scaled down to at most `max_width` pixels wide, as a JPEG.
+fn small_jpeg(picture: &PixelBuffer, max_width: u32) -> Result<Vec<u8>, MediaError> {
     let (width, height) = still_size(
         (picture.width() as f64, picture.height() as f64),
         1.0,
@@ -42,7 +57,7 @@ pub(crate) fn still_of(
     )
     .ok_or(MediaError::WindowNotFound)?;
     let small = scale(
-        &picture,
+        picture,
         width as usize,
         height as usize,
         &mut BufferPool::default(),

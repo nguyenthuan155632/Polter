@@ -52,7 +52,7 @@ mod win_profile;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::{capture, clock, cursor, encoder, pixel, still};
+pub use linux::{capture, clock, cursor, encoder, pixel, still, toplevel};
 #[cfg(target_os = "windows")]
 pub use linux::{capture, encoder};
 #[cfg(target_os = "windows")]

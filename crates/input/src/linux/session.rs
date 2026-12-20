@@ -29,7 +29,8 @@ const CAPS_LOCK_BIT: i64 = 16;
 /// for the window manager to give the clicked window the keyboard.
 const PASTE_SETTLE: Duration = Duration::from_millis(150);
 
-/// A window's place in global pixels, top-left origin.
+/// A window's place in the desktop's global coordinates, top-left origin: pixels on X11,
+/// logical points on Wayland (see [`frames_in_points`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowFrame {
     /// Left edge.
@@ -44,8 +45,8 @@ pub struct WindowFrame {
 
 /// The one window a session's input is aimed at while the session shares a window.
 pub trait WindowTarget: Send {
-    /// The window's frame in global pixels (on X11 the client window's area in root window
-    /// coordinates); `fresh` reads it again instead of using a recent reading. `None` when the
+    /// The window's frame in global coordinates (on X11 the client window's area in root window
+    /// pixels, on Wayland the compositor's layout points); `fresh` reads it again instead of using a recent reading. `None` when the
     /// window is gone.
     fn frame(&mut self, fresh: bool) -> Option<WindowFrame>;
     /// Makes sure the window receives the next press or key, bringing it forward when it is
@@ -59,6 +60,8 @@ pub struct PlatformInputSession {
     session_id: String,
     display: u32,
     window: Option<Box<dyn WindowTarget>>,
+    /// The window's frame is in logical points rather than pixels.
+    frame_in_points: bool,
     outputs: Vec<Output>,
     outputs_read: Option<Instant>,
     /// Tests fix the output list instead of reading the desktop's.
@@ -90,6 +93,7 @@ impl PlatformInputSession {
             session_id: new_session_id(),
             display,
             window: None,
+            frame_in_points: false,
             outputs: Vec::new(),
             outputs_read: None,
             #[cfg(test)]
@@ -145,6 +149,9 @@ impl PlatformInputSession {
     /// or, with `None`, back at the display; releases anything held first.
     pub fn set_window(&mut self, window: Option<Box<dyn WindowTarget>>) {
         self.release_held();
+        if window.is_some() {
+            self.frame_in_points = frames_in_points();
+        }
         self.window = window;
         self.pointer_spot = None;
     }
@@ -152,6 +159,7 @@ impl PlatformInputSession {
     /// Aims input at the window that took the shared window's place (a tab), keeping held keys
     /// and buttons: a shortcut that switched tabs may still be held.
     pub fn follow_window(&mut self, window: Box<dyn WindowTarget>) {
+        self.frame_in_points = frames_in_points();
         self.window = Some(window);
     }
 
@@ -289,7 +297,7 @@ impl PlatformInputSession {
         if let Some(window) = self.window.as_mut() {
             let frame = window.frame(fresh)?;
             self.refresh_outputs();
-            return window_spot(&self.outputs, frame, x, y);
+            return window_spot(&self.outputs, frame, x, y, self.frame_in_points);
         }
         let index = self.output_index()?;
         let output = &self.outputs[index];
@@ -692,15 +700,29 @@ impl PlatformInputSession {
     }
 }
 
+/// Whether shared windows' frames are in logical points: on a wlroots compositor, whose layout
+/// places windows and outputs in points; X11 frames count pixels.
+#[cfg(target_os = "linux")]
+fn frames_in_points() -> bool {
+    polter_desktop::detect() == polter_desktop::Desktop::Wlroots
+}
+
+#[cfg(not(target_os = "linux"))]
+fn frames_in_points() -> bool {
+    false
+}
+
 /// Output and logical point inside it for a normalized position within a window's frame. The
 /// frame is in the desktop's global coordinates, the space of the outputs' origins, where an
-/// offset from an output's origin counts its pixels (on X11 a pixel is a logical point). A
-/// position off every output goes to the nearest one, clamped to its edge.
+/// offset from an output's origin counts its pixels (on X11 a pixel is a logical point), or
+/// its logical points when `in_points` (Wayland). A position off every output goes to the
+/// nearest one, clamped to its edge.
 fn window_spot(
     outputs: &[Output],
     frame: WindowFrame,
     x: f64,
     y: f64,
+    in_points: bool,
 ) -> Option<(usize, f64, f64)> {
     let finite = [x, y, frame.x, frame.y, frame.width, frame.height];
     if finite.iter().any(|v| !v.is_finite()) || frame.width <= 0.0 || frame.height <= 0.0 {
@@ -709,6 +731,11 @@ fn window_spot(
     let gx = frame.x + x.clamp(0.0, 1.0) * (frame.width - 1.0).max(0.0);
     let gy = frame.y + y.clamp(0.0, 1.0) * (frame.height - 1.0).max(0.0);
     // How far a coordinate lies outside an output's span along one axis.
+    // How far the frame's units reach across an output.
+    let spans = |o: &Output| match in_points {
+        true => (o.width, o.height),
+        false => (o.pixel_width, o.pixel_height),
+    };
     let outside = |v: f64, start: i32, pixels: u32| -> f64 {
         let start = f64::from(start);
         let end = start + f64::from(pixels) - 1.0;
@@ -719,27 +746,29 @@ fn window_spot(
         .enumerate()
         .filter(|(_, o)| o.pixel_width > 0 && o.pixel_height > 0 && o.width > 0 && o.height > 0)
         .map(|(i, o)| {
-            let dx = outside(gx, o.x, o.pixel_width);
-            let dy = outside(gy, o.y, o.pixel_height);
+            let (w, h) = spans(o);
+            let dx = outside(gx, o.x, w);
+            let dy = outside(gy, o.y, h);
             (i, dx.hypot(dy))
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))?
         .0;
     let output = &outputs[index];
+    let (span_x, span_y) = spans(output);
     // A pixel offset from the output's origin as a logical coordinate, the inverse of what the
     // backends do with a logical point.
     let along = |v: f64, start: i32, pixels: u32, logical: u32| -> f64 {
         let last_pixel = f64::from(pixels.saturating_sub(1));
         let offset = (v - f64::from(start)).clamp(0.0, last_pixel);
-        if last_pixel == 0.0 {
-            return 0.0;
+        if last_pixel == 0.0 || pixels == logical {
+            return offset;
         }
         offset / last_pixel * f64::from(logical.saturating_sub(1))
     };
     Some((
         index,
-        along(gx, output.x, output.pixel_width, output.width),
-        along(gy, output.y, output.pixel_height, output.height),
+        along(gx, output.x, span_x, output.width),
+        along(gy, output.y, span_y, output.height),
     ))
 }
 
@@ -1115,34 +1144,67 @@ mod tests {
         ];
         let frame = rect(1800.0, 50.0, 241.0, 101.0);
         assert_eq!(
-            window_spot(&outputs, frame, 0.0, 0.0),
+            window_spot(&outputs, frame, 0.0, 0.0, false),
             Some((0, 1800.0, 50.0))
         );
         assert_eq!(
-            window_spot(&outputs, frame, 1.0, 1.0),
+            window_spot(&outputs, frame, 1.0, 1.0, false),
             Some((1, 120.0, 150.0))
         );
         // Off every output: the nearest one, clamped to its edge.
         assert_eq!(
-            window_spot(&outputs, rect(-300.0, -40.0, 101.0, 101.0), 0.0, 0.0),
+            window_spot(&outputs, rect(-300.0, -40.0, 101.0, 101.0), 0.0, 0.0, false),
             Some((0, 0.0, 0.0))
         );
         assert_eq!(
-            window_spot(&outputs, rect(4000.0, 1300.0, 1001.0, 101.0), 1.0, 1.0),
+            window_spot(
+                &outputs,
+                rect(4000.0, 1300.0, 1001.0, 101.0),
+                1.0,
+                1.0,
+                false
+            ),
             Some((1, 2559.0, 1400.0))
         );
         // Pixels of a scaled output become logical points.
         let (index, x, y) =
-            window_spot(&outputs, rect(0.0, 1440.0, 3840.0, 2160.0), 1.0, 1.0).unwrap();
+            window_spot(&outputs, rect(0.0, 1440.0, 3840.0, 2160.0), 1.0, 1.0, false).unwrap();
         assert_eq!(index, 2);
         assert!((x - 1919.0).abs() < 1e-9 && (y - 1079.0).abs() < 1e-9);
         // Nothing to map onto.
         assert_eq!(
-            window_spot(&outputs, rect(0.0, 0.0, 0.0, 10.0), 0.5, 0.5),
+            window_spot(&outputs, rect(0.0, 0.0, 0.0, 10.0), 0.5, 0.5, false),
             None
         );
-        assert_eq!(window_spot(&outputs, frame, f64::NAN, 0.5), None);
-        assert_eq!(window_spot(&[], frame, 0.5, 0.5), None);
+        assert_eq!(window_spot(&outputs, frame, f64::NAN, 0.5, false), None);
+        assert_eq!(window_spot(&[], frame, 0.5, 0.5, false), None);
+    }
+
+    #[test]
+    fn wayland_window_positions_are_in_points() {
+        // Sway places a 3840 x 2160 output at 200 % right of a 1920 x 1080 one: its layout
+        // origin and a window's frame are in points.
+        let outputs = [
+            output(1, 0, 0, 1920, 1080, 1),
+            output(2, 1920, 0, 1920, 1080, 2),
+        ];
+        let frame = rect(2020.0, 100.0, 401.0, 301.0);
+        assert_eq!(
+            window_spot(&outputs, frame, 0.0, 0.0, true),
+            Some((1, 100.0, 100.0))
+        );
+        assert_eq!(
+            window_spot(&outputs, frame, 1.0, 1.0, true),
+            Some((1, 500.0, 400.0))
+        );
+        // Past the right edge of the scaled output: clamped to its last point.
+        assert_eq!(
+            window_spot(&outputs, rect(3800.0, 0.0, 201.0, 11.0), 1.0, 0.0, true),
+            Some((1, 1919.0, 0.0))
+        );
+        // Read as pixels, the same frame would land at about half the distance.
+        let (_, x, _) = window_spot(&outputs, frame, 0.0, 0.0, false).unwrap();
+        assert!((x - 50.0).abs() < 0.1, "{x}");
     }
 
     #[test]

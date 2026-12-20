@@ -1239,19 +1239,21 @@ pub fn live() -> Option<Arc<dyn WindowSystem>> {
 }
 
 /// The live window system of this computer, when it has one: an X11 session whose window
-/// manager keeps the EWMH client list. Wayland and portal sessions have none.
+/// manager keeps the EWMH client list, or a wlroots compositor that lists and copies its
+/// toplevels (`window_wayland.rs`; whole on Sway). Portal sessions have none.
 #[cfg(target_os = "linux")]
 pub fn live() -> Option<Arc<dyn WindowSystem>> {
     static LIVE: std::sync::OnceLock<Arc<dyn WindowSystem>> = std::sync::OnceLock::new();
     if let Some(live) = LIVE.get() {
         return Some(live.clone());
     }
-    if polter_desktop::detect() != polter_desktop::Desktop::X11 {
-        return None;
-    }
     // Not kept when it fails: a window manager started after the host is found next time.
-    let system = crate::window_x11::X11Windows::connect(None)?;
-    Some(LIVE.get_or_init(|| Arc::new(system)).clone())
+    let system: Arc<dyn WindowSystem> = match polter_desktop::detect() {
+        polter_desktop::Desktop::X11 => Arc::new(crate::window_x11::X11Windows::connect(None)?),
+        polter_desktop::Desktop::Wlroots => crate::window_wayland::connect()?,
+        _ => return None,
+    };
+    Some(LIVE.get_or_init(|| system).clone())
 }
 
 /// The live window system of this computer, when it has one.

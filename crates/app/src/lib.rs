@@ -31,6 +31,8 @@ pub mod viewer;
 pub mod web;
 pub mod window;
 #[cfg(target_os = "linux")]
+mod window_wayland;
+#[cfg(target_os = "linux")]
 mod window_x11;
 #[cfg(target_os = "windows")]
 pub mod windows;
