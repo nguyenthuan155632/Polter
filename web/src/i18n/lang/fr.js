@@ -150,6 +150,7 @@ export default {
     none: 'Aucune fenêtre à partager',
     unnamed: 'Fenêtre',
     gone: 'Cette fenêtre n’est plus ouverte. L’écran entier est affiché.',
+    keysOnly: 'Ce bureau n’indique pas où se trouve la fenêtre : les touchers et clics ne l’atteignent pas. Le clavier fonctionne.',
     closed: 'La fenêtre partagée a été fermée. L’écran entier est affiché.',
     hidden: 'La fenêtre partagée est réduite.',
     visible: 'La fenêtre partagée est de retour.',

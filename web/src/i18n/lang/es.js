@@ -150,6 +150,7 @@ export default {
     none: 'No hay ventanas para compartir',
     unnamed: 'Ventana',
     gone: 'Esa ventana ya no está abierta. Se muestra la pantalla completa.',
+    keysOnly: 'Este escritorio no indica dónde está la ventana, así que los toques y clics no la alcanzan. El teclado sí funciona.',
     closed: 'La ventana compartida se cerró. Se muestra la pantalla completa.',
     hidden: 'La ventana compartida está minimizada.',
     visible: 'La ventana compartida ha vuelto.',

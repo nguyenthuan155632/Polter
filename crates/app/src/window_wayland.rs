@@ -8,8 +8,12 @@
 //!   `move absolute position`) and put back in the tiling when its tiled size is asked for
 //!   again; raised with `focus`. Its frame is its content in layout coordinates (logical
 //!   points), without the title bar and borders Sway draws.
+//! - on Hyprland its IPC socket gives as much (`hypr.rs`).
 //! - on other wlroots compositors the windows are listed and captured, and raised through
-//!   wlr-foreign-toplevel-management; their frames are unknown, so they cannot be fitted.
+//!   wlr-foreign-toplevel-management; their frames are unknown, so they cannot be fitted, and
+//!   the pointer cannot be aimed inside them (no protocol places input relative to a
+//!   toplevel): the viewer is told only keys reach them. river and labwc have no way to ask
+//!   where a window is; niri offers no ext-image-copy-capture, so no window is shared there.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -19,6 +23,8 @@ use polter_desktop::sway_ipc;
 use polter_json::{Object, Value};
 
 use crate::window::{Rect, WindowInfo, WindowSystem, SMALLEST_LISTED};
+
+mod hypr;
 
 /// Longest wait for Sway to carry out a move or resize.
 const SETTLE_LIMIT: Duration = Duration::from_millis(600);
@@ -34,13 +40,16 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The window system of a wlroots compositor that lists toplevels and copies one of them;
-/// `None` elsewhere. Sway gets the whole of it, others the list, capture and raise.
+/// `None` elsewhere. Sway and Hyprland get the whole of it, others the list, capture and raise.
 pub(crate) fn connect() -> Option<Arc<dyn WindowSystem>> {
     if !polter_media::toplevel::offered() {
         return None;
     }
     if sway_ipc::version().is_some() {
         return Some(Arc::new(SwayWindows::new()));
+    }
+    if polter_desktop::hypr_ipc::running() {
+        return Some(Arc::new(hypr::HyprWindows::new()));
     }
     Some(Arc::new(ToplevelWindows))
 }

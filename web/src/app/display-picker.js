@@ -227,6 +227,8 @@ export function createDisplayPicker({ view, device, labels, parts }) {
       return;
     }
     follow(shown);
+    // The host cannot aim the pointer inside this window: said once, as it is shared.
+    if (shown.pointer === false) notify(t('windows.keysOnly'));
     parts.tabStrip?.answer(answer);
     // The host's usable area may change the Sharp factor. The host has already shrunk a fit
     // that was too large, keeping its shape, so a refit follows only when the size really

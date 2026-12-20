@@ -482,6 +482,9 @@ impl WindowReport {
     /// `{"id","app","title","width","height","resized","virtualDisplay"}`,
     /// `"usable":{"width","height"}` when known: a larger fit is shrunk to it, keeping its
     /// shape, unless the window is on a virtual display, whose area is `"room"`.
+    /// `"pointer": false` when the system does not say where the window is (a Wayland
+    /// compositor without a way to ask), so the pointer cannot be aimed inside it: only keys
+    /// reach it.
     pub fn to_json(&self) -> Object {
         let mut json = polter_json::object! {
             "id" => self.window.id.to_string(),
@@ -500,6 +503,9 @@ impl WindowReport {
                     "height" => height.floor() as i64,
                 },
             );
+        }
+        if !(self.window.frame.width > 0.0 && self.window.frame.height > 0.0) {
+            json.insert("pointer", false);
         }
         if let Some((width, height)) = self.usable {
             json.insert(
@@ -2183,6 +2189,23 @@ mod tests {
     }
 
     #[test]
+    fn a_window_without_a_frame_is_reported_as_taking_keys_only() {
+        let report = WindowReport {
+            window: WindowInfo {
+                frame: Rect::default(),
+                ..terminal()
+            },
+            width: 0.0,
+            height: 0.0,
+            resized: false,
+            usable: None,
+            on_virtual: false,
+            room: None,
+        };
+        assert_eq!(report.to_json().bool("pointer"), Some(false));
+    }
+
+    #[test]
     fn a_large_fit_reports_the_usable_size_and_restores_the_original() {
         let system = Arc::new(FakeWindows::with(terminal()));
         let shares = WindowShares::new(system.clone(), Duration::from_millis(30));
@@ -2198,6 +2221,11 @@ mod tests {
         assert!(report.resized);
         // No fit asked: nothing said about the screen.
         assert_eq!(shares.refit(7, None).unwrap().to_json().get("usable"), None);
+        assert_eq!(
+            json.get("pointer"),
+            None,
+            "a window with a frame takes the pointer"
+        );
         shares.release(7);
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(system.frame(7), terminal().frame);

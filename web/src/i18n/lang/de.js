@@ -150,6 +150,7 @@ export default {
     none: 'Keine Fenster zum Teilen',
     unnamed: 'Fenster',
     gone: 'Dieses Fenster ist nicht mehr offen. Der ganze Bildschirm wird gezeigt.',
+    keysOnly: 'Dieser Desktop verrät nicht, wo das Fenster liegt, daher erreichen Tippen und Klicks es nicht. Tastatureingaben funktionieren.',
     closed: 'Das geteilte Fenster wurde geschlossen. Der ganze Bildschirm wird gezeigt.',
     hidden: 'Das geteilte Fenster ist minimiert.',
     visible: 'Das geteilte Fenster ist wieder da.',

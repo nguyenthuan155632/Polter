@@ -42,9 +42,10 @@ const positive = (value) => (Number.isFinite(value) && value > 0 ? Math.round(va
 
 /**
  * A window record from a host answer ({ id, app, title, width, height, resized, usable,
- * virtualDisplay, room } or a row of GET /api/windows), with checked fields; null without a
- * string id. `virtualDisplay` is true while the host keeps the window on a virtual display
- * for room, `room` the points it may take there.
+ * virtualDisplay, room, pointer } or a row of GET /api/windows), with checked fields; null
+ * without a string id. `virtualDisplay` is true while the host keeps the window on a virtual
+ * display for room, `room` the points it may take there. `pointer` is false when the host
+ * cannot tell where the window is (some Wayland desktops), so only keys reach it.
  */
 export function readWindow(raw) {
   if (typeof raw?.id !== 'string' || !raw.id) return null;
@@ -62,6 +63,7 @@ export function readWindow(raw) {
   const usable = { width: positive(raw.usable?.width), height: positive(raw.usable?.height) };
   if (usable.width && usable.height) record.usable = usable;
   if (typeof raw.virtualDisplay === 'boolean') record.virtualDisplay = raw.virtualDisplay;
+  if (raw.pointer === false) record.pointer = false;
   const room = { width: positive(raw.room?.width), height: positive(raw.room?.height) };
   if (room.width && room.height) record.room = room;
   // Back on its own display: an earlier room is no longer true (see succeed()).

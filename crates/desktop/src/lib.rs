@@ -5,6 +5,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(target_os = "linux")]
+mod hyprland;
+#[cfg(target_os = "linux")]
 mod kde;
 #[cfg(target_os = "linux")]
 mod mutter;
@@ -196,13 +198,17 @@ fn slot_names() -> Vec<String> {
 }
 
 /// Whether this desktop can make a virtual display: X11 with a spare output or a frameless
-/// server (Xvfb, Xvnc), Sway, and GNOME on Wayland.
+/// server (Xvfb, Xvnc), Sway, Hyprland, and GNOME on Wayland.
 pub fn virtual_offered(desktop: &Desktop) -> bool {
     match desktop {
         #[cfg(target_os = "linux")]
         Desktop::X11 => x11_virtual::offered(),
         #[cfg(target_os = "linux")]
-        Desktop::Wlroots => sway::offered(),
+        Desktop::Wlroots => match wlr_kind() {
+            WlrKind::Sway => sway::offered(),
+            WlrKind::Hyprland => hyprland::offered(),
+            WlrKind::Other => false,
+        },
         #[cfg(target_os = "linux")]
         Desktop::Portal => portal_kind() == PortalKind::Gnome && mutter::offered(),
         _ => false,
@@ -215,7 +221,10 @@ pub fn virtual_output(desktop: &Desktop, slot: VirtualSlot) -> Option<u32> {
         #[cfg(target_os = "linux")]
         Desktop::X11 => x11_virtual::find(&slot.name(), &slot_names()),
         #[cfg(target_os = "linux")]
-        Desktop::Wlroots => sway::find(slot),
+        Desktop::Wlroots => match wlr_kind() {
+            WlrKind::Hyprland => hyprland::find(slot),
+            _ => sway::find(slot),
+        },
         #[cfg(target_os = "linux")]
         Desktop::Portal => mutter::find_virtual(slot),
         _ => {
@@ -227,7 +236,7 @@ pub fn virtual_output(desktop: &Desktop, slot: VirtualSlot) -> Option<u32> {
 
 /// Makes virtual display `slot` of `width` x `height` logical pixels, or resizes it; its output
 /// id. With `hidpi` the display has twice as many pixels where the desktop scales outputs
-/// (Sway, GNOME); X11 does not scale, so the display has `width` x `height` pixels there. On
+/// (Sway, Hyprland, GNOME); X11 does not scale, so the display has `width` x `height` pixels there. On
 /// GNOME the display lives as long as this process.
 pub fn add_virtual(
     desktop: &Desktop,
@@ -240,7 +249,10 @@ pub fn add_virtual(
         #[cfg(target_os = "linux")]
         Desktop::X11 => x11_virtual::add(&slot.name(), &slot_names(), width, height),
         #[cfg(target_os = "linux")]
-        Desktop::Wlroots => sway::add(slot, width, height, hidpi),
+        Desktop::Wlroots => match wlr_kind() {
+            WlrKind::Hyprland => hyprland::add(slot, width, height, hidpi),
+            _ => sway::add(slot, width, height, hidpi),
+        },
         #[cfg(target_os = "linux")]
         Desktop::Portal if portal_kind() == PortalKind::Gnome => {
             mutter::add(slot, width, height, hidpi)
@@ -258,7 +270,10 @@ pub fn remove_virtual(desktop: &Desktop, slot: VirtualSlot) -> Result<(), String
         #[cfg(target_os = "linux")]
         Desktop::X11 => x11_virtual::remove(&slot.name(), &slot_names()),
         #[cfg(target_os = "linux")]
-        Desktop::Wlroots => sway::remove(slot),
+        Desktop::Wlroots => match wlr_kind() {
+            WlrKind::Hyprland => hyprland::remove(slot),
+            _ => sway::remove(slot),
+        },
         #[cfg(target_os = "linux")]
         Desktop::Portal => mutter::remove(slot),
         _ => {
@@ -396,6 +411,34 @@ pub mod sway_ipc {
     }
 }
 
+/// Hyprland's IPC socket, for window sharing on Hyprland: its clients, monitors and commands.
+/// Each call opens its own connection.
+#[cfg(target_os = "linux")]
+pub mod hypr_ipc {
+    use polter_json::Value;
+
+    /// Whether this process runs under a Hyprland that answers.
+    pub fn running() -> bool {
+        crate::hyprland::running()
+    }
+
+    /// Whether Hyprland runs with its Lua configuration, which changes how `dispatch` is
+    /// written (`hl.dsp.…`) and replaces `keyword`.
+    pub fn lua() -> bool {
+        crate::hyprland::lua()
+    }
+
+    /// The JSON reply of a request (`clients`, `monitors`, `activewindow`, `getoption …`).
+    pub fn json(request: &str) -> Result<Value, String> {
+        crate::hyprland::json(request)
+    }
+
+    /// Runs a command (`dispatch …`, `keyword …`); the error Hyprland reports.
+    pub fn run(command: &str) -> Result<(), String> {
+        crate::hyprland::run(command)
+    }
+}
+
 /// Stable, non-zero identifier for a connector name (32-bit FNV-1a).
 pub fn output_id(name: &str) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
@@ -407,6 +450,31 @@ pub fn output_id(name: &str) -> u32 {
         1
     } else {
         hash
+    }
+}
+
+/// Which wlroots-family compositor this is, for what the Wayland protocols do not cover.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WlrKind {
+    /// Sway, through `$SWAYSOCK`.
+    Sway,
+    /// Hyprland, through its IPC socket.
+    Hyprland,
+    /// Anything else (river, labwc, niri, wayfire).
+    Other,
+}
+
+/// The compositor: Sway when `$SWAYSOCK` answers, Hyprland when its socket does. Asked each
+/// time (it is cheap), as tests start a compositor after the process.
+#[cfg(target_os = "linux")]
+fn wlr_kind() -> WlrKind {
+    if sway::version().is_some() {
+        WlrKind::Sway
+    } else if hyprland::running() {
+        WlrKind::Hyprland
+    } else {
+        WlrKind::Other
     }
 }
 
