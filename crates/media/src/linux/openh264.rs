@@ -903,6 +903,7 @@ mod tests {
             bitrate_bps: 3_200_000,
             profile: ProfileLevel::H264(H264Profile::High, H264Level::Auto),
             full_range: false,
+            chroma444: false,
             max_qp: None,
         };
         let mut enc = OpenH264::open(&params).expect("open");
@@ -983,6 +984,7 @@ mod tests {
             bitrate_bps: 200_000,
             profile: ProfileLevel::H264(H264Profile::High, H264Level::Auto),
             full_range: false,
+            chroma444: false,
             max_qp: None,
         };
         let mut enc = OpenH264::open(&params).expect("open");
@@ -1025,6 +1027,7 @@ mod tests {
                 bitrate_bps: 2_000_000,
                 profile: ProfileLevel::H264(H264Profile::High, H264Level::Auto),
                 full_range,
+                chroma444: false,
                 max_qp: None,
             };
             let mut enc = OpenH264::open(&params).expect("open");

@@ -3,7 +3,9 @@
 //! libva and libva-drm are loaded at run time and every DRM render node is tried in turn; the
 //! first one whose driver can encode the codec at the size wins. Frames are BGRX in memory:
 //! they are copied into an RGB surface and converted to NV12 by the GPU video processor when
-//! the driver has one, otherwise converted on the CPU and uploaded as NV12. The stream has no
+//! the driver has one, otherwise converted on the CPU and uploaded as NV12. HEVC Main 4:4:4 10,
+//! where the driver lists it, is converted on the CPU and uploaded as packed 10-bit 4:4:4
+//! (Y410). The stream has no
 //! B-frames and a single reference picture, runs in CBR (VBR as a fallback) and carries
 //! parameter sets written here (packed headers) whenever the driver takes them, so profile,
 //! level and colour signalling match the SDP and the other backends.
@@ -362,6 +364,10 @@ struct Target {
     entrypoint: i32,
     /// Stream profile written in the headers (H.264 only).
     avc: AvcProfile,
+    /// HEVC Main 4:4:4 10 (10-bit 4:4:4 surfaces) instead of 8-bit 4:2:0.
+    chroma444: bool,
+    /// Render target format of the surfaces.
+    rt_format: u32,
     rate_control: u32,
     packed: u32,
     max_width: u32,
@@ -425,10 +431,15 @@ fn hevc_tools(features: u32, block_sizes: u32, gpb: bool) -> Option<HevcTools> {
 }
 
 /// Every way `display` can encode `codec`, best first. H.264 lists only the asked profile and
-/// lower ones a decoder of the asked profile also takes.
-fn targets(display: &Display, codec: Codec, avc: AvcProfile) -> Vec<Target> {
+/// lower ones a decoder of the asked profile also takes; HEVC lists Main 4:4:4 10 first when
+/// `chroma444` asks for it, then Main.
+fn targets(display: &Display, codec: Codec, avc: AvcProfile, chroma444: bool) -> Vec<Target> {
     let have = display.profiles();
     let wanted: Vec<(i32, AvcProfile)> = match codec {
+        Codec::Hevc if chroma444 => vec![
+            (VAProfileHEVCMain444_10, AvcProfile::High),
+            (VAProfileHEVCMain, AvcProfile::High),
+        ],
         Codec::Hevc => vec![(VAProfileHEVCMain, AvcProfile::High)],
         Codec::H264 => {
             let order = match avc {
@@ -463,6 +474,12 @@ fn targets(display: &Display, codec: Codec, avc: AvcProfile) -> Vec<Target> {
         if !have.contains(&va_profile) {
             continue;
         }
+        let chroma444 = va_profile == VAProfileHEVCMain444_10;
+        let rt_format = if chroma444 {
+            VA_RT_FORMAT_YUV444_10
+        } else {
+            VA_RT_FORMAT_YUV420
+        };
         let eps = display.entrypoints(va_profile);
         // Low-power (fixed function) first: faster and what newer Intel GPUs have.
         for ep in [VAEntrypointEncSliceLP, VAEntrypointEncSlice] {
@@ -486,7 +503,7 @@ fn targets(display: &Display, codec: Codec, avc: AvcProfile) -> Vec<Target> {
                 continue;
             };
             let supported = |v: u32| v != VA_ATTRIB_NOT_SUPPORTED;
-            if !supported(a[0]) || a[0] & VA_RT_FORMAT_YUV420 == 0 {
+            if !supported(a[0]) || a[0] & rt_format == 0 {
                 continue;
             }
             // Constant bitrate, else variable; a constant-QP-only encoder cannot follow the
@@ -537,6 +554,8 @@ fn targets(display: &Display, codec: Codec, avc: AvcProfile) -> Vec<Target> {
                 va_profile,
                 entrypoint: ep,
                 avc: stream_profile,
+                chroma444,
+                rt_format,
                 rate_control,
                 packed,
                 max_width: size(a[3]),
@@ -585,7 +604,7 @@ pub(crate) fn probe_system(sys: &VaSystem) -> Result<Capabilities, String> {
     };
     for d in &displays {
         for (codec, t) in [Codec::H264, Codec::Hevc].into_iter().flat_map(|c| {
-            targets(d, c, AvcProfile::High)
+            targets(d, c, AvcProfile::High, false)
                 .into_iter()
                 .map(move |t| (c, t))
         }) {
@@ -711,12 +730,13 @@ pub(crate) struct VaEncoder {
 
     config: u32,
     context: u32,
-    /// NV12 picture fed to the encoder.
+    /// Picture fed to the encoder: NV12, or Y410 for 4:4:4.
     input: u32,
     /// Reconstructed pictures: the one being coded and the reference.
     recon: [u32; 2],
     coded: u32,
-    nv12_upload: Option<Upload>,
+    /// Image the CPU converts into: NV12, or Y410 for 4:4:4.
+    cpu_upload: Option<Upload>,
     vpp: Option<Vpp>,
 
     current: usize,
@@ -760,7 +780,8 @@ impl VaEncoder {
             // encoder as a whole moves between threads (see its `Send`).
             #[allow(clippy::arc_with_non_send_sync)]
             let display = Arc::new(display);
-            let fitting = targets(&display, params.codec, avc)
+            let chroma444 = params.chroma444 && params.codec == Codec::Hevc;
+            let fitting = targets(&display, params.codec, avc, chroma444)
                 .into_iter()
                 .filter(|t| width <= t.max_width && height <= t.max_height);
             for target in fitting {
@@ -824,7 +845,7 @@ impl VaEncoder {
             input: VA_INVALID_ID,
             recon: [VA_INVALID_ID; 2],
             coded: VA_INVALID_ID,
-            nv12_upload: None,
+            cpu_upload: None,
             vpp: None,
             current: 0,
             has_reference: false,
@@ -854,7 +875,7 @@ impl VaEncoder {
         let mut attribs = vec![
             VAConfigAttrib {
                 r#type: VAConfigAttribRTFormat,
-                value: VA_RT_FORMAT_YUV420,
+                value: t.rt_format,
             },
             VAConfigAttrib {
                 r#type: VAConfigAttribRateControl,
@@ -900,23 +921,22 @@ impl VaEncoder {
         libs.check(st, "vaCreateConfig")?;
         self.config = config;
 
-        // Input and two reconstructed pictures, NV12.
+        // Input and two reconstructed pictures, NV12 (or Y410).
+        let fourcc = self.input_fourcc();
         let mut surfaces = [VA_INVALID_ID; 3];
         let mut attrib = VASurfaceAttrib {
             r#type: VASurfaceAttribPixelFormat,
             flags: VA_SURFACE_ATTRIB_SETTABLE,
             value: VAGenericValue {
                 r#type: VAGenericValueTypeInteger,
-                value: VAGenericValueUnion {
-                    i: VA_FOURCC_NV12 as i32,
-                },
+                value: VAGenericValueUnion { i: fourcc as i32 },
             },
         };
         // SAFETY: surfaces has room for 3 ids; attrib is live.
         let mut st = unsafe {
             (libs.create_surfaces)(
                 dpy,
-                VA_RT_FORMAT_YUV420,
+                t.rt_format,
                 self.coded_width,
                 self.coded_height,
                 surfaces.as_mut_ptr(),
@@ -930,7 +950,7 @@ impl VaEncoder {
             st = unsafe {
                 (libs.create_surfaces)(
                     dpy,
-                    VA_RT_FORMAT_YUV420,
+                    t.rt_format,
                     self.coded_width,
                     self.coded_height,
                     surfaces.as_mut_ptr(),
@@ -940,7 +960,7 @@ impl VaEncoder {
                 )
             };
         }
-        libs.check(st, "vaCreateSurfaces(NV12)")?;
+        libs.check(st, "vaCreateSurfaces(input)")?;
         self.input = surfaces[0];
         self.recon = [surfaces[1], surfaces[2]];
 
@@ -961,7 +981,14 @@ impl VaEncoder {
         libs.check(st, "vaCreateContext")?;
         self.context = context;
 
-        let coded_size = (self.coded_width * self.coded_height * 3 / 2).max(1 << 20);
+        // Room for a picture as large as its raw samples: 1.5 per pixel in 4:2:0, 3 in 4:4:4.
+        let pixels = self.coded_width * self.coded_height;
+        let raw = if t.chroma444 {
+            pixels * 3
+        } else {
+            pixels * 3 / 2
+        };
+        let coded_size = raw.max(1 << 20);
         let mut coded = VA_INVALID_ID;
         // SAFETY: no initial data; the id is an out pointer.
         let st = unsafe {
@@ -978,19 +1005,30 @@ impl VaEncoder {
         libs.check(st, "vaCreateBuffer(coded)")?;
         self.coded = coded;
 
-        // GPU colour conversion when there is a video processor; the CPU path otherwise.
-        if self
-            .display
-            .entrypoints(VAProfileNone)
-            .contains(&VAEntrypointVideoProc)
+        // GPU colour conversion to NV12 when there is a video processor; the CPU path otherwise
+        // (always for 4:4:4).
+        if !t.chroma444
+            && self
+                .display
+                .entrypoints(VAProfileNone)
+                .contains(&VAEntrypointVideoProc)
             && self.create_vpp().is_err()
         {
             self.drop_vpp();
         }
         if self.vpp.is_none() {
-            self.nv12_upload = Some(self.create_upload(self.input, VA_FOURCC_NV12)?);
+            self.cpu_upload = Some(self.create_upload(self.input, fourcc)?);
         }
         Ok(())
+    }
+
+    /// Pixel format of the input and reconstructed surfaces.
+    fn input_fourcc(&self) -> u32 {
+        if self.target.chroma444 {
+            VA_FOURCC_Y410
+        } else {
+            VA_FOURCC_NV12
+        }
     }
 
     fn create_vpp(&mut self) -> Result<(), String> {
@@ -1101,7 +1139,7 @@ impl VaEncoder {
         let Some(format) = formats.iter_mut().find(|f| f.fourcc == fourcc) else {
             return Err("the driver has no image format for the upload".into());
         };
-        let (w, h) = if fourcc == VA_FOURCC_NV12 {
+        let (w, h) = if fourcc != VA_FOURCC_BGRX {
             (self.coded_width, self.coded_height)
         } else {
             (self.width, self.height)
@@ -1146,7 +1184,7 @@ impl VaEncoder {
         // SAFETY: each object was created on dpy and is destroyed once: images, buffers and
         // the context before the surfaces and config they use.
         unsafe {
-            if let Some(u) = self.nv12_upload.take() {
+            if let Some(u) = self.cpu_upload.take() {
                 (libs.destroy_image)(dpy, u.image.image_id);
             }
             if self.coded != VA_INVALID_ID {
@@ -1224,17 +1262,20 @@ impl VaEncoder {
         Ok(())
     }
 
-    fn upload_nv12(&mut self, frame: &PixelBuffer) -> Result<(), String> {
-        if self.nv12_upload.is_none() {
-            self.nv12_upload = Some(self.create_upload(self.input, VA_FOURCC_NV12)?);
+    /// Converts on the CPU into the input surface: NV12, or Y410 for 4:4:4.
+    fn upload_cpu(&mut self, frame: &PixelBuffer) -> Result<(), String> {
+        if self.cpu_upload.is_none() {
+            self.cpu_upload = Some(self.create_upload(self.input, self.input_fourcc())?);
         }
-        let upload = self.nv12_upload.as_ref().ok_or("no NV12 upload image")?;
+        let upload = self.cpu_upload.as_ref().ok_or("no upload image")?;
         let (w, h, cw, ch) = (
             self.width as usize,
             self.height as usize,
             self.coded_width as usize,
             self.coded_height as usize,
         );
+        let full = self.full_range;
+        let chroma444 = self.target.chroma444;
         self.write_image(
             upload,
             self.input,
@@ -1243,11 +1284,16 @@ impl VaEncoder {
             |bytes, image| {
                 let (p0, p1) = (image.pitches[0] as usize, image.pitches[1] as usize);
                 let (o0, o1) = (image.offsets[0] as usize, image.offsets[1] as usize);
+                if chroma444 {
+                    if image.num_planes < 1 || o0 > bytes.len() {
+                        return Err("Y410 image layout is not usable".into());
+                    }
+                    return gpu::bgrx_to_y410(frame, w, h, cw, ch, &mut bytes[o0..], p0, full);
+                }
                 if image.num_planes < 2 || o1 > bytes.len() || o1 < o0 + p0 * ch {
                     return Err("NV12 image layout is not usable".into());
                 }
                 let (luma, chroma) = bytes.split_at_mut(o1);
-                let full = self.full_range;
                 gpu::bgrx_to_nv12(frame, w, h, cw, ch, &mut luma[o0..], p0, chroma, p1, full)
             },
         )
@@ -1343,6 +1389,7 @@ impl VaEncoder {
             fps: self.fps,
             tools: self.target.tools,
             full_range: self.full_range,
+            chroma444: self.target.chroma444,
         }
     }
 
@@ -1493,7 +1540,8 @@ impl VaEncoder {
         let reference = self.recon[self.current ^ 1];
         if idr {
             let mut seq: VAEncSequenceParameterBufferHEVC = zeroed();
-            seq.general_profile_idc = 1;
+            // Main, or format range extensions (Main 4:4:4 10).
+            seq.general_profile_idc = if self.target.chroma444 { 4 } else { 1 };
             seq.general_level_idc = self.level_idc;
             seq.intra_period = INTRA_PERIOD;
             seq.intra_idr_period = INTRA_PERIOD;
@@ -1504,7 +1552,14 @@ impl VaEncoder {
             {
                 use VAEncSequenceParameterBufferHEVC_seq_fields as f;
                 let w = &mut seq.seq_fields;
-                f::chroma_format_idc.set(w, 1);
+                let (chroma, depth) = if self.target.chroma444 {
+                    (3, 2)
+                } else {
+                    (1, 0)
+                };
+                f::chroma_format_idc.set(w, chroma);
+                f::bit_depth_luma_minus8.set(w, depth);
+                f::bit_depth_chroma_minus8.set(w, depth);
                 f::amp_enabled_flag.set(w, u32::from(tools.amp));
                 f::sample_adaptive_offset_enabled_flag.set(w, u32::from(tools.sao));
                 f::sps_temporal_mvp_enabled_flag.set(w, u32::from(tools.temporal_mvp));
@@ -1606,14 +1661,14 @@ impl VaEncoder {
         force_idr: bool,
         out: &mut EncodedUnit,
     ) -> Result<(), String> {
-        // Pixels into the NV12 input surface: GPU conversion, or the CPU if that fails.
+        // Pixels into the input surface: GPU conversion, or the CPU if that fails.
         if self.vpp.is_some() {
             if self.upload_vpp(frame).is_err() {
                 self.drop_vpp();
-                self.upload_nv12(frame)?;
+                self.upload_cpu(frame)?;
             }
         } else {
-            self.upload_nv12(frame)?;
+            self.upload_cpu(frame)?;
         }
 
         let idr = force_idr || !self.has_reference;
@@ -1746,6 +1801,10 @@ impl EncoderBackend for VaEncoder {
 
     fn full_range(&self) -> bool {
         self.full_range
+    }
+
+    fn chroma444(&self) -> bool {
+        self.target.chroma444
     }
 }
 

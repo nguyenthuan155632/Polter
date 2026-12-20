@@ -44,6 +44,9 @@ pub(crate) struct OpenParams {
     /// Encode full range (0-255) instead of video range, when the backend can; see
     /// [`EncoderBackend::full_range`].
     pub full_range: bool,
+    /// Encode HEVC Main 4:4:4 10 (10-bit, chroma at full resolution) instead of 4:2:0, when
+    /// the backend can; see [`EncoderBackend::chroma444`]. Never asked of H.264.
+    pub chroma444: bool,
     /// Highest frame QP to start with (`None`: uncapped); see [`EncoderBackend::set_max_qp`].
     pub max_qp: Option<u32>,
 }
@@ -132,6 +135,12 @@ pub(crate) trait EncoderBackend: Send {
     /// Whether the session encodes full range (and says so in its VUI); `false` when it was
     /// not asked to or cannot.
     fn full_range(&self) -> bool {
+        false
+    }
+
+    /// Whether the session encodes HEVC Main 4:4:4 10 (and its SPS says so); `false` when it
+    /// was not asked to or cannot, and then it encodes 8-bit 4:2:0.
+    fn chroma444(&self) -> bool {
         false
     }
 }

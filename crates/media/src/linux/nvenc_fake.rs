@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use super::backend::{BackendError, Codec, EncodedUnit, EncoderBackend, OpenParams};
+use super::encoder::encodes_chroma444;
 use super::gpu::{self, Library};
 use super::nvenc::{probe_with, NvEncoder, NvLibNames};
 use super::nvenc_sys::*;
@@ -37,7 +38,8 @@ static char errbuf[1 << 16]; static size_t errlen;
 static char fail_fn[64]; static int fail_nth; static char hang_fn[64]; static volatile int hang_release;
 static int calls_seen[64]; static char call_names[64][48]; static int ncall_names;
 static int cfg_devices = 1, cfg_h264 = 1, cfg_hevc = 1, cfg_maxw = 4096, cfg_maxh = 4096, cfg_no_ull = 0;
-static int cfg_init_fails_on_device0 = 0, cfg_emit_ps = 1;
+static int cfg_init_fails_on_device0 = 0, cfg_emit_ps = 1, cfg_yuv444 = 1, cfg_10bit = 1;
+static int last_reg_mem;
 static uint32_t cfg_maxver = (12 << 4) | 2;
 static int inited;
 static int live;
@@ -57,6 +59,7 @@ struct session {
   int registered_alive, bitstream_alive, mapped_alive;
   int reg_mem; uint32_t reg_pitch; int mapped; int locked; uint8_t out[4096]; uint32_t outlen; int pic_type;
   uint32_t repeat_ps;
+  int chroma444, full_range; /* what the configuration asked for, written into the SPS */
 };
 static struct session sessions[8];
 static uint8_t reg_tag, bs_tag, map_tag; /* addresses used as handles */
@@ -95,6 +98,7 @@ void fake_nv_reset(const char *spec) {
   memset(last_init, 0, sizeof last_init); memset(last_config, 0, sizeof last_config);
   cfg_devices = 1; cfg_h264 = 1; cfg_hevc = 1; cfg_maxw = 4096; cfg_maxh = 4096; cfg_no_ull = 0;
   cfg_init_fails_on_device0 = 0; cfg_emit_ps = 1; cfg_maxver = (12 << 4) | 2;
+  cfg_yuv444 = 1; cfg_10bit = 1; last_reg_mem = 0;
   char buf[512]; snprintf(buf, sizeof buf, "%s", spec ? spec : "");
   for (char *save = NULL, *tok = strtok_r(buf, ";", &save); tok; tok = strtok_r(NULL, ";", &save)) {
     char *eq = strchr(tok, '='); if (!eq) continue; *eq = 0; const char *k = tok; long v = strtol(eq + 1, 0, 0);
@@ -107,6 +111,8 @@ void fake_nv_reset(const char *spec) {
     else if (!strcmp(k, "maxver")) cfg_maxver = v;
     else if (!strcmp(k, "bad_device0")) cfg_init_fails_on_device0 = v;
     else if (!strcmp(k, "emit_ps")) cfg_emit_ps = v;
+    else if (!strcmp(k, "yuv444")) cfg_yuv444 = v;
+    else if (!strcmp(k, "tenbit")) cfg_10bit = v;
   }
   pthread_mutex_unlock(&lock);
 }
@@ -121,6 +127,9 @@ const uint8_t *fake_nv_last_config(void) { return last_config; }
 const uint8_t *fake_nv_last_reconf(void) { return last_reconf; }
 const uint8_t *fake_nv_last_reconf_config(void) { return last_reconf_config; }
 int fake_nv_reconf_count(void) { return reconf_count; }
+/* The input buffer last registered (as the GPU holds it after the copy), and its pitch. */
+const uint8_t *fake_nv_input(void) { return mems[last_reg_mem].data; }
+int fake_nv_input_pitch(void) { return (int)mems[last_reg_mem].pitch; }
 
 /* ---- CUDA driver ---- */
 int cuInit(unsigned flags) { int f = enter("cuInit"); if (flags) err("cuInit flags"); if (f) RET(CU_FAIL); inited = 1; RET(OK); }
@@ -219,6 +228,7 @@ static struct session *as_session(void *p, const char *what) {
 }
 static int guid_eq(GUID a, const uint8_t *b) { return !memcmp(&a, b, 16); }
 static const uint8_t H264_GUID[16] = H264_GUID_BYTES, HEVC_GUID[16] = HEVC_GUID_BYTES, P1_GUID[16] = P1_GUID_BYTES;
+static const uint8_t MAIN_GUID[16] = HEVC_MAIN_GUID_BYTES, FREXT_GUID[16] = FREXT_GUID_BYTES;
 
 int NvEncodeAPIGetMaxSupportedVersion(uint32_t *v) { int f = enter("NvEncodeAPIGetMaxSupportedVersion"); if (f) RET(NV_FAIL); *v = cfg_maxver; RET(OK); }
 
@@ -247,10 +257,11 @@ static int nvGuids(void *e, uint8_t *list, uint32_t size, uint32_t *n) {
   *n = k; RET(OK);
 }
 static int nvCaps(void *e, GUID codec, uint8_t *param, int *value) {
-  int f = enter("nvEncGetEncodeCaps"); (void)codec; if (!as_session(e, "caps") || f) RET(NV_FAIL);
+  int f = enter("nvEncGetEncodeCaps"); if (!as_session(e, "caps") || f) RET(NV_FAIL);
   if (rd32(param, 0) != V_CAPS) err("caps version %x", rd32(param, 0));
-  int which = (int)rd32(param, 4);
-  *value = which == 16 ? cfg_maxw : which == 17 ? cfg_maxh : 0; RET(OK);
+  int which = (int)rd32(param, 4), hevc = guid_eq(codec, HEVC_GUID);
+  *value = which == 16 ? cfg_maxw : which == 17 ? cfg_maxh : which == 33 ? hevc && cfg_yuv444 : which == 39 ? hevc && cfg_10bit : 0;
+  RET(OK);
 }
 static int nvPreset(void *e, GUID codec, GUID preset, int tuning, uint8_t *cfg) {
   int f = enter("nvEncGetEncodePresetConfigEx"); struct session *s = as_session(e, "preset");
@@ -275,6 +286,25 @@ static int nvInit(void *e, uint8_t *p) {
   s->initialized = 1; s->w = rd32(p, O_INIT_encodeWidth); s->h = rd32(p, O_INIT_encodeHeight);
   s->fmt = rd32(p, O_INIT_bufferFormat); s->codec_hevc = guid_eq(*(GUID *)(p + O_INIT_encodeGUID), HEVC_GUID);
   s->repeat_ps = rd32(c, O_CFG_codec + (s->codec_hevc ? O_HEVC_bitfields0 : O_H264_bitfields0)) & (s->codec_hevc ? M_HEVC_REPEAT : M_H264_REPEAT);
+  /* Input format, chroma format, bit depth and profile must agree, as the API requires. */
+  const uint8_t *cc = c + O_CFG_codec;
+  uint32_t chroma, depth;
+  if (s->codec_hevc) { uint32_t b = rd32(cc, O_HEVC_bitfields0); chroma = (b >> S_HEVC_CHROMA) & 3; depth = (b >> S_HEVC_DEPTH) & 7; }
+  else { chroma = rd32(cc, O_H264_chromaFormatIDC); depth = 0; }
+  const uint8_t *profile = c + O_CFG_profileGUID;
+  if (s->fmt == 0x100000) {
+    if (!s->codec_hevc) err("4:4:4 10-bit input for H.264");
+    if (!cfg_yuv444 || !cfg_10bit) err("4:4:4 10-bit asked of a GPU without it");
+    if (chroma != 3 || depth != 2) err("4:4:4 10-bit input with chroma %u depth %u", chroma, depth + 8);
+    if (memcmp(profile, FREXT_GUID, 16)) err("4:4:4 without the FREXT profile");
+  } else if (s->fmt == 1) {
+    if (chroma != 1 || depth != 0) err("NV12 input with chroma %u depth %u", chroma, depth + 8);
+    if (s->codec_hevc && memcmp(profile, MAIN_GUID, 16)) err("HEVC 4:2:0 without the Main profile");
+  } else err("input format %x", s->fmt);
+  const uint8_t *vui = cc + (s->codec_hevc ? O_HEVC_VUI : O_H264_VUI);
+  if (rd32(vui, O_VUI_signalType) != 1 || rd32(vui, O_VUI_description) != 1) err("no colour description");
+  if (rd32(vui, O_VUI_primaries) != 1 || rd32(vui, O_VUI_transfer) != 1 || rd32(vui, O_VUI_matrix) != 1) err("colour description is not BT.709");
+  s->chroma444 = chroma == 3; s->full_range = rd32(vui, O_VUI_fullRange);
   RET(OK);
 }
 static int nvRegister(void *e, uint8_t *p) {
@@ -288,6 +318,10 @@ static int nvRegister(void *e, uint8_t *p) {
   if (rd32(p, O_REG_pitch) != m->pitch || rd32(p, O_REG_width) != s->w || rd32(p, O_REG_height) != s->h) err("register size");
   if (rd32(p, O_REG_bufferFormat) != s->fmt) err("register format %x", rd32(p, O_REG_bufferFormat));
   if (rd32(p, O_REG_bufferUsage) != 0) err("register usage");
+  /* NV12: luma rows then half as many chroma rows; 4:4:4 10-bit: three planes of 16-bit samples. */
+  size_t row_bytes = s->fmt == 0x100000 ? 2 * s->w : s->w, rows = s->fmt == 0x100000 ? 3 * s->h : s->h * 3 / 2;
+  if (m->pitch < row_bytes || m->height < rows) err("input buffer %zux%zu for %ux%u in format %x", m->pitch, m->height, s->w, s->h, s->fmt);
+  last_reg_mem = (int)(m - mems);
   m->registered = 1; s->reg_mem = (int)(m - mems); s->reg_pitch = m->pitch; s->registered_alive = 1; live++;
   wrptr(p, O_REG_registeredResource, &reg_tag); RET(OK);
 }
@@ -323,6 +357,39 @@ static int nvUnmap(void *e, void *m) {
   s->mapped = 0; live--; RET(f ? NV_FAIL : OK);
 }
 static void emit(struct session *s, const uint8_t *p, size_t n) { if (s->outlen + n < sizeof s->out) { memcpy(s->out + s->outlen, p, n); s->outlen += n; } }
+/* A real HEVC SPS for the session as configured: size, chroma format, bit depth, profile and
+   the VUI range, as the driver writes it. */
+struct bw { uint8_t b[256]; size_t bits; };
+static void put(struct bw *w, int n, uint32_t v) { for (int i = n - 1; i >= 0; i--) { if ((v >> i) & 1) w->b[w->bits / 8] |= 0x80 >> (w->bits % 8); w->bits++; } }
+static void ue(struct bw *w, uint32_t v) { uint32_t x = v + 1; int len = 0; while ((x >> len) > 1) len++; put(w, len, 0); put(w, len + 1, x); }
+static void emit_sps(struct session *s) {
+  struct bw w; memset(&w, 0, sizeof w);
+  put(&w, 4, 0); put(&w, 3, 0); put(&w, 1, 1);
+  int profile = s->chroma444 ? 4 : 1;
+  put(&w, 2, 0); put(&w, 1, 0); put(&w, 5, profile);
+  put(&w, 32, 1u << (31 - profile));
+  put(&w, 4, 0x9); /* progressive, frame only */
+  put(&w, 9, s->chroma444 ? 0x181 : 0); put(&w, 32, 0); put(&w, 3, 0);
+  put(&w, 8, 120);
+  ue(&w, 0); ue(&w, s->chroma444 ? 3 : 1); if (s->chroma444) put(&w, 1, 0);
+  ue(&w, s->w); ue(&w, s->h); put(&w, 1, 0);
+  ue(&w, s->chroma444 ? 2 : 0); ue(&w, s->chroma444 ? 2 : 0);
+  ue(&w, 4); put(&w, 1, 0); ue(&w, 1); ue(&w, 0); ue(&w, 0);
+  ue(&w, 0); ue(&w, 2); ue(&w, 0); ue(&w, 3); ue(&w, 2); ue(&w, 2);
+  put(&w, 1, 0); put(&w, 1, 0); put(&w, 1, 0); put(&w, 1, 0);
+  ue(&w, 1); ue(&w, 1); ue(&w, 0); ue(&w, 0); put(&w, 1, 1); /* one set: the previous picture */
+  put(&w, 1, 0); put(&w, 1, 0); put(&w, 1, 0);
+  put(&w, 1, 1); put(&w, 1, 0); put(&w, 1, 0);
+  put(&w, 1, 1); put(&w, 3, 5); put(&w, 1, s->full_range); put(&w, 1, 1); put(&w, 8, 1); put(&w, 8, 1); put(&w, 8, 1);
+  put(&w, 1, 0); put(&w, 1, 0); put(&w, 1, 0); put(&w, 1, 0); put(&w, 1, 0); put(&w, 1, 0); put(&w, 1, 0); put(&w, 1, 0);
+  put(&w, 1, 1); while (w.bits % 8) put(&w, 1, 0);
+  uint8_t nal[300] = {0, 0, 0, 1, 0x42, 1}; size_t n = 6; int zeros = 0;
+  for (size_t i = 0; i < w.bits / 8; i++) {
+    if (zeros == 2 && w.b[i] <= 3) { nal[n++] = 3; zeros = 0; }
+    nal[n++] = w.b[i]; zeros = w.b[i] ? 0 : zeros + 1;
+  }
+  emit(s, nal, n);
+}
 static int nvEncode(void *e, uint8_t *p) {
   int f = enter("nvEncEncodePicture"); struct session *s = as_session(e, "encode");
   if (!s) RET(NV_FAIL);
@@ -341,8 +408,8 @@ static int nvEncode(void *e, uint8_t *p) {
   s->outlen = 0;
   if (idr && cfg_emit_ps && (s->repeat_ps || (flags & 4) || idrs == 1)) {
     static const uint8_t avc[] = {0,0,0,1,0x67,0x64,0,0x28,0xac, 0,0,0,1,0x68,0xee,0x3c,0x80};
-    static const uint8_t hv[] = {0,0,0,1,0x40,1,0x0c, 0,0,0,1,0x42,1,1, 0,0,0,1,0x44,1,0xc1};
-    if (s->codec_hevc) emit(s, hv, sizeof hv); else emit(s, avc, sizeof avc);
+    static const uint8_t vps[] = {0,0,0,1,0x40,1,0x0c}, pps[] = {0,0,0,1,0x44,1,0xc1};
+    if (s->codec_hevc) { emit(s, vps, sizeof vps); emit_sps(s); emit(s, pps, sizeof pps); } else emit(s, avc, sizeof avc);
   }
   uint8_t h[6] = {0, 0, 0, 1, 0, 0};
   if (s->codec_hevc) { h[4] = (idr ? 19 : 1) << 1; h[5] = 1; emit(s, h, 6); } else { h[4] = idr ? 0x65 : 0x41; emit(s, h, 5); }
@@ -466,6 +533,64 @@ fn layout_defines() -> Vec<String> {
         format!("-DH264_GUID_BYTES={}", guid_bytes(NV_ENC_CODEC_H264_GUID)),
         format!("-DHEVC_GUID_BYTES={}", guid_bytes(NV_ENC_CODEC_HEVC_GUID)),
         format!("-DP1_GUID_BYTES={}", guid_bytes(NV_ENC_PRESET_P1_GUID)),
+        format!(
+            "-DHEVC_MAIN_GUID_BYTES={}",
+            guid_bytes(NV_ENC_HEVC_PROFILE_MAIN_GUID)
+        ),
+        format!(
+            "-DFREXT_GUID_BYTES={}",
+            guid_bytes(NV_ENC_HEVC_PROFILE_FREXT_GUID)
+        ),
+        d(
+            "S_HEVC_CHROMA",
+            mask(NV_ENC_CONFIG_HEVC_bitfields0::chromaFormatIDC)
+                .trailing_zeros()
+                .into(),
+        ),
+        d(
+            "S_HEVC_DEPTH",
+            mask(NV_ENC_CONFIG_HEVC_bitfields0::pixelBitDepthMinus8)
+                .trailing_zeros()
+                .into(),
+        ),
+        off!("O_CFG_profileGUID", NV_ENC_CONFIG, profileGUID),
+        off!(
+            "O_H264_chromaFormatIDC",
+            NV_ENC_CONFIG_H264,
+            chromaFormatIDC
+        ),
+        off!("O_H264_VUI", NV_ENC_CONFIG_H264, h264VUIParameters),
+        off!("O_HEVC_VUI", NV_ENC_CONFIG_HEVC, hevcVUIParameters),
+        off!(
+            "O_VUI_signalType",
+            NV_ENC_CONFIG_H264_VUI_PARAMETERS,
+            videoSignalTypePresentFlag
+        ),
+        off!(
+            "O_VUI_fullRange",
+            NV_ENC_CONFIG_H264_VUI_PARAMETERS,
+            videoFullRangeFlag
+        ),
+        off!(
+            "O_VUI_description",
+            NV_ENC_CONFIG_H264_VUI_PARAMETERS,
+            colourDescriptionPresentFlag
+        ),
+        off!(
+            "O_VUI_primaries",
+            NV_ENC_CONFIG_H264_VUI_PARAMETERS,
+            colourPrimaries
+        ),
+        off!(
+            "O_VUI_transfer",
+            NV_ENC_CONFIG_H264_VUI_PARAMETERS,
+            transferCharacteristics
+        ),
+        off!(
+            "O_VUI_matrix",
+            NV_ENC_CONFIG_H264_VUI_PARAMETERS,
+            colourMatrix
+        ),
         off!("O_CP_WidthInBytes", CUDA_MEMCPY2D, WidthInBytes),
         off!("O_CP_Height", CUDA_MEMCPY2D, Height),
         off!("O_CP_srcPitch", CUDA_MEMCPY2D, srcPitch),
@@ -759,8 +884,13 @@ fn params(codec: Codec, profile: ProfileLevel, width: u32, height: u32) -> OpenP
         bitrate_bps: 6_000_000,
         profile,
         full_range: false,
+        chroma444: false,
         max_qp: None,
     }
+}
+
+fn high() -> ProfileLevel {
+    ProfileLevel::H264(H264Profile::High, H264Level::L4_0)
 }
 
 fn run(
@@ -889,7 +1019,8 @@ fn h264_session_settings() {
     );
     assert_eq!(init.tuningInfo, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
     assert_eq!(init.presetGUID, NV_ENC_PRESET_P1_GUID);
-    assert_eq!(init.bufferFormat, NV_ENC_BUFFER_FORMAT_ARGB as i32);
+    // Converted here to NV12, so the pixels follow the BT.709 VUI.
+    assert_eq!(init.bufferFormat, NV_ENC_BUFFER_FORMAT_NV12 as i32);
     assert_eq!(
         (
             init.encodeWidth,
@@ -991,8 +1122,8 @@ fn qp_cap_is_set_at_open_and_in_place() {
     unit.data.clear();
     assert!(enc.encode(&f, false, &mut unit).unwrap());
     assert!(!unit.key_frame);
-    // NVENC converts the ARGB input itself and keeps video range.
-    assert!(!enc.full_range());
+    // Video range unless asked.
+    assert!(!enc.full_range() && !enc.chroma444());
     drop(enc);
     assert_eq!(fake.errors(), "");
     assert_eq!(fake.live(), 0);
@@ -1028,6 +1159,176 @@ fn baseline_hevc_and_low_latency_fallback() {
     );
     assert_eq!(h.hevcVUIParameters.colourMatrix, 1);
     assert!(units[0].key_frame);
+}
+
+impl FakeNv {
+    /// Pitch of the input buffer last registered.
+    fn input_pitch(&self) -> usize {
+        self.count("fake_nv_input_pitch") as usize
+    }
+
+    /// The first `len` bytes of the input buffer last registered, as the GPU holds them.
+    fn input(&self, len: usize) -> Vec<u8> {
+        // SAFETY: the stand-in returns the registered device buffer (pitch x rows bytes, never
+        // null once registered), which stays allocated until the encoder is dropped; callers
+        // read before that and ask for at most its size.
+        unsafe {
+            let f: FnBytes = self.lib.function("fake_nv_input").unwrap();
+            std::slice::from_raw_parts(f(), len).to_vec()
+        }
+    }
+}
+
+/// The parameter sets of a key frame, read back by the shared SPS reader.
+fn sps_format(unit: &EncodedUnit) -> Option<crate::colour::StreamFormat> {
+    gpu::nal_units(Codec::Hevc, &unit.data)
+        .into_iter()
+        .filter(|n| n.0 == 33)
+        .find_map(|(_, begin, end)| {
+            let nal = &unit.data[begin..end];
+            let skip = if nal.starts_with(&[0, 0, 0, 1]) { 4 } else { 3 };
+            crate::colour::hevc_sps_format(&nal[skip..])
+        })
+}
+
+#[test]
+fn full_range_is_converted_here_and_signalled() {
+    let (_g, fake) = FakeNv::get();
+    for (codec, full_range) in [
+        (Codec::H264, true),
+        (Codec::Hevc, true),
+        (Codec::H264, false),
+    ] {
+        fake.reset("");
+        let mut p = params(codec, high(), 640, 480);
+        p.full_range = full_range;
+        let mut enc = NvEncoder::open(&fake.names(), &p).unwrap();
+        assert_eq!(enc.full_range(), full_range);
+        assert!(!enc.chroma444());
+        let config: NV_ENC_CONFIG = fake.kept("fake_nv_last_config");
+        // SAFETY: the member of the session's codec was written.
+        let vui = unsafe {
+            match codec {
+                Codec::H264 => config.encodeCodecConfig.h264Config.h264VUIParameters,
+                Codec::Hevc => config.encodeCodecConfig.hevcConfig.hevcVUIParameters,
+            }
+        };
+        assert_eq!(vui.videoFullRangeFlag, u32::from(full_range));
+        assert_eq!((vui.colourPrimaries, vui.colourMatrix), (1, 1));
+        let f = frame(640, 480);
+        let mut unit = EncodedUnit::default();
+        assert!(enc.encode(&f, true, &mut unit).unwrap());
+        if codec == Codec::Hevc {
+            let format = sps_format(&unit).expect("SPS");
+            assert_eq!(format, crate::colour::StreamFormat::new(8, 1, Some(true)));
+        }
+        // The GPU got exactly what the shared converter makes of the frame.
+        let pitch = fake.input_pitch();
+        let gpu_bytes = fake.input(pitch * 480 * 3 / 2);
+        let mut luma = vec![0u8; 640 * 480];
+        let mut chroma = vec![0u8; 640 * 240];
+        gpu::bgrx_to_nv12(
+            &f,
+            640,
+            480,
+            640,
+            480,
+            &mut luma,
+            640,
+            &mut chroma,
+            640,
+            full_range,
+        )
+        .unwrap();
+        for y in [0, 1, 239, 479] {
+            assert_eq!(
+                gpu_bytes[y * pitch..y * pitch + 640],
+                luma[y * 640..(y + 1) * 640]
+            );
+        }
+        for y in [0, 119, 239] {
+            let at = (480 + y) * pitch;
+            assert_eq!(gpu_bytes[at..at + 640], chroma[y * 640..(y + 1) * 640]);
+        }
+        // The first pixel (B 0, G 0, R 128) in the session's range.
+        let want = if full_range {
+            super::backend::luma_full(f.bytes()[0], f.bytes()[1], f.bytes()[2])
+        } else {
+            super::backend::luma(f.bytes()[0], f.bytes()[1], f.bytes()[2])
+        };
+        assert_eq!(gpu_bytes[0], want);
+        drop(enc);
+        assert_eq!(fake.errors(), "", "{codec:?} {full_range}");
+        assert_eq!(fake.live(), 0);
+    }
+}
+
+#[test]
+fn hevc_444_10_bit_when_the_gpu_encodes_it() {
+    let (_g, fake) = FakeNv::get();
+    fake.reset("");
+    let mut p = params(Codec::Hevc, ProfileLevel::HevcMainAuto, 640, 360);
+    p.chroma444 = true;
+    let mut enc = NvEncoder::open(&fake.names(), &p).unwrap();
+    assert!(enc.chroma444() && !enc.full_range());
+    let init: NV_ENC_INITIALIZE_PARAMS = fake.kept("fake_nv_last_init");
+    let config: NV_ENC_CONFIG = fake.kept("fake_nv_last_config");
+    assert_eq!(init.bufferFormat, NV_ENC_BUFFER_FORMAT_YUV444_10BIT as i32);
+    assert_eq!(config.profileGUID, NV_ENC_HEVC_PROFILE_FREXT_GUID);
+    // SAFETY: HEVC session.
+    let h = unsafe { config.encodeCodecConfig.hevcConfig };
+    use NV_ENC_CONFIG_HEVC_bitfields0 as b;
+    assert_eq!(b::chromaFormatIDC.get(h.bitfields0), 3);
+    assert_eq!(b::pixelBitDepthMinus8.get(h.bitfields0), 2);
+    assert_eq!(h.hevcVUIParameters.colourMatrix, 1);
+    // The probe the host runs before offering 4:4:4: a key frame whose SPS reads 10-bit 4:4:4.
+    assert!(encodes_chroma444(&mut enc));
+    let f = frame(640, 360);
+    let mut unit = EncodedUnit::default();
+    assert!(enc.encode(&f, true, &mut unit).unwrap());
+    assert_eq!(
+        sps_format(&unit),
+        Some(crate::colour::StreamFormat::new(10, 3, Some(false)))
+    );
+    // Three planes of 16-bit samples, the value in the high 10 bits.
+    let pitch = fake.input_pitch();
+    let planes = fake.input(pitch * 360 * 3);
+    let sample = |plane: usize, y: usize, x: usize| {
+        let at = (plane * 360 + y) * pitch + x * 2;
+        u16::from_le_bytes([planes[at], planes[at + 1]])
+    };
+    for (x, y) in [(0, 0), (639, 0), (320, 200), (639, 359)] {
+        let at = y * f.stride() + x * 4;
+        let px = [f.bytes()[at], f.bytes()[at + 1], f.bytes()[at + 2]];
+        let want = gpu::yuv444_10(px, false);
+        for (plane, value) in want.into_iter().enumerate() {
+            assert_eq!(sample(plane, y, x), value << 6, "{x},{y} plane {plane}");
+        }
+    }
+    drop(enc);
+    assert_eq!(fake.errors(), "");
+    assert_eq!(fake.live(), 0);
+
+    // A GPU without 4:4:4 or without 10-bit encode: plain Main 4:2:0, and the probe says no.
+    for spec in ["yuv444=0", "tenbit=0"] {
+        fake.reset(spec);
+        let mut enc = NvEncoder::open(&fake.names(), &p).unwrap();
+        assert!(!enc.chroma444(), "{spec}");
+        let config: NV_ENC_CONFIG = fake.kept("fake_nv_last_config");
+        assert_eq!(config.profileGUID, NV_ENC_HEVC_PROFILE_MAIN_GUID);
+        assert!(!encodes_chroma444(&mut enc));
+        drop(enc);
+        assert_eq!(fake.errors(), "", "{spec}");
+        assert_eq!(fake.live(), 0);
+    }
+    // H.264 never gets it.
+    fake.reset("");
+    let mut p264 = params(Codec::H264, high(), 640, 360);
+    p264.chroma444 = true;
+    let enc = NvEncoder::open(&fake.names(), &p264).unwrap();
+    assert!(!enc.chroma444());
+    drop(enc);
+    assert_eq!(fake.errors(), "");
 }
 
 #[test]

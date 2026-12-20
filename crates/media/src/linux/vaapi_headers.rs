@@ -1,6 +1,7 @@
 //! H.264 and HEVC parameter sets and slice headers written by the VA-API backend when the
 //! driver takes packed headers. They describe exactly the stream the encoder is set up for:
-//! no B-frames, one reference, one slice, POC and frame_num of 8 bits, BT.709 limited range.
+//! no B-frames, one reference, one slice, POC and frame_num of 8 bits, BT.709 in video or full
+//! range, and for HEVC either Main (8-bit 4:2:0) or Main 4:4:4 10.
 
 use super::gpu::AvcProfile;
 
@@ -322,22 +323,47 @@ pub(crate) struct HevcStream {
     pub tools: HevcTools,
     /// Full range (0-255) instead of video range.
     pub full_range: bool,
+    /// Main 4:4:4 10 (10-bit 4:4:4) instead of Main (8-bit 4:2:0).
+    pub chroma444: bool,
 }
 
-fn hevc_profile_tier_level(w: &mut BitWriter, level_idc: u8) {
+fn hevc_profile_tier_level(w: &mut BitWriter, s: &HevcStream) {
     w.u(2, 0); // general_profile_space
     w.flag(false); // general_tier_flag: Main
-    w.u(5, 1); // general_profile_idc: Main
-    for j in 0..32 {
-        w.flag(j == 1 || j == 2); // Main is also decodable as Main 10
+    if s.chroma444 {
+        w.u(5, 4); // general_profile_idc: format range extensions
+        for j in 0..32 {
+            w.flag(j == 4);
+        }
+    } else {
+        w.u(5, 1); // general_profile_idc: Main
+        for j in 0..32 {
+            w.flag(j == 1 || j == 2); // Main is also decodable as Main 10
+        }
     }
     w.flag(true); // general_progressive_source_flag
     w.flag(false); // general_interlaced_source_flag
     w.flag(false); // general_non_packed_constraint_flag
     w.flag(true); // general_frame_only_constraint_flag
-    w.u(32, 0); // general_reserved_zero_43bits + general_inbld_flag (44 bits)
-    w.u(12, 0);
-    w.u(8, u32::from(level_idc));
+    if s.chroma444 {
+        // Main 4:4:4 10 (table A.2): at most 12 and 10 bits, not 8; not limited to 4:2:2,
+        // 4:2:0 or monochrome; not intra only, not one picture; lower bit rate.
+        w.flag(true); // general_max_12bit_constraint_flag
+        w.flag(true); // general_max_10bit_constraint_flag
+        w.flag(false); // general_max_8bit_constraint_flag
+        w.flag(false); // general_max_422chroma_constraint_flag
+        w.flag(false); // general_max_420chroma_constraint_flag
+        w.flag(false); // general_max_monochrome_constraint_flag
+        w.flag(false); // general_intra_constraint_flag
+        w.flag(false); // general_one_picture_only_constraint_flag
+        w.flag(true); // general_lower_bit_rate_constraint_flag
+        w.u(32, 0); // general_reserved_zero_34bits + general_inbld_flag (35 bits)
+        w.u(3, 0);
+    } else {
+        w.u(32, 0); // general_reserved_zero_43bits + general_inbld_flag (44 bits)
+        w.u(12, 0);
+    }
+    w.u(8, u32::from(s.level_idc));
 }
 
 fn hevc_nal_header(kind: u8) -> [u8; 2] {
@@ -357,7 +383,7 @@ pub(crate) fn hevc_parameter_sets(s: &HevcStream) -> Vec<u8> {
     w.u(3, 0); // vps_max_sub_layers_minus1
     w.flag(true); // vps_temporal_id_nesting_flag
     w.u(16, 0xffff);
-    hevc_profile_tier_level(&mut w, s.level_idc);
+    hevc_profile_tier_level(&mut w, s);
     w.flag(false); // vps_sub_layer_ordering_info_present_flag
     w.ue(1); // vps_max_dec_pic_buffering_minus1
     w.ue(0); // vps_max_num_reorder_pics
@@ -373,9 +399,14 @@ pub(crate) fn hevc_parameter_sets(s: &HevcStream) -> Vec<u8> {
     w.u(4, 0); // sps_video_parameter_set_id
     w.u(3, 0); // sps_max_sub_layers_minus1
     w.flag(true); // sps_temporal_id_nesting_flag
-    hevc_profile_tier_level(&mut w, s.level_idc);
+    hevc_profile_tier_level(&mut w, s);
     w.ue(0); // sps_seq_parameter_set_id
-    w.ue(1); // chroma_format_idc 4:2:0
+    if s.chroma444 {
+        w.ue(3); // chroma_format_idc 4:4:4
+        w.flag(false); // separate_colour_plane_flag
+    } else {
+        w.ue(1); // chroma_format_idc 4:2:0
+    }
     w.ue(s.coded_width);
     w.ue(s.coded_height);
     let crop = s.coded_width != s.width || s.coded_height != s.height;
@@ -386,8 +417,9 @@ pub(crate) fn hevc_parameter_sets(s: &HevcStream) -> Vec<u8> {
         w.ue(0);
         w.ue((s.coded_height - s.height) / 2);
     }
-    w.ue(0); // bit_depth_luma_minus8
-    w.ue(0); // bit_depth_chroma_minus8
+    let depth = if s.chroma444 { 2 } else { 0 };
+    w.ue(depth); // bit_depth_luma_minus8
+    w.ue(depth); // bit_depth_chroma_minus8
     w.ue(LOG2_MAX_POC_LSB - 4);
     w.flag(false); // sps_sub_layer_ordering_info_present_flag
     w.ue(1); // sps_max_dec_pic_buffering_minus1
@@ -534,6 +566,43 @@ mod tests {
         // 1 010 011 00100 011 010
         assert_eq!(w.bit_len(), 1 + 3 + 3 + 5 + 3 + 3);
         assert_eq!(w.bytes, [0b1010_0110, 0b0100_0110, 0b1000_0000]);
+    }
+
+    #[test]
+    fn hevc_sps_reads_back_as_the_stream_it_describes() {
+        use crate::colour::{hevc_sps_format, StreamFormat};
+        for (chroma444, full_range, want) in [
+            (false, false, StreamFormat::new(8, 1, Some(false))),
+            (false, true, StreamFormat::new(8, 1, Some(true))),
+            (true, false, StreamFormat::new(10, 3, Some(false))),
+            (true, true, StreamFormat::new(10, 3, Some(true))),
+        ] {
+            let stream = HevcStream {
+                level_idc: 120,
+                width: 1278,
+                height: 718,
+                coded_width: 1280,
+                coded_height: 720,
+                fps: 60,
+                tools: HevcTools::default(),
+                full_range,
+                chroma444,
+            };
+            let sets = hevc_parameter_sets(&stream);
+            // VPS, SPS, PPS with 4-byte start codes; the SPS header is 0x42 0x01.
+            let at = sets
+                .windows(6)
+                .position(|w| w == [0, 0, 0, 1, 0x42, 1])
+                .unwrap();
+            let end = sets[at + 4..]
+                .windows(4)
+                .position(|w| w == [0, 0, 0, 1])
+                .unwrap();
+            let sps = &sets[at + 4..at + 4 + end];
+            assert_eq!(hevc_sps_format(sps), Some(want), "{chroma444} {full_range}");
+            // The profile: Main, or format range extensions.
+            assert_eq!(sps[3] & 0x1f, if chroma444 { 4 } else { 1 });
+        }
     }
 
     #[test]

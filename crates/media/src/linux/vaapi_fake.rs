@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::backend::{BackendError, Codec, EncodedUnit, EncoderBackend, OpenParams};
+use super::encoder::encodes_chroma444;
 use super::gpu::{self, Library};
 use super::vaapi::{probe_system, VaEncoder, VaSystem};
 use super::vaapi_sys::*;
@@ -206,13 +207,13 @@ VAStatus vaGetConfigAttributes(void *dpy, int profile, int ep, struct attrib *a,
   (void)ep;
   for (int i = 0; i < n; i++) {
     switch (a[i].type) {
-      case 0: a[i].value = 1 | 0x20000; break;
+      case 0: a[i].value = profile == 27 ? 0x400 | 0x4 : 1 | 0x20000; break;
       case 5: a[i].value = cfg_rc; break;
       case 10: a[i].value = cfg_packed; break;
       case 18: a[i].value = cfg_maxw; break;
       case 19: a[i].value = cfg_maxh; break;
-      case 50: a[i].value = profile == 17 ? cfg_features : NOT_SUPPORTED; break;
-      case 51: a[i].value = profile == 17 ? cfg_blocks : NOT_SUPPORTED; break;
+      case 50: a[i].value = profile == 17 || profile == 27 ? cfg_features : NOT_SUPPORTED; break;
+      case 51: a[i].value = profile == 17 || profile == 27 ? cfg_blocks : NOT_SUPPORTED; break;
       case 39: a[i].value = cfg_pred; break;
       default: a[i].value = NOT_SUPPORTED;
     }
@@ -225,7 +226,7 @@ VAStatus vaCreateConfig(void *dpy, int profile, int ep, struct attrib *a, int n,
   if (!has_profile(profile)) { err("vaCreateConfig: profile %d not offered", profile); END(FAIL); }
   if (profile == -1 ? ep != 10 : (ep != cfg_eps[0] && (cfg_neps < 2 || ep != cfg_eps[1]))) { err("vaCreateConfig: entrypoint %d", ep); END(FAIL); }
   for (int i = 0; i < n; i++) {
-    if (a[i].type == 0 && a[i].value != 1) err("vaCreateConfig: RT format %u", a[i].value);
+    if (a[i].type == 0 && a[i].value != (profile == 27 ? 0x400u : 1u)) err("vaCreateConfig: RT format %u for profile %d", a[i].value, profile);
     if (a[i].type == 5 && (a[i].value & ~cfg_rc || __builtin_popcount(a[i].value) != 1)) err("vaCreateConfig: rate control %u", a[i].value);
     if (a[i].type == 10 && (a[i].value & ~cfg_packed)) err("vaCreateConfig: packed headers %u not offered", a[i].value);
   }
@@ -242,12 +243,12 @@ VAStatus vaCreateSurfaces(void *dpy, unsigned rt, unsigned w, unsigned h, uint32
   BEGIN("vaCreateSurfaces"); NEED_INIT("vaCreateSurfaces");
   if (failing) END(FAIL);
   if (w > cfg_maxw || h > cfg_maxh || w == 0 || h == 0) { err("vaCreateSurfaces: size %ux%u", w, h); END(FAIL); }
-  uint32_t fourcc = rt == 1 ? 0x3231564e : 0x58524742;
+  uint32_t fourcc = rt == 1 ? 0x3231564e : rt == 0x400 ? Y410 : 0x58524742;
   for (unsigned i = 0; i < na; i++) if (a[i].type == 1) {
     fourcc = (uint32_t)a[i].v.i;
     if (a[i].flags != 2 || a[i].vtype != 1) err("vaCreateSurfaces: attribute flags %u type %d", a[i].flags, a[i].vtype);
   }
-  if ((rt == 1) != (fourcc == 0x3231564e)) err("vaCreateSurfaces: rt %u with fourcc %x", rt, fourcc);
+  if ((rt == 1) != (fourcc == 0x3231564e) || (rt == 0x400) != (fourcc == Y410)) err("vaCreateSurfaces: rt %u with fourcc %x", rt, fourcc);
   for (unsigned i = 0; i < n; i++) {
     uint32_t o = new_obj(K_SURFACE, di); objs[o].rt = rt; objs[o].fourcc = fourcc; objs[o].sw = w; objs[o].sh = h; ids[i] = o; }
   END(OK);
@@ -281,7 +282,7 @@ VAStatus vaDestroyContext(void *dpy, uint32_t id) {
   o->alive = 0; END(OK);
 }
 static size_t expected_size(int profile, int type, const uint8_t *data) {
-  int hevc = profile == 17;
+  int hevc = profile == 17 || profile == 27;
   switch (type) {
     case 22: return hevc ? SZ_SEQ_HEVC : SZ_SEQ_H264;
     case 23: return hevc ? SZ_PIC_HEVC : SZ_PIC_H264;
@@ -336,6 +337,12 @@ VAStatus vaUnmapBuffer(void *dpy, uint32_t id) {
   BEGIN("vaUnmapBuffer");
   struct obj *o = get(id, K_BUFFER, "vaUnmapBuffer"); if (!o) END(FAIL);
   if (!o->mapped) err("vaUnmapBuffer: %u not mapped", id);
+  /* A Y410 upload must have written every pixel of the picture: alpha is opaque everywhere. */
+  for (int i = 1; i < MAXOBJ; i++) if (objs[i].alive && objs[i].kind == K_IMAGE && objs[i].image_buf == id && objs[i].img_fourcc == Y410) {
+    uint32_t pitch = ((uint32_t)objs[i].sw * 4 + 63) & ~63u;
+    for (int y = 0; y < objs[i].sh; y++) for (int x = 0; x < objs[i].sw; x++)
+      if ((rd32(o->data, (size_t)y * pitch + (size_t)x * 4) >> 30) != 3) { err("Y410 pixel %d,%d not written", x, y); y = objs[i].sh; break; }
+  }
   o->mapped = 0;
   END(failing ? FAIL : OK);
 }
@@ -361,7 +368,7 @@ VAStatus vaRenderPicture(void *dpy, uint32_t ctx, uint32_t *ids, int n) {
 }
 static void emit(const uint8_t *p, size_t n) { if (outlen + n < sizeof out) { memcpy(out + outlen, p, n); outlen += n; } }
 static void check_encode(struct obj *c) {
-  int profile = objs[c->config].profile, hevc = profile == 17;
+  int profile = objs[c->config].profile, hevc = profile == 17 || profile == 27;
   const uint8_t *seq = 0, *pic = 0, *slice = 0, *packed_param = 0;
   int nslices = 0, idr, has_rc = 0, has_hrd = 0;
   uint8_t sets[4096]; size_t setlen = 0; uint8_t sh[512]; size_t shlen = 0;
@@ -414,6 +421,13 @@ static void check_encode(struct obj *c) {
     if (ref != INVALID) err("IDR with a reference");
     if (stype != 2) err("IDR slice type %d", stype);
     if (hevc ? rd32(seq, OFF_SEQ_HEVC_W) & 0xffff : rd32(seq, OFF_SEQ_H264_WMBS) & 0xffff) {} else err("sequence without size");
+    if (hevc && seq) {
+      /* Main: 8-bit 4:2:0; Main 4:4:4 10: range extensions profile, 10-bit 4:4:4. */
+      int c444 = profile == 27; uint32_t f = rd32(seq, OFF_SEQ_HEVC_FIELDS);
+      uint32_t chroma = (f >> S_SEQ_CHROMA) & 3, luma = (f >> S_SEQ_LUMA_DEPTH) & 7, cdepth = (f >> S_SEQ_CHROMA_DEPTH) & 7;
+      if (seq[0] != (c444 ? 4 : 1)) err("HEVC profile %d for VA profile %d", seq[0], profile);
+      if (chroma != (c444 ? 3u : 1u) || luma != (c444 ? 2u : 0u) || cdepth != luma) err("HEVC chroma %u depths %u/%u for VA profile %d", chroma, luma, cdepth, profile);
+    }
   } else {
     if (ref != last_curr || lref != last_curr) err("P picture references %u/%u, previous was %u", ref, lref, last_curr);
     if (curr == last_curr) err("P picture overwrites its reference");
@@ -421,6 +435,8 @@ static void check_encode(struct obj *c) {
       if (stype == 0 && rd32(slice, OFF_SLICE_HEVC_L1) != last_curr) err("GPB list 1 differs"); }
     else if (stype != 0) err("H.264 P slice type %d", stype);
   }
+  struct obj *in = get(pic_target, K_SURFACE, "input");
+  if (in && in->fourcc != (profile == 27 ? Y410 : 0x3231564e)) err("input surface %x for VA profile %d", in->fourcc, profile);
   last_curr = curr; pictures_done++;
   /* What a driver writes: parameter sets, then the slice. */
   if (idr) {
@@ -468,13 +484,13 @@ struct image_format { uint32_t fourcc, byte_order, bpp, depth, r, g, b, a, res[4
 VAStatus vaQueryImageFormats(void *dpy, struct image_format *f, int *n) {
   BEGIN("vaQueryImageFormats");
   if (failing) END(FAIL);
-  memset(f, 0, 2 * sizeof *f); f[0].fourcc = 0x3231564e; f[1].fourcc = 0x58524742; *n = 2; END(OK);
+  memset(f, 0, 3 * sizeof *f); f[0].fourcc = 0x3231564e; f[1].fourcc = 0x58524742; f[2].fourcc = Y410; *n = 3; END(OK);
 }
 static void fill_image(uint8_t *img, uint32_t id, uint32_t fourcc, int w, int h, uint32_t buf) {
   memset(img, 0, SZ_IMAGE);
   memcpy(img + 0, &id, 4); memcpy(img + 4, &fourcc, 4); memcpy(img + OFF_IMG_BUF, &buf, 4);
   uint16_t w16 = w, h16 = h; memcpy(img + OFF_IMG_W, &w16, 2); memcpy(img + OFF_IMG_W + 2, &h16, 2);
-  int nv12 = fourcc == 0x3231564e; uint32_t pitch = ((nv12 ? w : w * 4) + 63) & ~63u;
+  int nv12 = fourcc == 0x3231564e; uint32_t pitch = ((nv12 ? w : w * 4) + 63) & ~63u; /* BGRX and Y410: 4 bytes */
   uint32_t planes = nv12 ? 2 : 1, off1 = pitch * h, size = nv12 ? pitch * h * 3 / 2 : pitch * h;
   memcpy(img + OFF_IMG_DATA_SIZE, &size, 4); memcpy(img + OFF_IMG_PLANES, &planes, 4);
   memcpy(img + OFF_IMG_PITCHES, &pitch, 4); memcpy(img + OFF_IMG_PITCHES + 4, &pitch, 4);
@@ -498,7 +514,7 @@ VAStatus vaDeriveImage(void *dpy, uint32_t surface, uint8_t *img) {
 VAStatus vaCreateImage(void *dpy, struct image_format *f, int w, int h, uint8_t *img) {
   BEGIN("vaCreateImage");
   if (failing) END(FAIL);
-  if (f->fourcc != 0x3231564e && f->fourcc != 0x58524742) { err("vaCreateImage fourcc %x", f->fourcc); END(FAIL); }
+  if (f->fourcc != 0x3231564e && f->fourcc != 0x58524742 && f->fourcc != Y410) { err("vaCreateImage fourcc %x", f->fourcc); END(FAIL); }
   END(make_image(di, f->fourcc, w, h, img, INVALID, 0));
 }
 VAStatus vaDestroyImage(void *dpy, uint32_t id) {
@@ -520,8 +536,16 @@ VAStatus vaPutImage(void *dpy, uint32_t surface, uint32_t image, int sx, int sy,
 }
 "#;
 
+/// First bit of a bit field.
+fn shift(bits: gpu::Bits) -> usize {
+    let mut word = 0;
+    bits.set(&mut word, 1);
+    word.trailing_zeros() as usize
+}
+
 /// Byte offsets and sizes the stand-in reads, from the structs checked against the headers.
 fn layout_defines() -> Vec<String> {
+    use VAEncSequenceParameterBufferHEVC_seq_fields as seq_fields;
     let d = |name: &str, value: usize| format!("-D{name}={value}");
     vec![
         d("SZ_SEQ_H264", size_of::<VAEncSequenceParameterBufferH264>()),
@@ -593,6 +617,17 @@ fn layout_defines() -> Vec<String> {
             "OFF_SEQ_HEVC_W",
             offset_of!(VAEncSequenceParameterBufferHEVC, pic_width_in_luma_samples),
         ),
+        d(
+            "OFF_SEQ_HEVC_FIELDS",
+            offset_of!(VAEncSequenceParameterBufferHEVC, seq_fields),
+        ),
+        d("S_SEQ_CHROMA", shift(seq_fields::chroma_format_idc)),
+        d("S_SEQ_LUMA_DEPTH", shift(seq_fields::bit_depth_luma_minus8)),
+        d(
+            "S_SEQ_CHROMA_DEPTH",
+            shift(seq_fields::bit_depth_chroma_minus8),
+        ),
+        d("Y410", VA_FOURCC_Y410 as usize),
         d("OFF_IMG_BUF", offset_of!(VAImage, buf)),
         d("OFF_IMG_W", offset_of!(VAImage, width)),
         d("OFF_IMG_DATA_SIZE", offset_of!(VAImage, data_size)),
@@ -752,6 +787,7 @@ fn params(codec: Codec, profile: ProfileLevel, width: u32, height: u32) -> OpenP
         bitrate_bps: 4_000_000,
         profile,
         full_range: false,
+        chroma444: false,
         max_qp: None,
     }
 }
@@ -1190,20 +1226,117 @@ fn full_range_and_qp_cap() {
     }
 }
 
+#[test]
+fn hevc_444_10_bit_where_the_driver_lists_it() {
+    let (_g, fake) = FakeVa::get();
+    for spec in [
+        "profiles=27,17",
+        "profiles=27;derive=0",
+        "profiles=27;eps=6;pred=5",
+    ] {
+        fake.reset(spec);
+        let mut p = params(Codec::Hevc, ProfileLevel::HevcMainAuto, 1279, 719);
+        p.chroma444 = true;
+        let mut enc = VaEncoder::open(&fake.system(1), &p).unwrap();
+        assert!(enc.chroma444() && !enc.full_range(), "{spec}");
+        let units = run(&mut enc, 6, &[3], 1278, 718).unwrap();
+        assert!(encodes_chroma444(&mut enc), "{spec}");
+        drop(enc);
+        assert_eq!(fake.errors(), "", "{spec}");
+        assert_eq!(fake.live(), 0, "{spec}: leaked objects\n{}", fake.log());
+        // The CPU converts: no video processor for 4:4:4.
+        assert!(!fake.log().contains("vaCreateSurfaces#2"), "{spec}");
+        let keys: Vec<bool> = units.iter().map(|u| u.key_frame).collect();
+        assert_eq!(keys, [true, false, false, true, false, false]);
+        // The SPS this backend wrote reads back as 10-bit 4:4:4, video range.
+        let sps = gpu::nal_units(Codec::Hevc, &units[0].data)
+            .into_iter()
+            .find(|n| n.0 == 33)
+            .map(|(_, begin, end)| units[0].data[begin + 4..end].to_vec())
+            .unwrap();
+        assert_eq!(
+            crate::colour::hevc_sps_format(&sps),
+            Some(crate::colour::StreamFormat::new(10, 3, Some(false)))
+        );
+        let path = write_stream("va444.hevc", &units);
+        if let Some(trace) = trace_headers(&path, "hevc") {
+            assert_eq!(traced(&trace, "general_profile_idc"), Some(4), "{trace}");
+            assert_eq!(
+                traced(&trace, "general_profile_compatibility_flag[4]"),
+                Some(1)
+            );
+            assert_eq!(traced(&trace, "general_max_12bit_constraint_flag"), Some(1));
+            assert_eq!(traced(&trace, "general_max_10bit_constraint_flag"), Some(1));
+            assert_eq!(traced(&trace, "general_max_8bit_constraint_flag"), Some(0));
+            assert_eq!(
+                traced(&trace, "general_max_420chroma_constraint_flag"),
+                Some(0)
+            );
+            assert_eq!(
+                traced(&trace, "general_lower_bit_rate_constraint_flag"),
+                Some(1)
+            );
+            assert_eq!(traced(&trace, "chroma_format_idc"), Some(3));
+            assert_eq!(traced(&trace, "separate_colour_plane_flag"), Some(0));
+            assert_eq!(traced(&trace, "bit_depth_luma_minus8"), Some(2));
+            assert_eq!(traced(&trace, "bit_depth_chroma_minus8"), Some(2));
+            assert_eq!(traced(&trace, "pic_width_in_luma_samples"), Some(1280));
+            assert_eq!(traced(&trace, "conf_win_right_offset"), Some(1));
+            assert_eq!(traced(&trace, "video_full_range_flag"), Some(0));
+            assert_eq!(traced(&trace, "matrix_coefficients"), Some(1));
+            assert!(trace.contains("Slice Segment Header"), "{trace}");
+            assert!(
+                !trace.contains("Failed to read") && !trace.contains("Invalid"),
+                "{trace}"
+            );
+        } else {
+            eprintln!("ffmpeg not found: header parse skipped");
+        }
+        let _ = std::fs::remove_file(path);
+    }
+    // A driver without Main 4:4:4 10 encodes Main 4:2:0, and the probe says no.
+    fake.reset("profiles=17");
+    let mut p = params(Codec::Hevc, ProfileLevel::HevcMainAuto, 640, 360);
+    p.chroma444 = true;
+    let mut enc = VaEncoder::open(&fake.system(1), &p).unwrap();
+    assert!(!enc.chroma444());
+    assert!(!encodes_chroma444(&mut enc));
+    drop(enc);
+    assert_eq!(fake.errors(), "");
+    assert_eq!(fake.live(), 0);
+    // Nor is it used when not asked for, even where the driver has it.
+    fake.reset("profiles=27,17");
+    let enc = VaEncoder::open(
+        &fake.system(1),
+        &params(Codec::Hevc, ProfileLevel::HevcMainAuto, 640, 360),
+    )
+    .unwrap();
+    assert!(!enc.chroma444());
+    drop(enc);
+    assert_eq!(fake.errors(), "");
+}
+
 /// Fails every call of a full session in turn: the backend must return an error (or carry on
 /// where a fallback exists), never crash, and free everything.
 #[test]
 fn every_failing_call_is_survived_without_leaks() {
     let (_g, fake) = FakeVa::get();
-    for spec in ["", "vpp=0;derive=0", "profiles=17;eps=8;pred=4"] {
-        let codec = if spec.contains("17") {
+    for spec in [
+        "",
+        "vpp=0;derive=0",
+        "profiles=17;eps=8;pred=4",
+        "profiles=27;derive=0",
+    ] {
+        let codec = if spec.contains("17") || spec.contains("27") {
             Codec::Hevc
         } else {
             Codec::H264
         };
         fake.reset(spec);
         let session = |fake: &FakeVa| -> Result<(), BackendError> {
-            let mut enc = VaEncoder::open(&fake.system(1), &params(codec, high(), 320, 240))?;
+            let mut p = params(codec, high(), 320, 240);
+            p.chroma444 = spec.contains("27");
+            let mut enc = VaEncoder::open(&fake.system(1), &p)?;
             let r = run(&mut enc, 4, &[2], 320, 240);
             drop(enc);
             let _ = fake;
