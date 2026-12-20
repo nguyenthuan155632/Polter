@@ -1099,11 +1099,12 @@ mod tests {
         let seen = log.count();
         feed.set_size_limit(None).unwrap();
         assert!(log.wait_for(seen, (1440, 810)));
-        // The same limit again sends nothing.
+        // The same limit again changes nothing: whatever comes (the frame pacer repeats a
+        // still picture) has the size it had.
         let seen = log.count();
         feed.set_size_limit(None).unwrap();
         std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(log.count(), seen);
+        assert!(lock(&log.0).iter().skip(seen).all(|s| *s == (1440, 810)));
         // A stream prepared later keeps the limit in force.
         assert_eq!(lock(&feed.inner.main).next_size_limit, None);
     }
