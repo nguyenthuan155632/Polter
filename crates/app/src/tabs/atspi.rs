@@ -1,7 +1,8 @@
 //! Tabs over AT-SPI, the Linux counterpart of the macOS Accessibility source: the shared
-//! window's application on the accessibility bus (found by the window's `_NET_WM_PID`), its
-//! top-level frame (by title when it has several), the `page tab list` inside and its
-//! `page tab`s. Switching selects the tab through the list's `Selection` or presses it with
+//! window's application on the accessibility bus (found by the window's pid: `_NET_WM_PID` on
+//! X11, the `pid` of Sway's tree on Wayland), its top-level frame (by title when it has
+//! several, then by place on X11 only: on Wayland apps do not know where their windows are),
+//! the `page tab list` inside and its `page tab`s. Switching selects the tab through the list's `Selection` or presses it with
 //! its first action.
 //!
 //! GTK 3 apps (GNOME Terminal, Xfce Terminal, Tilix, MATE Terminal) and GTK 4 apps always
@@ -29,6 +30,9 @@ const LOOK_BUDGET: Duration = Duration::from_secs(2);
 /// Deepest level and most objects looked at under a frame for its tab list.
 const MOST_DEPTH: usize = 16;
 const MOST_NODES: usize = 600;
+/// Deepest level and most objects looked at under a tab for the title of its page.
+const PAGE_DEPTH: usize = 12;
+const PAGE_NODES: usize = 200;
 
 /// The registry, which lists the apps on the accessibility bus.
 const REGISTRY: &str = "org.a11y.atspi.Registry";
@@ -43,6 +47,8 @@ pub const ROLE_MENU: u32 = 33;
 pub const ROLE_MENU_BAR: u32 = 34;
 pub const ROLE_PAGE_TAB: u32 = 37;
 pub const ROLE_PAGE_TAB_LIST: u32 = 38;
+pub const ROLE_TERMINAL: u32 = 60;
+pub const ROLE_TOGGLE_BUTTON: u32 = 62;
 pub const ROLE_WINDOW: u32 = 69;
 /// States (`AtspiStateType`), bits of the first word of `GetState`.
 pub const STATE_FOCUSED: u32 = 12;
@@ -347,8 +353,9 @@ pub fn fit(name: &str, title: &str) -> u8 {
 }
 
 /// The top-level frame of `app` that is `window`: the one whose name fits the window's title
-/// best, the one nearest the window's frame among equals, or the only frame.
-pub fn frame_of(bus: &dyn Peer, app: &Node, window: &WindowInfo) -> Option<Node> {
+/// best, among equals the one nearest the window's frame when `places` (frames and extents are
+/// both screen places), or the only frame.
+pub fn frame_of(bus: &dyn Peer, app: &Node, window: &WindowInfo, places: bool) -> Option<Node> {
     let tops = children(bus, std::slice::from_ref(app)).pop()??;
     let kinds = roles(bus, &tops);
     let frames: Vec<Node> = tops
@@ -371,8 +378,8 @@ pub fn frame_of(bus: &dyn Peer, app: &Node, window: &WindowInfo) -> Option<Node>
         .filter(|(_, f)| *f == best)
         .map(|(node, _)| node)
         .collect();
-    if alike.len() == 1 {
-        return alike.pop();
+    if alike.len() == 1 || !places {
+        return (alike.len() == 1).then(|| alike.pop()).flatten();
     }
     let distance = |r: &Rect| {
         let w = &window.frame;
@@ -469,6 +476,62 @@ pub fn read_tab_list(bus: &dyn Peer, list: &Node) -> Option<Vec<TabAt>> {
     )
 }
 
+/// A terminal title bar's label without the terminal number Tilix puts first (`1: title`).
+pub fn without_number(label: &str) -> &str {
+    match label.split_once(": ") {
+        Some((n, rest)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => rest,
+        _ => label,
+    }
+}
+
+/// The title of a tab whose button has no name, from the page it shows. Tilix hides its tabs
+/// and names a session after its active terminal, whose title bar (a toggle button reading
+/// `<n>: <title>`) sits in the page: the title bar of the focused terminal, else the first one.
+/// Gives up below [`PAGE_DEPTH`] levels, after [`PAGE_NODES`] objects or at `deadline`.
+pub fn page_title(bus: &dyn Peer, tab: &Node, deadline: Instant) -> Option<String> {
+    let mut level = vec![tab.clone()];
+    let (mut bars, mut terminals) = (Vec::new(), Vec::new());
+    let mut seen = 0;
+    for _ in 0..PAGE_DEPTH {
+        if level.is_empty() || seen >= PAGE_NODES || Instant::now() >= deadline {
+            break;
+        }
+        let kinds = roles(bus, &level);
+        for (node, role) in level.iter().zip(&kinds) {
+            match role {
+                Some(ROLE_TOGGLE_BUTTON) => bars.push(node.clone()),
+                Some(ROLE_TERMINAL) => terminals.push(node.clone()),
+                _ => {}
+            }
+        }
+        let open: Vec<Node> = level
+            .into_iter()
+            .zip(kinds)
+            .filter(|(_, role)| {
+                role.is_some_and(|r| !matches!(r, ROLE_TERMINAL | ROLE_MENU | ROLE_MENU_BAR))
+            })
+            .map(|(node, _)| node)
+            .collect();
+        level = children(bus, &open)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .take(PAGE_NODES - seen)
+            .collect();
+        seen += level.len();
+    }
+    let titled: Vec<String> = names(bus, &bars)
+        .into_iter()
+        .flatten()
+        .filter(|name| without_number(name) != name.as_str())
+        .collect();
+    let focused = states(bus, &terminals)
+        .into_iter()
+        .position(|state| bit(state, STATE_FOCUSED));
+    let at = focused.filter(|at| *at < titled.len()).unwrap_or(0);
+    titled.get(at).map(|name| without_number(name).to_string())
+}
+
 /// Shows a tab: the list selects its child `child`, or else the tab is pressed (its first
 /// action).
 pub fn select_tab(bus: &dyn Peer, list: &Node, tab: &Node, child: i32) -> bool {
@@ -535,6 +598,10 @@ impl Link {
 /// Tabs of any app on the accessibility bus.
 pub struct AtspiTabs {
     link: Link,
+    /// Window frames are screen places, as AT-SPI extents are (X11).
+    places: bool,
+    /// Tabs without a name are named from their page ([`page_title`]).
+    pages: bool,
     /// Window -> its tab list, or when one was last looked for in vain.
     found: Mutex<HashMap<u32, Result<Found, Instant>>>,
 }
@@ -560,7 +627,35 @@ impl AtspiTabs {
     pub fn over(connect: Connect) -> AtspiTabs {
         AtspiTabs {
             link: Link::new(connect),
+            places: true,
+            pages: false,
             found: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The same, telling frames of one app apart by place only when `places`.
+    pub fn places(self, places: bool) -> AtspiTabs {
+        AtspiTabs { places, ..self }
+    }
+
+    /// The same, naming tabs without a name from their page (Tilix).
+    pub fn titles_from_pages(self) -> AtspiTabs {
+        AtspiTabs {
+            pages: true,
+            ..self
+        }
+    }
+
+    /// Names the tabs that have no name from their pages, when asked to.
+    fn name_from_pages(&self, bus: &dyn Peer, tabs: &mut [TabAt]) {
+        if !self.pages {
+            return;
+        }
+        let deadline = Instant::now() + LOOK_BUDGET;
+        for at in tabs.iter_mut().filter(|at| at.tab.title.trim().is_empty()) {
+            if let Some(title) = page_title(bus, &at.node, deadline) {
+                at.tab.title = title;
+            }
         }
     }
 
@@ -573,7 +668,7 @@ impl AtspiTabs {
         }
         let deadline = Instant::now() + LOOK_BUDGET;
         let list = app_of(bus, window.pid)
-            .and_then(|app| frame_of(bus, &app, window))
+            .and_then(|app| frame_of(bus, &app, window, self.places))
             .and_then(|frame| tab_list_in(bus, &frame, deadline));
         let entry = match &list {
             Some(list) => Ok(Found {
@@ -591,7 +686,8 @@ impl AtspiTabs {
         let bus = self.link.get()?;
         let cached = matches!(lock(&self.found).get(&window.id), Some(Ok(_)));
         let list = self.locate(bus.as_ref(), window)?;
-        if let Some(tabs) = read_tab_list(bus.as_ref(), &list) {
+        if let Some(mut tabs) = read_tab_list(bus.as_ref(), &list) {
+            self.name_from_pages(bus.as_ref(), &mut tabs);
             return Some((bus, list, tabs));
         }
         lock(&self.found).remove(&window.id);
@@ -599,7 +695,8 @@ impl AtspiTabs {
             return None;
         }
         let list = self.locate(bus.as_ref(), window)?;
-        let tabs = read_tab_list(bus.as_ref(), &list)?;
+        let mut tabs = read_tab_list(bus.as_ref(), &list)?;
+        self.name_from_pages(bus.as_ref(), &mut tabs);
         Some((bus, list, tabs))
     }
 }
@@ -975,9 +1072,9 @@ pub(super) mod tests {
     fn frames_of_one_app_are_told_apart_by_title_then_by_place() {
         let fake = desktop();
         let app = Node::new(":1.5", ROOT);
-        let frame = frame_of(&fake, &app, &window(1, 44, "notes")).unwrap();
+        let frame = frame_of(&fake, &app, &window(1, 44, "notes"), true).unwrap();
         assert_eq!(frame.path, format!("{P}90"));
-        assert!(frame_of(&fake, &app, &window(1, 44, "other")).is_none());
+        assert!(frame_of(&fake, &app, &window(1, 44, "other"), true).is_none());
         // Two frames called alike: the one at the window's place.
         object(
             &fake,
@@ -1010,7 +1107,21 @@ pub(super) mod tests {
             vec![Value::U32(0)],
             at(0),
         );
-        let frame = frame_of(&fake, &app, &window(1, 44, "build")).unwrap();
+        let frame = frame_of(&fake, &app, &window(1, 44, "build"), true).unwrap();
+        assert_eq!(frame.path, format!("{P}90"));
+        // On Wayland places say nothing: two frames called alike are no answer, a title that
+        // fits one still is.
+        assert!(frame_of(&fake, &app, &window(1, 44, "build"), false).is_none());
+        object(
+            &fake,
+            ":1.5",
+            &format!("{P}90"),
+            ROLE_FRAME,
+            "notes",
+            0,
+            &[],
+        );
+        let frame = frame_of(&fake, &app, &window(1, 44, "notes"), false).unwrap();
         assert_eq!(frame.path, format!("{P}90"));
     }
 
@@ -1067,6 +1178,59 @@ pub(super) mod tests {
             vec![Value::variant(Value::Bool(true))],
         );
         assert_eq!(a11y_enabled(&fake), Some(true));
+    }
+
+    /// Tilix 1.9 (pid 46) with its tabs hidden: two sessions, the second shown and split in
+    /// two terminals, the second focused; each page holds its terminals' title bars.
+    fn tilix() -> FakeBus {
+        let fake = FakeBus::default();
+        let t = ":1.11";
+        fake.on(REGISTRY, ROOT, "GetChildren", vec![], nodes(t, &[ROOT]));
+        pid_of(&fake, t, 46);
+        object(&fake, t, ROOT, 75, "tilix", 0, &["/f"]);
+        object(&fake, t, "/f", ROLE_FRAME, "Tilix: logs", 0, &["/l"]);
+        object(&fake, t, "/l", ROLE_PAGE_TAB_LIST, "", 0, &["/s1", "/s2"]);
+        object(&fake, t, "/s1", ROLE_PAGE_TAB, "", 0, &["/s1/p"]);
+        object(&fake, t, "/s1/p", 39, "", 0, &["/s1/bar", "/s1/term"]);
+        object(&fake, t, "/s1/bar", ROLE_TOGGLE_BUTTON, "1: ~/src", 0, &[]);
+        object(&fake, t, "/s1/term", ROLE_TERMINAL, "Terminal", 0, &[]);
+        object(&fake, t, "/s2", ROLE_PAGE_TAB, "", SELECTED, &["/s2/p"]);
+        let kids = ["/s2/bar1", "/s2/x", "/s2/bar2", "/s2/term1", "/s2/term2"];
+        object(&fake, t, "/s2/p", 39, "", 0, &kids);
+        object(&fake, t, "/s2/bar1", ROLE_TOGGLE_BUTTON, "1: make", 0, &[]);
+        object(&fake, t, "/s2/x", ROLE_TOGGLE_BUTTON, "", 0, &[]);
+        object(&fake, t, "/s2/bar2", ROLE_TOGGLE_BUTTON, "2: logs", 0, &[]);
+        object(&fake, t, "/s2/term1", ROLE_TERMINAL, "Terminal", 0, &[]);
+        object(
+            &fake,
+            t,
+            "/s2/term2",
+            ROLE_TERMINAL,
+            "Terminal",
+            FOCUSED,
+            &[],
+        );
+        fake
+    }
+
+    #[test]
+    fn tilix_sessions_are_named_after_their_active_terminal() {
+        let fake = Arc::new(tilix());
+        let win = window(3, 46, "Tilix: logs");
+        // Read as any app, the hidden tabs have no names.
+        let plain = source(fake.clone()).tabs(&win).unwrap();
+        assert!(plain.tabs.iter().all(|t| t.title.is_empty()));
+        let tabs = source(fake.clone()).titles_from_pages();
+        let list = tabs.tabs(&win).unwrap();
+        assert_eq!(
+            titles(&list),
+            vec![("0", "~/src", false), ("1", "logs", true)]
+        );
+        // The terminal and its contents are not looked into.
+        assert!(fake.called("/s2/term2").iter().all(|m| m != "GetChildren"));
+        assert_eq!(without_number("12: a: b"), "a: b");
+        assert_eq!(without_number("x: a"), "x: a");
+        assert_eq!(without_number(": a"), ": a");
     }
 
     #[test]
