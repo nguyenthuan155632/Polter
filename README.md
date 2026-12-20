@@ -246,8 +246,7 @@ are not yet tested on real hardware.
   Click once first to wake the prompt.
 - On GNOME, text with characters the keyboard layout lacks (Vietnamese, for example) is
   pasted: Ctrl+Shift+V, then Ctrl+V if the app ignores it. The clipboard is put back afterwards.
-  KDE types it directly. Caps Lock follows the viewer's everywhere but GNOME on Wayland, which
-  does not tell other programs its state.
+  KDE types it directly. Caps Lock follows the viewer's on every desktop.
 - In terminals, copy and paste are Ctrl+Shift+C and Ctrl+Shift+V (Cmd+Shift+C and Cmd+Shift+V on
   a Mac keyboard): Ctrl+C there stops the running program.
 - From a Mac keyboard, Cmd shortcuts arrive as Ctrl shortcuts; Cmd on its own or with other keys
