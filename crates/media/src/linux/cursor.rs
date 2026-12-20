@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex};
 
 use super::convert::{ByteOrder, Transform};
-use crate::policy::CursorImage;
+use crate::policy::{CursorImage, CURSOR_SCALE_ONE};
 
 /// Largest cursor picture sent to the viewer; browsers ignore larger cursor images.
 pub(crate) const CURSOR_IMAGE_LIMIT: u32 = 128;
@@ -145,9 +145,30 @@ pub fn css_from_xcursor_name(name: &str) -> &'static str {
     }
 }
 
-/// The viewer's cursor picture for a `width` x `height` BGRA image with its hot spot; `None`
-/// when it is empty or larger than [`CURSOR_IMAGE_LIMIT`]. `premultiplied` alpha (as GNOME and
-/// wlroots give it) is undone for the PNG.
+/// Pixels per point (in 120ths, as [`CursorImage::scale`]) of a picture `pixels` in size that
+/// shows an area `logical` points in size; 1 when either is unknown. Width and height are
+/// added up so a picture turned by a quarter still gives the right scale.
+pub(crate) fn picture_scale(pixels: (u32, u32), logical: (u32, u32)) -> u32 {
+    let pixels = u64::from(pixels.0) + u64::from(pixels.1);
+    let points = u64::from(logical.0) + u64::from(logical.1);
+    if pixels == 0 || points == 0 {
+        return CURSOR_SCALE_ONE;
+    }
+    let scale = (pixels * u64::from(CURSOR_SCALE_ONE) + points / 2) / points;
+    // Within a 120th of a whole scale (logical sizes are rounded): that scale.
+    let whole = (scale + 60) / 120 * 120;
+    let scale = if scale.abs_diff(whole) <= 1 {
+        whole
+    } else {
+        scale
+    };
+    scale.clamp(30, 960) as u32
+}
+
+/// The viewer's cursor picture for a `width` x `height` BGRA image with its hot spot, drawn at
+/// `scale` pixels per host point (120ths); `None` when it is empty or larger than
+/// [`CURSOR_IMAGE_LIMIT`]. `premultiplied` alpha (as GNOME and wlroots give it) is undone for
+/// the PNG.
 pub(crate) fn cursor_image(
     width: u32,
     height: u32,
@@ -155,6 +176,7 @@ pub(crate) fn cursor_image(
     hot_y: i32,
     bgra: &[u8],
     premultiplied: bool,
+    scale: u32,
 ) -> Option<Arc<CursorImage>> {
     if width == 0
         || height == 0
@@ -173,13 +195,20 @@ pub(crate) fn cursor_image(
         .iter()
         .map(|p| u32::from_le_bytes(*p))
         .collect();
-    let id = image_fingerprint(
+    let mut id = image_fingerprint(
         width as u16,
         height as u16,
         hot_x as u16,
         hot_y as u16,
         &argb,
     );
+    // The same picture at another scale is another cursor on the viewer.
+    if scale != CURSOR_SCALE_ONE {
+        for b in scale.to_le_bytes() {
+            id ^= u64::from(b);
+            id = id.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
     let mut rgba = Vec::with_capacity(pixels.len());
     for &[b, g, r, a] in pixels.as_chunks::<4>().0 {
         let straight = |c: u8| match a {
@@ -197,6 +226,7 @@ pub(crate) fn cursor_image(
         hot_x,
         hot_y,
         png_base64: base64(&png_rgba(width, height, &rgba)),
+        scale,
     }))
 }
 
@@ -205,8 +235,9 @@ pub(crate) fn cursor_image(
 /// the fourth byte when `alpha` (else opaque) and premultiplied as Wayland buffers are. The
 /// picture is turned upright by undoing `transform` and cut down to its visible part plus the
 /// hot spot `hot` (buffer pixels): cursor planes are often 64x64 or 256x256 with a small cursor
-/// in a corner. A wholly transparent (hidden) cursor becomes one transparent pixel. `None` when
-/// the visible part is larger than [`CURSOR_IMAGE_LIMIT`].
+/// in a corner. A wholly transparent (hidden) cursor becomes one transparent pixel. `scale` is
+/// the buffer's pixels per host point (120ths). `None` when the visible part is larger than
+/// [`CURSOR_IMAGE_LIMIT`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cursor_from_buffer(
     src: &[u8],
@@ -217,6 +248,7 @@ pub(crate) fn cursor_from_buffer(
     alpha: bool,
     transform: Transform,
     hot: (i32, i32),
+    scale: u32,
 ) -> Option<Arc<CursorImage>> {
     if width == 0
         || height == 0
@@ -252,7 +284,7 @@ pub(crate) fn cursor_from_buffer(
         }
     }
     if x0 >= x1 {
-        return cursor_image(1, 1, 0, 0, &[0; 4], true);
+        return cursor_image(1, 1, 0, 0, &[0; 4], true, scale);
     }
     let (hx, hy) = (hot_up.0 as usize, hot_up.1 as usize);
     let (x0, y0, x1, y1) = (x0.min(hx), y0.min(hy), x1.max(hx + 1), y1.max(hy + 1));
@@ -271,6 +303,7 @@ pub(crate) fn cursor_from_buffer(
         (hy - y0) as i32,
         &cut,
         true,
+        scale,
     )
 }
 
@@ -361,6 +394,8 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    const ONE: u32 = CURSOR_SCALE_ONE;
+
     #[test]
     fn base64_matches_reference() {
         assert_eq!(base64(b""), "");
@@ -387,16 +422,57 @@ mod tests {
 
     #[test]
     fn cursor_pictures_are_bounded_and_straightened() {
-        assert!(cursor_image(129, 4, 0, 0, &vec![0; 129 * 16], true).is_none());
-        assert!(cursor_image(0, 4, 0, 0, &[], true).is_none());
+        assert!(cursor_image(129, 4, 0, 0, &vec![0; 129 * 16], true, ONE).is_none());
+        assert!(cursor_image(0, 4, 0, 0, &[], true, ONE).is_none());
         // Half-transparent premultiplied white comes out as straight white.
-        let a = cursor_image(1, 1, 5, -1, &[128, 128, 128, 128], true).unwrap();
+        let a = cursor_image(1, 1, 5, -1, &[128, 128, 128, 128], true, ONE).unwrap();
         assert_eq!((a.hot_x, a.hot_y), (0, 0));
-        let b = cursor_image(1, 1, 0, 0, &[128, 128, 128, 128], true).unwrap();
+        let b = cursor_image(1, 1, 0, 0, &[128, 128, 128, 128], true, ONE).unwrap();
         assert_eq!(a.id, b.id);
-        let c = cursor_image(1, 1, 0, 0, &[128, 128, 128, 255], true).unwrap();
+        let c = cursor_image(1, 1, 0, 0, &[128, 128, 128, 255], true, ONE).unwrap();
         assert_ne!(a.id, c.id);
         assert_ne!(a.png_base64, c.png_base64);
+    }
+
+    #[test]
+    fn scales_come_from_picture_and_logical_sizes() {
+        assert_eq!(picture_scale((1920, 1080), (1920, 1080)), 120);
+        assert_eq!(picture_scale((2560, 1440), (1280, 720)), 240);
+        // Turned by a quarter, the scale is the same.
+        assert_eq!(picture_scale((1440, 2560), (1280, 720)), 240);
+        // A scale of 1.5 with the logical size rounded; 1.25.
+        assert_eq!(picture_scale((2560, 1440), (1707, 960)), 180);
+        assert_eq!(picture_scale((1920, 1200), (1536, 960)), 150);
+        // Rounded to a whole scale when that close.
+        assert_eq!(picture_scale((2560, 1440), (1283, 722)), 240);
+        assert_eq!(picture_scale((0, 0), (1280, 720)), 120);
+        assert_eq!(picture_scale((1280, 720), (0, 0)), 120);
+    }
+
+    #[test]
+    fn the_same_picture_at_another_scale_is_another_cursor() {
+        let one = cursor_image(2, 2, 1, 1, &[255; 16], true, ONE).unwrap();
+        let two = cursor_image(2, 2, 1, 1, &[255; 16], true, 240).unwrap();
+        assert_eq!(two.scale, 240);
+        assert_eq!(one.png_base64, two.png_base64);
+        assert_ne!(one.id, two.id);
+        // Scale 1 keeps the ids pictures had before scales were sent.
+        let argb = [u32::MAX; 4];
+        assert_eq!(one.id, image_fingerprint(2, 2, 1, 1, &argb));
+        let half = cursor_from_buffer(
+            &[255; 16],
+            2,
+            2,
+            8,
+            ByteOrder::Bgrx,
+            true,
+            Transform::Normal,
+            (1, 1),
+            180,
+        )
+        .unwrap();
+        assert_eq!(half.scale, 180);
+        assert_ne!(half.id, one.id);
     }
 
     #[test]
@@ -411,13 +487,13 @@ mod tests {
             }
         }
         let image = |order, alpha, transform, hot| {
-            cursor_from_buffer(&plane, w, h, stride, order, alpha, transform, hot).unwrap()
+            cursor_from_buffer(&plane, w, h, stride, order, alpha, transform, hot, ONE).unwrap()
         };
         let red = image(ByteOrder::Bgrx, true, Transform::Normal, (1, 2));
         assert_eq!((red.hot_x, red.hot_y), (0, 0));
         assert_eq!(
             red.id,
-            cursor_image(2, 3, 0, 0, &[0, 0, 255, 255].repeat(6), true)
+            cursor_image(2, 3, 0, 0, &[0, 0, 255, 255].repeat(6), true, ONE)
                 .unwrap()
                 .id
         );
@@ -429,7 +505,7 @@ mod tests {
         let blue = image(ByteOrder::Rgbx, true, Transform::Normal, (1, 2));
         assert_eq!(
             blue.id,
-            cursor_image(2, 3, 0, 0, &[255, 0, 0, 255].repeat(6), true)
+            cursor_image(2, 3, 0, 0, &[255, 0, 0, 255].repeat(6), true, ONE)
                 .unwrap()
                 .id
         );
@@ -446,7 +522,8 @@ mod tests {
             ByteOrder::Bgrx,
             false,
             Transform::Normal,
-            (0, 0)
+            (0, 0),
+            ONE
         )
         .is_some());
         let big = vec![255u8; 200 * 4 * 200];
@@ -458,7 +535,8 @@ mod tests {
             ByteOrder::Bgrx,
             true,
             Transform::Normal,
-            (0, 0)
+            (0, 0),
+            ONE
         )
         .is_none());
         let hidden = cursor_from_buffer(
@@ -470,11 +548,12 @@ mod tests {
             true,
             Transform::Normal,
             (2, 2),
+            ONE,
         )
         .unwrap();
         assert_eq!(
             hidden.id,
-            cursor_image(1, 1, 0, 0, &[0; 4], true).unwrap().id
+            cursor_image(1, 1, 0, 0, &[0; 4], true, ONE).unwrap().id
         );
     }
 

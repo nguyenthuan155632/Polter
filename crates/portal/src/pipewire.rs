@@ -18,6 +18,7 @@ const FLAG_AUTOCONNECT: u32 = 1 << 0;
 const FLAG_MAP_BUFFERS: u32 = 1 << 2;
 const STATE_ERROR: c_int = -1;
 const STATE_UNCONNECTED: c_int = 0;
+const STATE_PAUSED: c_int = 2;
 const STATE_STREAMING: c_int = 3;
 const VERSION_STREAM_EVENTS: u32 = 2;
 const CHUNK_FLAG_CORRUPTED: i32 = 1;
@@ -199,6 +200,22 @@ fn load() -> Result<Lib, String> {
     })
 }
 
+/// A connection to the session's PipeWire daemon (`$PIPEWIRE_REMOTE`, else `pipewire-0` in
+/// `$XDG_RUNTIME_DIR`), for streams a compositor offers outside the portal.
+pub(crate) fn daemon_socket() -> Result<OwnedFd, Error> {
+    let remote = std::env::var("PIPEWIRE_REMOTE").unwrap_or_else(|_| "pipewire-0".into());
+    let path = if remote.starts_with('/') {
+        remote
+    } else {
+        let dir = std::env::var("XDG_RUNTIME_DIR")
+            .map_err(|_| Error::PipeWire("XDG_RUNTIME_DIR is not set".into()))?;
+        format!("{dir}/{remote}")
+    };
+    std::os::unix::net::UnixStream::connect(&path)
+        .map(OwnedFd::from)
+        .map_err(|e| Error::PipeWire(format!("cannot reach PipeWire at {path}: {e}")))
+}
+
 /// Monotonic clock in nanoseconds.
 pub fn monotonic_ns() -> i64 {
     let mut ts = libc::timespec {
@@ -227,6 +244,8 @@ struct State {
     last_cursor: Option<(bool, i32, i32)>,
     /// GPU buffers, for a capture started with [`Capture::start_gpu`].
     gpu: Option<Box<Gpu>>,
+    /// A pause after streaming ends the capture ([`Capture::end_when_unlinked`]).
+    end_on_pause: bool,
 }
 
 impl State {
@@ -287,6 +306,19 @@ impl Capture {
                     offsets.iter().map(|&o| base.add(o).cast()).collect();
                 (inner.lib.stream_update_params)(stream, params.as_mut_ptr(), params.len() as u32);
             }
+            (inner.lib.thread_loop_unlock)(inner.thread_loop);
+        }
+    }
+
+    /// Ends the capture when its stream pauses after streaming: the source node went away.
+    /// Mutter removes a window stream's node when the window closes but keeps the session
+    /// open, so this is the only sign of it. Monitor streams do not need it.
+    pub fn end_when_unlinked(&self) {
+        let inner = &self.inner;
+        // SAFETY: the state is only touched under the loop lock, and lives until Drop.
+        unsafe {
+            (inner.lib.thread_loop_lock)(inner.thread_loop);
+            (*inner.state).end_on_pause = true;
             (inner.lib.thread_loop_unlock)(inner.thread_loop);
         }
     }
@@ -382,6 +414,7 @@ impl Inner {
                 cursor_meta,
                 last_cursor: None,
                 gpu: None,
+                end_on_pause: false,
             })),
         };
         if context.is_null() {
@@ -498,6 +531,9 @@ unsafe extern "C" fn on_state_changed(data: Data, _old: c_int, state: c_int, err
             st.end(Error::PipeWire(format!("screen stream failed: {why}")));
         }
         STATE_UNCONNECTED if st.streaming => st.end(Error::SessionClosed),
+        STATE_PAUSED if st.streaming && st.end_on_pause => {
+            st.end(Error::PipeWire("the shared window was closed".into()))
+        }
         _ => {}
     }
 }

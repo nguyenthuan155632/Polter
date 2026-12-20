@@ -9,8 +9,11 @@ export function createToolbarLabels(view, { phoneUi }) {
   return {
     displayName() {
       if (!view.display) return;
-      setButtonLabel('display-button', view.window?.app || view.display.name);
-      byId('display-button').title = t('bar.displayHint');
+      const shared = view.window;
+      const name = shared?.app || (shared?.picked ? t('windows.picked') : '') || view.display.name;
+      // A window shared view only says so where it is named.
+      setButtonLabel('display-button', shared?.viewOnly ? `${name} · ${t('windows.viewOnly')}` : name);
+      byId('display-button').title = shared?.viewOnly ? t('windows.viewOnlyNote') : t('bar.displayHint');
     },
 
     badges() {

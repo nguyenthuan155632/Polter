@@ -168,6 +168,13 @@ export default {
     inRoom: '位于虚拟显示器',
     bringBack: '移回',
     roomMoved: '窗口已移到虚拟显示器以获得更多空间。显示 → 移回可将其带回。',
+    pick: '共享一个窗口…',
+    pickNote: '窗口在电脑上选择。',
+    picking: '请在电脑上选择窗口…',
+    picked: '已选窗口',
+    viewOnly: '仅查看',
+    viewOnlyNote: '仅查看：此桌面不允许控制单独共享的窗口。',
+    pickFailed: '无法共享该窗口。',
   },
   stream: {
     picture: '画面',

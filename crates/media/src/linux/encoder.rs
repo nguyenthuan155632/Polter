@@ -2198,7 +2198,7 @@ mod tests {
             30,
             ProfileLevel::H264(H264Profile::High, H264Level::L4_0),
         );
-        let mut push = |frame: &PixelBuffer, key: bool| {
+        let push = |frame: &PixelBuffer, key: bool| {
             encoder.push_video_frame(frame, 0, key);
             encoder.wait_idle();
             std::mem::take(&mut *lock(&rec::CALLS))

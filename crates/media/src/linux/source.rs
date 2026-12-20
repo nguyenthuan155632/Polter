@@ -70,8 +70,9 @@ pub(crate) fn start_source(
     }
 }
 
-/// Starts the backend of `desktop` on one window: an X11 client window id, or on wlroots a
-/// toplevel number (`toplevel::list`); every other desktop answers
+/// Starts the backend of `desktop` on one window: an X11 client window id, on wlroots a
+/// toplevel number (`toplevel::list`), on GNOME and KDE a window picked at the computer
+/// (`polter_portal::window_picker`); every other desktop answers
 /// [`MediaError::WindowNotFound`].
 pub(crate) fn start_window_source(
     desktop: &Desktop,
@@ -84,6 +85,8 @@ pub(crate) fn start_window_source(
         Desktop::X11 => super::x11::start_window(None, window, options, events),
         #[cfg(target_os = "linux")]
         Desktop::Wlroots => super::ext_capture::start(window, options, events),
+        #[cfg(target_os = "linux")]
+        Desktop::Portal => super::portal::start_window(window, options, events),
         _ => {
             let _ = (window, options, events);
             Err(MediaError::WindowNotFound)

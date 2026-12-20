@@ -211,6 +211,27 @@ pub trait WindowSystem: Send + Sync {
     fn display_scale(&self, _display: u32) -> Option<f64> {
         None
     }
+    /// Whether window `id` was picked at the computer in the desktop's sharing dialog and is
+    /// shown by a stream of its own: `Some(true)` when input is aimed at that stream,
+    /// `Some(false)` when it may only be watched; `None` for every other window.
+    fn picked(&self, _id: u32) -> Option<bool> {
+        None
+    }
+    /// Windows are picked at the computer (`window_portal.rs`) instead of from [`Self::list`].
+    fn picks_at_computer(&self) -> bool {
+        false
+    }
+}
+
+/// [`WindowReport::to_json`], with `"picked":true` and `"viewOnly"` for a window picked at the
+/// computer.
+pub fn report_json(system: &dyn WindowSystem, report: &WindowReport) -> Object {
+    let mut json = report.to_json();
+    if let Some(control) = system.picked(report.window.id) {
+        json.insert("picked", true);
+        json.insert("viewOnly", !control);
+    }
+    json
 }
 
 /// Virtual displays a shared window can be given room on: the one the user made, never
@@ -1290,6 +1311,10 @@ impl WindowAim {
     /// that left the screen for another tab is followed first, so the old tab is never raised
     /// over the new one.
     pub fn bring_forward(&mut self) -> bool {
+        // A picked window cannot be raised; input lands on it wherever it is shown.
+        if let Some(control) = self.system.picked(self.id) {
+            return control;
+        }
         if self
             .in_front_at
             .is_some_and(|at| at.elapsed() < FOCUS_CACHE)
@@ -1353,6 +1378,10 @@ impl polter_input::WindowTarget for WindowAim {
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 impl polter_input::WindowTarget for WindowAim {
     fn frame(&mut self, fresh: bool) -> Option<polter_input::WindowFrame> {
+        // A window that may only be watched takes no pointer.
+        if self.system.picked(self.id) == Some(false) {
+            return None;
+        }
         let frame = self.window(fresh)?.frame;
         Some(polter_input::WindowFrame {
             x: frame.x,
@@ -1371,6 +1400,11 @@ impl polter_input::WindowTarget for WindowAim {
     fn covered(&self) -> bool {
         polter_platform::screen_covered()
     }
+
+    /// A window picked at the computer takes positions on its own stream, in its pixels.
+    fn own_stream(&self) -> Option<u32> {
+        (self.system.picked(self.id) == Some(true)).then_some(self.id)
+    }
 }
 
 /// The live window system of this computer, when it has one.
@@ -1382,7 +1416,8 @@ pub fn live() -> Option<Arc<dyn WindowSystem>> {
 
 /// The live window system of this computer, when it has one: an X11 session whose window
 /// manager keeps the EWMH client list, or a wlroots compositor that lists and copies its
-/// toplevels (`window_wayland.rs`; whole on Sway). Portal sessions have none.
+/// toplevels (`window_wayland.rs`; whole on Sway), or on GNOME and KDE Plasma a portal that
+/// lets the user at the computer pick single windows (`window_portal.rs`; no list).
 #[cfg(target_os = "linux")]
 pub fn live() -> Option<Arc<dyn WindowSystem>> {
     static LIVE: std::sync::OnceLock<Arc<dyn WindowSystem>> = std::sync::OnceLock::new();
@@ -1393,6 +1428,7 @@ pub fn live() -> Option<Arc<dyn WindowSystem>> {
     let system: Arc<dyn WindowSystem> = match polter_desktop::detect() {
         polter_desktop::Desktop::X11 => Arc::new(crate::window_x11::X11Windows::connect(None)?),
         polter_desktop::Desktop::Wlroots => crate::window_wayland::connect()?,
+        polter_desktop::Desktop::Portal => crate::window_portal::connect()?,
         _ => return None,
     };
     Some(LIVE.get_or_init(|| system).clone())

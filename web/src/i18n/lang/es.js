@@ -168,6 +168,13 @@ export default {
     inRoom: 'En una pantalla virtual',
     bringBack: 'Traer de vuelta',
     roomMoved: 'La ventana pasó a una pantalla virtual para tener más espacio. Pantalla → Traer de vuelta la devuelve.',
+    pick: 'Compartir una ventana…',
+    pickNote: 'La ventana se elige en el ordenador.',
+    picking: 'Elige la ventana en el ordenador…',
+    picked: 'Ventana elegida',
+    viewOnly: 'Solo ver',
+    viewOnlyNote: 'Solo ver: este escritorio no permite controlar una sola ventana compartida.',
+    pickFailed: 'No se pudo compartir la ventana.',
   },
   stream: {
     picture: 'Imagen',

@@ -141,8 +141,6 @@ impl GbmDevice {
         let mut buffer = GbmBuffer {
             bo,
             device: Arc::clone(self),
-            width,
-            height,
             fourcc,
             modifier: DRM_FORMAT_MOD_INVALID,
             layout: Vec::new(),
@@ -163,10 +161,6 @@ impl Drop for GbmDevice {
 pub(crate) struct GbmBuffer {
     bo: Bo,
     device: Arc<GbmDevice>,
-    /// Width in pixels.
-    pub width: u32,
-    /// Height in pixels.
-    pub height: u32,
     /// DRM format.
     pub fourcc: u32,
     /// Modifier the driver chose ([`DRM_FORMAT_MOD_INVALID`] when it gave none).

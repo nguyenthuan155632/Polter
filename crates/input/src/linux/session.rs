@@ -58,7 +58,16 @@ pub trait WindowTarget: Send {
     fn covered(&self) -> bool {
         false
     }
+    /// The number of a window the desktop streams on its own (a window picked in the portal's
+    /// dialog): positions go to its stream, in the pixels of its frame (`0, 0, width,
+    /// height`), wherever the window is, instead of onto an output.
+    fn own_stream(&self) -> Option<u32> {
+        None
+    }
 }
+
+/// The output index of a spot on a window's own stream ([`WindowTarget::own_stream`]).
+const OWN_STREAM: usize = usize::MAX;
 
 /// One viewer's input on one display or window. Coordinates are normalized within the
 /// captured output or window.
@@ -302,6 +311,9 @@ impl PlatformInputSession {
     fn point(&mut self, x: f64, y: f64, fresh: bool) -> Option<(usize, f64, f64)> {
         if let Some(window) = self.window_in_reach() {
             let frame = window.frame(fresh)?;
+            if window.own_stream().is_some() {
+                return stream_spot(frame, x, y);
+            }
             self.refresh_outputs();
             return window_spot(&self.outputs, frame, x, y, self.frame_in_points);
         }
@@ -333,6 +345,12 @@ impl PlatformInputSession {
     fn move_to(&mut self, spot: (usize, f64, f64)) {
         self.pointer_spot = Some(spot);
         let (index, x, y) = spot;
+        if index == OWN_STREAM {
+            if let Some(id) = self.window.as_ref().and_then(|w| w.own_stream()) {
+                self.with_injector(|inj| inj.move_in_window(id, x, y));
+            }
+            return;
+        }
         let Some(output) = self.outputs.get(index).cloned() else {
             return;
         };
@@ -726,6 +744,19 @@ fn frames_in_points() -> bool {
     false
 }
 
+/// A normalized position within a window shown by its own stream, as a spot on that stream.
+fn stream_spot(frame: WindowFrame, x: f64, y: f64) -> Option<(usize, f64, f64)> {
+    let finite = [x, y, frame.width, frame.height];
+    if finite.iter().any(|v| !v.is_finite()) || frame.width <= 0.0 || frame.height <= 0.0 {
+        return None;
+    }
+    Some((
+        OWN_STREAM,
+        x.clamp(0.0, 1.0) * (frame.width - 1.0).max(0.0),
+        y.clamp(0.0, 1.0) * (frame.height - 1.0).max(0.0),
+    ))
+}
+
 /// Output and logical point inside it for a normalized position within a window's frame. The
 /// frame is in the desktop's global coordinates, the space of the outputs' origins, where an
 /// offset from an output's origin counts its pixels (on X11 a pixel is a logical point), or
@@ -830,6 +861,7 @@ mod tests {
     #[derive(Clone, Debug, PartialEq)]
     enum Call {
         Move(f64, f64),
+        WindowMove(u32, f64, f64),
         Button(Button, bool),
         Scroll,
         ScrollStop,
@@ -854,6 +886,10 @@ mod tests {
         ) -> Result<(), String> {
             let call = Call::Move(f64::from(output.x) + x, f64::from(output.y) + y);
             self.0.lock().unwrap().push(call);
+            Ok(())
+        }
+        fn move_in_window(&mut self, window: u32, x: f64, y: f64) -> Result<(), String> {
+            self.0.lock().unwrap().push(Call::WindowMove(window, x, y));
             Ok(())
         }
         fn button(&mut self, button: Button, down: bool) -> Result<(), String> {
@@ -933,6 +969,7 @@ mod tests {
         cached: Option<WindowFrame>,
         can_focus: bool,
         covered: bool,
+        own_stream: Option<u32>,
         fresh_reads: usize,
         focus_asks: usize,
     }
@@ -955,6 +992,10 @@ mod tests {
 
         fn covered(&self) -> bool {
             self.state.lock().unwrap().covered
+        }
+
+        fn own_stream(&self) -> Option<u32> {
+            self.state.lock().unwrap().own_stream
         }
     }
 
@@ -1026,6 +1067,24 @@ mod tests {
 
     fn json(text: &str) -> InputEvent {
         InputEvent::Json(crate::message::decode_json_input(text.as_bytes()).unwrap())
+    }
+
+    #[test]
+    fn a_window_with_its_own_stream_takes_positions_in_its_pixels() {
+        let (mut s, log) = session();
+        let window = FakeWindow::at(rect(0.0, 0.0, 801.0, 501.0), true);
+        window.state.lock().unwrap().own_stream = Some(7);
+        s.set_window(Some(Box::new(window.clone())));
+        s.handle_event(mouse_move(0xFFFF, 0xFFFF, 1));
+        assert_eq!(take(&log), vec![Call::WindowMove(7, 800.0, 500.0)]);
+        s.handle_event(mouse_button(true, 0, 0, 2));
+        assert_eq!(
+            take(&log),
+            vec![
+                Call::WindowMove(7, 0.0, 0.0),
+                Call::Button(Button::Left, true)
+            ]
+        );
     }
 
     #[test]

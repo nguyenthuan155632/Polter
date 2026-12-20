@@ -195,6 +195,14 @@ impl Injector for PortalInjector {
             let y = y * scale(output.pixel_height, output.height);
             return monitor.pointer_move(x, y).map_err(err);
         }
+        if let Some(virt) = polter_portal::kwin::virtual_output(&output.name) {
+            // Nor is a KDE one; KWin's fake input takes the pointer in desktop coordinates.
+            let x = x.clamp(0.0, f64::from(output.width.max(1)) - 1.0);
+            let y = y.clamp(0.0, f64::from(output.height.max(1)) - 1.0);
+            return virt
+                .pointer_to(f64::from(output.x) + x, f64::from(output.y) + y)
+                .map_err(err);
+        }
         let stream = polter_portal::stream_for_monitor(
             session.streams(),
             (output.x, output.y, output.width, output.height),
@@ -207,6 +215,16 @@ impl Injector for PortalInjector {
             )
         })?;
         session.pointer_move(stream.id, x, y).map_err(err)
+    }
+
+    /// On the window's own RemoteDesktop session: mutter maps motion on a window stream into
+    /// the window. Buttons and keys still go through the shared session, at the one pointer.
+    fn move_in_window(&mut self, window: u32, x: f64, y: f64) -> Result<(), String> {
+        self.live()?;
+        let pick = polter_portal::window_picker()
+            .get(window)
+            .ok_or_else(|| polter_portal::Error::SessionClosed.to_string())?;
+        pick.pointer_move(x, y).map_err(err)
     }
 
     fn button(&mut self, button: Button, down: bool) -> Result<(), String> {

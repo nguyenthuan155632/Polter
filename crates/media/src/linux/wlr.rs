@@ -65,9 +65,7 @@ pub(crate) fn start(
     options: SourceOptions,
     events: Arc<dyn SourceEvents>,
 ) -> Result<Box<dyn CaptureSource>, MediaError> {
-    if let Some(source) =
-        super::ext_capture::start_output(&output.name, options, Arc::clone(&events))?
-    {
+    if let Some(source) = super::ext_capture::start_output(output, options, Arc::clone(&events))? {
         return Ok(source);
     }
     let control = Control::new(options)?;
@@ -709,6 +707,11 @@ pub(super) mod tests {
     impl Sway {
         /// `None` when sway is not installed or does not come up.
         pub(in crate::linux) fn start(tag: &str) -> Option<Sway> {
+            Sway::start_with(tag, "output HEADLESS-1 mode 1280x720 position 0 0\n")
+        }
+
+        /// [`Sway::start`] with the configuration `config`.
+        pub(in crate::linux) fn start_with(tag: &str, config: &str) -> Option<Sway> {
             if !installed("sway") {
                 return None;
             }
@@ -717,8 +720,9 @@ pub(super) mod tests {
             std::fs::create_dir_all(&runtime).ok()?;
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).ok()?;
-            let config = runtime.join("config");
-            std::fs::write(&config, "output HEADLESS-1 mode 1280x720 position 0 0\n").ok()?;
+            let path = runtime.join("config");
+            std::fs::write(&path, config).ok()?;
+            let config = path;
             let child = Command::new("sway")
                 .arg("-c")
                 .arg(&config)

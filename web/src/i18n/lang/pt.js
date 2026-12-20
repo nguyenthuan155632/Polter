@@ -168,6 +168,13 @@ export default {
     inRoom: 'Em uma tela virtual',
     bringBack: 'Trazer de volta',
     roomMoved: 'A janela foi para uma tela virtual para ter mais espaço. Tela → Trazer de volta a devolve.',
+    pick: 'Compartilhar uma janela…',
+    pickNote: 'A janela é escolhida no computador.',
+    picking: 'Escolha a janela no computador…',
+    picked: 'Janela escolhida',
+    viewOnly: 'Somente visualização',
+    viewOnlyNote: 'Somente visualização: esta área de trabalho não permite controlar uma única janela compartilhada.',
+    pickFailed: 'Não foi possível compartilhar a janela.',
   },
   stream: {
     picture: 'Imagem',

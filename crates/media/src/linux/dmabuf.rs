@@ -44,16 +44,6 @@ pub(crate) fn rgb_swapped(fourcc: u32) -> Option<bool> {
     }
 }
 
-/// The DRM format with the same memory layout as a `wl_shm` format code (`wl_shm` uses the
-/// DRM codes except for its first two formats).
-pub(crate) fn drm_format_of_wl_shm(format: u32) -> u32 {
-    match format {
-        0 => DRM_FORMAT_ARGB8888,
-        1 => DRM_FORMAT_XRGB8888,
-        other => other,
-    }
-}
-
 /// Whether the DMA-BUF route may be used at all: `POLTER_CAPTURE_DMABUF=0` forces shared
 /// memory everywhere.
 pub(crate) fn wanted() -> bool {
@@ -94,6 +84,7 @@ pub(crate) struct DmaBufFrame {
     /// The stream's route back to its capture backend.
     pub route: Arc<Route>,
     /// Kept until the frame is dropped: the producer's buffer, given back on drop.
+    #[allow(dead_code)] // Never read: it is kept for its drop.
     pub hold: Option<Box<dyn Send + Sync>>,
 }
 
@@ -211,6 +202,7 @@ impl Route {
     }
 
     /// Why it was refused.
+    #[cfg(test)]
     pub(crate) fn reason(&self) -> Option<String> {
         lock(&self.why).clone()
     }
@@ -359,23 +351,6 @@ pub(crate) fn same_gpu(a: u64, b: u64) -> bool {
     a == b || matches!((gpu_dir(a), gpu_dir(b)), (Some(x), Some(y)) if x == y)
 }
 
-/// Every `/dev/dri/renderD*` node, in number order.
-pub(crate) fn render_nodes() -> Vec<PathBuf> {
-    let mut nodes: Vec<(u32, PathBuf)> = std::fs::read_dir("/dev/dri")
-        .map(|dir| {
-            dir.flatten()
-                .filter_map(|e| {
-                    let name = e.file_name().into_string().ok()?;
-                    let n = name.strip_prefix("renderD")?.parse().ok()?;
-                    Some((n, e.path()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    nodes.sort();
-    nodes.into_iter().map(|(_, p)| p).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,11 +391,6 @@ mod tests {
         assert_eq!(DRM_FORMAT_ARGB8888, 0x3432_5241);
         assert_eq!(DRM_FORMAT_XBGR8888, 0x3432_4258);
         assert_eq!(DRM_FORMAT_ABGR8888, 0x3432_4241);
-        assert_eq!(drm_format_of_wl_shm(1), DRM_FORMAT_XRGB8888);
-        assert_eq!(
-            drm_format_of_wl_shm(DRM_FORMAT_XBGR8888),
-            DRM_FORMAT_XBGR8888
-        );
     }
 
     #[test]

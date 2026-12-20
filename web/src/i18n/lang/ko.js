@@ -168,6 +168,13 @@ export default {
     inRoom: '가상 디스플레이에 있음',
     bringBack: '되돌리기',
     roomMoved: '공간을 넓히려고 창을 가상 디스플레이로 옮겼습니다. 디스플레이 → 되돌리기로 돌아옵니다.',
+    pick: '창 공유…',
+    pickNote: '창은 컴퓨터에서 선택합니다.',
+    picking: '컴퓨터에서 창을 선택하세요…',
+    picked: '선택한 창',
+    viewOnly: '보기 전용',
+    viewOnlyNote: '보기 전용: 이 데스크톱에서는 따로 공유한 창을 조작할 수 없습니다.',
+    pickFailed: '창을 공유하지 못했습니다.',
   },
   stream: {
     picture: '화면',
