@@ -1,14 +1,19 @@
 //! Display rows, "match screen" and mode restore on Linux and Windows. Display ids are the
 //! output ids of `polter-desktop`; the stable API id is that number in hex. Modes can be
-//! switched on X11 (RandR) and Windows; Wayland desktops list their modes but do not let other
-//! programs change them.
+//! switched on X11 (RandR), wlroots compositors with output management, and Windows. On Linux
+//! the virtual display the user adds and the room display of a shared window are made by the
+//! display server (see `virtual_display`); Windows has neither.
 
+#[cfg(target_os = "linux")]
+use polter_desktop::VirtualSlot;
 use polter_desktop::{Desktop, ModeList, Output, OutputMode};
 
 use crate::mode::{ModeChoice, ScreenMode};
 use crate::settings::{
     DisplayRow, DisplaySettings, DisplaySettingsStore, VirtualSize, VIRTUAL_DISPLAY_KEY,
 };
+#[cfg(target_os = "linux")]
+use crate::virtual_display::VirtualMonitor;
 use crate::SystemError;
 
 /// Display identifier: the output id of `polter-desktop` (named as on macOS).
@@ -42,6 +47,20 @@ struct Panel {
     list: ModeList,
     modes: Vec<ScreenMode>,
     current: ScreenMode,
+}
+
+/// Refuses virtual display sizes outside 1 to [`crate::LARGEST_PIXELS`] per side.
+#[cfg(target_os = "linux")]
+fn check_virtual_size(spec: &VirtualSize) -> Result<(), SystemError> {
+    let limit = i64::from(crate::LARGEST_PIXELS) / if spec.retina { 2 } else { 1 };
+    if (1..=limit).contains(&spec.width) && (1..=limit).contains(&spec.height) {
+        Ok(())
+    } else {
+        Err(SystemError::new(
+            format!("Display dimensions must be between 1 and {limit} pixels per side."),
+            400,
+        ))
+    }
 }
 
 impl Panel {
@@ -120,18 +139,33 @@ impl Panel {
     }
 }
 
-/// Displays service: list rows, mode matching and restore. There is no virtual display.
+/// Displays service: list rows, mode matching and restore, and on Linux the virtual displays.
 pub struct ScreenSet<S: DisplaySettingsStore> {
     store: S,
     settings: DisplaySettings,
+    /// The virtual display the user added.
+    #[cfg(target_os = "linux")]
+    monitor: Option<VirtualMonitor>,
+    /// The room display of a shared window, and its size.
+    #[cfg(target_os = "linux")]
+    room: Option<(VirtualMonitor, VirtualSize)>,
 }
 
 impl<S: DisplaySettingsStore> ScreenSet<S> {
-    /// Creates the service; settings are read only by [`Self::revive_virtual`].
+    /// Creates the service; settings are read only by [`Self::revive_virtual`]. On Linux the
+    /// virtual display a run before this one left behind is taken over, and its room display
+    /// removed.
     pub fn new(store: S) -> Self {
         Self {
             store,
             settings: DisplaySettings::default(),
+            #[cfg(target_os = "linux")]
+            monitor: VirtualMonitor::adopt(VirtualSlot::Display),
+            #[cfg(target_os = "linux")]
+            room: {
+                drop(VirtualMonitor::adopt(VirtualSlot::Room));
+                None
+            },
         }
     }
 
@@ -140,12 +174,89 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
         &self.settings
     }
 
+    /// Display id of the virtual display the user added, if any.
+    #[cfg(target_os = "linux")]
+    pub fn virtual_screen_id(&self) -> Option<CGDirectDisplayID> {
+        self.monitor.as_ref().map(VirtualMonitor::display_id)
+    }
+
     /// Always `None`: there is no virtual display here.
+    #[cfg(not(target_os = "linux"))]
     pub fn virtual_screen_id(&self) -> Option<CGDirectDisplayID> {
         None
     }
 
+    /// Display id of the room display made for a shared window, if any.
+    #[cfg(target_os = "linux")]
+    pub fn room_screen_id(&self) -> Option<CGDirectDisplayID> {
+        self.room.as_ref().map(|(m, _)| m.display_id())
+    }
+
+    /// Makes the room display, or grows it, to at least `side` x `side` points (HiDPI when
+    /// `retina`); its id. It is never saved, and the user's virtual display is never touched.
+    #[cfg(target_os = "linux")]
+    pub fn ensure_room(
+        &mut self,
+        side: i64,
+        retina: bool,
+    ) -> Result<CGDirectDisplayID, SystemError> {
+        let spec = match &self.room {
+            Some((monitor, size)) if size.retina == retina => {
+                if size.width >= side && size.height >= side {
+                    return Ok(monitor.display_id());
+                }
+                VirtualSize {
+                    width: side.max(size.width),
+                    height: side.max(size.height),
+                    retina,
+                }
+            }
+            _ => VirtualSize {
+                width: side,
+                height: side,
+                retina,
+            },
+        };
+        check_virtual_size(&spec)?;
+        let (w, h) = (spec.width as usize, spec.height as usize);
+        let monitor = match self.room.take() {
+            Some((mut monitor, size)) => match monitor.configure(w, h, retina) {
+                Ok(_) => monitor,
+                Err(e) => {
+                    self.room = Some((monitor, size));
+                    return Err(SystemError::new(e.to_string(), e.status()));
+                }
+            },
+            None => VirtualMonitor::open(VirtualSlot::Room, w, h, retina)
+                .map_err(|e| SystemError::new(e.to_string(), e.status()))?,
+        };
+        let id = monitor.display_id();
+        self.room = Some((monitor, spec));
+        Ok(id)
+    }
+
+    /// Removes the room display; the window manager moves any window still on it.
+    #[cfg(target_os = "linux")]
+    pub fn drop_room(&mut self) {
+        if let Some((monitor, _)) = self.room.take() {
+            let _ = monitor.close();
+        }
+    }
+
+    /// Loads the settings and makes the saved virtual display again, if any.
+    #[cfg(target_os = "linux")]
+    pub fn revive_virtual(&mut self) -> Result<(), SystemError> {
+        if let Some(settings) = self.store.load()? {
+            self.settings = settings;
+        }
+        match self.settings.virtual_size {
+            Some(spec) => self.apply_virtual(spec),
+            None => Ok(()),
+        }
+    }
+
     /// Loads the settings. A saved virtual display is kept in them but cannot be created.
+    #[cfg(not(target_os = "linux"))]
     pub fn revive_virtual(&mut self) -> Result<(), SystemError> {
         if let Some(settings) = self.store.load()? {
             self.settings = settings;
@@ -153,7 +264,59 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    fn apply_virtual(&mut self, spec: VirtualSize) -> Result<(), SystemError> {
+        check_virtual_size(&spec)?;
+        let (w, h) = (spec.width as usize, spec.height as usize);
+        let failed = |e: crate::VirtualMonitorError| SystemError::new(e.to_string(), e.status());
+        match self.monitor.as_mut() {
+            Some(monitor) => {
+                monitor.configure(w, h, spec.retina).map_err(failed)?;
+            }
+            None => {
+                let monitor = VirtualMonitor::open(VirtualSlot::Display, w, h, spec.retina)
+                    .map_err(failed)?;
+                self.monitor = Some(monitor);
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates or resizes the virtual display and saves it for the next launch.
+    #[cfg(target_os = "linux")]
+    pub fn ensure_virtual(
+        &mut self,
+        width: i64,
+        height: i64,
+        retina: bool,
+    ) -> Result<(), SystemError> {
+        let spec = VirtualSize {
+            width,
+            height,
+            retina,
+        };
+        self.apply_virtual(spec)?;
+        let mut next = self.settings.forgetting(VIRTUAL_DISPLAY_KEY);
+        next.virtual_size = Some(spec);
+        self.save(next)
+    }
+
+    /// Removes the virtual display and forgets it.
+    #[cfg(target_os = "linux")]
+    pub fn drop_virtual(&mut self) -> Result<(), SystemError> {
+        let mut next = self.settings.forgetting(VIRTUAL_DISPLAY_KEY);
+        next.virtual_size = None::<VirtualSize>;
+        self.save(next)?;
+        match self.monitor.take() {
+            Some(monitor) => monitor
+                .close()
+                .map_err(|e| SystemError::new(e.to_string(), e.status())),
+            None => Ok(()),
+        }
+    }
+
     /// Fails: virtual displays are not available on this system.
+    #[cfg(not(target_os = "linux"))]
     pub fn ensure_virtual(
         &mut self,
         _width: i64,
@@ -170,6 +333,7 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
     }
 
     /// Forgets a saved virtual display.
+    #[cfg(not(target_os = "linux"))]
     pub fn drop_virtual(&mut self) -> Result<(), SystemError> {
         let mut next = self.settings.forgetting(VIRTUAL_DISPLAY_KEY);
         next.virtual_size = None::<VirtualSize>;
@@ -182,7 +346,8 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
         Ok(())
     }
 
-    /// Display id for an API id: `main` or a stable id.
+    /// Display id for an API id: `main`, `virtual` or a stable id. The room display is not one
+    /// a viewer picks.
     pub fn resolve(&self, id: &str) -> Option<CGDirectDisplayID> {
         let list = outputs();
         if id == "main" {
@@ -192,7 +357,24 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
                 .or(list.first())
                 .map(|o| o.id);
         }
-        list.iter().map(|o| o.id).find(|&o| stable_key(o) == id)
+        if id == VIRTUAL_DISPLAY_KEY {
+            return self
+                .virtual_screen_id()
+                .filter(|v| list.iter().any(|o| o.id == *v));
+        }
+        list.iter()
+            .map(|o| o.id)
+            .filter(|&o| !self.is_virtual(o))
+            .find(|&o| stable_key(o) == id)
+    }
+
+    /// Whether `id` is one of the virtual displays made here.
+    fn is_virtual(&self, id: CGDirectDisplayID) -> bool {
+        #[cfg(target_os = "linux")]
+        if Some(id) == self.room_screen_id() {
+            return true;
+        }
+        Some(id) == self.virtual_screen_id()
     }
 
     /// "Match screen": switches a display to the viewer's size and density.
@@ -203,6 +385,11 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
         height: i64,
         retina: bool,
     ) -> Result<(), SystemError> {
+        #[cfg(target_os = "linux")]
+        if Some(id) == self.virtual_screen_id() {
+            // The virtual display has no modes: it is made again at the size asked for.
+            return self.ensure_virtual(width, height, retina);
+        }
         let Some(panel) = Panel::find(id) else {
             return Err(SystemError::new("That display is not available.", 404));
         };
@@ -298,6 +485,9 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
 
     /// Row of one display; `name` overrides the connector name.
     pub fn row(&self, id: CGDirectDisplayID, name: Option<&str>) -> Option<DisplayRow> {
+        if self.is_virtual(id) {
+            return self.virtual_row(id, name);
+        }
         let panel = Panel::find(id)?;
         let key = stable_key(id);
         let m = panel.current;
@@ -331,10 +521,46 @@ impl<S: DisplaySettingsStore> ScreenSet<S> {
         })
     }
 
-    /// Rows of all outputs, primary first.
+    /// Row of a virtual display: no modes (it is resized instead) and the API id `virtual` for
+    /// the user's.
+    fn virtual_row(&self, id: CGDirectDisplayID, name: Option<&str>) -> Option<DisplayRow> {
+        let o = outputs().into_iter().find(|o| o.id == id)?;
+        let user = Some(id) == self.virtual_screen_id();
+        Some(DisplayRow {
+            id: if user {
+                VIRTUAL_DISPLAY_KEY.to_string()
+            } else {
+                stable_key(id)
+            },
+            name: name.map(str::to_string).unwrap_or_else(|| {
+                format!(
+                    "{} {}",
+                    polter_brand::APP_NAME,
+                    if user { "Display" } else { "Window Room" }
+                )
+            }),
+            width: i64::from(o.width),
+            height: i64::from(o.height),
+            native_width: i64::from(o.pixel_width),
+            native_height: i64::from(o.pixel_height),
+            hz: f64::from(o.refresh_mhz) / 1000.0,
+            primary: o.primary,
+            synthetic: true,
+            restorable: false,
+            modes: None,
+        })
+    }
+
+    /// Rows of all outputs, primary first. The room display is not one a viewer picks: it is
+    /// left out.
     pub fn list(&self) -> Vec<DisplayRow> {
+        #[cfg(target_os = "linux")]
+        let room = self.room_screen_id();
+        #[cfg(not(target_os = "linux"))]
+        let room = None;
         screen_display_ids()
             .into_iter()
+            .filter(|&id| Some(id) != room)
             .filter_map(|id| self.row(id, None))
             .collect()
     }
